@@ -363,14 +363,37 @@ class Library:
             hint=Path(path).expanduser().resolve()
             if hint!=self.root and self.root not in hint.parents: raise ValueError('sync --path must be inside the library.')
         if not self.root.is_dir(): raise ValueError('Library root does not exist: '+str(self.root))
-        from .disk_guard import InsufficientDiskSpace, check_sync_space
+        from .disk_guard import InsufficientDiskSpace, _local_candidate_id_safe, check_sync_space
         cfg=read_json(self.state/'config.json',{})
         settings=cfg.get('semantic',{}) if isinstance(cfg,dict) and isinstance(cfg.get('semantic'),dict) else {}
-        if semantic and settings.get('enabled') and settings.get('full_build_approved') and settings.get('engine') in ('local','openai'):
+        if (
+            semantic
+            and settings.get('enabled') is True
+            and settings.get('full_build_approved') is True
+            and (settings.get('engine') in ('local','openai') or _local_candidate_id_safe(settings.get('engine')) is not None)
+        ):
             check_sync_space(self,rebuild=rebuild,semantic=True)
         result=self._sync_exact(path,rebuild)
-        settings=read_json(self.state/'config.json',{}).get('semantic',{})
-        if semantic and settings.get('enabled') and settings.get('full_build_approved'):
+        if not semantic:
+            return result
+        from .ai_permissions import is_external_semantic_engine
+        from .local_embeddings import build_local_only_index, restricted_local_settings
+        from .public_config import is_semantic_approved, read_settings, validate_semantic_config
+        from .semantic_library import _validate_engine
+        config=read_settings(self.state)
+        if 'semantic' in config and not isinstance(config['semantic'],dict):
+            raise ValueError('Library semantic configuration must be a JSON object.')
+        settings=validate_semantic_config(config.get('semantic',{}))
+        primary_approved=is_semantic_approved(settings)
+        primary_engine=None
+        primary_engine_error=None
+        if primary_approved:
+            try:
+                primary_engine=_validate_engine(settings.get('engine'))
+            except ValueError as exc:
+                primary_engine_error=str(exc)
+                result['semantic']={'state':'pending','error':primary_engine_error,'exact_search_available':True}
+        if primary_approved and primary_engine_error is None:
             try:
                 from .semantic_library import build_index
                 result['semantic']=build_index(self)
@@ -409,6 +432,19 @@ class Library:
                 raise
             except Exception as exc:
                 result['semantic']={'state':'pending','error':str(exc) if isinstance(exc,(ValueError,RuntimeError)) else type(exc).__name__,'exact_search_available':True}
+        try:
+            restricted_cfg=restricted_local_settings(self.state)
+        except Exception as exc:
+            result['restricted_local_semantic']={'state':'pending','error':str(exc) if isinstance(exc,(ValueError,RuntimeError)) else type(exc).__name__,'exact_search_available':True}
+            restricted_cfg={'enabled':False,'candidate_id':None}
+        if restricted_cfg['enabled'] and restricted_cfg['candidate_id']:
+            if primary_engine_error is not None:
+                result['restricted_local_semantic']={'state':'pending','error':primary_engine_error,'exact_search_available':True}
+            elif primary_engine is None or is_external_semantic_engine(primary_engine):
+                try:
+                    result['restricted_local_semantic']=build_local_only_index(self,restricted_cfg['candidate_id'],activate=False)
+                except Exception as exc:
+                    result['restricted_local_semantic']={'state':'pending','error':str(exc) if isinstance(exc,(ValueError,RuntimeError)) else type(exc).__name__,'exact_search_available':True}
         return result
 
     def _sync_exact(self,path=None,rebuild=False):
@@ -1462,6 +1498,22 @@ class Library:
         from .intake import set_intake_permission
         return set_intake_permission(self,intake_id,permission,reason=reason,origin=origin,confirm_less_restrictive=confirm_less_restrictive,expected_version=expected_version)
 
+    def restricted_local_semantic_status(self,*,cache_dir=None):
+        from .local_embeddings import restricted_local_status
+        return restricted_local_status(self,cache_dir=cache_dir)
+
+    def configure_restricted_local_semantic(self,candidate_id=None,*,enabled=True):
+        from .local_embeddings import configure_restricted_local
+        return configure_restricted_local(self,candidate_id,enabled=enabled)
+
+    def build_local_only_semantic(self,candidate_id=None,**kwargs):
+        from .local_embeddings import build_local_only_index
+        return build_local_only_index(self,candidate_id,**kwargs)
+
+    def semantic_source_coverage(self,work_id=None):
+        from .semantic_library import source_coverage
+        return source_coverage(self,work_ids=[work_id] if work_id is not None else None)
+
     def review_intake(self,intake_id,*,expected_version=None):
         from .intake import authorize_review
         return authorize_review(self,intake_id,expected_version=expected_version)
@@ -1583,10 +1635,19 @@ class Library:
             w['next_section_offset']=section_offset+section_limit if section_offset+section_limit<w['sections_total'] else None
             w['previous_section_offset']=max(0,section_offset-section_limit) if section_offset else None
         from .ai_permissions import unavailable_permission, work_permission
+        from .semantic_library import source_coverage
         try:
             w['ai_processing_permission']=work_permission(self,id)
         except (OSError, ValueError):
             w['ai_processing_permission']=unavailable_permission()
+        if w['ai_processing_permission'].get('unavailable'):
+            w['semantic_coverage']=None
+        else:
+            try:
+                cov_entries=source_coverage(self,work_ids=[id])['sources']
+                w['semantic_coverage']=cov_entries[0] if cov_entries else None
+            except (OSError, ValueError):
+                w['semantic_coverage']=None
         return w
 
     def _filter_work(self,w,filters):
@@ -1676,7 +1737,7 @@ class Library:
             if use_hybrid_pipeline:
                 empty['hybrid']={
                     'enabled':True,'hybrid_fusion':False,
-                    'fusion':{'method':'rrf','rrf_k':effective_rrf_k,'exact_candidates':0,'semantic_candidates':0,'vocab_candidates':0,'fused_candidates':0,'latency_ms':0.0},
+                    'fusion':{'method':'rrf','rrf_k':effective_rrf_k,'exact_candidates':0,'semantic_candidates':0,'semantic_engines':[],'semantic_candidates_by_engine':{},'vocab_candidates':0,'fused_candidates':0,'latency_ms':0.0},
                     'rerank':{'enabled':bool(rerank_enabled),'backend':resolved_reranker.name if (rerank_enabled and resolved_reranker) else None,'model':resolved_reranker.model if (rerank_enabled and resolved_reranker) else None,'candidates_reranked':0,'top_n':effective_rerank_top_n,'latency_ms':0.0 if rerank_enabled else None,'local_only':True},
                     'ranked_ids':[],
                 }
@@ -1688,9 +1749,19 @@ class Library:
         with self._db() as db:
             ws={r['id']:json.loads(r['data']) for r in db.execute('SELECT id,data FROM works')}
             eligibility=[k for k,w in ws.items() if self._filter_work(w,{k:v for k,v in filters.items() if k not in ('subject','form','author')})]
-            section_profiles={}
-            for r in db.execute('SELECT target_id,facet,value FROM facets'):
+            section_profiles={}; work_facets={}
+            for r in db.execute('SELECT target_id,work_id,facet,value FROM facets'):
                 section_profiles.setdefault(r['target_id'],{}).setdefault(r['facet'],[]).append(r['value'])
+                if r['work_id']:
+                    work_facets.setdefault(r['work_id'],{}).setdefault(r['facet'],[]).append(r['value'])
+            for key in ('subject','form'):
+                if filters.get(key):
+                    wanted=norm(filters[key])
+                    eligibility=[
+                        k for k in eligibility
+                        if wanted in [norm(v) for v in ws[k].get('profile',{}).get(key+'s',[])]
+                        or wanted in [norm(v) for v in work_facets.get(k,{}).get(key+'s',[])]
+                    ]
             if filters.get('author'):
                 wanted=norm(filters['author']);author_matches=set()
                 for r in db.execute('SELECT DISTINCT work_id,attribution FROM passages'):
@@ -1698,6 +1769,25 @@ class Library:
                 eligibility=[k for k in eligibility if wanted in norm(ws[k]['author']) or any(wanted in norm(c.get('name','')) for c in ws[k].get('contributors',[])) or k in author_matches]
             if filters.get('scripture'):
                 eligibility=[k for k in eligibility if self._covers(ws[k],filters['scripture'])]
+            if filters.get('text_type'):
+                tt=filters['text_type']
+                if getattr(db,'is_sharded',False):
+                    tt_works=set()
+                    for wid,shard_db in db.iter_work_shards(eligibility):
+                        if shard_db.execute(
+                            "SELECT 1 FROM passages WHERE boilerplate=0 AND (COALESCE(json_extract(data,'$.text_type'),'unknown')=? OR EXISTS (SELECT 1 FROM json_each(data,'$.text_types') WHERE value=?)) LIMIT 1",
+                            [tt,tt],
+                        ).fetchone():
+                            tt_works.add(wid)
+                else:
+                    tt_works={
+                        r['work_id']
+                        for r in db.execute(
+                            "SELECT DISTINCT work_id FROM passages WHERE boilerplate=0 AND (COALESCE(json_extract(data,'$.text_type'),'unknown')=? OR EXISTS (SELECT 1 FROM json_each(data,'$.text_types') WHERE value=?))",
+                            [tt,tt],
+                        )
+                    }
+                eligibility=[k for k in eligibility if k in tt_works]
             exact=[]; candidates={}; connection_candidates={}; ranks=[]
             is_sharded=getattr(db,'is_sharded',False)
             if is_sharded:
@@ -1776,36 +1866,201 @@ class Library:
                     if use_hybrid_pipeline:
                         rerank_texts[r['id']]=_rerank_window(r['text'],hit.get('excerpt_start'),hit.get('excerpt_end'))
                     connection_candidates[r['id']]=hit
-        from .semantic_library import status as semantic_status
-        warnings=[];semcoverage=semantic_status(self)
-        settings=read_json(self.state/'config.json',{}).get('semantic',{})
-        chosen=settings.get('engine') if settings.get('enabled') and settings.get('full_build_approved') else None
-        if engine not in (None,'exact','local','openai'):raise ValueError('Unknown semantic engine.')
+        from .ai_permissions import is_external_semantic_engine, local_only_work_ids
+        from .hybrid import merge_semantic_rankings
+        from .local_embeddings import (
+            capture_local_search_meta,
+            local_candidate_coverage,
+            parse_local_candidate_engine,
+            restricted_local_settings,
+            search_local_candidate,
+        )
+        from .public_config import is_semantic_approved, read_settings, validate_semantic_config
+        from .semantic_library import (
+            _current as semantic_current,
+            _generation_work_ids as semantic_generation_work_ids,
+            _validate_engine as validate_semantic_engine,
+            capture_search_meta,
+            source_coverage as semantic_source_coverage,
+            status as semantic_status,
+        )
+        warnings=[]
         if local_candidate is not None and engine is not None:
             raise ValueError('Do not combine local_candidate with an explicit semantic engine.')
-        use_full=bool(chosen and engine in (None,chosen)) and local_candidate is None
-        semantic_ranked_ids=[]
-        semantic_active=False
-        if local_candidate is not None or use_full or engine in ('local','openai'):
+        semcoverage_unavailable=False
+        if engine=='exact':
+            if _require_semantic:
+                raise ValueError('Exact-text search only; hybrid evaluation requires semantic search.')
+            chosen=None
+            restricted_cfg={'enabled':False,'candidate_id':None,'updated_at':None}
+            permission_store_unavailable=False
+            restricted_works=set()
             try:
-                if local_candidate is not None:
-                    from .local_embeddings import capture_local_search_meta, local_candidate_coverage, search_local_candidate
-                    semcoverage={'candidate_id':local_candidate,'state':'error','local_only':True}
-                    semcoverage=local_candidate_coverage(self,local_candidate)
+                semcoverage=semantic_status(self)
+                permission_store_unavailable=bool(semcoverage.get('permission_store_unavailable'))
+                if permission_store_unavailable:
+                    restricted_works=set(ws)
+                else:
+                    try:
+                        restricted_works=local_only_work_ids(self)
+                    except (OSError,ValueError):
+                        restricted_works=set(ws)
+                        permission_store_unavailable=True
+            except (OSError,ValueError) as exc:
+                semcoverage_unavailable=True
+                semcoverage={'state':'error','error':str(exc),'enabled':False,'engine':None,'coverage_books':0,'total_books':len(eligibility),'engines_used':[]}
+                warnings.append(f'Semantic coverage metadata unavailable ({exc}); exact-text search remains active.')
+        else:
+            semcoverage=semantic_status(self)
+            cfg_all=read_settings(self.state)
+            if 'semantic' in cfg_all and not isinstance(cfg_all['semantic'],dict):
+                raise ValueError('Library semantic configuration must be a JSON object.')
+            settings=validate_semantic_config(cfg_all.get('semantic',{}))
+            chosen=validate_semantic_engine(settings.get('engine')) if is_semantic_approved(settings) else None
+            if engine not in (None,'exact','local','openai') and engine!=chosen:
+                raise ValueError('Unknown semantic engine.')
+            restricted_cfg=restricted_local_settings(self.state)
+            permission_store_unavailable=bool(semcoverage.get('permission_store_unavailable'))
+            if permission_store_unavailable:
+                restricted_works=set(ws)
+            else:
+                try:
+                    restricted_works=local_only_work_ids(self)
+                except (OSError,ValueError):
+                    restricted_works=set(ws)
+                    permission_store_unavailable=True
+        use_full=bool(chosen and engine in (None,chosen)) and local_candidate is None
+        use_restricted_local=bool(
+            local_candidate is None
+            and engine is None
+            and restricted_cfg['enabled']
+            and restricted_cfg['candidate_id']
+            and (chosen is None or is_external_semantic_engine(chosen))
+        )
+        def _apply_scoped_cov(base_cov):
+            if len(eligibility)==len(ws):
+                return base_cov
+            scoped_cov=semantic_source_coverage(
+                self,
+                work_ids=eligibility,
+                restricted_works=restricted_works,
+                permission_store_unavailable=permission_store_unavailable,
+            )
+            base_is_ext=is_external_semantic_engine(base_cov.get('engine'))
+            scoped_total=scoped_cov['total_books']
+            scoped_local_only=scoped_cov['local_only_books']
+            scoped_eligible=max(0,scoped_total-scoped_local_only) if base_is_ext else scoped_total
+            scoped_primary_cov=scoped_cov['provider_covered_books'] if base_is_ext else scoped_cov['local_covered_books']
+            scoped_eligible_unindexed=max(0,scoped_eligible-scoped_primary_cov)
+            scoped_skipped=scoped_local_only if base_is_ext else 0
+            return {
+                **base_cov,
+                'coverage_books':scoped_primary_cov,
+                'total_books':scoped_total,
+                'eligible_books':scoped_eligible,
+                'eligible_unindexed_books':scoped_eligible_unindexed,
+                'local_only_skipped_books':scoped_skipped,
+                'provider_covered_books':scoped_cov['provider_covered_books'],
+                'local_covered_books':scoped_cov['local_covered_books'],
+                'total_semantic_covered_books':scoped_cov['total_semantic_covered_books'],
+                'local_only_books':scoped_local_only,
+                'local_only_covered_books':scoped_cov['local_only_covered_books'],
+                'local_only_uncovered_books':scoped_cov['local_only_uncovered_books'],
+                'restricted_local':scoped_cov['restricted_local'],
+                'sources':scoped_cov['sources'],
+                'by_engine':scoped_cov['by_engine'],
+            }
+        engine_ranked_ids={}; new_semantic_hits={}; engines_used=[]
+        semantic_active=False
+        def _ingest_engine_hits(eng_name,raw_results):
+            seen_engine=set(); ranked_for_engine=[]
+            for result in raw_results:
+                pid=result['passage_id']
+                if pid in seen_engine: continue
+                seen_engine.add(pid)
+                if pid in candidates or pid in connection_candidates or pid in new_semantic_hits:
+                    target_hit=candidates.get(pid) or connection_candidates.get(pid) or new_semantic_hits[pid]
+                    if 'char_start' in result and 'semantic_window' not in target_hit:
+                        target_hit['semantic_window']={key:result[key] for key in ('window_id','char_start','char_end')}
+                    ranked_for_engine.append(pid)
+                else:
+                    offset=max(0,int(result.get('char_start',0))-180)
+                    max_chars=max(500,min(20000,int(result.get('char_end',20000))-offset+180))
+                    try: hit=self.read(pid,context=0,offset=offset,max_chars=max_chars)['passage']
+                    except ValueError: continue
+                    if hit['work_id'] not in eligibility: continue
+                    if filters.get('text_type') and filters['text_type'] not in [hit.get('text_type','unknown'),*hit.get('text_types',[])]:continue
+                    if filters.get('author') and norm(filters['author']) not in norm(hit['attribution']) and norm(filters['author']) not in norm(ws[hit['work_id']]['author']): continue
+                    profile={**ws[hit['work_id']].get('profile',{}),**section_profiles.get(hit['section_id'],{})}
+                    if any(filters.get(k) and norm(filters[k]) not in [norm(v) for v in profile.get(k+'s',[])] for k in ('subject','form')): continue
+                    raw_text=hit['text']
+                    sample=excerpt_range(raw_text,ts);hit.update(sample)
+                    if use_hybrid_pipeline:
+                        if 'char_start' in result:
+                            sem_rel_start=max(0,int(result['char_start'])-offset)
+                            sem_rel_end=min(len(raw_text),max(sem_rel_start,int(result.get('char_end',offset+len(raw_text)))-offset))
+                            rerank_texts[pid]=_rerank_window(raw_text,sem_rel_start,sem_rel_end)
+                        else:
+                            rerank_texts[pid]=_rerank_window(raw_text,sample.get('excerpt_start'),sample.get('excerpt_end'))
+                    hit['excerpt_start']+=offset;hit['excerpt_end']+=offset
+                    hit['read_offset']=offset
+                    if 'char_start' in result:
+                        hit['semantic_window']={key:result[key] for key in ('window_id','char_start','char_end')}
+                    new_semantic_hits.setdefault(pid,hit)
+                    if use_hybrid_pipeline:
+                        connection_candidates.setdefault(pid,hit)
+                    ranked_for_engine.append(pid)
+            engine_ranked_ids[eng_name]=ranked_for_engine
+            engines_used.append(eng_name)
+        if local_candidate is not None:
+            semcoverage={'candidate_id':local_candidate,'state':'error','local_only':True}
+            try:
+                cand_eng=f'local:{local_candidate}'
+                cand_cov=local_candidate_coverage(self,local_candidate,work_ids=sorted(eligibility) if len(eligibility)!=len(ws) else None)
+                per_src=semantic_source_coverage(
+                    self,
+                    work_ids=eligibility,
+                    local_candidate_override=local_candidate,
+                    restricted_works=restricted_works,
+                    permission_store_unavailable=permission_store_unavailable,
+                )
+                semcoverage={
+                    **cand_cov,
+                    'total_books':per_src['total_books'],
+                    'provider_covered_books':per_src['provider_covered_books'],
+                    'local_covered_books':per_src['local_covered_books'],
+                    'total_semantic_covered_books':per_src['total_semantic_covered_books'],
+                    'local_only_books':per_src['local_only_books'],
+                    'local_only_covered_books':per_src['local_only_covered_books'],
+                    'local_only_uncovered_books':per_src['local_only_uncovered_books'],
+                    'by_engine':per_src['by_engine'],
+                    'sources':per_src['sources'],
+                }
+                if cand_cov.get('state')=='pending_update':warnings.append(f'Local embedding candidate "{local_candidate}" has pending changes; exact search includes the current text index. Stale semantic candidates are excluded.')
+                cand_works=set(cand_cov.get('work_ids') or [])
+                indexed_elig=[wid for wid in eligibility if wid in cand_works]
+                if cand_cov.get('state') in ('not_built','error') and (eligibility or _require_semantic):
+                    search_local_candidate(
+                        self,
+                        query,
+                        candidate_id=local_candidate,
+                        limit=60,
+                        cache_dir=local_candidate_cache_dir,
+                        work_ids=sorted(eligibility) if eligibility else None,
+                    )
+                elif indexed_elig:
                     with capture_local_search_meta() as local_meta:
-                        semantic_results=search_local_candidate(
+                        raw_results=search_local_candidate(
                             self,
                             query,
                             candidate_id=local_candidate,
                             limit=60,
                             cache_dir=local_candidate_cache_dir,
-                            work_ids=sorted(eligibility) if eligibility else None,
-                        ) if eligibility else []
-                    if semcoverage.get('pending'):warnings.append(f'Local embedding candidate "{local_candidate}" has pending changes; exact search includes the current text index. Stale semantic candidates are excluded.')
+                            work_ids=sorted(indexed_elig),
+                        )
                     local_skipped=bool(
-                        not eligibility
-                        or local_meta.get('skipped')
-                        or (not local_meta.get('executed') and not semantic_results)
+                        local_meta.get('skipped')
+                        or (not local_meta.get('executed') and not raw_results)
                         or int(local_meta.get('usable_works') or 0)<=0
                     )
                     if local_skipped:
@@ -1815,106 +2070,209 @@ class Library:
                         if use_hybrid_pipeline:
                             warnings.append(f'Hybrid semantic fusion skipped because local embedding candidate "{local_candidate}" has no usable up-to-date indexed works; exact search remains active.')
                     else:
+                        _ingest_engine_hits(cand_eng,raw_results)
                         semantic_active=True
-                elif use_full:
-                    from .semantic_library import capture_search_meta, search as semantic_search
-                    with capture_search_meta() as sem_meta:
-                        semantic_results=semantic_search(self,query,limit=60)
-                    if semcoverage.get('pending'):warnings.append('Semantic indexing has pending changes; exact search includes the current text index. Stale semantic candidates are excluded.')
-                    if semcoverage.get('local_only_skipped_books',0)>0:
-                        skipped=semcoverage['local_only_skipped_books']
+                elif use_hybrid_pipeline:
+                    warnings.append(f'Hybrid semantic fusion skipped because local embedding candidate "{local_candidate}" has no usable up-to-date indexed works; exact search remains active.')
+                if _require_semantic and not semantic_active:
+                    raise ValueError(f'Local embedding candidate "{local_candidate}" does not cover any works in this search scope.')
+                semcoverage={**semcoverage,'engines_used':list(engines_used)}
+            except Exception as exc:
+                if _require_semantic: raise
+                warnings.append('Semantic search unavailable; exact search remains active: '+str(exc))
+        elif use_full or use_restricted_local:
+            semcoverage=_apply_scoped_cov(semcoverage)
+            warned_uncovered_restricted=False
+            primary_skip_reason=None
+            if use_full:
+                primary_is_ext=is_external_semantic_engine(chosen)
+                eligible_external=[wid for wid in eligibility if wid not in restricted_works]
+                eligible_primary=eligible_external if primary_is_ext else list(eligibility)
+                if primary_is_ext and permission_store_unavailable:
+                    if _require_semantic and not use_restricted_local:
+                        raise ValueError('Semantic search was skipped because source AI permissions could not be verified.')
+                    warnings.append('Semantic search unavailable; exact search remains active: source AI permissions could not be verified.')
+                elif not eligible_primary:
+                    if primary_is_ext and eligibility:
+                        primary_skip_reason='all_indexed_works_restricted'
+                elif eligible_primary:
+                    try:
+                        primary_cand_id=parse_local_candidate_engine(chosen)
+                        query_primary_works=None
+                        run_primary=True
+                        if primary_cand_id is not None:
+                            pcov_now=local_candidate_coverage(self,primary_cand_id,work_ids=sorted(eligible_primary) if len(eligibility)!=len(ws) else None)
+                            if pcov_now.get('state') in ('ready','pending_update'):
+                                pcov_works=set(pcov_now.get('work_ids') or [])
+                                indexed_primary=[wid for wid in eligible_primary if wid in pcov_works]
+                                if not indexed_primary:
+                                    run_primary=False
+                                    if semcoverage.get('pending'):warnings.append('Semantic indexing has pending changes; exact search includes the current text index. Stale semantic candidates are excluded.')
+                                elif len(eligibility)!=len(ws):
+                                    query_primary_works=indexed_primary
+                            elif len(eligibility)!=len(ws):
+                                query_primary_works=eligible_primary
+                        else:
+                            active_primary=semantic_current(self)
+                            active_primary_works=(
+                                semantic_generation_work_ids(active_primary,allow_empty=not bool(active_primary.get('windows')))
+                                if active_primary.get('engine')==chosen
+                                else None
+                            )
+                            if active_primary_works is not None:
+                                indexed_primary=[wid for wid in eligible_primary if wid in active_primary_works]
+                                if not indexed_primary:
+                                    run_primary=False
+                                    if semcoverage.get('pending'):warnings.append('Semantic indexing has pending changes; exact search includes the current text index. Stale semantic candidates are excluded.')
+                                elif len(eligibility)!=len(ws):
+                                    query_primary_works=indexed_primary
+                            elif len(eligibility)!=len(ws):
+                                query_primary_works=eligible_primary
+                        if run_primary:
+                            from .semantic_library import search as semantic_search
+                            with capture_search_meta() as sem_meta:
+                                raw_results=(
+                                    semantic_search(self,query,limit=60,work_ids=query_primary_works)
+                                    if query_primary_works is not None
+                                    else semantic_search(self,query,limit=60)
+                                )
+                            if semcoverage.get('pending'):warnings.append('Semantic indexing has pending changes; exact search includes the current text index. Stale semantic candidates are excluded.')
+                            primary_skip_reason=sem_meta.get('skip_reason')
+                            primary_skipped=bool(
+                                sem_meta.get('skipped')
+                                or (primary_is_ext and permission_store_unavailable)
+                                or (not sem_meta.get('executed') and not raw_results and int(semcoverage.get('coverage_books') or 0)<=0)
+                            )
+                            if not primary_skipped:
+                                _ingest_engine_hits(chosen,raw_results)
+                                semantic_active=True
+                    except Exception as exc:
+                        if _require_semantic: raise
+                        warnings.append('Semantic search unavailable; exact search remains active: '+str(exc))
+                if primary_is_ext:
+                    uncovered_r=semcoverage.get('local_only_uncovered_books',0)
+                    covered_r=semcoverage.get('local_only_covered_books',0)
+                    skipped=semcoverage.get('local_only_books',0) if len(eligibility)!=len(ws) else semcoverage.get('local_only_skipped_books',0)
+                    if covered_r==0 and skipped>0 and not use_restricted_local:
                         warnings.append(
                             f"{skipped} local-only {'source is' if skipped==1 else 'sources are'} excluded from "
                             "external semantic search; exact search covers local-only files that are present and unchanged."
                         )
-                    semantic_skipped=bool(
-                        sem_meta.get('skipped')
-                        or semcoverage.get('permission_store_unavailable')
-                        or (not sem_meta.get('executed') and not semantic_results and int(semcoverage.get('coverage_books') or 0)<=0)
-                    )
-                    if semantic_skipped:
-                        semantic_active=False
-                        if _require_semantic:
-                            if semcoverage.get('permission_store_unavailable'):
-                                raise ValueError('Semantic search was skipped because source AI permissions could not be verified.')
-                            if sem_meta.get('skip_reason')=='all_indexed_works_restricted':
-                                raise ValueError('Semantic search was skipped because all indexed books are local-only; hybrid evaluation requires eligible semantic coverage.')
-                            raise ValueError('Semantic search was skipped because no eligible books are indexed; hybrid evaluation requires active semantic coverage.')
-                        if use_hybrid_pipeline:
-                            warnings.append('Hybrid semantic fusion skipped because no eligible books are currently indexed for semantic search; exact search remains active.')
+                        warned_uncovered_restricted=True
+                    elif uncovered_r>0:
+                        warnings.append(f"{uncovered_r} local-only {'source is' if uncovered_r==1 else 'sources are'} not yet covered by on-device local semantic search; exact search covers {'it' if uncovered_r==1 else 'them'} locally.")
+                        warned_uncovered_restricted=True
+            if use_restricted_local:
+                eligible_restricted=sorted(wid for wid in eligibility if wid in restricted_works)
+                rcid=restricted_cfg['candidate_id']
+                rcand_eng=f'local:{rcid}'
+                if permission_store_unavailable:
+                    warnings.append(f'On-device local semantic search ({rcand_eng}) skipped because source AI permissions could not be verified; exact search remains active.')
+                elif eligible_restricted:
+                    r_info=semcoverage.get('restricted_local',{})
+                    if r_info.get('state')=='error':
+                        if _require_semantic and not semantic_active:
+                            raise ValueError(r_info.get('error') or f'On-device local semantic index "{rcid}" is unreadable or corrupt.')
+                        warnings.append(f'On-device local semantic index "{rcid}" for local-only sources is unreadable or corrupt; exact search covers them locally.')
+                    elif r_info.get('state')=='not_built':
+                        if _require_semantic and not semantic_active:
+                            raise ValueError(f'On-device local semantic index "{rcid}" for local-only sources has not been built yet.')
+                        if not warned_uncovered_restricted:
+                            warnings.append(f'On-device local semantic index "{rcid}" for local-only sources has not been built yet; exact search covers them locally.')
                     else:
-                        semantic_active=True
-                else:
-                    from .semantic import semantic_search
-                    semantic_results=semantic_search(self,query,engine,limit=60)
-                    semcoverage=read_json(self.state/'pilot/manifest.json',{})
-                    semcoverage={'scope':'frozen pilot only','coverage_books':len(semcoverage.get('work_ids',[])),'engine':engine}
-                    warnings.append('This requested comparison engine searches only the frozen pilot subset.')
-                    semantic_active=True
-                for rank,result in enumerate(semantic_results):
-                    pid=result['passage_id']
-                    if use_hybrid_pipeline:
-                        if pid in candidates or pid in connection_candidates:
-                            target_hit=candidates.get(pid) or connection_candidates[pid]
-                            if 'char_start' in result and 'semantic_window' not in target_hit:
-                                target_hit['semantic_window']={key:result[key] for key in ('window_id','char_start','char_end')}
-                            semantic_ranked_ids.append(pid)
-                        else:
-                            offset=max(0,int(result.get('char_start',0))-180)
-                            max_chars=max(500,min(20000,int(result.get('char_end',20000))-offset+180))
-                            try: hit=self.read(pid,context=0,offset=offset,max_chars=max_chars)['passage']
-                            except ValueError: continue
-                            if hit['work_id'] not in eligibility: continue
-                            if filters.get('text_type') and filters['text_type'] not in [hit.get('text_type','unknown'),*hit.get('text_types',[])]:continue
-                            if filters.get('author') and norm(filters['author']) not in norm(hit['attribution']) and norm(filters['author']) not in norm(ws[hit['work_id']]['author']): continue
-                            profile={**ws[hit['work_id']].get('profile',{}),**section_profiles.get(hit['section_id'],{})}
-                            if any(filters.get(k) and norm(filters[k]) not in [norm(v) for v in profile.get(k+'s',[])] for k in ('subject','form')): continue
-                            raw_text=hit['text']
-                            sample=excerpt_range(raw_text,ts);hit.update(sample)
-                            if 'char_start' in result:
-                                sem_rel_start=max(0,int(result['char_start'])-offset)
-                                sem_rel_end=min(len(raw_text),max(sem_rel_start,int(result.get('char_end',offset+len(raw_text)))-offset))
-                                rerank_texts[pid]=_rerank_window(raw_text,sem_rel_start,sem_rel_end)
+                        try:
+                            rcov_now=local_candidate_coverage(self,rcid,work_ids=eligible_restricted)
+                            indexed_restricted=[wid for wid in eligible_restricted if wid in set(rcov_now.get('work_ids') or [])]
+                            if not indexed_restricted:
+                                if not warned_uncovered_restricted:
+                                    warnings.append(f'On-device local semantic index "{rcid}" does not yet cover the local-only sources in this search scope; exact search covers them locally.')
                             else:
-                                rerank_texts[pid]=_rerank_window(raw_text,sample.get('excerpt_start'),sample.get('excerpt_end'))
-                            hit['excerpt_start']+=offset;hit['excerpt_end']+=offset
-                            hit['read_offset']=offset
-                            if 'char_start' in result:
-                                hit['semantic_window']={key:result[key] for key in ('window_id','char_start','char_end')}
-                            connection_candidates[pid]=hit
-                            semantic_ranked_ids.append(pid)
-                    else:
-                        if pid in candidates: candidates[pid]['score']+=1/(61+rank); candidates[pid]['reason']+='; also retrieved by semantic search (reciprocal-rank fusion).'
-                        else:
-                            offset=max(0,int(result.get('char_start',0))-180)
-                            max_chars=max(500,min(20000,int(result.get('char_end',20000))-offset+180))
-                            try: hit=self.read(pid,context=0,offset=offset,max_chars=max_chars)['passage']
-                            except ValueError: continue
-                            if hit['work_id'] not in eligibility: continue
-                            if filters.get('text_type') and filters['text_type'] not in [hit.get('text_type','unknown'),*hit.get('text_types',[])]:continue
-                            if filters.get('author') and norm(filters['author']) not in norm(hit['attribution']) and norm(filters['author']) not in norm(ws[hit['work_id']]['author']): continue
-                            profile={**ws[hit['work_id']].get('profile',{}),**section_profiles.get(hit['section_id'],{})}
-                            if any(filters.get(k) and norm(filters[k]) not in [norm(v) for v in profile.get(k+'s',[])] for k in ('subject','form')): continue
-                            sample=excerpt_range(hit['text'],ts);hit.update(sample)
-                            hit['excerpt_start']+=offset;hit['excerpt_end']+=offset
-                            hit['read_offset']=offset
-                            if 'char_start' in result:
-                                hit['semantic_window']={key:result[key] for key in ('window_id','char_start','char_end')}
-                            overlap=[term for term in ts if term in set(terms(hit['text']+' '+hit.get('heading','')))]
-                            hit['score']=1/(61+rank); hit['reason']=('Possible connection sharing language about '+', '.join(overlap[:5])+'. ' if overlap else 'Possible conceptual connection suggested by semantic search. ')+'Read the argument before treating it as support.'; connection_candidates[pid]=hit
+                                with capture_local_search_meta() as r_meta:
+                                    raw_local=search_local_candidate(self,query,candidate_id=rcid,limit=60,work_ids=indexed_restricted)
+                                if r_info.get('state')=='pending_update':
+                                    warnings.append(f'On-device local semantic index "{rcid}" for local-only sources has pending changes; exact search includes the current text index.')
+                                r_skipped=bool(
+                                    r_meta.get('skipped')
+                                    or (not r_meta.get('executed') and not raw_local)
+                                    or int(r_meta.get('usable_works') or 0)<=0
+                                )
+                                if not r_skipped:
+                                    _ingest_engine_hits(rcand_eng,raw_local)
+                                    semantic_active=True
+                        except Exception as exc:
+                            if _require_semantic and not semantic_active:
+                                raise
+                            warnings.append(f'On-device local semantic search ({rcand_eng}) unavailable for local-only sources; exact search remains active: '+str(exc))
+            if not use_full and use_restricted_local and not engines_used and not warnings:
+                if _require_semantic:
+                    raise ValueError('Exact-text search across the library. No full-library semantic engine is configured and no local-only sources matched this search scope.')
+                warnings.append('Exact-text search across the library. No full-library semantic engine is configured and no local-only sources matched this search scope.')
+            if not semantic_active:
+                if _require_semantic:
+                    if permission_store_unavailable:
+                        raise ValueError('Semantic search was skipped because source AI permissions could not be verified.')
+                    if primary_skip_reason=='all_indexed_works_restricted':
+                        raise ValueError('Semantic search was skipped because all indexed books are local-only; hybrid evaluation requires eligible semantic coverage.')
+                    raise ValueError('Semantic search did not cover any works in this search scope; exact search remains available.')
+                if use_hybrid_pipeline and not any('Hybrid semantic fusion skipped' in w for w in warnings):
+                    warnings.append('Hybrid semantic fusion skipped because no eligible books are currently indexed for semantic search; exact search remains active.')
+            semcoverage={**semcoverage,'engines_used':list(engines_used)}
+        elif engine in ('local','openai'):
+            try:
+                from .semantic import semantic_search
+                raw_results=semantic_search(self,query,engine,limit=60)
+                semcoverage=read_json(self.state/'pilot/manifest.json',{})
+                semcoverage={'scope':'frozen pilot only','coverage_books':len(semcoverage.get('work_ids',[])),'engine':engine,'engines_used':[engine]}
+                warnings.append('This requested comparison engine searches only the frozen pilot subset.')
+                _ingest_engine_hits(engine,raw_results)
+                semantic_active=True
             except Exception as exc:
                 if _require_semantic: raise
                 warnings.append('Semantic search unavailable; exact search remains active: '+str(exc))
         elif engine=='exact':
             if _require_semantic: raise ValueError('Exact-text search only; hybrid evaluation requires semantic search.')
+            if semcoverage_unavailable:
+                semcoverage={**semcoverage,'engines_used':[]}
+            else:
+                try:
+                    semcoverage={**_apply_scoped_cov(semcoverage),'engines_used':[]}
+                except (OSError,ValueError) as exc:
+                    semcoverage={'state':'error','error':str(exc),'enabled':False,'engine':None,'coverage_books':0,'total_books':len(eligibility),'engines_used':[]}
+                    warnings.append(f'Semantic coverage metadata unavailable ({exc}); exact-text search remains active.')
             warnings.append('Exact-text search only; this query was processed locally.')
             if use_hybrid_pipeline:
                 warnings.append('Hybrid semantic fusion skipped in exact-only mode; this query was processed locally.')
         else:
             if _require_semantic: raise ValueError('Exact-text search across the library. No full-library semantic engine is configured.')
+            semcoverage={**_apply_scoped_cov(semcoverage),'engines_used':[]}
             warnings.append('Exact-text search across the library. No full-library semantic engine is configured.')
         if _require_semantic and not semantic_active:
             raise ValueError('Semantic search did not run; hybrid evaluation requires an active semantic engine.')
+        if not use_hybrid_pipeline and engine_ranked_ids:
+            merged_semantic=merge_semantic_rankings(engine_ranked_ids,rrf_k=60)
+            for item in merged_semantic:
+                pid=item['passage_id']
+                eng_name=item['semantic_engine']
+                eng_rank=item['semantic_rank']
+                rrf_add=item['rrf_score']
+                if pid in candidates:
+                    candidates[pid]['score']+=rrf_add
+                    candidates[pid]['semantic_engine']=eng_name
+                    candidates[pid]['semantic_rank']=eng_rank
+                    candidates[pid]['reason']+=f'; also retrieved by semantic search ({eng_name}, reciprocal-rank fusion).'
+                elif pid in new_semantic_hits:
+                    hit=new_semantic_hits[pid]
+                    overlap=[term for term in ts if term in set(terms(hit['text']+' '+hit.get('heading','')))]
+                    hit['score']=rrf_add
+                    hit['semantic_engine']=eng_name
+                    hit['semantic_rank']=eng_rank
+                    hit['reason']=('Possible connection sharing language about '+', '.join(overlap[:5])+'. ' if overlap else 'Possible conceptual connection suggested by semantic search. ')+'Read the argument before treating it as support.'
+                    connection_candidates[pid]=hit
+                elif pid in connection_candidates:
+                    connection_candidates[pid]['score']+=rrf_add
+                    connection_candidates[pid]['semantic_engine']=eng_name
+                    connection_candidates[pid]['semantic_rank']=eng_rank
+                    connection_candidates[pid]['reason']+=f' Also retrieved by semantic search ({eng_name}, reciprocal-rank fusion).'
         used=collections.Counter(e.get('work_id') for e in self.usage(500) if e.get('kind') in ('used','selected'))
         def preference_delta(hit):
             w=ws[hit['work_id']]; profile={k:list(set(v+section_profiles.get(hit['section_id'],{}).get(k,[]))) for k,v in w.get('profile',{}).items()}
@@ -1954,10 +2312,10 @@ class Library:
             fusion_result=fuse_and_rerank(
                 query,
                 exact_ranked_ids,
-                semantic_ranked_ids,
                 direct_ids=direct_ids,
                 candidate_lookup=candidate_lookup,
                 vocab_ids=vocab_ranked_ids,
+                semantic_lists=engine_ranked_ids,
                 rrf_k=effective_rrf_k,
                 rerank=rerank_enabled,
                 reranker=resolved_reranker if rerank_enabled else None,
@@ -1968,9 +2326,13 @@ class Library:
                 hit=all_hits[fc.passage_id]
                 hit['match_kind']=fc.match_kind
                 hit['fusion']=provenance_dict(fc,rrf_k=fusion_result.rrf_k)
+                if fc.semantic_engine is not None:
+                    hit['semantic_engine']=fc.semantic_engine
+                    hit['semantic_rank']=fc.semantic_rank
                 if fc.match_kind=='direct':
                     if 'semantic' in fc.sources:
-                        hit['reason']+='; also retrieved by semantic search (rank fusion).'
+                        eng_note=f' ({fc.semantic_engine}, rank fusion)' if fc.semantic_engine else ' (rank fusion)'
+                        hit['reason']+=f'; also retrieved by semantic search{eng_note}.'
                     if fc.rerank_rank is not None:
                         hit['reason']+=' Locally reranked.'
                     hit['score']=round(fc.rerank_score,6) if fc.rerank_score is not None else round(fc.rrf_score,6)
@@ -2024,6 +2386,8 @@ class Library:
                     'rrf_k':fusion_result.rrf_k,
                     'exact_candidates':fusion_result.exact_count,
                     'semantic_candidates':fusion_result.semantic_count,
+                    'semantic_engines':list(fusion_result.semantic_engines),
+                    'semantic_candidates_by_engine':dict(fusion_result.semantic_counts_by_engine),
                     'vocab_candidates':fusion_result.vocab_count,
                     'fused_candidates':len(fusion_result.candidates),
                     'latency_ms':fusion_result.fusion_ms,
@@ -2045,6 +2409,7 @@ class Library:
                         'match_kind':fc.match_kind,
                         'exact_rank':fc.exact_rank,
                         'semantic_rank':fc.semantic_rank,
+                        **({'semantic_engine':fc.semantic_engine} if fc.semantic_engine is not None else {}),
                         'fused_rank':fc.fused_rank,
                         'rerank_rank':fc.rerank_rank,
                         'rrf_score':fc.rrf_score,

@@ -926,18 +926,57 @@ class AgentCheckpoint:
         if sem_raw is not None and not isinstance(sem_raw, dict):
             raise PolicyStateError('Library configuration "semantic" section must be a JSON object.')
         sem = sem_raw or {}
-        authorized_full = (
-            sem.get('enabled') is True
-            and sem.get('full_build_approved') is True
-            and sem.get('engine') in ('local', 'openai')
-        )
+        for flag in ('enabled', 'full_build_approved'):
+            if flag in sem and type(sem[flag]) is not bool:
+                raise PolicyStateError(
+                    f'Library configuration "semantic.{flag}" must be true or false.'
+                )
+        primary_engine = sem.get('engine')
+        valid_primary = False
+        if sem.get('enabled') is True and sem.get('full_build_approved') is True:
+            if primary_engine in ('local', 'openai'):
+                valid_primary = True
+            elif isinstance(primary_engine, str) and primary_engine.startswith('local:'):
+                from .local_embeddings import parse_local_candidate_engine
+                try:
+                    valid_primary = parse_local_candidate_engine(primary_engine) is not None
+                except ValueError:
+                    valid_primary = False
+            if not valid_primary:
+                raise PolicyStateError(
+                    'Library configuration "semantic.engine" is not a supported semantic engine.'
+                )
+        authorized_full = valid_primary
+        restricted_raw = config.get('restricted_local_semantic')
+        if restricted_raw is not None and not isinstance(restricted_raw, dict):
+            raise PolicyStateError(
+                'Library configuration "restricted_local_semantic" section must be a JSON object.'
+            )
+        restricted_enabled = False
+        if isinstance(restricted_raw, dict):
+            raw_enabled = restricted_raw.get('enabled', False)
+            if type(raw_enabled) is not bool:
+                raise PolicyStateError(
+                    'Library configuration "restricted_local_semantic.enabled" must be true or false.'
+                )
+            if raw_enabled:
+                rcid = restricted_raw.get('candidate_id')
+                from .local_embeddings import get_candidate
+                try:
+                    if not isinstance(rcid, str) or get_candidate(rcid).id != rcid:
+                        raise ValueError('invalid candidate_id')
+                except ValueError:
+                    raise PolicyStateError(
+                        'Library configuration "restricted_local_semantic" requires a valid candidate_id.'
+                    ) from None
+                restricted_enabled = True
         if semantic_flag:
-            if not authorized_full:
+            if not (authorized_full or restricted_enabled):
                 raise ValueError(
                     'Semantic search is not enabled and authorized for this library. '
                     'Use --exact for wholly local search, or authorize semantic search first.'
                 )
-            return str(sem['engine']), False
+            return None, False
         if engine_arg == 'openai':
             if not (authorized_full and sem.get('engine') == 'openai'):
                 raise ValueError(

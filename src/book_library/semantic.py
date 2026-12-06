@@ -6,6 +6,8 @@ only around ledger writes, so embedding never deadlocks inside a reservation.
 """
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import hashlib
 import inspect
 import json
@@ -29,6 +31,17 @@ OPENAI_DIMENSIONS = 3072
 CACHE_VERSION = 2
 _MODEL = None
 _LOCAL_REVISION = None
+_LOCAL_OFFLINE_ONLY: contextvars.ContextVar[bool] = contextvars.ContextVar('semantic_local_offline_only', default=False)
+
+
+@contextlib.contextmanager
+def local_offline_only(enabled: bool = True):
+    """Prevent legacy local model inspection from triggering any online Hugging Face download."""
+    token = _LOCAL_OFFLINE_ONLY.set(bool(enabled))
+    try:
+        yield
+    finally:
+        _LOCAL_OFFLINE_ONLY.reset(token)
 
 
 def canonical_hash(value):
@@ -57,7 +70,15 @@ def local_model():
         # after the initial model download. Never accept a null revision in reports.
         cached = try_to_load_from_cache(LOCAL_MODEL, 'config.json')
         revision = _snapshot_revision(cached)
+        offline_only = _LOCAL_OFFLINE_ONLY.get()
+        if offline_only and not revision:
+            raise ValueError(
+                'Legacy local embedding model is not cached locally; nothing was downloaded automatically. '
+                'Use a pinned candidate via `library local-embed` instead.'
+            )
         options = {'revision': revision} if revision else {}
+        if offline_only:
+            options['local_files_only'] = True
         _MODEL = SentenceTransformer(LOCAL_MODEL, device='mps' if torch.backends.mps.is_available() else 'cpu', trust_remote_code=False, **options)
         _MODEL.max_seq_length = 512
         _LOCAL_REVISION = revision or _snapshot_revision(try_to_load_from_cache(LOCAL_MODEL, 'config.json'))
@@ -68,6 +89,23 @@ def local_model():
 
 
 def local_revision():
+    if _LOCAL_OFFLINE_ONLY.get():
+        if _LOCAL_REVISION:
+            return _LOCAL_REVISION
+        try:
+            from huggingface_hub import try_to_load_from_cache
+        except ModuleNotFoundError as exc:
+            raise ValueError(
+                'Legacy local embedding dependencies are not installed locally; '
+                'nothing was downloaded automatically. Use a pinned candidate via `library local-embed` instead.'
+            ) from exc
+        revision = _snapshot_revision(try_to_load_from_cache(LOCAL_MODEL, 'config.json'))
+        if not revision:
+            raise ValueError(
+                'Legacy local embedding model is not cached locally; nothing was downloaded automatically. '
+                'Use a pinned candidate via `library local-embed` instead.'
+            )
+        return revision
     local_model()
     if not _LOCAL_REVISION:
         raise ValueError('Local model snapshot revision unavailable.')
@@ -166,8 +204,10 @@ def _exception_types(exc):
 def _authorize_openai_request(state, scope):
     if scope not in ('pilot', 'initial', 'monthly'):
         raise ValueError('Unknown semantic budget scope.')
-    approved = read_json(state / 'config.json', {}).get('semantic', {})
-    initial_approved = bool(approved.get('enabled') and approved.get('full_build_approved') and approved.get('engine') == 'openai')
+    from .public_config import is_semantic_approved, read_settings, validate_semantic_config
+    cfg = read_settings(state)
+    approved = validate_semantic_config(cfg['semantic']) if 'semantic' in cfg else {}
+    initial_approved = is_semantic_approved(approved) and approved.get('engine') == 'openai'
     if scope in ('initial', 'monthly') and not initial_approved:
         raise ValueError('OpenAI semantic requests await explicit OpenAI authorization and an enabled engine.')
     if scope != 'pilot':

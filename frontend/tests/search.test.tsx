@@ -358,4 +358,79 @@ describe('explicit research searches', () => {
       /Exact-only rank fusion \(k=60, 0\.2 ms\); on-device reranker: lexical \(0\.8 ms\)/,
     );
   });
+
+  it('shows per-hit semantic engine provenance and per-source coverage across mixed engines', async () => {
+    const mixedResult = {
+      direct: [],
+      connections: [
+        {
+          id: 'p-open',
+          title: 'Open Volume',
+          text: 'Quiet river estuary.',
+          attribution: 'A. Writer',
+          reason: 'Possible conceptual connection suggested by semantic search.',
+          semantic_engine: 'openai',
+          semantic_rank: 1,
+          read_url: '/read/p-open',
+        },
+        {
+          id: 'p-local',
+          title: 'Licensed Volume',
+          text: 'Coastal watchtower refuge.',
+          attribution: 'B. Scholar',
+          reason: 'Possible conceptual connection suggested by semantic search.',
+          semantic_engine: 'local:qwen3-embedding-0.6b',
+          semantic_rank: 1,
+          read_url: '/read/p-local',
+        },
+      ],
+      warnings: [],
+      coverage: {
+        exact_books: 2,
+        semantic: {
+          engines_used: ['openai', 'local:qwen3-embedding-0.6b'],
+          sources: [
+            {
+              work_id: 'w-open',
+              title: 'Open Volume',
+              ai_permission: 'external_allowed',
+              engine: 'openai',
+            },
+            {
+              work_id: 'w-local',
+              title: 'Licensed Volume',
+              ai_permission: 'local_only',
+              engine: 'local:qwen3-embedding-0.6b',
+            },
+            {
+              work_id: 'w-missing-perm',
+              title: 'Unknown Permission Volume',
+              engine: 'exact_only',
+            },
+          ],
+        },
+      },
+    };
+    const fetcher = vi.fn(async (_url: string) => json(empty));
+    vi.stubGlobal('fetch', fetcher);
+    start({
+      readingRoomSearch: {
+        version: 2,
+        fields,
+        result: mixedResult,
+        submitted: 'sanctuary',
+        disclosures: [],
+      },
+    });
+
+    await screen.findByText('Semantic engine: OpenAI (openai) · rank #1');
+    expect(
+      screen.getByText('Semantic engine: On-device local (local:qwen3-embedding-0.6b) · rank #1'),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/Per-source semantic coverage:/i)).toBeInTheDocument();
+    expect(
+      screen.getByText(/On-device local \(local:qwen3-embedding-0\.6b\) · Local only/i),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/Exact search only \(exact_only\) · Local only/i)).toBeInTheDocument();
+  });
 });

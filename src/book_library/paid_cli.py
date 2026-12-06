@@ -15,6 +15,12 @@ def add_parsers(subparsers):
         command.add_argument('--monthly-usd')
         command.add_argument('--timezone')
         command.add_argument('--approval-evidence', default='Explicit library command-line choice')
+        if name == 'semantic':
+            command.add_argument(
+                '--engine',
+                default=None,
+                help='Semantic engine to enable or estimate (openai or local:<candidate_id>; defaults to the saved engine or openai)',
+            )
     ai_perm = subparsers.add_parser(
         'ai-permission',
         help='Inspect or update per-source AI processing permissions (local-only vs external AI allowed)',
@@ -31,6 +37,28 @@ def add_parsers(subparsers):
         help='Explicitly confirm changing a local-only source to external AI allowed',
     )
     return subparsers
+
+
+def _resolve_cli_semantic_engine(lib, requested_engine, *, action: str) -> str:
+    from . import semantic_library
+    if requested_engine is not None:
+        if requested_engine == 'local':
+            raise ValueError(
+                'Legacy bare "local" semantic engine is compatibility-only and cannot be selected via the CLI. '
+                'Choose "openai" or "local:<candidate_id>" (see `library local-embed candidates`).'
+            )
+        return semantic_library._validate_engine(requested_engine)
+    saved = semantic_library._settings(lib).get('engine')
+    if saved is None:
+        return 'openai'
+    if saved == 'local':
+        if action == 'enable':
+            raise ValueError(
+                'Saved legacy "local" semantic engine is compatibility-only; pass `--engine openai` or '
+                '`--engine local:<candidate_id>` to enable a supported engine.'
+            )
+        return 'local'
+    return semantic_library._validate_engine(saved)
 
 
 def run(lib, args):
@@ -119,11 +147,18 @@ def run(lib, args):
             f'{args.command} enable',
             action_label='authorizing paid AI features or spending limits',
         )
+        if args.command == 'semantic':
+            target_engine = _resolve_cli_semantic_engine(lib, getattr(args, 'engine', None), action='enable')
+            if ai_permissions.is_external_semantic_engine(target_engine):
+                public_config.ensure_budget(lib, accept=args.accept_budget,
+                    initial_usd=args.initial_usd, monthly_usd=args.monthly_usd, timezone=args.timezone,
+                    approval_evidence=args.approval_evidence)
+            elif budget_changes:
+                raise ValueError('On-device local semantic engines do not use paid spending limits; omit budget flags.')
+            return semantic_library.configure_engine(lib, target_engine, approval_evidence=args.approval_evidence)
         public_config.ensure_budget(lib, accept=args.accept_budget,
             initial_usd=args.initial_usd, monthly_usd=args.monthly_usd, timezone=args.timezone,
             approval_evidence=args.approval_evidence)
-        if args.command == 'semantic':
-            return semantic_library.configure_engine(lib, 'openai', approval_evidence=args.approval_evidence)
         return public_config.set_review_default(lib, True, approval_evidence=args.approval_evidence)
     if args.command == 'review':
         if action == 'disable':
@@ -134,7 +169,12 @@ def run(lib, args):
     if action == 'disable':
         from .agent_checkpoint import assert_author_only_cli
         assert_author_only_cli('semantic disable', action_label='changing paid semantic search authorization')
+        if getattr(args, 'engine', None) is not None:
+            raise ValueError('Do not pass --engine with semantic disable.')
         return semantic_library.disable_engine(lib)
     if action == 'estimate':
-        return semantic_library.estimate_index(lib, engine='openai')
+        target_engine = _resolve_cli_semantic_engine(lib, getattr(args, 'engine', None), action='estimate')
+        return semantic_library.estimate_index(lib, engine=target_engine)
+    if getattr(args, 'engine', None) is not None:
+        raise ValueError('Do not pass --engine with semantic status.')
     return {**semantic_library.status(lib), 'settings': public_config.settings_status(lib)}

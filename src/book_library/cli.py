@@ -881,6 +881,9 @@ def main():
             print(label)
             for i,h in enumerate(result[key],1):
                 print(f"{i}. {h['title']}\n   {h['attribution']} · {h['heading']}\n   {h['text'][:500]}\n   {h['reason']}\n   {h['id']}")
+                if h.get('semantic_engine'):
+                    rank_note=f" (#{h['semantic_rank']})" if h.get('semantic_rank') else ''
+                    print(f"   Semantic engine: {h['semantic_engine']}{rank_note}")
                 if h.get('context'):
                     for part in ('before','passage','after'):
                         if h['context'][part]: print(f"   [{part}]\n   "+h['context'][part].replace('\n','\n   '))

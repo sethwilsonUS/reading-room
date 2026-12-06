@@ -641,12 +641,30 @@ function Outline({ outline, work }: { outline: DataRecord; work: DataRecord }) {
   );
 }
 
+function formatBookSemanticCoverage(coverage: DataRecord): string {
+  const engine = text(coverage.engine);
+  const target = text(coverage.target_engine);
+  if (engine === 'openai') return 'Covered by OpenAI (openai).';
+  if (engine === 'local' || engine.startsWith('local:'))
+    return `Covered on-device by ${engine} (no external AI provider calls).`;
+  if (engine === 'restricted_uncovered')
+    return 'Excluded from external semantic search (local-only source; exact search covers this copy locally).';
+  if (engine === 'pending')
+    return target
+      ? `Pending semantic indexing for ${target} (exact search covers this copy locally).`
+      : 'Pending semantic indexing (exact search covers this copy locally).';
+  if (engine === 'exact_only')
+    return 'Exact-text search only (no semantic engine covers this copy).';
+  return `Semantic coverage status: ${engine}.`;
+}
+
 function BookContent({ data }: { data: DataRecord }) {
   const [searchParams] = useSearchParams();
   const work = record(data.work);
   const profile = record(work.profile);
   const metadata = record(work.metadata);
   const aiPermission = record(data.ai_permission ?? work.ai_processing_permission);
+  const semanticCoverage = record(data.semantic_coverage ?? work.semantic_coverage);
   const edition = text(work.edition) || text(metadata.edition);
   const year = text(work.year) || text(metadata.publication_year);
   const offset = number(data.section_offset);
@@ -779,6 +797,12 @@ function BookContent({ data }: { data: DataRecord }) {
             }}
             headingLevel="h3"
           />
+          {Boolean(text(semanticCoverage.engine)) && (
+            <section className="semantic-coverage-panel" aria-labelledby="book-semantic-heading">
+              <h3 id="book-semantic-heading">Semantic coverage</h3>
+              <p>{formatBookSemanticCoverage(semanticCoverage)}</p>
+            </section>
+          )}
           {array(work.files).length > 0 && (
             <details>
               <summary>Local source files</summary>

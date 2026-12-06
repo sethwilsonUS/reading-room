@@ -38537,6 +38537,21 @@
             "default": null,
             "title": "Ai Permission"
           },
+          "semantic_coverage": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "$ref": "#/components/schemas/JsonValue"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Semantic Coverage"
+          },
           "message": {
             "default": "",
             "title": "Message",
@@ -40493,6 +40508,30 @@
             ],
             "default": null,
             "title": "Match Kind"
+          },
+          "semantic_engine": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Semantic Engine"
+          },
+          "semantic_rank": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Semantic Rank"
           },
           "fusion": {
             "anyOf": [

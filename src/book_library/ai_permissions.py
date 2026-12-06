@@ -786,7 +786,15 @@ def is_less_restrictive(current_permission: str, new_permission: str) -> bool:
 
 
 def is_external_semantic_engine(engine: str | None) -> bool:
-    return engine != 'local'
+    if engine == 'local':
+        return False
+    if isinstance(engine, str) and engine.startswith('local:'):
+        from .local_embeddings import parse_local_candidate_engine
+        try:
+            return parse_local_candidate_engine(engine) is None
+        except ValueError:
+            return True
+    return True
 
 
 def _url_is_licensed_library(value) -> bool:

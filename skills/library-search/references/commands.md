@@ -43,8 +43,13 @@ library hybrid status --json
 library local-embed candidates --json
 library local-embed status --json
 library local-embed estimate qwen3-embedding-0.6b --json
+library local-embed estimate qwen3-embedding-0.6b --local-only --json
 library local-embed download qwen3-embedding-0.6b --confirm-download --json
 library local-embed build qwen3-embedding-0.6b --json
+library local-embed build qwen3-embedding-0.6b --local-only --json
+library local-embed restricted --json
+library local-embed restricted --disable --json
+library semantic enable --engine local:qwen3-embedding-0.6b --json
 library eval status --json
 library eval run --engine semantic --engine hybrid --engine hybrid_rerank --json
 library eval run --plan-comparison --local-candidate qwen3-embedding-0.6b --reranker lexical --json
@@ -87,7 +92,7 @@ library agent context --project "$LIBRARY_PROJECT" --agent-name "$LIBRARY_AGENT_
     entries:** exporting `LIBRARY_PROJECT` and `LIBRARY_AGENT_NAME` also binds
     `status`, `books`, `browse`, `book`, `project show`, `work-record show`,
     `work-record list-conversations`, `usage list`, `hybrid status`,
-    `local-embed candidates|status|estimate`,
+    `local-embed candidates|status|estimate`, read-only `local-embed restricted`,
     `eval status`, read-only `eval baseline`, `eval report`,
     `correction show|preview|set|evidence` (`correction` also accepts
     `--project`), and author-only governance guards. These commands enforce
@@ -113,6 +118,13 @@ library agent context --project "$LIBRARY_PROJECT" --agent-name "$LIBRARY_AGENT_
   pinned revisions (`trust_remote_code=False`, `local_files_only=True`), require
   explicit `--confirm-download` before fetching weights, check free disk space
   before building per-work shards, and leave the paid OpenAI cache untouched.
+  `local-embed build CANDIDATE_ID --local-only` embeds strictly `local-only`
+  sources on-device with zero provider calls; mixed libraries merge OpenAI and
+  local-only semantic hits purely by rank (Reciprocal Rank Fusion), record
+  `semantic_engine` on hits, and report per-source engine coverage across
+  `status`, `search`, and `book` (whether OpenAI or a local engine is the
+  configured library default) without bypassing exact-by-default agent mode or
+  `local_only` excerpt bounds.
 - **`local_only` bounded excerpts:** in agent mode, sources with `local_only` AI
   processing permission (and projects with narrowing Project AI policy caps)
   are capped to `max_excerpt_chars` and `max_excerpt_blocks` (defaults: 600
@@ -156,7 +168,7 @@ library agent context --project "$LIBRARY_PROJECT" --agent-name "$LIBRARY_AGENT_
   `mark-read`, `verify-quotation`, `add-manual`, `add-entry`,
   `import-conversation`, `link-conversation`, `unlink-conversation`, `export`),
   `ai-permission set`, `budget configure`, `semantic enable|disable`,
-  `local-embed download|build`,
+  `local-embed download|build`, mutating `local-embed restricted <candidate_id>|--disable`,
   `hybrid enable|disable`, `review enable|disable`, `intake` mutations (`add`,
   `review`, `pause`, `resume`, `undo`), `sync` without `--exact`, `focus set`,
   `taxonomy set`, `usage import`, `eval extract|list|show|add|judge|review|run`,

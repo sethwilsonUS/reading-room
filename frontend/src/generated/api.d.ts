@@ -3028,6 +3028,13 @@ export interface components {
                 [key: string]: components["schemas"]["JsonValue"];
             } | null;
             /**
+             * Semantic Coverage
+             * @default null
+             */
+            semantic_coverage: {
+                [key: string]: components["schemas"]["JsonValue"];
+            } | null;
+            /**
              * Message
              * @default
              */
@@ -3983,6 +3990,16 @@ export interface components {
              * @default null
              */
             match_kind: string | null;
+            /**
+             * Semantic Engine
+             * @default null
+             */
+            semantic_engine: string | null;
+            /**
+             * Semantic Rank
+             * @default null
+             */
+            semantic_rank: number | null;
             /**
              * Fusion
              * @default null

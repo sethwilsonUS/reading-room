@@ -252,3 +252,18 @@ You can test modern, pinned open embedding models completely on-device without m
 `local-embed download` requires explicit `--confirm-download` confirmation, pins strictly to the recorded commit hash with `trust_remote_code=False`, and checks free disk space before contacting Hugging Face Hub. `local-embed build` checks free disk space before writing anything, runs strictly offline (`local_files_only=True`), writes incremental per-work shards under `.library/semantic/local-candidates/<candidate_id>/` (leaving `.library/semantic/cache/`, `.library/semantic/current.json`, `.library/costs.jsonl`, and `.library/pilot/` untouched), and records indexing time, index size, and peak memory. Optional neural model dependencies install separately with `pip install -e ".[local-embeddings]"` (Python <3.15).
 
 `eval run --plan-comparison` compares all three planned configurations—**OpenAI-only** (`semantic`), **OpenAI + fusion + rerank** (`hybrid_rerank`), and **Local + fusion + rerank** (`local_hybrid_rerank:<candidate_id>`)—with per-query-type breakdowns, bootstrap 95% confidence intervals, latency p50/p95, paired rank deltas, and build/query resource metrics, defaulting to cached-only mode so zero new paid requests occur. Repository checks validate this workflow on synthetic corpora only; real-library measurements run privately on your own machine after review. OpenAI `text-embedding-3-large` remains the supported full-library semantic default until a later decision updates it.
+
+### Local semantic search for local-only sources
+
+Sources whose [AI processing permission](ai-and-privacy.md#per-source-ai-processing-permission) is **Local only** are never sent to an external provider. You can still give those restricted sources meaning-based search on-device using a downloaded local embedding candidate:
+
+```sh
+./bin/library local-embed estimate qwen3-embedding-0.6b --local-only --json
+./bin/library local-embed build qwen3-embedding-0.6b --local-only --json
+./bin/library local-embed restricted --json
+./bin/library local-embed restricted --disable --json
+```
+
+`local-embed build <candidate_id> --local-only` embeds strictly the library's `local-only` works on-device (making zero external provider or network calls and leaving the paid OpenAI cache and spending ledger untouched) and enables that local candidate for restricted sources. When searching a mixed library with OpenAI covering `external-allowed` works and the local candidate covering `local-only` works, both ordinary combined search and `--hybrid` / `--rerank` merge results across engines purely by ordinal rank (Reciprocal Rank Fusion — never calibrating raw cosine distances across models). Semantic-only leads from either engine remain labeled as **Possible connections**, each hit records its `semantic_engine` (`openai` or `local:<candidate_id>`), and coverage reports in `library status`, `library search`, `library book`, and the web interface show per source which engine covers it (`openai`, `local:<candidate_id>`, `exact_only`, `pending`, or `restricted_uncovered`).
+
+This workflow is independent of which engine is the library default: if a local candidate is configured as the primary semantic engine (`library semantic enable --engine local:<candidate_id>`), all works—including `local-only` sources—are covered by that single on-device index without duplicate indexing or external provider calls. `--exact` remains wholly exact-text and skips both provider and local semantic retrieval.
