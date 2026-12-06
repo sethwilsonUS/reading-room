@@ -20,11 +20,16 @@ from .conversations import (
     dumps_export_json,
     validate_conversation_id,
 )
+from .hybrid import decode_attachment_text, derive_evidence_attachments
 from .models import (
     GLOBAL_EXPORT_SCOPE,
+    INLINE_TEXT_ATTACHMENT_EXTENSIONS,
     MAX_REDACTION_REASON,
     WorkRecordEntry,
     is_strict_int,
+    validate_attachment_extension,
+    validate_attachment_field_name,
+    validate_attachment_id,
     validate_entry_field_name,
     validate_export_scope,
     validate_identifier,
@@ -102,6 +107,16 @@ def resolve_turn_field_text(turn: ConversationTurn, field: str) -> str:
     return normalize_redactable_text(format_tool_call_args(call['args']))
 
 
+def resolve_attachment_field_text(raw_bytes: bytes, extension: str, field: str = 'content') -> str:
+    """Decode and normalize an inline-renderable ``.md`` or ``.txt`` attachment for redaction."""
+    cleaned_ext = validate_attachment_extension(extension)
+    if cleaned_ext not in INLINE_TEXT_ATTACHMENT_EXTENSIONS:
+        raise ValueError('Only .md and .txt evidence attachments support inline content redactions.')
+    validate_attachment_field_name(field)
+    decoded, _ = decode_attachment_text(raw_bytes)
+    return normalize_redactable_text(decoded)
+
+
 def _is_extending_mark(ch: str) -> bool:
     """Return True for Unicode combining marks (including Mn/Mc/Me with combining class 0)."""
     return unicodedata.combining(ch) != 0 or unicodedata.category(ch).startswith('M')
@@ -134,7 +149,7 @@ class ActiveRedaction:
     actor_kind: str
     actor_id: str
     actor_name: str
-    target_kind: Literal['entry', 'conversation_turn']
+    target_kind: Literal['entry', 'conversation_turn', 'attachment']
     field: str
     start: int
     end: int
@@ -146,6 +161,7 @@ class ActiveRedaction:
     target_seq: int | None = None
     conversation_id: str = ''
     turn_index: int | None = None
+    attachment_id: str = ''
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -170,9 +186,11 @@ class ActiveRedaction:
         if self.target_kind == 'entry':
             payload['entry_id'] = self.entry_id
             payload['target_seq'] = self.target_seq
-        else:
+        elif self.target_kind == 'conversation_turn':
             payload['conversation_id'] = self.conversation_id
             payload['turn_index'] = self.turn_index
+        else:
+            payload['attachment_id'] = self.attachment_id
         return payload
 
 
@@ -199,7 +217,7 @@ def _parse_active_redaction(entry: WorkRecordEntry) -> ActiveRedaction | None:
     if not isinstance(details, dict):
         return None
     target_kind = details.get('target_kind')
-    if target_kind not in ('entry', 'conversation_turn'):
+    if target_kind not in ('entry', 'conversation_turn', 'attachment'):
         return None
     raw_start = details.get('start')
     raw_end = details.get('end')
@@ -207,11 +225,12 @@ def _parse_active_redaction(entry: WorkRecordEntry) -> ActiveRedaction | None:
         return None
     raw_field = details.get('field')
     try:
-        cleaned_field = (
-            validate_entry_field_name(raw_field)
-            if target_kind == 'entry'
-            else validate_turn_field_name(raw_field)
-        )
+        if target_kind == 'entry':
+            cleaned_field = validate_entry_field_name(raw_field)
+        elif target_kind == 'conversation_turn':
+            cleaned_field = validate_turn_field_name(raw_field)
+        else:
+            cleaned_field = validate_attachment_field_name(raw_field)
     except ValueError:
         return None
 
@@ -264,13 +283,38 @@ def _parse_active_redaction(entry: WorkRecordEntry) -> ActiveRedaction | None:
             export_scope=scope,
         )
 
-    raw_cid = details.get('conversation_id')
-    raw_turn = details.get('turn_index')
+    if target_kind == 'conversation_turn':
+        raw_cid = details.get('conversation_id')
+        raw_turn = details.get('turn_index')
+        try:
+            cid = validate_conversation_id(raw_cid)
+        except ValueError:
+            return None
+        if not is_strict_int(raw_turn) or raw_turn < 1:
+            return None
+        return ActiveRedaction(
+            redaction_id=entry.entry_id,
+            seq=entry.seq,
+            timestamp=entry.timestamp,
+            actor_kind=actor_kind,
+            actor_id=actor_id,
+            actor_name=actor_name,
+            target_kind='conversation_turn',
+            conversation_id=cid,
+            turn_index=raw_turn,
+            field=cleaned_field,
+            start=raw_start,
+            end=raw_end,
+            span_length=length,
+            span_sha256=digest,
+            reason=reason,
+            export_scope=scope,
+        )
+
+    raw_aid = details.get('attachment_id')
     try:
-        cid = validate_conversation_id(raw_cid)
+        aid = validate_attachment_id(raw_aid)
     except ValueError:
-        return None
-    if not is_strict_int(raw_turn) or raw_turn < 1:
         return None
     return ActiveRedaction(
         redaction_id=entry.entry_id,
@@ -279,9 +323,8 @@ def _parse_active_redaction(entry: WorkRecordEntry) -> ActiveRedaction | None:
         actor_kind=actor_kind,
         actor_id=actor_id,
         actor_name=actor_name,
-        target_kind='conversation_turn',
-        conversation_id=cid,
-        turn_index=raw_turn,
+        target_kind='attachment',
+        attachment_id=aid,
         field=cleaned_field,
         start=raw_start,
         end=raw_end,
@@ -362,13 +405,13 @@ def redactions_for_export(
     *,
     export_scope: str | None = None,
     linked_conversation_ids: Sequence[str] | set[str] | frozenset[str] | None = None,
+    linked_attachment_ids: Sequence[str] | set[str] | frozenset[str] | None = None,
 ) -> tuple[str, list[ActiveRedaction]]:
     """Return the normalized export scope and active redactions that actually apply to this export.
 
-    Conversation-turn redactions apply only while the target conversation is
-    currently linked (and thus rendered in Section 3); unlinked conversations
-    are omitted from Section 3 and their turn redactions are not claimed as
-    applied.
+    Conversation-turn and attachment redactions apply only while the target is
+    currently linked; unlinked items are omitted from export sections and their
+    redactions are not claimed as applied.
     """
     resolved_scope = validate_export_scope(export_scope, allow_empty=True)
     derived = derive_redactions(entries)
@@ -377,6 +420,11 @@ def redactions_for_export(
         if linked_conversation_ids is None
         else set(linked_conversation_ids)
     )
+    linked_att_ids = (
+        set(derive_evidence_attachments(entries)['linked_ids'])
+        if linked_attachment_ids is None
+        else set(linked_attachment_ids)
+    )
     matching = [
         item
         for item in derived['active_objects']
@@ -384,7 +432,11 @@ def redactions_for_export(
             item.export_scope == GLOBAL_EXPORT_SCOPE
             or (resolved_scope != GLOBAL_EXPORT_SCOPE and item.export_scope == resolved_scope)
         )
-        and (item.target_kind == 'entry' or item.conversation_id in linked_ids)
+        and (
+            item.target_kind == 'entry'
+            or (item.target_kind == 'conversation_turn' and item.conversation_id in linked_ids)
+            or (item.target_kind == 'attachment' and item.attachment_id in linked_att_ids)
+        )
     ]
     return resolved_scope, matching
 

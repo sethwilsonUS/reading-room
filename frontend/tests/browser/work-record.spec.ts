@@ -1152,3 +1152,132 @@ test('project record fingerprint: produce, spoken summary, one-action copy live 
     true,
   );
 });
+
+test('hybrid Work notes, Evidence attachments, inline attachment redaction, and accessibility reflow', async ({
+  page,
+}) => {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'rr-hybrid-e2e-'));
+  const mdFile = path.join(tempDir, 'outline.md');
+  const pdfFile = path.join(tempDir, 'external-chat.pdf');
+  await fs.writeFile(
+    mdFile,
+    '# Outline\nSensitive token: ConfidentialSpan99.\n<script>window.attXss = true;</script>\n',
+    'utf-8',
+  );
+  await fs.writeFile(
+    pdfFile,
+    Buffer.from('%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\n%%EOF\n', 'utf-8'),
+  );
+
+  try {
+    await page.goto('/projects');
+    await page.getByRole('button', { name: 'Create a course', exact: true }).click();
+    await page.getByLabel('Term', { exact: true }).fill('Fall 2027');
+    await page.getByLabel('Course title', { exact: true }).fill('Seminar on Ethics');
+    await page.getByRole('button', { name: 'Create course', exact: true }).click();
+    await expect(page.getByRole('status').first()).toContainText('Created course');
+
+    await page.getByRole('link', { name: 'Seminar on Ethics', exact: true }).click();
+    await page.getByLabel('Project title', { exact: true }).fill('Hybrid Essay');
+    await page.getByRole('button', { name: 'Create project', exact: true }).click();
+    await page.getByRole('link', { name: 'Hybrid Essay', exact: true }).click();
+
+    // 1. Add a Work note directly in the UI (including untrusted angle-bracket text).
+    await page.locator('#work-note-category').selectOption('reading');
+    await page.getByLabel(/Source or reading surface/i).fill('Bookshare Web Reader');
+    await page
+      .locator('#work-note-text')
+      .fill('Compared primary sections <script>window.hybridNoteXss = true;</script>');
+    await page.getByRole('button', { name: 'Add Work note', exact: true }).click();
+    await expect(page.getByRole('status').first()).toContainText(
+      'Added Work note (attested by author).',
+    );
+    await expect(page.locator('.work-record-notes')).toContainText('Attested by author');
+    expect(
+      await page.evaluate(() => Object.getOwnPropertyDescriptor(window, 'hybridNoteXss')?.value),
+    ).toBeUndefined();
+
+    // 2. Edit the confirmed Work note to append a revision entry cleanly.
+    await page.getByRole('button', { name: /Edit note/i }).click();
+    await page.locator('[id^="edit-note-text-"]').fill('Updated comparison after second reading.');
+    await page.locator('[id^="edit-note-rev-"]').fill('Clarified scope');
+    await page.getByRole('button', { name: 'Save revision', exact: true }).click();
+    await expect(page.getByRole('status').first()).toContainText('Recorded revision for Work note');
+    await expect(page.locator('.work-record-notes')).toContainText('1 revision');
+
+    // 3. Archive & attach both a .md process_evidence file and a .pdf external_chat file.
+    await page.getByLabel('Local evidence file path', { exact: true }).fill(mdFile);
+    await page.getByLabel('Evidence kind', { exact: true }).selectOption('process_evidence');
+    await page.getByLabel('Source label', { exact: true }).fill('Google Docs outline');
+    await page.getByRole('button', { name: 'Archive and attach evidence', exact: true }).click();
+    await expect(page.getByRole('status').first()).toContainText(
+      'Archived and attached outline.md',
+    );
+
+    await page.getByLabel('Local evidence file path', { exact: true }).fill(pdfFile);
+    await page.getByLabel('Evidence kind', { exact: true }).selectOption('external_chat');
+    await page.getByLabel('Source label', { exact: true }).fill('External assistant receipt');
+    await page.getByRole('button', { name: 'Archive and attach evidence', exact: true }).click();
+    await expect(page.getByRole('status').first()).toContainText(
+      'Archived and attached external-chat.pdf',
+    );
+
+    // 4. Redact an exact span on the inline .md attachment and verify it in Markdown export.
+    await page.getByLabel('Redaction target type', { exact: true }).selectOption('attachment');
+    await expect(page.locator('.work-record-preview-box')).toContainText('ConfidentialSpan99');
+    await page.getByPlaceholder(/Optional: paste exact phrase/i).fill('ConfidentialSpan99');
+    await page.getByRole('button', { name: 'Locate span', exact: true }).click();
+    await page.getByLabel(/Redaction reason/i).fill('Private working token');
+    await page.getByRole('button', { name: 'Record export redaction', exact: true }).click();
+    await expect(page.getByRole('status').first()).toContainText(
+      'Recorded visible export redaction',
+    );
+
+    // Download Markdown export and confirm placement + escaping + redaction marker.
+    await page.getByLabel('Export readable timeline', { exact: true }).selectOption('markdown');
+    const [mdDownload] = await Promise.all([
+      page.waitForEvent('download'),
+      page.getByRole('button', { name: 'Export work record', exact: true }).click(),
+    ]);
+    const mdStream = await mdDownload.createReadStream();
+    const mdChunks: Buffer[] = [];
+    for await (const chunk of mdStream) {
+      mdChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    }
+    const mdText = Buffer.concat(mdChunks).toString('utf-8');
+    expect(mdText).toContain('Google Docs outline');
+    expect(mdText).toContain('\\[Redacted by Author: Private working token\\]');
+    expect(mdText).not.toContain('ConfidentialSpan99');
+    expect(mdText).toContain('External assistant receipt');
+
+    // 5. Unlink the .pdf attachment and verify archived-retention disclosure.
+    const unlinkPdfBtn = page.getByRole('button', { name: /Unlink attachment/i }).nth(1);
+    await unlinkPdfBtn.click();
+    await expect(page.getByRole('status').first()).toContainText('Unlinked evidence attachment');
+    await expect(page.locator('.work-record-unlinked-attachments')).toContainText(
+      'Previously unlinked attachments (1 — archived bytes retained)',
+    );
+
+    // 6. Accessibility audit across Paper / Dark / High-Contrast + 320px/200% reflow check.
+    for (const theme of ['paper', 'dark', 'high-contrast'] as const) {
+      await page.getByLabel('Appearance').selectOption(theme);
+      const axe = await new AxeBuilder({ page })
+        .withTags(['wcag2a', 'wcag2aa', 'wcag21aa'])
+        .analyze();
+      expect(
+        axe.violations.map((v) => `${v.id}: ${v.description}`),
+        `hybrid-work-record-${theme}`,
+      ).toEqual([]);
+    }
+    await page.getByLabel('Appearance').selectOption('paper');
+    await page.setViewportSize({ width: 320, height: 800 });
+    await page.evaluate(() => {
+      document.documentElement.style.fontSize = '200%';
+    });
+    expect(
+      await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+    ).toBe(true);
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
+});

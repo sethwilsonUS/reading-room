@@ -589,7 +589,7 @@ def _decode_jsonl_records(raw_bytes: bytes) -> list[tuple[int, dict[str, Any]]]:
         if not raw_line.strip():
             continue
         try:
-            obj = parse_strict_json(raw_line)
+            obj = parse_strict_json(raw_line, max_depth=None)
         except RecursionError:
             raise ValueError(
                 f'Transcript line {line_no} exceeds maximum supported JSON nesting depth.'

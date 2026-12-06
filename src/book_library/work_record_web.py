@@ -11,8 +11,11 @@ from fastapi.responses import Response
 from .projects import ProjectNotFoundError
 from .ui_models import UiAction, UiError, WorkRecordActivityResponse
 from .work_record import (
+    AttachmentNotFoundError,
     ConversationNotFoundError,
     GLOBAL_EXPORT_SCOPE,
+    MAX_ATTACHMENT_NOTE,
+    MAX_ATTACHMENT_SOURCE_LABEL,
     MAX_CONVERSATION_TITLE,
     MAX_DESCRIPTION,
     MAX_EXPORT_SCOPE,
@@ -21,6 +24,9 @@ from .work_record import (
     MAX_REDACTION_REASON,
     MAX_SOURCE_PATH,
     MAX_TOOL,
+    MAX_WORK_NOTE_COMMENT,
+    MAX_WORK_NOTE_SOURCE,
+    MAX_WORK_NOTE_TEXT,
     PartialWorkRecordOperationError,
     WorkRecordIntegrityError,
     conversation_format_label,
@@ -43,6 +49,15 @@ _CONVERSATION_LIST_RESPONSES: dict[int | str, dict[str, Any]] = {
 _PROJECT_CONVERSATIONS_RESPONSES: dict[int | str, dict[str, Any]] = {
     400: {'model': UiError, 'description': 'Invalid project identifier or archive state'},
     404: {'model': UiError, 'description': 'Unknown project'},
+}
+_PROJECT_ATTACHMENTS_RESPONSES: dict[int | str, dict[str, Any]] = {
+    400: {'model': UiError, 'description': 'Invalid project identifier or attachment archive state'},
+    404: {'model': UiError, 'description': 'Unknown project'},
+}
+_ATTACHMENT_TEXT_RESPONSES: dict[int | str, dict[str, Any]] = {
+    400: {'model': UiError, 'description': 'Invalid project/attachment identifier or non-text attachment'},
+    404: {'model': UiError, 'description': 'Unknown project or archived evidence attachment'},
+    409: {'model': UiError, 'description': 'Tampered Project work record or attachment archive'},
 }
 _CONVERSATION_TURNS_RESPONSES: dict[int | str, dict[str, Any]] = {
     400: {'model': UiError, 'description': 'Invalid project/conversation identifier or unlinked conversation'},
@@ -191,9 +206,10 @@ _UNLINK_CONVERSATION_OPENAPI = _conversation_form_openapi(
     required=['conversation_id'],
 )
 _ADD_REDACTION_FIELDS: dict[str, dict[str, Any]] = {
-    'target_kind': {'type': 'string', 'enum': ['entry', 'conversation_turn'], 'default': 'entry'},
+    'target_kind': {'type': 'string', 'enum': ['entry', 'conversation_turn', 'attachment'], 'default': 'entry'},
     'entry_id': {'type': 'string', 'maxLength': 160},
     'conversation_id': {'type': 'string', 'maxLength': 64},
+    'attachment_id': {'type': 'string', 'maxLength': 64},
     'turn_index': {'type': 'string', 'maxLength': 12},
     'field': {'type': 'string', 'maxLength': 160},
     'start': {'type': 'string', 'minLength': 1, 'maxLength': 12},
@@ -274,6 +290,63 @@ REDACTION_UI_JSON_SCHEMAS: dict[str, dict[str, Any]] = {
         required=['confirm', 'confirm_project_id'],
     ),
 }
+_ADD_WORK_NOTE_FIELDS: dict[str, dict[str, Any]] = {
+    'note_date': {'type': 'string', 'maxLength': 20},
+    'note_category': {'type': 'string', 'enum': ['reading', 'drafting', 'research', 'discussion']},
+    'text': {'type': 'string', 'minLength': 1, 'maxLength': MAX_WORK_NOTE_TEXT},
+    'source': {'type': 'string', 'maxLength': MAX_WORK_NOTE_SOURCE},
+}
+_CONFIRM_WORK_NOTE_FIELDS: dict[str, dict[str, Any]] = {
+    'note_id': {'type': 'string', 'minLength': 1, 'maxLength': 160},
+    'note': {'type': 'string', 'maxLength': MAX_WORK_NOTE_COMMENT},
+}
+_EDIT_WORK_NOTE_FIELDS: dict[str, dict[str, Any]] = {
+    'note_id': {'type': 'string', 'minLength': 1, 'maxLength': 160},
+    'note_date': {'type': 'string', 'maxLength': 20},
+    'note_category': {'type': 'string', 'enum': ['reading', 'drafting', 'research', 'discussion']},
+    'text': {'type': 'string', 'minLength': 1, 'maxLength': MAX_WORK_NOTE_TEXT},
+    'source': {'type': 'string', 'maxLength': MAX_WORK_NOTE_SOURCE},
+    'clear_source': {'type': 'string', 'maxLength': 16},
+    'revision_note': {'type': 'string', 'maxLength': MAX_WORK_NOTE_COMMENT},
+}
+_DISMISS_WORK_NOTE_FIELDS: dict[str, dict[str, Any]] = {
+    'note_id': {'type': 'string', 'minLength': 1, 'maxLength': 160},
+    'reason': {'type': 'string', 'maxLength': MAX_WORK_NOTE_COMMENT},
+}
+_ATTACH_EVIDENCE_FIELDS: dict[str, dict[str, Any]] = {
+    'source_path': {'type': 'string', 'minLength': 1, 'maxLength': MAX_SOURCE_PATH},
+    'kind': {'type': 'string', 'enum': ['external_chat', 'process_evidence']},
+    'source_label': {'type': 'string', 'minLength': 1, 'maxLength': MAX_ATTACHMENT_SOURCE_LABEL},
+    'event_date': {'type': 'string', 'maxLength': 20},
+    'note': {'type': 'string', 'maxLength': MAX_ATTACHMENT_NOTE},
+}
+_UNLINK_EVIDENCE_FIELDS: dict[str, dict[str, Any]] = {
+    'attachment_id': {'type': 'string', 'minLength': 1, 'maxLength': 64},
+    'reason': {'type': 'string', 'maxLength': MAX_ATTACHMENT_NOTE},
+}
+_ADD_WORK_NOTE_OPENAPI = _conversation_form_openapi(_ADD_WORK_NOTE_FIELDS, required=['note_category', 'text'])
+_CONFIRM_WORK_NOTE_OPENAPI = _conversation_form_openapi(_CONFIRM_WORK_NOTE_FIELDS, required=['note_id'])
+_EDIT_WORK_NOTE_OPENAPI = _conversation_form_openapi(_EDIT_WORK_NOTE_FIELDS, required=['note_id'])
+_DISMISS_WORK_NOTE_OPENAPI = _conversation_form_openapi(_DISMISS_WORK_NOTE_FIELDS, required=['note_id'])
+_ATTACH_EVIDENCE_OPENAPI = _conversation_form_openapi(
+    _ATTACH_EVIDENCE_FIELDS,
+    required=['source_path', 'kind', 'source_label'],
+)
+_UNLINK_EVIDENCE_OPENAPI = _conversation_form_openapi(_UNLINK_EVIDENCE_FIELDS, required=['attachment_id'])
+HYBRID_UI_JSON_SCHEMAS: dict[str, dict[str, Any]] = {
+    'ui_add_work_note': _conversation_json_action_schema(_ADD_WORK_NOTE_FIELDS, required=['note_category', 'text']),
+    'ui_confirm_work_note': _conversation_json_action_schema(_CONFIRM_WORK_NOTE_FIELDS, required=['note_id']),
+    'ui_edit_work_note': _conversation_json_action_schema(_EDIT_WORK_NOTE_FIELDS, required=['note_id']),
+    'ui_dismiss_work_note': _conversation_json_action_schema(_DISMISS_WORK_NOTE_FIELDS, required=['note_id']),
+    'ui_attach_work_record_evidence': _conversation_json_action_schema(
+        _ATTACH_EVIDENCE_FIELDS,
+        required=['source_path', 'kind', 'source_label'],
+    ),
+    'ui_unlink_work_record_evidence': _conversation_json_action_schema(
+        _UNLINK_EVIDENCE_FIELDS,
+        required=['attachment_id'],
+    ),
+}
 
 _NONNEG_INT_RE = re.compile(r'^(0|[1-9][0-9]{0,8})$')
 
@@ -328,7 +401,7 @@ def register_work_record_routes(app, library, page, form, call, identifier):
     async def run_mutation(method: str, *args: Any, **kwargs: Any) -> Any:
         try:
             return await call(method, *args, **kwargs)
-        except (ProjectNotFoundError, ConversationNotFoundError) as exc:
+        except (ProjectNotFoundError, ConversationNotFoundError, AttachmentNotFoundError) as exc:
             raise HTTPException(404, str(exc)) from None
         except WorkRecordIntegrityError as exc:
             raise HTTPException(409, str(exc)) from None
@@ -402,6 +475,12 @@ def register_work_record_routes(app, library, page, form, call, identifier):
                     'linked_conversations': [],
                     'available_conversations': [],
                     'available_conversations_available': False,
+                    'work_notes': [],
+                    'pending_work_notes': [],
+                    'work_note_counts': {'total': 0, 'confirmed': 0, 'pending': 0, 'dismissed': 0},
+                    'evidence_attachments': [],
+                    'unlinked_evidence_attachments': [],
+                    'evidence_history': [],
                     'redactions': [],
                     'redaction_history': [],
                     'export_scopes': [],
@@ -493,6 +572,173 @@ def register_work_record_routes(app, library, page, form, call, identifier):
             identifier(project_id),
             message=f'Added Manual AI entry (attested by author) for {recorded_tool}.',
             saved_entry=entry,
+        )
+
+    @app.post(
+        '/projects/{project_id}/work-record/notes',
+        responses=deepcopy(_REDACTION_FORM_HTML_RESPONSES),
+        openapi_extra=deepcopy(_ADD_WORK_NOTE_OPENAPI),
+    )
+    async def add_work_note(request: Request, project_id: str):
+        data = await form(request)
+        note_date = clean(data.get('note_date', ''), 20)
+        note_category = clean(data.get('note_category', ''), 40)
+        note_text = clean(data.get('text', ''), MAX_WORK_NOTE_TEXT)
+        source = clean(data.get('source', ''), MAX_WORK_NOTE_SOURCE)
+        cleaned_project_id = identifier(project_id)
+        entry = await run_mutation(
+            'add_work_note',
+            cleaned_project_id,
+            note_category=note_category,
+            text=note_text,
+            note_date=note_date or None,
+            source=source,
+            producer='reading_room_ui',
+        )
+        return await render_after_saved(
+            request,
+            cleaned_project_id,
+            message='Added Work note (attested by author).',
+            saved_entry=entry,
+        )
+
+    @app.post(
+        '/projects/{project_id}/work-record/notes/confirm',
+        responses=deepcopy(_REDACTION_FORM_HTML_RESPONSES),
+        openapi_extra=deepcopy(_CONFIRM_WORK_NOTE_OPENAPI),
+    )
+    async def confirm_work_note(request: Request, project_id: str):
+        data = await form(request)
+        note_id = identifier(clean(data.get('note_id', ''), 160))
+        note_comment = clean(data.get('note', ''), MAX_WORK_NOTE_COMMENT)
+        cleaned_project_id = identifier(project_id)
+        entry = await run_mutation(
+            'confirm_work_note',
+            cleaned_project_id,
+            note_id,
+            note=note_comment,
+            producer='reading_room_ui',
+        )
+        return await render_after_saved(
+            request,
+            cleaned_project_id,
+            message=f'Confirmed Work note {note_id} as author-attested work.',
+            saved_entry=entry,
+        )
+
+    @app.post(
+        '/projects/{project_id}/work-record/notes/edit',
+        responses=deepcopy(_REDACTION_FORM_HTML_RESPONSES),
+        openapi_extra=deepcopy(_EDIT_WORK_NOTE_OPENAPI),
+    )
+    async def edit_work_note(request: Request, project_id: str):
+        data = await form(request)
+        note_id = identifier(clean(data.get('note_id', ''), 160))
+        note_date = clean(data.get('note_date', ''), 20) if 'note_date' in data else None
+        note_category = clean(data.get('note_category', ''), 40) if 'note_category' in data else None
+        note_text = clean(data.get('text', ''), MAX_WORK_NOTE_TEXT) if 'text' in data else None
+        source = clean(data.get('source', ''), MAX_WORK_NOTE_SOURCE) if 'source' in data else None
+        clear_source = data.get('clear_source', '').strip().lower() in ('true', '1', 'on', 'yes')
+        revision_note = clean(data.get('revision_note', ''), MAX_WORK_NOTE_COMMENT)
+        cleaned_project_id = identifier(project_id)
+        entry = await run_mutation(
+            'edit_work_note',
+            cleaned_project_id,
+            note_id,
+            note_date=note_date,
+            note_category=note_category,
+            text=note_text,
+            source=source,
+            clear_source=clear_source,
+            revision_note=revision_note,
+            producer='reading_room_ui',
+        )
+        return await render_after_saved(
+            request,
+            cleaned_project_id,
+            message=f'Recorded revision for Work note {note_id} (attested by author).',
+            saved_entry=entry,
+        )
+
+    @app.post(
+        '/projects/{project_id}/work-record/notes/dismiss',
+        responses=deepcopy(_REDACTION_FORM_HTML_RESPONSES),
+        openapi_extra=deepcopy(_DISMISS_WORK_NOTE_OPENAPI),
+    )
+    async def dismiss_work_note(request: Request, project_id: str):
+        data = await form(request)
+        note_id = identifier(clean(data.get('note_id', ''), 160))
+        reason = clean(data.get('reason', ''), MAX_WORK_NOTE_COMMENT)
+        cleaned_project_id = identifier(project_id)
+        entry = await run_mutation(
+            'dismiss_work_note',
+            cleaned_project_id,
+            note_id,
+            reason=reason,
+            producer='reading_room_ui',
+        )
+        return await render_after_saved(
+            request,
+            cleaned_project_id,
+            message=f'Dismissed pending agent Work note {note_id}. Original entry remains in the timeline.',
+            saved_entry=entry,
+        )
+
+    @app.post(
+        '/projects/{project_id}/work-record/attachments/attach',
+        responses=deepcopy(_REDACTION_FORM_HTML_RESPONSES),
+        openapi_extra=deepcopy(_ATTACH_EVIDENCE_OPENAPI),
+    )
+    async def attach_work_record_evidence(request: Request, project_id: str):
+        data = await form(request)
+        raw_source_path = data.get('source_path', '')
+        if len(raw_source_path) > MAX_SOURCE_PATH:
+            raise HTTPException(400, f'Please keep this field to {MAX_SOURCE_PATH:,} characters or fewer.')
+        kind = clean(data.get('kind', ''), 40)
+        source_label = clean(data.get('source_label', ''), MAX_ATTACHMENT_SOURCE_LABEL)
+        event_date = clean(data.get('event_date', ''), 20)
+        note = clean(data.get('note', ''), MAX_ATTACHMENT_NOTE)
+        cleaned_project_id = identifier(project_id)
+        result = await run_mutation(
+            'attach_work_record_evidence',
+            cleaned_project_id,
+            raw_source_path,
+            kind=kind,
+            source_label=source_label,
+            event_date=event_date or None,
+            note=note,
+            producer='reading_room_ui',
+        )
+        att = result['attachment']
+        return await render_after_saved(
+            request,
+            cleaned_project_id,
+            message=f"Archived and attached {att['raw_filename']} ({att['attachment_id']}, SHA-256 {att['content_sha256'][:12]}…).",
+            saved_entry=result['entry'],
+        )
+
+    @app.post(
+        '/projects/{project_id}/work-record/attachments/unlink',
+        responses=deepcopy(_REDACTION_FORM_HTML_RESPONSES),
+        openapi_extra=deepcopy(_UNLINK_EVIDENCE_OPENAPI),
+    )
+    async def unlink_work_record_evidence(request: Request, project_id: str):
+        data = await form(request)
+        attachment_id = clean(data.get('attachment_id', ''), 64)
+        reason = clean(data.get('reason', ''), MAX_ATTACHMENT_NOTE)
+        cleaned_project_id = identifier(project_id)
+        result = await run_mutation(
+            'unlink_work_record_evidence',
+            cleaned_project_id,
+            attachment_id,
+            reason=reason,
+            producer='reading_room_ui',
+        )
+        return await render_after_saved(
+            request,
+            cleaned_project_id,
+            message=f'Unlinked evidence attachment {attachment_id}. Original archived bytes remain intact.',
+            saved_entry=result['entry'],
         )
 
     @app.post('/projects/{project_id}/work-record/verify')
@@ -729,8 +975,25 @@ def register_work_record_routes(app, library, page, form, call, identifier):
                 export_scope=export_scope,
                 producer='reading_room_ui',
             )
+        elif target_kind == 'attachment':
+            attachment_id = clean(data.get('attachment_id', ''), 64)
+            field = clean(data.get('field', 'content') or 'content', 64)
+            entry = await run_mutation(
+                'redact_work_record_attachment',
+                identifier(project_id),
+                attachment_id=attachment_id,
+                start=start,
+                end=end,
+                field=field,
+                reason=reason,
+                export_scope=export_scope,
+                producer='reading_room_ui',
+            )
         else:
-            raise HTTPException(400, "Choose either 'entry' or 'conversation_turn' as the redaction target.")
+            raise HTTPException(
+                400,
+                "Choose 'entry', 'conversation_turn', or 'attachment' as the redaction target.",
+            )
 
         recorded_scope = entry.get('details', {}).get('export_scope', export_scope)
         scope_label = 'all exports' if recorded_scope == GLOBAL_EXPORT_SCOPE else f'export scope “{recorded_scope}”'
@@ -853,6 +1116,36 @@ def register_work_record_routes(app, library, page, form, call, identifier):
                 identifier(conversation_id),
             )
         except (ProjectNotFoundError, ConversationNotFoundError) as exc:
+            raise HTTPException(404, str(exc)) from None
+        except WorkRecordIntegrityError as exc:
+            raise HTTPException(409, str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+
+    @app.get(
+        '/api/projects/{project_id}/work-record/attachments',
+        responses=deepcopy(_PROJECT_ATTACHMENTS_RESPONSES),
+    )
+    async def api_project_work_record_attachments(project_id: str) -> Any:
+        try:
+            return await call('list_work_record_attachments', identifier(project_id))
+        except ProjectNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+
+    @app.get(
+        '/api/projects/{project_id}/work-record/attachments/{attachment_id}/text',
+        responses=deepcopy(_ATTACHMENT_TEXT_RESPONSES),
+    )
+    async def api_project_work_record_attachment_text(project_id: str, attachment_id: str) -> Any:
+        try:
+            return await call(
+                'work_record_attachment_text',
+                identifier(project_id),
+                identifier(attachment_id),
+            )
+        except (ProjectNotFoundError, AttachmentNotFoundError) as exc:
             raise HTTPException(404, str(exc)) from None
         except WorkRecordIntegrityError as exc:
             raise HTTPException(409, str(exc)) from None

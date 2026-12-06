@@ -56,6 +56,7 @@ from .work_record import (
     parse_record_fingerprint,
     parse_strict_json,
     validate_attestation,
+    validate_attachment_id,
     validate_category,
     validate_conversation_format,
     validate_conversation_id,
@@ -2005,6 +2006,21 @@ def record_project_activity(
             "Entry type 'record_fingerprint_shared' cannot be recorded via generic activity recording; "
             'use work-record fingerprint instead.'
         )
+    if cleaned_entry_type in (
+        'work_note',
+        'work_note_confirmed',
+        'work_note_edited',
+        'work_note_dismissed',
+    ):
+        raise ValueError(
+            f"Entry type {cleaned_entry_type!r} cannot be recorded via generic activity recording; "
+            'use add-note, confirm-note, edit-note, or dismiss-note instead.'
+        )
+    if cleaned_entry_type in ('evidence_attached', 'evidence_unlinked'):
+        raise ValueError(
+            f"Entry type {cleaned_entry_type!r} cannot be recorded via generic activity recording; "
+            'use attach-evidence or unlink-evidence instead.'
+        )
     cleaned_producer = validate_producer(producer)
     cleaned_summary = validate_line(summary, 'Entry summary', maximum=MAX_SUMMARY, required=True)
     cleaned_attestation = validate_attestation(attestation)
@@ -2106,6 +2122,21 @@ def record_project_entry(
         raise ValueError(
             "Entry type 'record_fingerprint_shared' cannot be added manually via add-entry; "
             'use work-record fingerprint instead.'
+        )
+    if cleaned_type in (
+        'work_note',
+        'work_note_confirmed',
+        'work_note_edited',
+        'work_note_dismissed',
+    ):
+        raise ValueError(
+            f"Entry type {cleaned_type!r} cannot be added manually via add-entry; "
+            'use add-note, confirm-note, edit-note, or dismiss-note instead.'
+        )
+    if cleaned_type in ('evidence_attached', 'evidence_unlinked'):
+        raise ValueError(
+            f"Entry type {cleaned_type!r} cannot be added manually via add-entry; "
+            'use attach-evidence or unlink-evidence instead.'
         )
     recorded = record_project_activity(
         lib,
@@ -3895,6 +3926,213 @@ def add_manual_ai_entry(
         return entry.to_dict()
 
 
+def add_work_note(
+    lib,
+    project_id: str,
+    *,
+    note_category: str,
+    text: str,
+    note_date: str | None = None,
+    source: str = '',
+    actor: Actor | dict[str, Any] | None = None,
+    producer: str = 'reading_room',
+    timestamp: str | None = None,
+    note_id: str | None = None,
+) -> dict[str, Any]:
+    """Append an author-attested or pending-confirmation agent-dictated Work note."""
+    wr_store = work_record_store(lib)
+    with _work_records_writer(lib):
+        project = _prepare_writable_work_record_locked(lib, project_id, wr_store)
+        entry = wr_store.add_work_note(
+            project['id'],
+            note_category=note_category,
+            text=text,
+            note_date=note_date,
+            source=source,
+            actor=actor,
+            producer=producer,
+            timestamp=timestamp,
+            note_id=note_id,
+        )
+        return entry.to_dict()
+
+
+def confirm_work_note(
+    lib,
+    project_id: str,
+    note_id: str,
+    *,
+    note: str = '',
+    actor: Actor | dict[str, Any] | None = None,
+    producer: str = 'reading_room',
+    timestamp: str | None = None,
+) -> dict[str, Any]:
+    """Confirm a pending agent-dictated Work note as author-attested work."""
+    wr_store = work_record_store(lib)
+    with _work_records_writer(lib):
+        project = _prepare_writable_work_record_locked(lib, project_id, wr_store)
+        entry = wr_store.confirm_work_note(
+            project['id'],
+            note_id,
+            note=note,
+            actor=actor,
+            producer=producer,
+            timestamp=timestamp,
+        )
+        return entry.to_dict()
+
+
+def edit_work_note(
+    lib,
+    project_id: str,
+    note_id: str,
+    *,
+    note_date: str | None = None,
+    note_category: str | None = None,
+    text: str | None = None,
+    source: str | None = None,
+    clear_source: bool = False,
+    revision_note: str = '',
+    actor: Actor | dict[str, Any] | None = None,
+    producer: str = 'reading_room',
+    timestamp: str | None = None,
+) -> dict[str, Any]:
+    """Append a non-mutating revision entry for a Work note (confirming pending notes)."""
+    wr_store = work_record_store(lib)
+    with _work_records_writer(lib):
+        project = _prepare_writable_work_record_locked(lib, project_id, wr_store)
+        entry = wr_store.edit_work_note(
+            project['id'],
+            note_id,
+            note_date=note_date,
+            note_category=note_category,
+            text=text,
+            source=source,
+            clear_source=clear_source,
+            revision_note=revision_note,
+            actor=actor,
+            producer=producer,
+            timestamp=timestamp,
+        )
+        return entry.to_dict()
+
+
+def dismiss_work_note(
+    lib,
+    project_id: str,
+    note_id: str,
+    *,
+    reason: str = '',
+    actor: Actor | dict[str, Any] | None = None,
+    producer: str = 'reading_room',
+    timestamp: str | None = None,
+) -> dict[str, Any]:
+    """Dismiss a pending agent-dictated Work note without altering history."""
+    wr_store = work_record_store(lib)
+    with _work_records_writer(lib):
+        project = _prepare_writable_work_record_locked(lib, project_id, wr_store)
+        entry = wr_store.dismiss_work_note(
+            project['id'],
+            note_id,
+            reason=reason,
+            actor=actor,
+            producer=producer,
+            timestamp=timestamp,
+        )
+        return entry.to_dict()
+
+
+def attach_work_record_evidence(
+    lib,
+    project_id: str,
+    source_path: Path | str,
+    *,
+    kind: str,
+    source_label: str,
+    event_date: str | None = None,
+    note: str = '',
+    actor: Actor | dict[str, Any] | None = None,
+    producer: str = 'reading_room',
+    archived_at: str | None = None,
+    timestamp: str | None = None,
+    max_bytes: int | None = None,
+) -> dict[str, Any]:
+    """Archive an external evidence file byte-identically and link it to an enabled work record."""
+    wr_store = work_record_store(lib)
+    with _work_records_writer(lib):
+        project = _prepare_writable_work_record_locked(lib, project_id, wr_store)
+        result = wr_store.attach_evidence(
+            project['id'],
+            source_path,
+            kind=kind,
+            source_label=source_label,
+            event_date=event_date,
+            note=note,
+            actor=actor,
+            producer=producer,
+            archived_at=archived_at,
+            timestamp=timestamp,
+            max_bytes=max_bytes,
+        )
+        return {
+            **result,
+            'project_id': project['id'],
+            'project_title': project['title'],
+        }
+
+
+def unlink_work_record_evidence(
+    lib,
+    project_id: str,
+    attachment_id: str,
+    *,
+    reason: str = '',
+    actor: Actor | dict[str, Any] | None = None,
+    producer: str = 'reading_room',
+    timestamp: str | None = None,
+) -> dict[str, Any]:
+    """Append an unlink entry for an evidence attachment while preserving its archived file."""
+    cleaned_aid = validate_attachment_id(attachment_id)
+    wr_store = work_record_store(lib)
+    with _work_records_writer(lib):
+        project = _prepare_writable_work_record_locked(lib, project_id, wr_store)
+        result = wr_store.unlink_evidence(
+            project['id'],
+            cleaned_aid,
+            reason=reason,
+            actor=actor,
+            producer=producer,
+            timestamp=timestamp,
+        )
+        return {
+            **result,
+            'project_id': project['id'],
+            'project_title': project['title'],
+        }
+
+
+def list_work_record_attachments(lib, project_id: str) -> dict[str, Any]:
+    """List linked and unlinked evidence attachments for a project."""
+    project = get_project(lib, project_id)
+    result = work_record_store(lib).list_attachments(project['id'])
+    return {
+        **result,
+        'project_id': project['id'],
+        'project_title': project['title'],
+    }
+
+
+def get_project_attachment_text(lib, project_id: str, attachment_id: str) -> dict[str, Any]:
+    """Return verified normalized text for a linked ``.md`` or ``.txt`` evidence attachment."""
+    project = get_project(lib, project_id)
+    result = work_record_store(lib).get_attachment_text(project['id'], attachment_id)
+    return {
+        **result,
+        'project_id': project['id'],
+        'project_title': project['title'],
+    }
+
+
 def _normalize_project_ids(project_ids: Sequence[str] | None, *, required: bool) -> list[str]:
     if project_ids is None:
         if required:
@@ -4333,6 +4571,39 @@ def redact_project_conversation_turn(
             project['id'],
             conversation_id=conversation_id,
             turn_index=turn_index,
+            start=start,
+            end=end,
+            field=field,
+            reason=reason,
+            export_scope=export_scope,
+            actor=actor,
+            producer=producer,
+            timestamp=timestamp,
+        )
+    return entry.to_dict()
+
+
+def redact_project_attachment(
+    lib,
+    project_id: str,
+    *,
+    attachment_id: str,
+    start: int,
+    end: int,
+    field: str = 'content',
+    reason: str = '',
+    export_scope: str = GLOBAL_EXPORT_SCOPE,
+    actor: Actor | dict[str, Any] | None = None,
+    producer: str = 'reading_room',
+    timestamp: str | None = None,
+) -> dict[str, Any]:
+    """Append a hash-chained visible redaction targeting an exact span on an inline text attachment."""
+    wr_store = work_record_store(lib)
+    with _work_records_writer(lib):
+        project = _prepare_writable_work_record_locked(lib, project_id, wr_store)
+        entry = wr_store.redact_attachment(
+            project['id'],
+            attachment_id=attachment_id,
             start=start,
             end=end,
             field=field,

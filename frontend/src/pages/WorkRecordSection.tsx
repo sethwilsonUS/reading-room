@@ -40,6 +40,20 @@ const CATEGORY_LABELS: Record<string, string> = {
   record_event: 'Record event',
 };
 
+const WORK_NOTE_CATEGORY_LABELS: Record<string, string> = {
+  reading: 'Reading',
+  drafting: 'Drafting',
+  research: 'Research',
+  discussion: 'Discussion',
+};
+
+const ATTACHMENT_KIND_LABELS: Record<string, string> = {
+  process_evidence: 'Author’s work (process evidence)',
+  external_chat: 'AI assistance (external chat)',
+};
+
+const INLINE_ATTACHMENT_EXTENSIONS = new Set(['.md', '.txt']);
+
 const FORMAT_LABELS: Record<string, string> = {
   antigravity: 'Antigravity transcript',
   codex: 'Codex session log',
@@ -47,6 +61,10 @@ const FORMAT_LABELS: Record<string, string> = {
 
 const ENTRY_TYPE_LABELS: Record<string, string> = {
   author_note: 'Author note',
+  work_note: 'Work note',
+  work_note_confirmed: 'Work note confirmed',
+  work_note_edited: 'Work note edited',
+  work_note_dismissed: 'Work note dismissed',
   reading_marked: 'Marked as read',
   reading_opened: 'Reading session',
   read_aloud: 'Read-aloud session',
@@ -66,6 +84,8 @@ const ENTRY_TYPE_LABELS: Record<string, string> = {
   agent_action: 'Agent action',
   conversation_linked: 'Linked agent conversation',
   conversation_unlinked: 'Unlinked agent conversation',
+  evidence_attached: 'Evidence attachment archived',
+  evidence_unlinked: 'Evidence attachment unlinked',
   ai_revision: 'AI revision',
   work_record_enabled: 'Project work record enabled',
   work_record_disabled: 'Project work record paused',
@@ -111,6 +131,26 @@ function entryHeading(entry: JsonObject): string {
     const typeLabel = ENTRY_TYPE_LABELS[entryType] ?? humanize(entryType);
     const title = text(details.title) || text(details.conversation_id);
     return title ? `Entry #${seq}: ${typeLabel} — ${title}` : `Entry #${seq}: ${typeLabel}`;
+  }
+  if (
+    entryType === 'work_note' ||
+    entryType === 'work_note_confirmed' ||
+    entryType === 'work_note_edited' ||
+    entryType === 'work_note_dismissed'
+  ) {
+    const typeLabel = ENTRY_TYPE_LABELS[entryType] ?? humanize(entryType);
+    const noteCat = text(details.note_category);
+    const noteCatLabel = noteCat ? (WORK_NOTE_CATEGORY_LABELS[noteCat] ?? humanize(noteCat)) : '';
+    const noteDate = text(details.note_date);
+    const noteId = text(details.note_id);
+    const extra = [noteCatLabel, noteDate || noteId].filter(Boolean).join(' · ');
+    return extra ? `Entry #${seq}: ${typeLabel} — ${extra}` : `Entry #${seq}: ${typeLabel}`;
+  }
+  if (entryType === 'evidence_attached' || entryType === 'evidence_unlinked') {
+    const typeLabel = ENTRY_TYPE_LABELS[entryType] ?? humanize(entryType);
+    const label =
+      text(details.source_label) || text(details.raw_filename) || text(details.attachment_id);
+    return label ? `Entry #${seq}: ${typeLabel} — ${label}` : `Entry #${seq}: ${typeLabel}`;
   }
   const typeLabel = ENTRY_TYPE_LABELS[entryType] ?? humanize(entryType);
   const actor = object(entry.actor);
@@ -205,6 +245,12 @@ function parseConversationTurnsResponse(raw: unknown): ParsedTurn[] | null {
   return parsed;
 }
 
+function parseAttachmentTextResponse(raw: unknown): string | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const payload = object(raw);
+  return typeof payload.text === 'string' ? payload.text : null;
+}
+
 function redactionTargetLabel(item: JsonObject): string {
   const kind = text(item.target_kind);
   const field = text(item.field);
@@ -214,6 +260,10 @@ function redactionTargetLabel(item: JsonObject): string {
     const cid = text(item.conversation_id);
     const turn = number(item.turn_index);
     return `Conversation ${cid}, turn ${turn} (${field}, chars ${start}–${end})`;
+  }
+  if (kind === 'attachment') {
+    const aid = text(item.attachment_id);
+    return `Attachment ${aid} (${field}, chars ${start}–${end})`;
   }
   const targetSeq = number(item.target_seq);
   const entryId = text(item.entry_id);
@@ -298,6 +348,40 @@ export function WorkRecordSection({
   );
   const availableConversations = records(workRecord.available_conversations);
   const archiveListAvailable = workRecord.available_conversations_available !== false;
+  const workNotes = useMemo(() => records(workRecord.work_notes), [workRecord.work_notes]);
+  const pendingWorkNotesFallback = useMemo(
+    () => records(workRecord.pending_work_notes),
+    [workRecord.pending_work_notes],
+  );
+  const confirmedWorkNotes = useMemo(
+    () => workNotes.filter((item) => text(item.status) === 'confirmed'),
+    [workNotes],
+  );
+  const pendingWorkNotes = useMemo(() => {
+    if (workNotes.length > 0) {
+      return workNotes.filter((item) => text(item.status) === 'pending_confirmation');
+    }
+    return pendingWorkNotesFallback;
+  }, [workNotes, pendingWorkNotesFallback]);
+  const dismissedWorkNotes = useMemo(
+    () => workNotes.filter((item) => text(item.status) === 'dismissed'),
+    [workNotes],
+  );
+  const linkedAttachments = useMemo(
+    () => records(workRecord.evidence_attachments),
+    [workRecord.evidence_attachments],
+  );
+  const unlinkedAttachments = useMemo(
+    () => records(workRecord.unlinked_evidence_attachments),
+    [workRecord.unlinked_evidence_attachments],
+  );
+  const inlineRedactableAttachments = useMemo(
+    () =>
+      linkedAttachments.filter((att) =>
+        INLINE_ATTACHMENT_EXTENSIONS.has(text(att.extension).toLowerCase()),
+      ),
+    [linkedAttachments],
+  );
   const activeRedactions = records(workRecord.redactions);
   const rawExportScopes = Array.isArray(workRecord.export_scopes)
     ? Array.from(
@@ -348,10 +432,42 @@ export function WorkRecordSection({
   const [rawExistingId, setRawExistingId] = useState('');
   const [existingNotes, setExistingNotes] = useState<Record<string, string>>({});
   const [unlinkReasons, setUnlinkReasons] = useState<Record<string, string>>({});
+
+  // Work notes state
+  const [noteDate, setNoteDate] = useState('');
+  const [noteCategory, setNoteCategory] = useState<
+    'reading' | 'drafting' | 'research' | 'discussion'
+  >('reading');
+  const [noteSource, setNoteSource] = useState('');
+  const [noteText, setNoteText] = useState('');
+  const [dismissReasons, setDismissReasons] = useState<Record<string, string>>({});
+  const [editingNote, setEditingNote] = useState<{
+    noteId: string;
+    noteDate: string;
+    noteCategory: string;
+    source: string;
+    text: string;
+    revisionNote: string;
+  } | null>(null);
+
+  // Evidence attachments state
+  const [attSourcePath, setAttSourcePath] = useState('');
+  const [attKind, setAttKind] = useState<'process_evidence' | 'external_chat'>('process_evidence');
+  const [attSourceLabel, setAttSourceLabel] = useState('');
+  const [attEventDate, setAttEventDate] = useState('');
+  const [attNote, setAttNote] = useState('');
+  const [unlinkAttReasons, setUnlinkAttReasons] = useState<Record<string, string>>({});
+
   const [pendingConvAction, setPendingConvAction] = useState<
     | { kind: 'import' }
     | { kind: 'link' }
     | { kind: 'unlink'; conversationId: string }
+    | { kind: 'add_note' }
+    | { kind: 'confirm_note'; noteId: string }
+    | { kind: 'edit_note'; noteId: string }
+    | { kind: 'dismiss_note'; noteId: string }
+    | { kind: 'attach_evidence' }
+    | { kind: 'unlink_evidence'; attachmentId: string }
     | { kind: 'manual' }
     | { kind: 'redact' }
     | { kind: 'remove_redaction'; redactionId: string }
@@ -369,10 +485,19 @@ export function WorkRecordSection({
   const [fingerprintCopyMessage, setFingerprintCopyMessage] = useState('');
 
   // Redaction form state
-  const [redactTargetKind, setRedactTargetKind] = useState<'entry' | 'conversation_turn'>('entry');
+  const [redactTargetKind, setRedactTargetKind] = useState<
+    'entry' | 'conversation_turn' | 'attachment'
+  >('entry');
   const [rawRedactEntryId, setRawRedactEntryId] = useState('');
   const [rawRedactEntryField, setRawRedactEntryField] = useState('');
   const [rawRedactConvId, setRawRedactConvId] = useState('');
+  const [rawRedactAttId, setRawRedactAttId] = useState('');
+  const [loadedAttTextState, setLoadedAttTextState] = useState<{
+    attachmentId: string;
+    text: string;
+    loading: boolean;
+    error: string;
+  }>({ attachmentId: '', text: '', loading: false, error: '' });
   const [loadedTurnsState, setLoadedTurnsState] = useState<{
     conversationId: string;
     turns: ParsedTurn[];
@@ -417,11 +542,13 @@ export function WorkRecordSection({
   const mountedRef = useRef(false);
   const copyReqIdRef = useRef(0);
   const turnsReqIdRef = useRef(0);
+  const attTextReqIdRef = useRef(0);
   const openFocusFrameRef = useRef<number | null>(null);
   const closeFocusFrameRef = useRef<number | null>(null);
   const helperFrameRef = useRef<number | null>(null);
   const dialogErrorFrameRef = useRef<number | null>(null);
   const copyFrameRef = useRef<number | null>(null);
+  const cancelEditFrameRef = useRef<number | null>(null);
 
   const workRecordHeadingRef = useRef<HTMLHeadingElement>(null);
   const toggleButtonRef = useRef<HTMLButtonElement>(null);
@@ -430,6 +557,11 @@ export function WorkRecordSection({
   const copyFpButtonRef = useRef<HTMLButtonElement>(null);
   const fingerprintInputRef = useRef<HTMLInputElement>(null);
   const verifyFpSubmitRef = useRef<HTMLButtonElement>(null);
+  const workNotesHeadingRef = useRef<HTMLHeadingElement>(null);
+  const editNoteTriggerRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const addNoteSubmitRef = useRef<HTMLButtonElement>(null);
+  const attachmentsHeadingRef = useRef<HTMLHeadingElement>(null);
+  const attachSubmitRef = useRef<HTMLButtonElement>(null);
   const manualSubmitRef = useRef<HTMLButtonElement>(null);
   const conversationsHeadingRef = useRef<HTMLHeadingElement>(null);
   const importSubmitRef = useRef<HTMLButtonElement>(null);
@@ -449,8 +581,47 @@ export function WorkRecordSection({
       if (helperFrameRef.current !== null) cancelAnimationFrame(helperFrameRef.current);
       if (dialogErrorFrameRef.current !== null) cancelAnimationFrame(dialogErrorFrameRef.current);
       if (copyFrameRef.current !== null) cancelAnimationFrame(copyFrameRef.current);
+      if (cancelEditFrameRef.current !== null) cancelAnimationFrame(cancelEditFrameRef.current);
     };
   }, []);
+
+  const cancelNoteEdit = useCallback((noteId: string) => {
+    setEditingNote(null);
+    if (cancelEditFrameRef.current !== null) cancelAnimationFrame(cancelEditFrameRef.current);
+    cancelEditFrameRef.current = requestAnimationFrame(() => {
+      cancelEditFrameRef.current = null;
+      if (mountedRef.current) {
+        editNoteTriggerRefs.current[noteId]?.focus();
+      }
+    });
+  }, []);
+
+  const closeNoteEditIfUnchanged = useCallback(
+    (
+      noteId: string,
+      submitted: {
+        noteId: string;
+        noteDate: string;
+        noteCategory: string;
+        source: string;
+        text: string;
+        revisionNote: string;
+      },
+    ) => {
+      setEditingNote((cur) =>
+        cur &&
+        cur.noteId === noteId &&
+        cur.noteDate === submitted.noteDate &&
+        cur.noteCategory === submitted.noteCategory &&
+        cur.source === submitted.source &&
+        cur.text === submitted.text &&
+        cur.revisionNote === submitted.revisionNote
+          ? null
+          : cur,
+      );
+    },
+    [],
+  );
 
   function clearHelperStatus() {
     if (helperFrameRef.current !== null) {
@@ -516,10 +687,18 @@ export function WorkRecordSection({
     [entries],
   );
 
-  const effectiveTargetKind: 'entry' | 'conversation_turn' =
+  const effectiveTargetKind: 'entry' | 'conversation_turn' | 'attachment' =
     redactTargetKind === 'conversation_turn' && linkedConversations.length > 0
       ? 'conversation_turn'
-      : 'entry';
+      : redactTargetKind === 'attachment' && inlineRedactableAttachments.length > 0
+        ? 'attachment'
+        : 'entry';
+
+  const selectedRedactAttId = inlineRedactableAttachments.some(
+    (att) => text(att.attachment_id) === rawRedactAttId,
+  )
+    ? rawRedactAttId
+    : text(inlineRedactableAttachments[0]?.attachment_id);
 
   const selectedRedactEntry =
     redactableEntries.find((entry) => text(entry.entry_id) === rawRedactEntryId) ??
@@ -611,6 +790,82 @@ export function WorkRecordSection({
     };
   }, [effectiveTargetKind, selectedRedactConvId, encodedId, archived, enabled, valid]);
 
+  useEffect(() => {
+    if (
+      effectiveTargetKind !== 'attachment' ||
+      !selectedRedactAttId ||
+      archived ||
+      !enabled ||
+      !valid
+    ) {
+      return;
+    }
+    const controller = new AbortController();
+    const reqId = ++attTextReqIdRef.current;
+    setLoadedAttTextState({
+      attachmentId: selectedRedactAttId,
+      text: '',
+      loading: true,
+      error: '',
+    });
+
+    void apiGet<unknown>(
+      `/api/projects/${encodedId}/work-record/attachments/${encodeURIComponent(selectedRedactAttId)}/text`,
+      controller.signal,
+    )
+      .then((payload) => {
+        if (controller.signal.aborted || attTextReqIdRef.current !== reqId) return;
+        const parsedText = parseAttachmentTextResponse(payload);
+        if (parsedText === null) {
+          const msg = 'Received an unexpected attachment text payload from the local server.';
+          setLoadedAttTextState({
+            attachmentId: selectedRedactAttId,
+            text: '',
+            loading: false,
+            error: msg,
+          });
+          announceErrorRef.current?.(msg);
+          return;
+        }
+        setLoadedAttTextState({
+          attachmentId: selectedRedactAttId,
+          text: parsedText,
+          loading: false,
+          error: '',
+        });
+      })
+      .catch((caught: unknown) => {
+        if (controller.signal.aborted || attTextReqIdRef.current !== reqId) return;
+        if (caught instanceof DOMException && caught.name === 'AbortError') return;
+        const msg =
+          caught instanceof Error
+            ? caught.message
+            : 'Could not load text for this archived attachment.';
+        setLoadedAttTextState({
+          attachmentId: selectedRedactAttId,
+          text: '',
+          loading: false,
+          error: msg,
+        });
+        announceErrorRef.current?.(msg);
+      });
+
+    return () => {
+      controller.abort();
+    };
+  }, [effectiveTargetKind, selectedRedactAttId, encodedId, archived, enabled, valid]);
+
+  const activeAttText =
+    loadedAttTextState.attachmentId === selectedRedactAttId ? loadedAttTextState.text : '';
+  const attTextLoading =
+    effectiveTargetKind === 'attachment' &&
+    loadedAttTextState.attachmentId === selectedRedactAttId &&
+    loadedAttTextState.loading;
+  const attTextError =
+    effectiveTargetKind === 'attachment' && loadedAttTextState.attachmentId === selectedRedactAttId
+      ? loadedAttTextState.error
+      : '';
+
   const activeConversationTurns = useMemo(
     () => (loadedTurnsState.conversationId === selectedRedactConvId ? loadedTurnsState.turns : []),
     [loadedTurnsState.conversationId, loadedTurnsState.turns, selectedRedactConvId],
@@ -643,7 +898,9 @@ export function WorkRecordSection({
   const previewText =
     effectiveTargetKind === 'entry'
       ? (selectedEntryFieldObj?.value ?? '')
-      : (selectedTurnFieldObj?.value ?? '');
+      : effectiveTargetKind === 'attachment'
+        ? activeAttText
+        : (selectedTurnFieldObj?.value ?? '');
   const previewCodePointLength = useMemo(() => codePointLength(previewText), [previewText]);
 
   const showDeleteDialog = deleteDialogOpen && !verificationUnavailable;
@@ -998,6 +1255,27 @@ export function WorkRecordSection({
               {verificationUnavailable
                 ? 'Unavailable (refresh needed)'
                 : linkedConversations.length}
+            </dd>
+          </div>
+          <div>
+            <dt>Work notes</dt>
+            <dd>
+              {verificationUnavailable ? (
+                'Unavailable (refresh needed)'
+              ) : (
+                <>
+                  {confirmedWorkNotes.length} confirmed
+                  {pendingWorkNotes.length > 0
+                    ? `, ${pendingWorkNotes.length} pending author confirmation`
+                    : ''}
+                </>
+              )}
+            </dd>
+          </div>
+          <div>
+            <dt>Evidence attachments</dt>
+            <dd>
+              {verificationUnavailable ? 'Unavailable (refresh needed)' : linkedAttachments.length}
             </dd>
           </div>
           <div>
@@ -1419,6 +1697,1124 @@ export function WorkRecordSection({
         </div>
       </div>
 
+      <div className="work-record-notes">
+        <h3 ref={workNotesHeadingRef} id="work-record-notes-heading" tabIndex={-1}>
+          Work notes
+        </h3>
+        <p className="hint">
+          Record reading, drafting, research, and discussion milestones directly into the
+          hash-chained work record. Notes added directly in the UI or author CLI are{' '}
+          <strong>attested by author</strong>; agent-dictated notes remain{' '}
+          <strong>pending author confirmation</strong> under AI assistance until confirmed, edited,
+          or dismissed here.
+        </p>
+
+        {pendingWorkNotes.length > 0 && (
+          <div className="work-record-pending-notes">
+            <h4>Pending author confirmation ({pendingWorkNotes.length})</h4>
+            <ol className="project-card-list work-record-note-list">
+              {pendingWorkNotes.map((note) => {
+                const nid = text(note.note_id);
+                const nDate = text(note.note_date);
+                const nCat = text(note.note_category);
+                const nCatLabel = WORK_NOTE_CATEGORY_LABELS[nCat] ?? humanize(nCat);
+                const nSource = text(note.source);
+                const nText = text(note.text);
+                const dictated = object(note.dictated_by);
+                const cardHeadingId = `pending-note-${nid}-heading`;
+                const isEditingThis = editingNote?.noteId === nid;
+                const dismissReasonVal = dismissReasons[nid] ?? '';
+                const noteSummaryLabel = `${nCatLabel}${nDate ? ` (${nDate})` : ''}`;
+                return (
+                  <li key={nid}>
+                    <article
+                      className="project-card work-record-note work-record-note-pending"
+                      aria-labelledby={cardHeadingId}
+                    >
+                      <div className="project-card-header">
+                        <h5 id={cardHeadingId}>
+                          {nCatLabel}
+                          {nDate ? ` — ${nDate}` : ''}
+                        </h5>
+                        <span className="status-badge">
+                          Recorded by agent, pending author confirmation
+                        </span>
+                      </div>
+                      <dl className="work-record-entry-meta">
+                        <div>
+                          <dt>Note ID</dt>
+                          <dd>
+                            <code>{nid}</code>
+                          </dd>
+                        </div>
+                        {nDate && (
+                          <div>
+                            <dt>Date</dt>
+                            <dd>
+                              <time dateTime={nDate}>{nDate}</time>
+                            </dd>
+                          </div>
+                        )}
+                        <div>
+                          <dt>Category</dt>
+                          <dd>{nCatLabel}</dd>
+                        </div>
+                        {nSource && (
+                          <div>
+                            <dt>Source or surface</dt>
+                            <dd>{nSource}</dd>
+                          </div>
+                        )}
+                        <div>
+                          <dt>Dictated by</dt>
+                          <dd>{actorLabel(dictated)}</dd>
+                        </div>
+                        <div>
+                          <dt>Note text</dt>
+                          <dd className="policy-text">{nText}</dd>
+                        </div>
+                      </dl>
+
+                      {!archived && enabled && valid && (
+                        <>
+                          <div className="work-record-note-actions">
+                            <button
+                              type="button"
+                              aria-disabled={busy}
+                              aria-describedby={cardHeadingId}
+                              onClick={() => {
+                                if (busy) return;
+                                setPendingConvAction({ kind: 'confirm_note', noteId: nid });
+                                void runAction(
+                                  `/projects/${encodedId}/work-record/notes/confirm`,
+                                  { note_id: nid, note: '' },
+                                  { focusFallback: () => workNotesHeadingRef.current },
+                                ).finally(() => {
+                                  if (mountedRef.current) {
+                                    setPendingConvAction((cur) =>
+                                      cur?.kind === 'confirm_note' && cur.noteId === nid
+                                        ? null
+                                        : cur,
+                                    );
+                                  }
+                                });
+                              }}
+                            >
+                              {activeConvAction?.kind === 'confirm_note' &&
+                              activeConvAction.noteId === nid ? (
+                                <>
+                                  Confirming…{' '}
+                                  <span className="visually-hidden">({noteSummaryLabel})</span>
+                                </>
+                              ) : (
+                                <>
+                                  Confirm note{' '}
+                                  <span className="visually-hidden">({noteSummaryLabel})</span>
+                                </>
+                              )}
+                            </button>
+
+                            <button
+                              ref={(el) => {
+                                editNoteTriggerRefs.current[nid] = el;
+                              }}
+                              type="button"
+                              className="secondary"
+                              aria-expanded={isEditingThis}
+                              aria-controls={`edit-note-form-${nid}`}
+                              aria-describedby={cardHeadingId}
+                              onClick={() => {
+                                if (isEditingThis) {
+                                  setEditingNote(null);
+                                  return;
+                                }
+                                setEditingNote({
+                                  noteId: nid,
+                                  noteDate: nDate,
+                                  noteCategory: nCat || 'reading',
+                                  source: nSource,
+                                  text: nText,
+                                  revisionNote: '',
+                                });
+                              }}
+                            >
+                              {isEditingThis ? 'Close editor' : 'Edit & confirm'}{' '}
+                              <span className="visually-hidden">({noteSummaryLabel})</span>
+                            </button>
+                          </div>
+
+                          {isEditingThis && editingNote && (
+                            <form
+                              id={`edit-note-form-${nid}`}
+                              className="projects-subform work-record-note-edit-form"
+                              onSubmit={(event) => {
+                                event.preventDefault();
+                                if (busy) return;
+                                const submittedDraft = editingNote;
+                                setPendingConvAction({ kind: 'edit_note', noteId: nid });
+                                void runAction(
+                                  `/projects/${encodedId}/work-record/notes/edit`,
+                                  {
+                                    note_id: nid,
+                                    note_date: submittedDraft.noteDate,
+                                    note_category: submittedDraft.noteCategory,
+                                    source: submittedDraft.source,
+                                    clear_source: submittedDraft.source.trim() === '' ? '1' : '0',
+                                    text: submittedDraft.text,
+                                    revision_note: submittedDraft.revisionNote,
+                                  },
+                                  {
+                                    onSuccess: () => {
+                                      closeNoteEditIfUnchanged(nid, submittedDraft);
+                                    },
+                                    focusFallback: () =>
+                                      editNoteTriggerRefs.current[nid] ??
+                                      workNotesHeadingRef.current,
+                                  },
+                                ).finally(() => {
+                                  if (mountedRef.current) {
+                                    setPendingConvAction((cur) =>
+                                      cur?.kind === 'edit_note' && cur.noteId === nid ? null : cur,
+                                    );
+                                  }
+                                });
+                              }}
+                            >
+                              <div className="form-grid">
+                                <div>
+                                  <label htmlFor={`edit-note-date-${nid}`}>Date</label>
+                                  <input
+                                    id={`edit-note-date-${nid}`}
+                                    type="date"
+                                    value={editingNote.noteDate}
+                                    onChange={(event) =>
+                                      setEditingNote((cur) =>
+                                        cur ? { ...cur, noteDate: event.target.value } : null,
+                                      )
+                                    }
+                                    required
+                                  />
+                                </div>
+                                <div>
+                                  <label htmlFor={`edit-note-category-${nid}`}>Category</label>
+                                  <select
+                                    id={`edit-note-category-${nid}`}
+                                    value={editingNote.noteCategory}
+                                    onChange={(event) =>
+                                      setEditingNote((cur) =>
+                                        cur ? { ...cur, noteCategory: event.target.value } : null,
+                                      )
+                                    }
+                                  >
+                                    <option value="reading">Reading</option>
+                                    <option value="drafting">Drafting</option>
+                                    <option value="research">Research</option>
+                                    <option value="discussion">Discussion</option>
+                                  </select>
+                                </div>
+                              </div>
+                              <label htmlFor={`edit-note-source-${nid}`}>
+                                Source or surface <span className="optional">(optional)</span>
+                              </label>
+                              <input
+                                id={`edit-note-source-${nid}`}
+                                type="text"
+                                maxLength={200}
+                                value={editingNote.source}
+                                onChange={(event) =>
+                                  setEditingNote((cur) =>
+                                    cur ? { ...cur, source: event.target.value } : null,
+                                  )
+                                }
+                              />
+                              <label htmlFor={`edit-note-text-${nid}`}>Note text</label>
+                              <textarea
+                                id={`edit-note-text-${nid}`}
+                                rows={3}
+                                maxLength={8000}
+                                value={editingNote.text}
+                                onChange={(event) =>
+                                  setEditingNote((cur) =>
+                                    cur ? { ...cur, text: event.target.value } : null,
+                                  )
+                                }
+                                required
+                              />
+                              <label htmlFor={`edit-note-rev-${nid}`}>
+                                Revision note <span className="optional">(optional)</span>
+                              </label>
+                              <input
+                                id={`edit-note-rev-${nid}`}
+                                type="text"
+                                maxLength={1000}
+                                value={editingNote.revisionNote}
+                                onChange={(event) =>
+                                  setEditingNote((cur) =>
+                                    cur ? { ...cur, revisionNote: event.target.value } : null,
+                                  )
+                                }
+                                placeholder="Why this revision was recorded"
+                              />
+                              <div className="form-actions">
+                                <button type="submit" aria-disabled={busy}>
+                                  {activeConvAction?.kind === 'edit_note' &&
+                                  activeConvAction.noteId === nid
+                                    ? 'Saving…'
+                                    : 'Save & confirm note'}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="secondary"
+                                  onClick={() => cancelNoteEdit(nid)}
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            </form>
+                          )}
+
+                          <form
+                            className="work-record-unlink-form"
+                            onSubmit={(event) => {
+                              event.preventDefault();
+                              if (busy) return;
+                              const submittedReason = dismissReasonVal;
+                              setPendingConvAction({ kind: 'dismiss_note', noteId: nid });
+                              void runAction(
+                                `/projects/${encodedId}/work-record/notes/dismiss`,
+                                { note_id: nid, reason: submittedReason },
+                                {
+                                  onSuccess: () => {
+                                    setDismissReasons((prev) => {
+                                      if ((prev[nid] ?? '') !== submittedReason) return prev;
+                                      const next = { ...prev };
+                                      delete next[nid];
+                                      return next;
+                                    });
+                                    setEditingNote((cur) => (cur?.noteId === nid ? null : cur));
+                                  },
+                                  focusFallback: () => workNotesHeadingRef.current,
+                                },
+                              ).finally(() => {
+                                if (mountedRef.current) {
+                                  setPendingConvAction((cur) =>
+                                    cur?.kind === 'dismiss_note' && cur.noteId === nid ? null : cur,
+                                  );
+                                }
+                              });
+                            }}
+                          >
+                            <label htmlFor={`dismiss-note-reason-${nid}`}>
+                              Dismissal reason <span className="optional">(optional)</span>{' '}
+                              <span className="visually-hidden">for note {nid}</span>
+                            </label>
+                            <div className="work-record-unlink-row">
+                              <input
+                                id={`dismiss-note-reason-${nid}`}
+                                type="text"
+                                name="reason"
+                                maxLength={1000}
+                                aria-describedby={cardHeadingId}
+                                value={dismissReasonVal}
+                                onChange={(event) =>
+                                  setDismissReasons((prev) => ({
+                                    ...prev,
+                                    [nid]: event.target.value,
+                                  }))
+                                }
+                                placeholder="Optional reason recorded when dismissing"
+                              />
+                              <button
+                                type="submit"
+                                className="secondary"
+                                aria-disabled={busy}
+                                aria-describedby={cardHeadingId}
+                              >
+                                {activeConvAction?.kind === 'dismiss_note' &&
+                                activeConvAction.noteId === nid ? (
+                                  <>
+                                    Dismissing…{' '}
+                                    <span className="visually-hidden">({noteSummaryLabel})</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    Dismiss{' '}
+                                    <span className="visually-hidden">({noteSummaryLabel})</span>
+                                  </>
+                                )}
+                              </button>
+                            </div>
+                          </form>
+                        </>
+                      )}
+                    </article>
+                  </li>
+                );
+              })}
+            </ol>
+          </div>
+        )}
+
+        <h4>Confirmed author Work notes ({confirmedWorkNotes.length})</h4>
+        {confirmedWorkNotes.length > 0 ? (
+          <ol className="project-card-list work-record-note-list">
+            {confirmedWorkNotes.map((note) => {
+              const nid = text(note.note_id);
+              const nDate = text(note.note_date);
+              const nCat = text(note.note_category);
+              const nCatLabel = WORK_NOTE_CATEGORY_LABELS[nCat] ?? humanize(nCat);
+              const nSource = text(note.source);
+              const nText = text(note.text);
+              const revCount = number(note.revision_count);
+              const dictated = object(note.dictated_by);
+              const dictatedName = text(dictated.name);
+              const cardHeadingId = `confirmed-note-${nid}-heading`;
+              const isEditingThis = editingNote?.noteId === nid;
+              const noteSummaryLabel = `${nCatLabel}${nDate ? ` (${nDate})` : ''}`;
+              return (
+                <li key={nid}>
+                  <article
+                    className="project-card work-record-note"
+                    aria-labelledby={cardHeadingId}
+                  >
+                    <div className="project-card-header">
+                      <h5 id={cardHeadingId}>
+                        {nCatLabel}
+                        {nDate ? ` — ${nDate}` : ''}
+                      </h5>
+                      <span className="status-badge">Attested by author</span>
+                      {revCount > 0 && (
+                        <span className="status-badge">
+                          {revCount} {revCount === 1 ? 'revision' : 'revisions'}
+                        </span>
+                      )}
+                    </div>
+                    <dl className="work-record-entry-meta">
+                      <div>
+                        <dt>Note ID</dt>
+                        <dd>
+                          <code>{nid}</code>
+                        </dd>
+                      </div>
+                      {nDate && (
+                        <div>
+                          <dt>Date</dt>
+                          <dd>
+                            <time dateTime={nDate}>{nDate}</time>
+                          </dd>
+                        </div>
+                      )}
+                      <div>
+                        <dt>Category</dt>
+                        <dd>{nCatLabel}</dd>
+                      </div>
+                      {nSource && (
+                        <div>
+                          <dt>Source or surface</dt>
+                          <dd>{nSource}</dd>
+                        </div>
+                      )}
+                      {dictatedName && (
+                        <div>
+                          <dt>Origin</dt>
+                          <dd>Originally dictated by agent {dictatedName}; confirmed by author</dd>
+                        </div>
+                      )}
+                      <div>
+                        <dt>Note text</dt>
+                        <dd className="policy-text">{nText}</dd>
+                      </div>
+                    </dl>
+                    {!archived && enabled && valid && (
+                      <>
+                        <div className="work-record-note-actions">
+                          <button
+                            ref={(el) => {
+                              editNoteTriggerRefs.current[nid] = el;
+                            }}
+                            type="button"
+                            className="secondary"
+                            aria-expanded={isEditingThis}
+                            aria-controls={`edit-note-form-${nid}`}
+                            aria-describedby={cardHeadingId}
+                            onClick={() => {
+                              if (isEditingThis) {
+                                setEditingNote(null);
+                                return;
+                              }
+                              setEditingNote({
+                                noteId: nid,
+                                noteDate: nDate,
+                                noteCategory: nCat || 'reading',
+                                source: nSource,
+                                text: nText,
+                                revisionNote: '',
+                              });
+                            }}
+                          >
+                            {isEditingThis ? 'Close editor' : 'Edit note'}{' '}
+                            <span className="visually-hidden">({noteSummaryLabel})</span>
+                          </button>
+                        </div>
+                        {isEditingThis && editingNote && (
+                          <form
+                            id={`edit-note-form-${nid}`}
+                            className="projects-subform work-record-note-edit-form"
+                            onSubmit={(event) => {
+                              event.preventDefault();
+                              if (busy) return;
+                              const submittedDraft = editingNote;
+                              setPendingConvAction({ kind: 'edit_note', noteId: nid });
+                              void runAction(
+                                `/projects/${encodedId}/work-record/notes/edit`,
+                                {
+                                  note_id: nid,
+                                  note_date: submittedDraft.noteDate,
+                                  note_category: submittedDraft.noteCategory,
+                                  source: submittedDraft.source,
+                                  clear_source: submittedDraft.source.trim() === '' ? '1' : '0',
+                                  text: submittedDraft.text,
+                                  revision_note: submittedDraft.revisionNote,
+                                },
+                                {
+                                  onSuccess: () => {
+                                    closeNoteEditIfUnchanged(nid, submittedDraft);
+                                  },
+                                  focusFallback: () =>
+                                    editNoteTriggerRefs.current[nid] ?? workNotesHeadingRef.current,
+                                },
+                              ).finally(() => {
+                                if (mountedRef.current) {
+                                  setPendingConvAction((cur) =>
+                                    cur?.kind === 'edit_note' && cur.noteId === nid ? null : cur,
+                                  );
+                                }
+                              });
+                            }}
+                          >
+                            <div className="form-grid">
+                              <div>
+                                <label htmlFor={`edit-note-date-${nid}`}>Date</label>
+                                <input
+                                  id={`edit-note-date-${nid}`}
+                                  type="date"
+                                  value={editingNote.noteDate}
+                                  onChange={(event) =>
+                                    setEditingNote((cur) =>
+                                      cur ? { ...cur, noteDate: event.target.value } : null,
+                                    )
+                                  }
+                                  required
+                                />
+                              </div>
+                              <div>
+                                <label htmlFor={`edit-note-category-${nid}`}>Category</label>
+                                <select
+                                  id={`edit-note-category-${nid}`}
+                                  value={editingNote.noteCategory}
+                                  onChange={(event) =>
+                                    setEditingNote((cur) =>
+                                      cur ? { ...cur, noteCategory: event.target.value } : null,
+                                    )
+                                  }
+                                >
+                                  <option value="reading">Reading</option>
+                                  <option value="drafting">Drafting</option>
+                                  <option value="research">Research</option>
+                                  <option value="discussion">Discussion</option>
+                                </select>
+                              </div>
+                            </div>
+                            <label htmlFor={`edit-note-source-${nid}`}>
+                              Source or surface <span className="optional">(optional)</span>
+                            </label>
+                            <input
+                              id={`edit-note-source-${nid}`}
+                              type="text"
+                              maxLength={200}
+                              value={editingNote.source}
+                              onChange={(event) =>
+                                setEditingNote((cur) =>
+                                  cur ? { ...cur, source: event.target.value } : null,
+                                )
+                              }
+                            />
+                            <label htmlFor={`edit-note-text-${nid}`}>Note text</label>
+                            <textarea
+                              id={`edit-note-text-${nid}`}
+                              rows={3}
+                              maxLength={8000}
+                              value={editingNote.text}
+                              onChange={(event) =>
+                                setEditingNote((cur) =>
+                                  cur ? { ...cur, text: event.target.value } : null,
+                                )
+                              }
+                              required
+                            />
+                            <label htmlFor={`edit-note-rev-${nid}`}>
+                              Revision note <span className="optional">(optional)</span>
+                            </label>
+                            <input
+                              id={`edit-note-rev-${nid}`}
+                              type="text"
+                              maxLength={1000}
+                              value={editingNote.revisionNote}
+                              onChange={(event) =>
+                                setEditingNote((cur) =>
+                                  cur ? { ...cur, revisionNote: event.target.value } : null,
+                                )
+                              }
+                              placeholder="Appends a revision entry without altering earlier versions"
+                            />
+                            <div className="form-actions">
+                              <button type="submit" aria-disabled={busy}>
+                                {activeConvAction?.kind === 'edit_note' &&
+                                activeConvAction.noteId === nid
+                                  ? 'Saving…'
+                                  : 'Save revision'}
+                              </button>
+                              <button
+                                type="button"
+                                className="secondary"
+                                onClick={() => cancelNoteEdit(nid)}
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          </form>
+                        )}
+                      </>
+                    )}
+                  </article>
+                </li>
+              );
+            })}
+          </ol>
+        ) : (
+          <p className="hint">No confirmed author Work notes recorded yet.</p>
+        )}
+
+        {dismissedWorkNotes.length > 0 && (
+          <details className="work-record-dismissed-notes">
+            <summary>Dismissed agent-dictated notes ({dismissedWorkNotes.length})</summary>
+            <ol className="project-card-list work-record-note-list">
+              {dismissedWorkNotes.map((note) => {
+                const nid = text(note.note_id);
+                return (
+                  <li key={nid}>
+                    <article className="project-card work-record-note">
+                      <div className="project-card-header">
+                        <h5>
+                          {WORK_NOTE_CATEGORY_LABELS[text(note.note_category)] ??
+                            humanize(text(note.note_category))}
+                          {text(note.note_date) ? ` — ${text(note.note_date)}` : ''}
+                        </h5>
+                        <span className="status-badge">Dismissed</span>
+                      </div>
+                      <dl className="work-record-entry-meta">
+                        <div>
+                          <dt>Note ID</dt>
+                          <dd>
+                            <code>{nid}</code>
+                          </dd>
+                        </div>
+                        <div>
+                          <dt>Original text</dt>
+                          <dd className="policy-text">{text(note.text)}</dd>
+                        </div>
+                        {text(note.dismiss_reason) && (
+                          <div>
+                            <dt>Dismissal reason</dt>
+                            <dd>{text(note.dismiss_reason)}</dd>
+                          </div>
+                        )}
+                      </dl>
+                    </article>
+                  </li>
+                );
+              })}
+            </ol>
+          </details>
+        )}
+
+        <div className="projects-subform work-record-note-form">
+          <h4 id="add-work-note-heading">Add a Work note</h4>
+          {archived ? (
+            <p className="hint">Restore this archived project before recording new Work notes.</p>
+          ) : !enabled ? (
+            <p className="hint">
+              Enable the Project work record above before recording Work notes.
+            </p>
+          ) : verificationUnavailable ? (
+            <p className="hint">
+              Reload the page to refresh the work record before recording Work notes.
+            </p>
+          ) : tampered ? (
+            <p className="hint">
+              New Work notes cannot be appended while integrity verification is failing.
+            </p>
+          ) : (
+            <form
+              className="editor-form"
+              onSubmit={(event) => {
+                event.preventDefault();
+                if (busy) return;
+                const submittedDate = noteDate;
+                const submittedCat = noteCategory;
+                const submittedSource = noteSource;
+                const submittedText = noteText;
+                setPendingConvAction({ kind: 'add_note' });
+                void runAction(
+                  `/projects/${encodedId}/work-record/notes`,
+                  {
+                    note_date: submittedDate,
+                    note_category: submittedCat,
+                    source: submittedSource,
+                    text: submittedText,
+                  },
+                  {
+                    onSuccess: () => {
+                      setNoteDate((cur) => (cur === submittedDate ? '' : cur));
+                      setNoteSource((cur) => (cur === submittedSource ? '' : cur));
+                      setNoteText((cur) => (cur === submittedText ? '' : cur));
+                    },
+                    focusFallback: () => addNoteSubmitRef.current,
+                  },
+                ).finally(() => {
+                  if (mountedRef.current) {
+                    setPendingConvAction((cur) => (cur?.kind === 'add_note' ? null : cur));
+                  }
+                });
+              }}
+            >
+              <div className="form-grid">
+                <div>
+                  <label htmlFor="work-note-date">
+                    Date <span className="optional">(optional — defaults to today)</span>
+                  </label>
+                  <input
+                    id="work-note-date"
+                    type="date"
+                    name="note_date"
+                    value={noteDate}
+                    onChange={(event) => setNoteDate(event.target.value)}
+                  />
+                </div>
+                <div>
+                  <label htmlFor="work-note-category">Category</label>
+                  <select
+                    id="work-note-category"
+                    name="note_category"
+                    value={noteCategory}
+                    onChange={(event) => {
+                      const val = event.target.value;
+                      if (
+                        val === 'reading' ||
+                        val === 'drafting' ||
+                        val === 'research' ||
+                        val === 'discussion'
+                      ) {
+                        setNoteCategory(val);
+                      }
+                    }}
+                  >
+                    <option value="reading">Reading</option>
+                    <option value="drafting">Drafting</option>
+                    <option value="research">Research</option>
+                    <option value="discussion">Discussion</option>
+                  </select>
+                </div>
+              </div>
+              <label htmlFor="work-note-source">
+                Source or reading surface <span className="optional">(optional)</span>
+              </label>
+              <input
+                id="work-note-source"
+                type="text"
+                name="source"
+                maxLength={200}
+                value={noteSource}
+                onChange={(event) => setNoteSource(event.target.value)}
+                placeholder="e.g., Bookshare Web Reader, Logos, Google Docs"
+              />
+              <label htmlFor="work-note-text">Note text</label>
+              <textarea
+                id="work-note-text"
+                name="text"
+                rows={3}
+                maxLength={8000}
+                value={noteText}
+                onChange={(event) => setNoteText(event.target.value)}
+                placeholder="Concise milestone note (excluded from public release)"
+                required
+              />
+              <div className="form-actions">
+                <button ref={addNoteSubmitRef} type="submit" aria-disabled={busy}>
+                  {activeConvAction?.kind === 'add_note' ? 'Saving…' : 'Add Work note'}
+                </button>
+              </div>
+            </form>
+          )}
+        </div>
+      </div>
+
+      <div className="work-record-attachments">
+        <h3 ref={attachmentsHeadingRef} id="work-record-attachments-heading" tabIndex={-1}>
+          Evidence attachments
+        </h3>
+        <p className="hint">
+          Archive supporting files (<code>.md</code>, <code>.txt</code>, <code>.json</code>,{' '}
+          <code>.html</code>, <code>.pdf</code>) byte-identically into private <code>.library</code>{' '}
+          storage with SHA-256 verification. Markdown and plain-text files are escaped and included
+          inline in exports; JSON, HTML, and PDF attachments are listed by SHA-256 fingerprint.
+        </p>
+
+        {linkedAttachments.length > 0 ? (
+          <ol className="project-card-list work-record-attachment-list">
+            {linkedAttachments.map((att) => {
+              const aid = text(att.attachment_id);
+              const kind = text(att.kind);
+              const kindLabel = ATTACHMENT_KIND_LABELS[kind] ?? humanize(kind);
+              const sourceLabel = text(att.source_label);
+              const rawFilename = text(att.raw_filename);
+              const ext = text(att.extension).toLowerCase();
+              const eventDate = text(att.event_date);
+              const byteSize = number(att.byte_size);
+              const sha = text(att.content_sha256);
+              const srcPath = text(att.source_path);
+              const attNoteVal = text(att.note);
+              const integrityValid = att.integrity_valid !== false;
+              const integrityError = text(att.integrity_error);
+              const cardHeadingId = `linked-att-${aid}-heading`;
+              const displayLabel = sourceLabel || rawFilename || aid;
+              const unlinkReasonVal = unlinkAttReasons[aid] ?? '';
+              return (
+                <li key={aid}>
+                  <article
+                    className="project-card work-record-attachment"
+                    aria-labelledby={cardHeadingId}
+                  >
+                    <div className="project-card-header">
+                      <h4 id={cardHeadingId}>{displayLabel}</h4>
+                      <span className="status-badge">{kindLabel}</span>
+                      <span className="status-badge">
+                        {ext || 'file'} ·{' '}
+                        {INLINE_ATTACHMENT_EXTENSIONS.has(ext)
+                          ? 'Inline in export'
+                          : 'SHA-256 referenced'}
+                      </span>
+                      {!integrityValid && (
+                        <span className="status-badge status-badge-error">Integrity issue</span>
+                      )}
+                    </div>
+                    {!integrityValid && integrityError && (
+                      <p className="notice review-error">{integrityError}</p>
+                    )}
+                    <dl className="work-record-entry-meta">
+                      <div>
+                        <dt>Attachment ID</dt>
+                        <dd>
+                          <code>{aid}</code>
+                        </dd>
+                      </div>
+                      {rawFilename && (
+                        <div>
+                          <dt>Filename</dt>
+                          <dd>
+                            <code>{rawFilename}</code>
+                          </dd>
+                        </div>
+                      )}
+                      {eventDate && (
+                        <div>
+                          <dt>Date</dt>
+                          <dd>
+                            <time dateTime={eventDate}>{eventDate}</time>
+                          </dd>
+                        </div>
+                      )}
+                      <div>
+                        <dt>Byte size</dt>
+                        <dd>{byteSize.toLocaleString()} bytes</dd>
+                      </div>
+                      {sha && (
+                        <div>
+                          <dt>SHA-256</dt>
+                          <dd>
+                            <code className="work-record-hash">{sha}</code>
+                          </dd>
+                        </div>
+                      )}
+                      {srcPath && (
+                        <div>
+                          <dt>Original path</dt>
+                          <dd>
+                            <code className="work-record-hash">{srcPath}</code>
+                          </dd>
+                        </div>
+                      )}
+                      {attNoteVal && (
+                        <div>
+                          <dt>Note</dt>
+                          <dd className="policy-text">{attNoteVal}</dd>
+                        </div>
+                      )}
+                    </dl>
+                    {!archived && enabled && valid && (
+                      <form
+                        className="work-record-unlink-form"
+                        onSubmit={(event) => {
+                          event.preventDefault();
+                          if (busy) return;
+                          const submittedReason = unlinkReasonVal;
+                          setPendingConvAction({ kind: 'unlink_evidence', attachmentId: aid });
+                          void runAction(
+                            `/projects/${encodedId}/work-record/attachments/unlink`,
+                            { attachment_id: aid, reason: submittedReason },
+                            {
+                              onSuccess: () => {
+                                setUnlinkAttReasons((prev) => {
+                                  if ((prev[aid] ?? '') !== submittedReason) return prev;
+                                  const next = { ...prev };
+                                  delete next[aid];
+                                  return next;
+                                });
+                              },
+                              focusFallback: () => attachmentsHeadingRef.current,
+                            },
+                          ).finally(() => {
+                            if (mountedRef.current) {
+                              setPendingConvAction((cur) =>
+                                cur?.kind === 'unlink_evidence' && cur.attachmentId === aid
+                                  ? null
+                                  : cur,
+                              );
+                            }
+                          });
+                        }}
+                      >
+                        <label htmlFor={`unlink-att-reason-${aid}`}>
+                          Unlink reason <span className="optional">(optional)</span>{' '}
+                          <span className="visually-hidden">for attachment {displayLabel}</span>
+                        </label>
+                        <div className="work-record-unlink-row">
+                          <input
+                            id={`unlink-att-reason-${aid}`}
+                            type="text"
+                            name="reason"
+                            maxLength={1000}
+                            aria-describedby={cardHeadingId}
+                            value={unlinkReasonVal}
+                            onChange={(event) =>
+                              setUnlinkAttReasons((prev) => ({
+                                ...prev,
+                                [aid]: event.target.value,
+                              }))
+                            }
+                            placeholder="Optional reason (archived copy stays intact)"
+                          />
+                          <button
+                            type="submit"
+                            className="secondary"
+                            aria-disabled={busy}
+                            aria-describedby={cardHeadingId}
+                          >
+                            {activeConvAction?.kind === 'unlink_evidence' &&
+                            activeConvAction.attachmentId === aid ? (
+                              <>
+                                Unlinking… <span className="visually-hidden">({aid})</span>
+                              </>
+                            ) : (
+                              <>
+                                Unlink attachment <span className="visually-hidden">({aid})</span>
+                              </>
+                            )}
+                          </button>
+                        </div>
+                      </form>
+                    )}
+                  </article>
+                </li>
+              );
+            })}
+          </ol>
+        ) : verificationUnavailable ? (
+          <p className="hint">
+            Evidence attachments could not be refreshed. Reload the page to view attachments.
+          </p>
+        ) : (
+          <p className="hint">No evidence files attached to this project work record yet.</p>
+        )}
+
+        {unlinkedAttachments.length > 0 && (
+          <details className="work-record-unlinked-attachments">
+            <summary>
+              Previously unlinked attachments ({unlinkedAttachments.length} — archived bytes
+              retained)
+            </summary>
+            <ol className="project-card-list work-record-attachment-list">
+              {unlinkedAttachments.map((att) => {
+                const aid = text(att.attachment_id);
+                return (
+                  <li key={aid}>
+                    <article className="project-card work-record-attachment">
+                      <div className="project-card-header">
+                        <h4>{text(att.source_label) || text(att.raw_filename) || aid}</h4>
+                        <span className="status-badge">Unlinked (archived bytes intact)</span>
+                      </div>
+                      <dl className="work-record-entry-meta">
+                        <div>
+                          <dt>Attachment ID</dt>
+                          <dd>
+                            <code>{aid}</code>
+                          </dd>
+                        </div>
+                        {text(att.unlink_reason) && (
+                          <div>
+                            <dt>Unlink reason</dt>
+                            <dd>{text(att.unlink_reason)}</dd>
+                          </div>
+                        )}
+                      </dl>
+                    </article>
+                  </li>
+                );
+              })}
+            </ol>
+          </details>
+        )}
+
+        <div className="projects-subform work-record-attachment-form">
+          <h4 id="attach-evidence-heading">Attach an evidence file</h4>
+          {archived ? (
+            <p className="hint">Restore this archived project before attaching evidence files.</p>
+          ) : !enabled ? (
+            <p className="hint">
+              Enable the Project work record above before attaching evidence files.
+            </p>
+          ) : verificationUnavailable ? (
+            <p className="hint">
+              Reload the page to refresh the work record before attaching evidence files.
+            </p>
+          ) : tampered ? (
+            <p className="hint">
+              New evidence files cannot be attached while integrity verification is failing.
+            </p>
+          ) : (
+            <form
+              className="editor-form"
+              onSubmit={(event) => {
+                event.preventDefault();
+                if (busy) return;
+                const submittedPath = attSourcePath;
+                const submittedKind = attKind;
+                const submittedLabel = attSourceLabel;
+                const submittedDate = attEventDate;
+                const submittedNote = attNote;
+                setPendingConvAction({ kind: 'attach_evidence' });
+                void runAction(
+                  `/projects/${encodedId}/work-record/attachments/attach`,
+                  {
+                    source_path: submittedPath,
+                    kind: submittedKind,
+                    source_label: submittedLabel,
+                    event_date: submittedDate,
+                    note: submittedNote,
+                  },
+                  {
+                    onSuccess: () => {
+                      setAttSourcePath((cur) => (cur === submittedPath ? '' : cur));
+                      setAttSourceLabel((cur) => (cur === submittedLabel ? '' : cur));
+                      setAttEventDate((cur) => (cur === submittedDate ? '' : cur));
+                      setAttNote((cur) => (cur === submittedNote ? '' : cur));
+                    },
+                    focusFallback: () => attachSubmitRef.current,
+                  },
+                ).finally(() => {
+                  if (mountedRef.current) {
+                    setPendingConvAction((cur) => (cur?.kind === 'attach_evidence' ? null : cur));
+                  }
+                });
+              }}
+            >
+              <label htmlFor="attachment-source-path">Local evidence file path</label>
+              <input
+                id="attachment-source-path"
+                type="text"
+                name="source_path"
+                maxLength={2000}
+                value={attSourcePath}
+                onChange={(event) => setAttSourcePath(event.target.value)}
+                placeholder="/path/to/notes.md, .txt, .json, .html, or .pdf"
+                required
+              />
+              <div className="form-grid">
+                <div>
+                  <label htmlFor="attachment-kind">Evidence kind</label>
+                  <select
+                    id="attachment-kind"
+                    name="kind"
+                    value={attKind}
+                    onChange={(event) => {
+                      const val = event.target.value;
+                      if (val === 'process_evidence' || val === 'external_chat') {
+                        setAttKind(val);
+                      }
+                    }}
+                  >
+                    <option value="process_evidence">Process evidence (Author’s work)</option>
+                    <option value="external_chat">External chat log (AI assistance)</option>
+                  </select>
+                </div>
+                <div>
+                  <label htmlFor="attachment-event-date">
+                    Date <span className="optional">(optional — defaults to today)</span>
+                  </label>
+                  <input
+                    id="attachment-event-date"
+                    type="date"
+                    name="event_date"
+                    value={attEventDate}
+                    onChange={(event) => setAttEventDate(event.target.value)}
+                  />
+                </div>
+              </div>
+              <label htmlFor="attachment-source-label">Source label</label>
+              <input
+                id="attachment-source-label"
+                type="text"
+                name="source_label"
+                maxLength={200}
+                value={attSourceLabel}
+                onChange={(event) => setAttSourceLabel(event.target.value)}
+                placeholder="e.g., Outline draft v2, Logos word study export, External web chat"
+                required
+              />
+              <label htmlFor="attachment-note">
+                Note <span className="optional">(optional)</span>
+              </label>
+              <input
+                id="attachment-note"
+                type="text"
+                name="note"
+                maxLength={1000}
+                value={attNote}
+                onChange={(event) => setAttNote(event.target.value)}
+                placeholder="Context recorded with this archived file"
+              />
+              <div className="form-actions">
+                <button ref={attachSubmitRef} type="submit" aria-disabled={busy}>
+                  {activeConvAction?.kind === 'attach_evidence'
+                    ? 'Archiving…'
+                    : 'Archive and attach evidence'}
+                </button>
+              </div>
+            </form>
+          )}
+        </div>
+      </div>
+
       <div className="work-record-redactions">
         <h3 ref={redactionsHeadingRef} id="work-record-redactions-heading" tabIndex={-1}>
           Visible export redactions
@@ -1601,9 +2997,12 @@ export function WorkRecordSection({
             <p className="hint">
               New redactions cannot be appended while hash-chain verification is failing.
             </p>
-          ) : redactableEntries.length === 0 && linkedConversations.length === 0 ? (
+          ) : redactableEntries.length === 0 &&
+            linkedConversations.length === 0 &&
+            inlineRedactableAttachments.length === 0 ? (
             <p className="hint">
-              Record an entry or link an agent conversation before creating an export redaction.
+              Record an entry, link an agent conversation, or attach a .md/.txt file before creating
+              an export redaction.
             </p>
           ) : (
             <form
@@ -1619,6 +3018,18 @@ export function WorkRecordSection({
                   if (!selectedTurnIndexStr || !selectedTurnField) {
                     announceError?.(
                       'Select a conversation turn with text before recording a redaction.',
+                    );
+                    return;
+                  }
+                }
+                if (effectiveTargetKind === 'attachment') {
+                  if (attTextLoading) {
+                    announceError?.('Wait for the attachment text to finish loading first.');
+                    return;
+                  }
+                  if (!selectedRedactAttId || attTextError) {
+                    announceError?.(
+                      'Select a verified .md or .txt attachment before recording a redaction.',
                     );
                     return;
                   }
@@ -1639,16 +3050,26 @@ export function WorkRecordSection({
                         export_scope: submittedScope,
                         reason: submittedReason,
                       }
-                    : {
-                        target_kind: 'conversation_turn',
-                        conversation_id: selectedRedactConvId,
-                        turn_index: selectedTurnIndexStr,
-                        field: selectedTurnField,
-                        start: submittedStart,
-                        end: submittedEnd,
-                        export_scope: submittedScope,
-                        reason: submittedReason,
-                      };
+                    : effectiveTargetKind === 'attachment'
+                      ? {
+                          target_kind: 'attachment',
+                          attachment_id: selectedRedactAttId,
+                          field: 'content',
+                          start: submittedStart,
+                          end: submittedEnd,
+                          export_scope: submittedScope,
+                          reason: submittedReason,
+                        }
+                      : {
+                          target_kind: 'conversation_turn',
+                          conversation_id: selectedRedactConvId,
+                          turn_index: selectedTurnIndexStr,
+                          field: selectedTurnField,
+                          start: submittedStart,
+                          end: submittedEnd,
+                          export_scope: submittedScope,
+                          reason: submittedReason,
+                        };
                 setPendingConvAction({ kind: 'redact' });
                 void runAction(`/projects/${encodedId}/work-record/redactions`, fields, {
                   onSuccess: () => {
@@ -1680,7 +3101,11 @@ export function WorkRecordSection({
                     value={effectiveTargetKind}
                     onChange={(event) => {
                       const next =
-                        event.target.value === 'conversation_turn' ? 'conversation_turn' : 'entry';
+                        event.target.value === 'conversation_turn'
+                          ? 'conversation_turn'
+                          : event.target.value === 'attachment'
+                            ? 'attachment'
+                            : 'entry';
                       setRedactTargetKind(next);
                       setRedactFindText('');
                       setRedactStart('');
@@ -1691,6 +3116,9 @@ export function WorkRecordSection({
                     <option value="entry">Work-record entry</option>
                     {linkedConversations.length > 0 && (
                       <option value="conversation_turn">Linked conversation turn</option>
+                    )}
+                    {inlineRedactableAttachments.length > 0 && (
+                      <option value="attachment">Inline evidence attachment (.md/.txt)</option>
                     )}
                   </select>
                 </div>
@@ -1757,6 +3185,42 @@ export function WorkRecordSection({
                     </select>
                   </div>
                 </div>
+              ) : effectiveTargetKind === 'attachment' ? (
+                <>
+                  <div>
+                    <label htmlFor="redaction-attachment-id">Linked attachment (.md or .txt)</label>
+                    <select
+                      id="redaction-attachment-id"
+                      name="attachment_id"
+                      value={selectedRedactAttId}
+                      aria-invalid={attTextError ? true : undefined}
+                      aria-describedby={attTextError ? 'redaction-att-error' : undefined}
+                      onChange={(event) => {
+                        setRawRedactAttId(event.target.value);
+                        setRedactFindText('');
+                        setRedactStart('');
+                        setRedactEnd('');
+                        clearHelperStatus();
+                      }}
+                    >
+                      {inlineRedactableAttachments.map((att) => {
+                        const aid = text(att.attachment_id);
+                        const label = text(att.source_label) || text(att.raw_filename) || aid;
+                        return (
+                          <option key={aid} value={aid}>
+                            {label} ({aid})
+                          </option>
+                        );
+                      })}
+                    </select>
+                  </div>
+                  {attTextLoading && <p className="hint">Loading attachment text…</p>}
+                  {attTextError && (
+                    <p id="redaction-att-error" className="notice review-error">
+                      {attTextError}
+                    </p>
+                  )}
+                </>
               ) : (
                 <>
                   <div className="form-grid">
@@ -2470,6 +3934,14 @@ export function WorkRecordSection({
               const contentHash = text(entry.content_hash);
               const entryType = text(entry.entry_type);
               const isManual = entryType === 'manual_ai_entry';
+              const isWorkNoteEvent =
+                entryType === 'work_note' ||
+                entryType === 'work_note_confirmed' ||
+                entryType === 'work_note_edited' ||
+                entryType === 'work_note_dismissed';
+              const isPendingAgentNote = entryType === 'work_note' && text(actor.kind) === 'agent';
+              const isAttachmentEvent =
+                entryType === 'evidence_attached' || entryType === 'evidence_unlinked';
               const isConversationEvent =
                 entryType === 'conversation_linked' || entryType === 'conversation_unlinked';
               const isRedactionEvent =
@@ -2495,6 +3967,10 @@ export function WorkRecordSection({
                       </span>
                       {isManual ? (
                         <span className="status-badge">Manual AI entry — attested by author</span>
+                      ) : isPendingAgentNote ? (
+                        <span className="status-badge">
+                          Recorded by agent, pending author confirmation
+                        </span>
                       ) : attestation === 'user_attested' ? (
                         <span className="status-badge">Attested by author</span>
                       ) : null}
@@ -2513,9 +3989,11 @@ export function WorkRecordSection({
                       <div>
                         <dt>Attestation</dt>
                         <dd>
-                          {attestation === 'user_attested'
-                            ? 'Attested by author (not verified by the library)'
-                            : 'Recorded by producer'}
+                          {isPendingAgentNote
+                            ? 'Recorded by agent, pending author confirmation'
+                            : attestation === 'user_attested'
+                              ? 'Attested by author (not verified by the library)'
+                              : 'Recorded by producer'}
                         </dd>
                       </div>
                       <div>
@@ -2542,6 +4020,124 @@ export function WorkRecordSection({
                             <dt>Description</dt>
                             <dd className="policy-text">{text(details.description)}</dd>
                           </div>
+                        </>
+                      ) : isWorkNoteEvent ? (
+                        <>
+                          <div>
+                            <dt>Summary</dt>
+                            <dd>{text(entry.summary)}</dd>
+                          </div>
+                          {text(details.note_id) && (
+                            <div>
+                              <dt>Note ID</dt>
+                              <dd>
+                                <code>{text(details.note_id)}</code>
+                              </dd>
+                            </div>
+                          )}
+                          {text(details.note_date) && (
+                            <div>
+                              <dt>Note date</dt>
+                              <dd>
+                                <time dateTime={text(details.note_date)}>
+                                  {text(details.note_date)}
+                                </time>
+                              </dd>
+                            </div>
+                          )}
+                          {text(details.note_category) && (
+                            <div>
+                              <dt>Category</dt>
+                              <dd>
+                                {WORK_NOTE_CATEGORY_LABELS[text(details.note_category)] ??
+                                  humanize(text(details.note_category))}
+                              </dd>
+                            </div>
+                          )}
+                          {text(details.source) && (
+                            <div>
+                              <dt>Source or surface</dt>
+                              <dd>{text(details.source)}</dd>
+                            </div>
+                          )}
+                          {text(details.text) && (
+                            <div>
+                              <dt>Note text</dt>
+                              <dd className="policy-text">{text(details.text)}</dd>
+                            </div>
+                          )}
+                          {text(details.revision_note) && (
+                            <div>
+                              <dt>Revision note</dt>
+                              <dd className="policy-text">{text(details.revision_note)}</dd>
+                            </div>
+                          )}
+                          {text(details.reason) && (
+                            <div>
+                              <dt>Reason</dt>
+                              <dd className="policy-text">{text(details.reason)}</dd>
+                            </div>
+                          )}
+                        </>
+                      ) : isAttachmentEvent ? (
+                        <>
+                          <div>
+                            <dt>Summary</dt>
+                            <dd>{text(entry.summary)}</dd>
+                          </div>
+                          {text(details.attachment_id) && (
+                            <div>
+                              <dt>Attachment ID</dt>
+                              <dd>
+                                <code>{text(details.attachment_id)}</code>
+                              </dd>
+                            </div>
+                          )}
+                          {text(details.kind) && (
+                            <div>
+                              <dt>Evidence kind</dt>
+                              <dd>
+                                {ATTACHMENT_KIND_LABELS[text(details.kind)] ??
+                                  humanize(text(details.kind))}
+                              </dd>
+                            </div>
+                          )}
+                          {text(details.source_label) && (
+                            <div>
+                              <dt>Source label</dt>
+                              <dd>{text(details.source_label)}</dd>
+                            </div>
+                          )}
+                          {text(details.raw_filename) && (
+                            <div>
+                              <dt>Filename</dt>
+                              <dd>
+                                <code>{text(details.raw_filename)}</code>
+                              </dd>
+                            </div>
+                          )}
+                          {text(details.content_sha256) && (
+                            <div>
+                              <dt>File SHA-256</dt>
+                              <dd>
+                                <code className="work-record-hash">
+                                  {text(details.content_sha256)}
+                                </code>
+                              </dd>
+                            </div>
+                          )}
+                          {text(details.reason) && (
+                            <div>
+                              <dt>Unlink reason</dt>
+                              <dd className="policy-text">{text(details.reason)}</dd>
+                            </div>
+                          )}
+                          {entryType === 'evidence_unlinked' && (
+                            <div>
+                              <dt>Archived copy retained</dt>
+                              <dd>{details.archived_copy_retained !== false ? 'Yes' : 'No'}</dd>
+                            </div>
+                          )}
                         </>
                       ) : isConversationEvent ? (
                         <>

@@ -30,17 +30,20 @@ format.
 - **Delivered in this release:** standalone hash-chained `work_record` package,
   course-default governance and configurable retention with explicit confirmed deletion,
   explicit author library actions (`mark-read`, selections, quotation and citation
-  verifications, notes, and manual AI entries), attributed Agent CLI logging across
-  local agent hosts, whole byte-identical Antigravity and Codex conversation imports
-  linked across projects, visible chained export redactions (global or export-scoped),
-  paste-ready **Record fingerprints** with offline verification of append-only growth,
-  and screen-reader-friendly HTML and Markdown timeline exports presenting the author's
-  work first.
-- **Planned (not yet implemented in this release):** structured **Work notes** (including
-  agent-dictated notes held in a pending-confirmation state), byte-identical **Evidence
-  attachments**, local `.docx`/`.md` snapshot-and-diff proofreading reconciliation
-  ([ADR 0015](0015-local-snapshot-diff-proofreading-byo-agent.md)), lean pre-submission
-  checks, and local offline **Submission seals** on `.docx`/`.pdf` submission exports.
+  verifications, notes, and manual AI entries), hybrid **Work notes** (reading,
+  drafting, research, discussion) with `pending_confirmation` holding and non-mutating
+  revision entries for agent-dictated notes, byte-identical **Evidence attachments**
+  (`.md`, `.txt`, `.json`, `.html`, `.pdf` archived at `0o600` as `process_evidence` or
+  `external_chat`), attributed Agent CLI logging across local agent hosts, whole
+  byte-identical Antigravity and Codex conversation imports linked across projects,
+  visible chained export redactions (on entries, conversation turns, and `.md`/`.txt`
+  attachments, global or export-scoped), paste-ready **Record fingerprints** with offline
+  verification of append-only growth, and screen-reader-friendly HTML and Markdown
+  timeline exports presenting the author's work first.
+- **Planned (not yet implemented in this release):** local `.docx`/`.md` snapshot-and-diff
+  proofreading reconciliation ([ADR 0015](0015-local-snapshot-diff-proofreading-byo-agent.md)),
+  lean pre-submission checks, and local offline **Submission seals** on `.docx`/`.pdf`
+  submission exports.
 
 ## Decision
 
@@ -50,10 +53,10 @@ The author's work:
   author's own reading, read-aloud sessions, selections, verifications, and notes for
   the project.
 - Record human work outside the Reading Room—such as reading physical books, outlining,
-  or offline drafting—as explicit **Work notes** (planned). When a Work note is dictated
+  or offline drafting—as explicit **Work notes**. When a Work note is dictated
   through an agent, store it in a **pending-confirmation** state until the author
-  explicitly confirms or dismisses it, so unconfirmed agent transcription is never
-  presented as confirmed author work.
+  explicitly confirms, edits (appending a revision entry), or dismisses it, so
+  unconfirmed agent transcription is never presented as confirmed author work.
 - Record pre-pass `.docx`/`.md` **draft snapshots** and compare final exported drafts
   against structured proofreading proposals to record the author's **editorial
   decisions**—each proposed AI edit accepted, rejected, or rewritten, and each
@@ -73,7 +76,7 @@ The AI assistance:
   other work is retained entire and may be linked to several projects; it is never
   silently excerpted.
 - Preserve external chats, process logs, and receipts from platforms without a
-  dedicated importer as byte-identical **Evidence attachments** (planned), without
+  dedicated importer as byte-identical **Evidence attachments**, without
   fragile per-vendor scraping or silent excerpting.
 - Record local bring-your-own-agent proofreading and copy-editing as **AI revisions**
   ([ADR 0015](0015-local-snapshot-diff-proofreading-byo-agent.md), planned): the
@@ -128,10 +131,9 @@ Integrity, retention, and export:
 - **Author-controlled disclosure:** The author keeps the work record's contents in
   private local storage and reveals them only when asked. Sharing or pasting a
   fingerprint reveals no record contents.
-- **Honest status scope:** **Work notes** (including agent-dictated pending
-  confirmation), **Evidence attachments**, local snapshot-and-diff proofreading
-  reconciliation, and local `.docx`/`.pdf` **Submission seals** remain **planned**
-  until implemented in subsequent releases.
+- **Honest status scope:** Local snapshot-and-diff proofreading reconciliation and
+  local `.docx`/`.pdf` **Submission seals** remain **planned** until implemented in
+  subsequent releases.
 
 ## Considered options
 

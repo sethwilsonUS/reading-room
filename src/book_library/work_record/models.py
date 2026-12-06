@@ -24,6 +24,10 @@ ATTESTATIONS: tuple[str, ...] = ('system_recorded', 'user_attested')
 ENTRY_TYPES: dict[str, str] = {
     # Author's own work
     'author_note': 'Author note',
+    'work_note': 'Work note',
+    'work_note_confirmed': 'Work note confirmed',
+    'work_note_edited': 'Work note revised',
+    'evidence_attached': 'Evidence attachment',
     'reading_marked': 'Marked as read',
     'reading_opened': 'Reading session',
     'read_aloud': 'Read-aloud session',
@@ -51,6 +55,8 @@ ENTRY_TYPES: dict[str, str] = {
     # Record governance events
     'work_record_enabled': 'Project work record enabled',
     'work_record_disabled': 'Project work record paused',
+    'work_note_dismissed': 'Work note dismissed',
+    'evidence_unlinked': 'Unlinked evidence attachment',
     'redaction': 'Visible export redaction',
     'redaction_removed': 'Visible export redaction removed',
     'submission_seal': 'Submission seal',
@@ -60,6 +66,11 @@ ENTRY_TYPES: dict[str, str] = {
 
 AUTHOR_ONLY_ENTRY_TYPES: frozenset[str] = frozenset({
     'author_note',
+    'work_note_confirmed',
+    'work_note_edited',
+    'work_note_dismissed',
+    'evidence_attached',
+    'evidence_unlinked',
     'reading_marked',
     'reading_opened',
     'read_aloud',
@@ -125,7 +136,36 @@ MAX_DETAIL_KEY = 120
 MAX_REDACTION_REASON = 1_000
 MAX_EXPORT_SCOPE = 80
 GLOBAL_EXPORT_SCOPE = 'all'
-REDACTION_TARGET_KINDS: tuple[str, ...] = ('entry', 'conversation_turn')
+REDACTION_TARGET_KINDS: tuple[str, ...] = ('entry', 'conversation_turn', 'attachment')
+
+WORK_NOTE_CATEGORIES: tuple[str, ...] = ('reading', 'drafting', 'research', 'discussion')
+WORK_NOTE_CATEGORY_LABELS: dict[str, str] = {
+    'reading': 'Reading',
+    'drafting': 'Drafting',
+    'research': 'Research',
+    'discussion': 'Discussion',
+}
+WORK_NOTE_STATUSES: tuple[str, ...] = ('confirmed', 'pending_confirmation', 'dismissed')
+WORK_NOTE_ATTRIBUTIONS: dict[str, str] = {
+    'confirmed': 'attested by author',
+    'pending_confirmation': 'recorded by agent, pending author confirmation',
+    'dismissed': 'dismissed by author',
+}
+MAX_WORK_NOTE_TEXT = 8_000
+MAX_WORK_NOTE_SOURCE = 200
+MAX_WORK_NOTE_COMMENT = 1_000
+
+ATTACHMENT_KINDS: tuple[str, ...] = ('external_chat', 'process_evidence')
+ATTACHMENT_KIND_LABELS: dict[str, str] = {
+    'external_chat': 'External chat',
+    'process_evidence': 'Process evidence',
+}
+ALLOWED_ATTACHMENT_EXTENSIONS: frozenset[str] = frozenset({'.md', '.txt', '.json', '.html', '.pdf'})
+INLINE_TEXT_ATTACHMENT_EXTENSIONS: frozenset[str] = frozenset({'.md', '.txt'})
+MAX_ATTACHMENT_SOURCE_LABEL = 200
+MAX_ATTACHMENT_NOTE = 2_000
+MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024
+MAX_ATTACHMENT_META_BYTES = 1 * 1024 * 1024
 
 _ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$')
 _PRODUCER_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.:-]{0,119}$')
@@ -136,9 +176,12 @@ _SLUG_RE = re.compile(r'[^a-z0-9]+')
 _EXPORT_SCOPE_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$')
 _TOOL_CALL_ARGS_FIELD_RE = re.compile(r'^tool_call\.(0|[1-9][0-9]*)\.args$')
 _CONV_ID_RE = re.compile(r'^conv_[a-f0-9]{24}$')
+_ATT_ID_RE = re.compile(r'^att_[a-f0-9]{24}$')
 RECORD_EVENT_ENTRY_TYPES: frozenset[str] = frozenset({
     'work_record_enabled',
     'work_record_disabled',
+    'work_note_dismissed',
+    'evidence_unlinked',
     'redaction',
     'redaction_removed',
     'submission_seal',
@@ -234,6 +277,7 @@ _STRUCTURED_REDACTION_KEYS: frozenset[str] = frozenset({
     'target_kind',
     'entry_id',
     'conversation_id',
+    'attachment_id',
     'turn_index',
     'field',
     'start',
@@ -242,6 +286,57 @@ _STRUCTURED_REDACTION_KEYS: frozenset[str] = frozenset({
     'span_sha256',
     'export_scope',
 })
+
+
+def validate_work_note_category(
+    value: Any,
+) -> Literal['reading', 'drafting', 'research', 'discussion']:
+    if not isinstance(value, str):
+        raise ValueError(f"Work note category must be one of: {', '.join(WORK_NOTE_CATEGORIES)}.")
+    cleaned = value.strip().lower()
+    if cleaned not in WORK_NOTE_CATEGORIES:
+        raise ValueError(f"Work note category must be one of: {', '.join(WORK_NOTE_CATEGORIES)}.")
+    return cleaned  # type: ignore[return-value]
+
+
+def validate_attachment_kind(value: Any) -> Literal['external_chat', 'process_evidence']:
+    if not isinstance(value, str):
+        raise ValueError(f"Evidence attachment kind must be one of: {', '.join(ATTACHMENT_KINDS)}.")
+    cleaned = value.strip().lower()
+    if cleaned not in ATTACHMENT_KINDS:
+        raise ValueError(f"Evidence attachment kind must be one of: {', '.join(ATTACHMENT_KINDS)}.")
+    return cleaned  # type: ignore[return-value]
+
+
+def validate_attachment_extension(value: Any) -> str:
+    if not isinstance(value, str):
+        raise ValueError(
+            'Evidence attachment must have a supported extension (.md, .txt, .json, .html, or .pdf).'
+        )
+    cleaned = value.strip().lower()
+    if cleaned not in ALLOWED_ATTACHMENT_EXTENSIONS:
+        raise ValueError(
+            'Unsupported evidence attachment file type. Supported extensions: .md, .txt, .json, .html, .pdf.'
+        )
+    return cleaned
+
+
+def validate_attachment_id(value: Any) -> str:
+    if not isinstance(value, str) or not _ATT_ID_RE.fullmatch(value):
+        raise ValueError('Invalid evidence attachment identifier (expected att_<24 hex chars>).')
+    return value
+
+
+def validate_attachment_field_name(field: Any) -> str:
+    if not isinstance(field, str):
+        raise ValueError("Evidence attachment redaction field must be 'content'.")
+    _assert_utf8_encodable(field, 'Evidence attachment redaction field')
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in field):
+        raise ValueError('Evidence attachment redaction field cannot contain control characters or line breaks.')
+    cleaned = field.strip()
+    if cleaned == 'content':
+        return 'content'
+    raise ValueError("Evidence attachment redaction field must be 'content'.")
 
 
 def validate_entry_field_name(field: Any) -> str:
@@ -328,6 +423,88 @@ def validate_entry_semantics(
             raise ValueError("Project AI policy override entries must belong to category 'author_work'.")
         if attestation != 'user_attested':
             raise ValueError("Project AI policy override entries must carry attestation 'user_attested'.")
+    if strict_author_types and entry_type == 'work_note':
+        payload = details if isinstance(details, dict) else {}
+        validate_identifier(payload.get('note_id'), 'work note')
+        validate_iso_date(payload.get('note_date'), 'Work note date')
+        validate_work_note_category(payload.get('note_category'))
+        validate_multiline(payload.get('text'), 'Work note text', maximum=MAX_WORK_NOTE_TEXT, required=True)
+        if 'source' in payload and payload['source'] is not None:
+            validate_line(payload['source'], 'Work note source', maximum=MAX_WORK_NOTE_SOURCE, required=False)
+        if actor.kind == 'user':
+            if category != 'author_work':
+                raise ValueError("An author Work note must belong to category 'author_work'.")
+            if attestation != 'user_attested':
+                raise ValueError("An author Work note must carry attestation 'user_attested'.")
+            if payload.get('confirmation_status') != 'confirmed':
+                raise ValueError("An author Work note must carry confirmation_status 'confirmed'.")
+        else:
+            if category != 'ai_assistance':
+                raise ValueError("An agent-dictated Work note must belong to category 'ai_assistance'.")
+            if attestation != 'system_recorded':
+                raise ValueError("An agent-dictated Work note must carry attestation 'system_recorded'.")
+            if payload.get('confirmation_status') != 'pending_confirmation':
+                raise ValueError("An agent-dictated Work note must carry confirmation_status 'pending_confirmation'.")
+    if strict_author_types and entry_type == 'work_note_confirmed':
+        if actor.kind != 'user':
+            raise ValueError('Confirming a Work note requires a user actor, not an agent.')
+        if category != 'author_work':
+            raise ValueError("A work_note_confirmed entry must belong to category 'author_work'.")
+        if attestation != 'user_attested':
+            raise ValueError("A work_note_confirmed entry must carry attestation 'user_attested'.")
+        payload = details if isinstance(details, dict) else {}
+        validate_identifier(payload.get('note_id'), 'work note')
+    if strict_author_types and entry_type == 'work_note_edited':
+        if actor.kind != 'user':
+            raise ValueError('Editing a Work note requires a user actor, not an agent.')
+        if category != 'author_work':
+            raise ValueError("A work_note_edited entry must belong to category 'author_work'.")
+        if attestation != 'user_attested':
+            raise ValueError("A work_note_edited entry must carry attestation 'user_attested'.")
+        payload = details if isinstance(details, dict) else {}
+        validate_identifier(payload.get('note_id'), 'work note')
+        validate_iso_date(payload.get('note_date'), 'Work note date')
+        validate_work_note_category(payload.get('note_category'))
+        validate_multiline(payload['text'] if 'text' in payload else None, 'Work note text', maximum=MAX_WORK_NOTE_TEXT, required=True)
+        if 'source' in payload and payload['source'] is not None:
+            validate_line(payload['source'], 'Work note source', maximum=MAX_WORK_NOTE_SOURCE, required=False)
+    if strict_author_types and entry_type == 'work_note_dismissed':
+        if actor.kind != 'user':
+            raise ValueError('Dismissing a Work note requires a user actor, not an agent.')
+        if category != 'record_event':
+            raise ValueError("A work_note_dismissed entry must belong to category 'record_event'.")
+        if attestation != 'user_attested':
+            raise ValueError("A work_note_dismissed entry must carry attestation 'user_attested'.")
+        payload = details if isinstance(details, dict) else {}
+        validate_identifier(payload.get('note_id'), 'work note')
+    if strict_author_types and entry_type == 'evidence_attached':
+        if actor.kind != 'user':
+            raise ValueError('Attaching evidence requires a user actor, not an agent.')
+        if attestation != 'user_attested':
+            raise ValueError("An evidence_attached entry must carry attestation 'user_attested'.")
+        payload = details if isinstance(details, dict) else {}
+        validate_attachment_id(payload.get('attachment_id'))
+        kind = validate_attachment_kind(payload.get('kind'))
+        expected_cat = 'ai_assistance' if kind == 'external_chat' else 'author_work'
+        if category != expected_cat:
+            raise ValueError(f"An evidence_attached entry of kind {kind!r} must belong to category {expected_cat!r}.")
+        validate_line(payload.get('source_label'), 'Evidence source label', maximum=MAX_ATTACHMENT_SOURCE_LABEL, required=True)
+        validate_iso_date(payload.get('event_date'), 'Evidence attachment date')
+        validate_attachment_extension(payload.get('extension'))
+        validate_hex64(payload.get('content_sha256'), 'Evidence attachment SHA-256')
+        raw_size = payload.get('byte_size')
+        if not is_strict_int(raw_size) or raw_size < 1:
+            raise ValueError('Evidence attachment byte_size must be a positive integer.')
+        validate_preserved_line(payload.get('raw_filename'), 'Evidence filename', maximum=255, required=True)
+    if strict_author_types and entry_type == 'evidence_unlinked':
+        if actor.kind != 'user':
+            raise ValueError('Unlinking evidence requires a user actor, not an agent.')
+        if category != 'record_event':
+            raise ValueError("An evidence_unlinked entry must belong to category 'record_event'.")
+        if attestation != 'user_attested':
+            raise ValueError("An evidence_unlinked entry must carry attestation 'user_attested'.")
+        payload = details if isinstance(details, dict) else {}
+        validate_attachment_id(payload.get('attachment_id'))
     if entry_type == 'redaction':
         payload = details if isinstance(details, dict) else {}
         if not strict_author_types and not (set(payload.keys()) & _STRUCTURED_REDACTION_KEYS):
@@ -336,7 +513,9 @@ def validate_entry_semantics(
             raise ValueError("A redaction entry must belong to category 'record_event'.")
         target_kind = payload.get('target_kind')
         if target_kind not in REDACTION_TARGET_KINDS:
-            raise ValueError("A redaction entry must specify details.target_kind as 'entry' or 'conversation_turn'.")
+            raise ValueError(
+                "A redaction entry must specify details.target_kind as 'entry', 'conversation_turn', or 'attachment'."
+            )
         raw_start = payload.get('start')
         raw_end = payload.get('end')
         if not is_strict_int(raw_start) or not is_strict_int(raw_end) or raw_start < 0 or raw_end <= raw_start:
@@ -347,7 +526,7 @@ def validate_entry_semantics(
             if 'target_seq' in payload and payload['target_seq'] is not None:
                 if not is_strict_int(payload['target_seq']) or payload['target_seq'] < 1:
                     raise ValueError('Redaction details.target_seq must be a positive integer.')
-        else:
+        elif target_kind == 'conversation_turn':
             raw_cid = payload.get('conversation_id')
             if not isinstance(raw_cid, str) or not _CONV_ID_RE.fullmatch(raw_cid):
                 raise ValueError('A conversation_turn redaction entry requires a valid details.conversation_id.')
@@ -355,6 +534,9 @@ def validate_entry_semantics(
             if not is_strict_int(raw_turn) or raw_turn < 1:
                 raise ValueError('A conversation_turn redaction entry requires a positive integer details.turn_index.')
             validate_turn_field_name(payload.get('field'))
+        else:
+            validate_attachment_id(payload.get('attachment_id'))
+            validate_attachment_field_name(payload.get('field'))
         if 'span_length' in payload:
             if not is_strict_int(payload['span_length']) or payload['span_length'] != raw_end - raw_start:
                 raise ValueError('Redaction details.span_length must match end - start.')
@@ -403,6 +585,20 @@ def validate_line(value: Any, label: str, *, maximum: int, required: bool = Fals
     if len(cleaned) > maximum:
         raise ValueError(f'{label} must be at most {maximum:,} characters.')
     return cleaned
+
+
+def validate_preserved_line(value: Any, label: str, *, maximum: int, required: bool = False) -> str:
+    """Validate single-line text without stripping leading or trailing whitespace."""
+    if not isinstance(value, str):
+        raise ValueError(f'{label} must be text.')
+    _assert_utf8_encodable(value, label)
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise ValueError(f'{label} cannot contain control characters or line breaks.')
+    if required and not value:
+        raise ValueError(f'{label} is required.')
+    if len(value) > maximum:
+        raise ValueError(f'{label} must be at most {maximum:,} characters.')
+    return value
 
 
 def validate_multiline(value: Any, label: str, *, maximum: int, required: bool = False) -> str:

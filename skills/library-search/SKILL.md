@@ -50,19 +50,20 @@ local agent host:
    `LIBRARY_AGENT_NAME` in the session environment or pass `--project PROJECT_ID`
    and `--agent-name HOST_NAME` on `search`, `read`, `contents`, `read-unit`,
    `cite`, `cite-unit`, `cite-selection`, `create-selection`, `selection`,
-   `annotate`, `quotation-check check`, `quotation-check acknowledgments`, `usage record`, and `usage list`. Explicit flags override
+   `annotate`, `quotation-check check`, `quotation-check acknowledgments`, `usage record`, `usage list`, and agent-dictated `work-record add-note`. Explicit flags override
    environment variables when both are supplied, except that an active
    `LIBRARY_PROJECT` enforcing `forbid_all_ai` cannot be bypassed by passing a
    different `--project`.
    - `search`, `read`, `contents`, `read-unit`, `cite`, `cite-unit`,
      `cite-selection`, `create-selection`, `selection`, `selection resolve`,
      `annotate` (`--origin codex --status provisional`), `quotation-check check`,
-     and `usage record` automatically append attributed `ai_assistance` entries
-     (and checkpoint
+     `usage record`, and agent-dictated `work-record add-note` (attributed as
+     `recorded by agent, pending author confirmation`) automatically append
+     attributed `ai_assistance` entries (and checkpoint
      `agent_policy_refusal` entries) when the project's work record is enabled.
    - Exporting `LIBRARY_PROJECT` and `LIBRARY_AGENT_NAME` also binds `status`,
      `books`, `browse`, `book`, `project show`, `work-record show`,
-     `work-record list-conversations`, `usage list`,
+     `work-record list-conversations`, `work-record list-evidence`, `usage list`,
      `correction show|preview|set|evidence`, and author-only governance guards;
      those inspection/draft commands enforce Project AI policy and bound
      restricted excerpts without appending allowed timeline entries.
@@ -102,8 +103,9 @@ local agent host:
    `agent policy configure`, all `course`/`series`/`project` mutations
    (`create`, `rename`, `update` including `--retain-until`/`--clear-retain-until`,
    `archive`, `unarchive`, `reading-*`, `override-add`, `override-revoke`),
-   `work-record` mutations and export (`enable`, `disable`, `default`,
-   `mark-read`, `verify-quotation`, `add-manual`, `add-entry`,
+   `work-record` author-only mutations and export (`enable`, `disable`, `default`,
+   `mark-read`, `verify-quotation`, `confirm-note`, `edit-note`, `dismiss-note`,
+   `attach-evidence`, `unlink-evidence`, `add-manual`, `add-entry`,
    `import-conversation`, `link-conversation`, `unlink-conversation`,
    `redact`, `unredact`, `delete`, `export`), `ai-permission set`,
    `budget configure`, `semantic enable|disable`, `review enable|disable`,
