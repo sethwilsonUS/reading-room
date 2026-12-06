@@ -421,6 +421,41 @@ def test_scholarly_citations_and_exports_never_contain_bookshare_reader_url(tmp_
         assert "bookshare_reader_url" not in serialized
         assert "read.bookshare.org" not in serialized
 
+    # Verify newly merged Zotero exports (CSL-JSON + Zotero item JSON) and quotation-check
+    # payloads never leak Bookshare Reader URLs either.
+    from book_library.quotation_check import check_quotations
+    from book_library.zotero_export import csl_item_to_zotero_item, export_csl_json
+
+    for target_id, scope in (
+        (hit["id"], "passage"),
+        (hit["unit_id"], "unit"),
+        (sel["id"], "selection"),
+        (hit["work_id"], "work"),
+    ):
+        csl_pkg = export_csl_json(lib, target_id, scope=scope)
+        zot_items = [
+            csl_item_to_zotero_item(
+                item,
+                ready=csl_pkg["ready"],
+                verification_state=csl_pkg["verification_state"],
+                unverified_statuses={u["status"] for u in csl_pkg["unverified_fields"]},
+            )
+            for item in csl_pkg["items"]
+        ]
+        for exported in (csl_pkg, zot_items):
+            encoded = json.dumps(exported, ensure_ascii=False)
+            assert "bookshare_reader_url" not in encoded
+            assert "read.bookshare.org" not in encoded
+
+    qcheck = check_quotations(
+        lib,
+        text='The author writes, "Scholarly evidence sentence on printed page one hundred." (100)',
+        fmt="markdown",
+    )
+    qcheck_encoded = json.dumps(qcheck, ensure_ascii=False)
+    assert "bookshare_reader_url" not in qcheck_encoded
+    assert "read.bookshare.org" not in qcheck_encoded
+
     with TestClient(create_app(lib, enable_intake_worker=False), base_url="http://127.0.0.1:18765") as client:
         for path in (
             f"/api/cite/{hit['id']}",
