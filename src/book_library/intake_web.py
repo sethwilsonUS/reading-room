@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from typing import Any
 from urllib.parse import quote, urlencode
 
 from fastapi import HTTPException, Query, Request
@@ -9,6 +10,7 @@ from fastapi.responses import RedirectResponse
 from starlette.concurrency import run_in_threadpool
 
 from .review_web import display_value
+from .ui_models import UiAction, UiError
 
 PAGE_SIZE = 25
 STATUS_LABELS = {
@@ -516,3 +518,68 @@ def register_intake_routes(app, library, page, form, call, identifier):
             if isinstance(exc, ValueError):
                 return await render(request, intake_id, error=str(exc), status_code=409)
             raise
+
+    _PROVENANCE_GET_RESPONSES: dict[int | str, dict[str, Any]] = {
+        400: {'model': UiError, 'description': 'Invalid provenance audit parameters or store state'},
+    }
+    _PROVENANCE_POST_RESPONSES: dict[int | str, dict[str, Any]] = {
+        400: {'model': UiError, 'description': 'Invalid provenance provider or provider_id'},
+        403: {'model': UiError, 'description': 'CSRF or origin check failed'},
+        404: {'model': UiError, 'description': 'Unknown book identifier'},
+        409: {'model': UiError, 'description': 'Conflicting existing provenance without replace=true'},
+        507: {'model': UiError, 'description': 'Not enough free disk space for metadata refresh'},
+    }
+    _PROVENANCE_POST_OPENAPI: dict[str, Any] = {
+        'requestBody': {'required': True, 'content': {'application/json': {'schema': deepcopy(UiAction.model_json_schema())}}},
+        'parameters': [{'in': 'header', 'name': 'X-CSRF-Token', 'required': True, 'schema': {'type': 'string'}}],
+    }
+
+    @app.get('/api/intake/provenance', responses=deepcopy(_PROVENANCE_GET_RESPONSES))
+    async def api_intake_provenance_audit(missing_only: bool = False) -> Any:
+        try:
+            return await call('audit_intake_provenance', missing_only=missing_only)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+
+    @app.post(
+        '/api/intake/provenance/{work_id}',
+        responses=deepcopy(_PROVENANCE_POST_RESPONSES),
+        openapi_extra=deepcopy(_PROVENANCE_POST_OPENAPI),
+    )
+    async def api_intake_provenance_set(request: Request, work_id: str) -> Any:
+        from .intake_provenance import ProvenanceConflictError
+        data = await form(request)
+        identifier(work_id)
+        provider = str(data.get('provider') or '').strip()
+        if not provider:
+            raise HTTPException(400, 'Provide a provenance provider name.')
+        provider_id = data.get('provider_id')
+        if provider_id is None or not str(provider_id).strip():
+            raise HTTPException(400, 'Provide a provenance provider_id.')
+        raw_url = data.get('source_url')
+        source_url = str(raw_url).strip() if raw_url is not None and str(raw_url).strip() else None
+        raw_label = data.get('source_label')
+        source_label = str(raw_label).strip() if raw_label is not None and str(raw_label).strip() else None
+        raw_replace = str(data.get('replace', '')).strip().lower()
+        if raw_replace in ('', 'false', '0', 'no'):
+            replace = False
+        elif raw_replace in ('true', '1', 'yes'):
+            replace = True
+        else:
+            raise HTTPException(400, 'Choose true or false for replace.')
+        try:
+            return await call(
+                'set_work_provenance',
+                work_id,
+                provider=provider,
+                provider_id=str(provider_id),
+                source_url=source_url,
+                source_label=source_label,
+                replace=replace,
+            )
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from None
+        except ProvenanceConflictError as exc:
+            raise HTTPException(409, str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None

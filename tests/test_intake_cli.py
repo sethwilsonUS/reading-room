@@ -40,5 +40,5 @@ def test_ordinary_sync_does_not_authorize_intake(tmp_path):
     source = docx(tmp_path / 'Book' / 'Book.docx', ['Healthy source text.'])
     lib = Library(tmp_path)
     lib.sync(source, semantic=False)
-    assert lib.intake_status() == {'intakes': []}
+    assert lib.intake_status() == {'intakes': [], 'worker_active': False}
     assert not (lib.state / 'intakes').exists()

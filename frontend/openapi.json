@@ -2714,6 +2714,165 @@
         }
       }
     },
+    "/api/intake/provenance": {
+      "get": {
+        "summary": "Api Intake Provenance Audit",
+        "operationId": "api_intake_provenance_audit_api_intake_provenance_get",
+        "parameters": [
+          {
+            "name": "missing_only",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Missing Only"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "title": "Response Api Intake Provenance Audit Api Intake Provenance Get"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid provenance audit parameters or store state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/intake/provenance/{work_id}": {
+      "post": {
+        "summary": "Api Intake Provenance Set",
+        "operationId": "api_intake_provenance_set_api_intake_provenance__work_id__post",
+        "parameters": [
+          {
+            "name": "work_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Work Id"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-CSRF-Token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "title": "Response Api Intake Provenance Set Api Intake Provenance  Work Id  Post"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid provenance provider or provider_id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "CSRF or origin check failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown book identifier",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflicting existing provenance without replace=true",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "507": {
+            "description": "Not enough free disk space for metadata refresh",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "fields": {
+                    "additionalProperties": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        }
+                      ]
+                    },
+                    "maxProperties": 200,
+                    "title": "Fields",
+                    "type": "object"
+                  }
+                },
+                "title": "UiAction",
+                "type": "object"
+              }
+            }
+          }
+        }
+      }
+    },
     "/courses": {
       "post": {
         "summary": "Create Course",

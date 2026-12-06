@@ -27,8 +27,10 @@ def parser():
     quotation_check_cli.add_parsers(sub)
     sync=sub.add_parser('sync'); sync.add_argument('--path'); sync.add_argument('--rebuild',action='store_true'); sync.add_argument('--exact',action='store_true',help='Update exact index only; leave semantic work pending')
     intake=sub.add_parser('intake',help='Prepare a book using your saved optional AI choices')
-    intake.add_argument('action',nargs='?',choices=['add','status','pause','resume','undo','review'],default='add')
-    intake.add_argument('intake_id',nargs='?'); intake.add_argument('--path',type=Path); intake.add_argument('--context',type=Path)
+    intake.add_argument('action',nargs='?',choices=['add','status','pause','resume','undo','review','run','provenance'],default='add')
+    intake.add_argument('intake_id',nargs='?')
+    intake.add_argument('target_id',nargs='?')
+    intake.add_argument('--path',type=Path); intake.add_argument('--context',type=Path)
     intake.add_argument('--version',type=int); intake.add_argument('--event',help='Undo only this automatic correction event')
     review_choice=intake.add_mutually_exclusive_group()
     review_choice.add_argument('--review-metadata',dest='review_metadata',action='store_true',help='Authorize automatic provisional metadata review for this intake')
@@ -39,6 +41,14 @@ def parser():
     intake.add_argument('--ai-permission-reason',default=None,help='Reason recorded with the source AI processing permission')
     intake.add_argument('--ai-permission-origin',choices=['institutional_license','publisher_terms','user_choice','intake_default'],default=None,help='Origin recorded with the source AI processing permission')
     intake.add_argument('--confirm-less-restrictive',action='store_true',help='Explicitly confirm changing a local-only default or source to external-allowed')
+    intake.add_argument('--run-exact',action='store_true',help='With intake add: run per-book incremental exact indexing synchronously without paid processing')
+    intake.add_argument('--exact-only',action='store_true',help='With intake run: run synchronous zero-paid exact indexing while leaving authorized paid stages queued')
+    intake.add_argument('--provider',default=None,help='With intake provenance set: acquisition provider name (e.g. bookshare)')
+    intake.add_argument('--provider-id',default=None,help='With intake provenance set: numeric provider record identifier')
+    intake.add_argument('--source-url',default=None,help='With intake provenance set: optional acquisition source URL')
+    intake.add_argument('--source-label',default=None,help='With intake provenance set: optional acquisition source label')
+    intake.add_argument('--replace',action='store_true',help='With intake provenance set: overwrite a different recorded provider_id')
+    intake.add_argument('--missing-only',action='store_true',help='With intake provenance audit: return only works missing bookshare_id or printed-page markers')
     search=sub.add_parser('search'); search.add_argument('query'); search.add_argument('--focus'); search.add_argument('--mode',choices=['focused','balanced','exploratory'],default=None); search.add_argument('--filter',action='append',default=[]); search.add_argument('--limit',type=int,default=12); search.add_argument('--connections',type=int,default=5); engine=search.add_mutually_exclusive_group(); engine.add_argument('--engine',choices=['local','openai']); engine.add_argument('--exact',action='store_true',help='Wholly local exact-text search'); engine.add_argument('--semantic',action='store_true',help='Explicitly opt into authorized semantic search in agent mode'); engine.add_argument('--local-candidate',default=None,help='Search using a built on-device local embedding candidate (never sends text off-device)')
     search.add_argument('--cache-dir',type=Path,default=None,help='With --local-candidate: optional local Hugging Face cache directory for downloaded weights')
     search.add_argument('--hybrid',action=argparse.BooleanOptionalAction,default=None,help='Feature-flagged exact + semantic rank fusion (default: off unless enabled in library config)')
@@ -298,7 +308,46 @@ def run(args):
         case 'intake':
             if args.action!='add' and any((args.ai_permission is not None,args.ai_permission_reason is not None,args.ai_permission_origin is not None,args.confirm_less_restrictive)):
                 raise ValueError('AI permission flags apply only to `intake add`; use `library ai-permission set` to change an existing intake or book.')
+            if args.action!='add' and any((args.run_exact,args.path is not None,args.context is not None,args.local_only,args.review_metadata is not None)):
+                raise ValueError('`--path`, `--context`, `--run-exact`, `--local-only`, and metadata-review flags apply only to `intake add`.')
+            if args.action!='run' and args.exact_only:
+                raise ValueError('`--exact-only` applies only to `library intake run INTAKE_ID --exact-only`.')
+            if args.action!='provenance' and (args.target_id is not None or any((args.provider is not None,args.provider_id is not None,args.source_url is not None,args.source_label is not None,args.replace,args.missing_only))):
+                raise ValueError('Provenance options apply only to `library intake provenance audit|set`.')
             if args.action=='status': return lib.intake_status(args.intake_id)
+            if args.action=='provenance':
+                sub_action=args.intake_id
+                if sub_action=='audit':
+                    if args.target_id is not None or any((args.provider is not None,args.provider_id is not None,args.source_url is not None,args.source_label is not None,args.replace)):
+                        raise ValueError('`library intake provenance audit` accepts only `--missing-only` and `--json`.')
+                    return lib.audit_intake_provenance(missing_only=bool(args.missing_only))
+                if sub_action=='set':
+                    if args.missing_only:
+                        raise ValueError('`--missing-only` applies only to `library intake provenance audit`.')
+                    from .agent_checkpoint import assert_author_only_cli
+                    assert_author_only_cli(
+                        'intake provenance set',
+                        action_label='attaching or modifying book provenance',
+                    )
+                    if not args.target_id:
+                        raise ValueError('Provide WORK_ID for `library intake provenance set`.')
+                    if not args.provider or args.provider_id is None:
+                        raise ValueError('Provide `--provider` and `--provider-id` for `library intake provenance set`.')
+                    return lib.set_work_provenance(
+                        args.target_id,
+                        provider=args.provider,
+                        provider_id=args.provider_id,
+                        source_url=args.source_url,
+                        source_label=args.source_label,
+                        replace=bool(args.replace),
+                    )
+                raise ValueError('Choose `audit` or `set` for `library intake provenance`.')
+            if args.action=='run':
+                if not args.intake_id:
+                    raise ValueError('Provide the intake identifier from intake status.')
+                if not args.exact_only:
+                    raise ValueError('Pass `--exact-only` with `library intake run` to run synchronous zero-paid exact indexing.')
+                return lib.run_intake_exact(args.intake_id)
             from .agent_checkpoint import assert_author_only_cli
             assert_author_only_cli(
                 f'intake {args.action}',
@@ -316,12 +365,15 @@ def run(args):
                     context_data=None
                 from .ai_permissions import PermissionRequiredError
                 try:
-                    return lib.intake(args.path,context_data,review_metadata=args.review_metadata,local_only=args.local_only,ai_permission=args.ai_permission,ai_permission_reason=args.ai_permission_reason,ai_permission_origin=args.ai_permission_origin,confirm_less_restrictive=args.confirm_less_restrictive)
+                    created=lib.intake(args.path,context_data,review_metadata=args.review_metadata,local_only=args.local_only,ai_permission=args.ai_permission,ai_permission_reason=args.ai_permission_reason,ai_permission_origin=args.ai_permission_origin,confirm_less_restrictive=args.confirm_less_restrictive)
                 except PermissionRequiredError:
                     if args.json or args.ai_permission is not None or not sys.stdin.isatty():
                         raise
                     chosen_permission,chosen_origin=_prompt_pdf_ai_permission()
-                    return lib.intake(args.path,context_data,review_metadata=args.review_metadata,local_only=args.local_only,ai_permission=chosen_permission,ai_permission_reason=args.ai_permission_reason,ai_permission_origin=args.ai_permission_origin or chosen_origin,confirm_less_restrictive=args.confirm_less_restrictive)
+                    created=lib.intake(args.path,context_data,review_metadata=args.review_metadata,local_only=args.local_only,ai_permission=chosen_permission,ai_permission_reason=args.ai_permission_reason,ai_permission_origin=args.ai_permission_origin or chosen_origin,confirm_less_restrictive=args.confirm_less_restrictive)
+                if args.run_exact:
+                    return lib.run_intake_exact(created['id'])
+                return created
             if not args.intake_id: raise ValueError('Provide the intake identifier from intake status.')
             if args.action=='review': return lib.review_intake(args.intake_id,expected_version=args.version)
             if args.action=='pause': return lib.pause_intake(args.intake_id,expected_version=args.version)

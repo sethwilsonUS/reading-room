@@ -833,49 +833,67 @@ def is_licensed_library_context(context) -> bool:
         if container.get('licensed_library') is True or container.get('institutional_license') is True:
             return True
 
-    for key in ('provider', 'acquisition_provider', '_provider'):
-        provider = context.get(key) or record.get(key)
-        if isinstance(provider, str) and provider.strip():
-            lowered = provider.strip().lower()
-            if lowered in LICENSED_LIBRARY_PROVIDERS:
-                return True
-            tokens = {token for token in re.split(r'[\s_-]+', lowered) if token}
-            if tokens & _LICENSED_PROVIDER_TOKENS:
-                return True
+    providers: list[str] = []
+    for container in (context, metadata, record):
+        for key in ('provider', 'acquisition_provider', '_provider'):
+            provider = container.get(key)
+            if isinstance(provider, str) and provider.strip():
+                lowered = provider.strip().lower()
+                providers.append(lowered)
+                if lowered in LICENSED_LIBRARY_PROVIDERS:
+                    return True
+                tokens = {token for token in re.split(r'[\s_-]+', lowered) if token}
+                if tokens & _LICENSED_PROVIDER_TOKENS:
+                    return True
+
+    is_bookshare = 'bookshare' in providers or (
+        not providers
+        and any(
+            isinstance(container.get('bookshare_id'), (str, int))
+            and not isinstance(container.get('bookshare_id'), bool)
+            and bool(str(container.get('bookshare_id')).strip())
+            for container in (context, metadata, record)
+        )
+    )
 
     text_candidates = [
-        context.get('source_label'),
         context.get('license'),
         context.get('license_type'),
+        context.get('source_type'),
         context.get('institution'),
         provenance.get('license'),
         provenance.get('license_type'),
         provenance.get('source_type'),
-        provenance.get('format_reason'),
         provenance.get('institution'),
-        metadata.get('acquisition_source_label'),
         metadata.get('institution'),
-        record.get('source_label'),
-        record.get('acquisition_source_label'),
         record.get('license'),
         record.get('license_type'),
+        record.get('source_type'),
         record.get('institution'),
         record_provenance.get('license'),
         record_provenance.get('license_type'),
         record_provenance.get('source_type'),
-        record_provenance.get('format_reason'),
         record_provenance.get('institution'),
         record_private_provenance.get('license'),
         record_private_provenance.get('license_type'),
         record_private_provenance.get('source_type'),
-        record_private_provenance.get('format_reason'),
         record_private_provenance.get('institution'),
         metadata_provenance.get('license'),
         metadata_provenance.get('license_type'),
         metadata_provenance.get('source_type'),
-        metadata_provenance.get('format_reason'),
         metadata_provenance.get('institution'),
     ]
+    if not is_bookshare:
+        text_candidates.extend([
+            context.get('source_label'),
+            provenance.get('format_reason'),
+            metadata.get('acquisition_source_label'),
+            record.get('source_label'),
+            record.get('acquisition_source_label'),
+            record_provenance.get('format_reason'),
+            record_private_provenance.get('format_reason'),
+            metadata_provenance.get('format_reason'),
+        ])
     for candidate in text_candidates:
         if isinstance(candidate, str) and candidate.strip():
             normalized = re.sub(r'[_-]+', ' ', candidate)
@@ -1498,7 +1516,7 @@ def _acquisition_permission_from_store(
             and (
                 is_licensed_library_context(acq_record)
                 or is_licensed_library_context(cat_acq_record)
-                or is_licensed_library_context(fallback_context)
+                or (acq_record is None and cat_acq_record is None and is_licensed_library_context(fallback_context))
             )
         ):
             return {**_decorate(None, inferred_licensed=True), 'version': effective_rev}
@@ -1525,7 +1543,7 @@ def _acquisition_permission_from_store(
     if (
         is_licensed_library_context(acq_record)
         or is_licensed_library_context(cat_acq_record)
-        or is_licensed_library_context(fallback_context)
+        or (acq_record is None and cat_acq_record is None and is_licensed_library_context(fallback_context))
     ):
         return {**_decorate(None, inferred_licensed=True), 'version': max(rev_candidates)}
     if (
