@@ -1095,6 +1095,146 @@ def _safe_local_candidate_coverage(lib, candidate_id, *, work_ids=None, check_fr
         }
 
 
+def _provider_generation_freshness(
+    lib,
+    active: dict[str, Any],
+    catalog: dict[str, Any],
+    candidate_works: set[str],
+    *,
+    exact_gen: str | None = None,
+) -> tuple[set[str], set[str]]:
+    """Classify indexed provider/legacy works into `(fresh_works, stale_works)` against live catalog and disk."""
+    if not candidate_works:
+        return set(), set()
+    files_cat = catalog.get('files', {}) if isinstance(catalog, dict) else {}
+    works_cat = catalog.get('works', {}) if isinstance(catalog, dict) else {}
+    sharded = is_sharded_generation(active)
+    works_meta = active.get('works', {}) if (sharded and isinstance(active.get('works'), dict)) else {}
+    raw_auth = active.get('authorized_files')
+    raw_files = active.get('files')
+    has_auth_map = isinstance(raw_auth, dict)
+    has_files_map = isinstance(raw_files, dict)
+    gen_bindings: dict[str, Any] = {}
+    if has_files_map:
+        gen_bindings.update(raw_files)
+    if has_auth_map:
+        gen_bindings.update(raw_auth)
+    has_any_bindings = bool(gen_bindings) or has_auth_map or has_files_map
+    is_intake = active.get('source_scope') == 'intake'
+    gen_changed = exact_gen is not None and active.get('exact_generation') != exact_gen
+
+    exact_manifest_works: dict[str, Any] | None = None
+    if gen_changed and sharded and hasattr(lib, '_active'):
+        from . import exact_index
+
+        cur_active = lib._active()
+        if isinstance(cur_active, dict) and exact_index.is_sharded_active(cur_active):
+            try:
+                em = exact_index.load_active_manifest(lib, cur_active)
+                if isinstance(em, dict) and isinstance(em.get('works'), dict):
+                    exact_manifest_works = em['works']
+            except (OSError, ValueError):
+                exact_manifest_works = None
+
+    ready_files_by_work: dict[str, dict[str, dict[str, Any]]] = {}
+    for fid, frec in files_cat.items():
+        if isinstance(frec, dict) and frec.get('available') and frec.get('state') == 'ready':
+            fwid = frec.get('work_id')
+            if isinstance(fwid, str) and fwid:
+                ready_files_by_work.setdefault(fwid, {})[fid] = frec
+
+    fresh: set[str] = set()
+    stale: set[str] = set()
+    for wid in candidate_works:
+        if wid not in works_cat:
+            stale.add(wid)
+            continue
+        cur_ready = ready_files_by_work.get(wid, {})
+        if not cur_ready:
+            stale.add(wid)
+            continue
+
+        w_entry = works_meta.get(wid) if sharded else None
+        w_auth = w_entry.get('authorized_work_files') if isinstance(w_entry, dict) else None
+        w_files = w_entry.get('files') if isinstance(w_entry, dict) else None
+        work_has_strict_map = isinstance(w_auth, dict) or has_auth_map or is_intake
+        work_bindings: dict[str, Any] = {}
+        if isinstance(w_files, dict):
+            work_bindings.update(w_files)
+        if isinstance(w_auth, dict):
+            work_bindings.update(w_auth)
+        if not work_bindings and has_any_bindings:
+            work_bindings = {
+                fid: binding
+                for fid, binding in gen_bindings.items()
+                if isinstance(files_cat.get(fid), dict) and files_cat[fid].get('work_id') == wid
+            }
+
+        files_ok = True
+        if work_bindings:
+            for fid, binding in work_bindings.items():
+                frec = files_cat.get(fid)
+                expected_sha = binding.get('sha256') if isinstance(binding, dict) else None
+                if (
+                    not isinstance(frec, dict)
+                    or not frec.get('available')
+                    or frec.get('state') != 'ready'
+                    or not isinstance(expected_sha, str)
+                    or str(frec.get('sha256') or '') != expected_sha
+                ):
+                    files_ok = False
+                    break
+        if files_ok:
+            for fid, frec in cur_ready.items():
+                if work_has_strict_map:
+                    binding = work_bindings.get(fid) or gen_bindings.get(fid)
+                    expected_sha = binding.get('sha256') if isinstance(binding, dict) else None
+                    if not isinstance(expected_sha, str) or str(frec.get('sha256') or '') != expected_sha:
+                        files_ok = False
+                        break
+                elif has_any_bindings:
+                    binding = work_bindings.get(fid) or gen_bindings.get(fid)
+                    if binding is not None:
+                        expected_sha = binding.get('sha256') if isinstance(binding, dict) else None
+                        if not isinstance(expected_sha, str) or str(frec.get('sha256') or '') != expected_sha:
+                            files_ok = False
+                            break
+                    elif gen_changed:
+                        files_ok = False
+                        break
+                try:
+                    st = Path(frec['path']).stat()
+                except OSError:
+                    files_ok = False
+                    break
+                if (st.st_size, st.st_mtime_ns) != (frec.get('size'), frec.get('mtime_ns')):
+                    files_ok = False
+                    break
+        if not files_ok:
+            stale.add(wid)
+            continue
+
+        if gen_changed:
+            if not has_any_bindings and not sharded:
+                stale.add(wid)
+                continue
+            if sharded and exact_manifest_works is not None and isinstance(w_entry, dict):
+                cur_exact = exact_manifest_works.get(wid)
+                if not isinstance(cur_exact, dict) or not cur_exact.get('available'):
+                    stale.add(wid)
+                    continue
+                rec_esid = w_entry.get('exact_shard_id')
+                if isinstance(rec_esid, str) and rec_esid and cur_exact.get('shard_id') != rec_esid:
+                    stale.add(wid)
+                    continue
+                rec_wsig = w_entry.get('exact_work_signature')
+                if isinstance(rec_wsig, str) and rec_wsig and cur_exact.get('work_signature') != rec_wsig:
+                    stale.add(wid)
+                    continue
+        fresh.add(wid)
+    return fresh, stale
+
+
 def refresh_acquisition_statuses(lib, cat, *, published=None):
     """Refresh acquisition bookkeeping while the caller holds the library writer.
 
@@ -1133,11 +1273,18 @@ def refresh_acquisition_statuses(lib, cat, *, published=None):
         primary_cand_gen = None
         primary_cand_exact_gen = None
         ready = bool(approved and engine_valid and active.get('generation') and
-                     active.get('engine') == engine and
-                     active.get('exact_generation') == current_gen)
+                     active.get('engine') == engine)
         if ready:
             ready = _generation_ready(_root(lib), active)
         covered = active.get('files', {}) if ready else {}
+        if ready:
+            indexed_opt_acq = _generation_work_ids(active, allow_empty=not bool(active.get('windows')))
+            indexed_acq = set(indexed_opt_acq) if indexed_opt_acq is not None else set()
+            _, stale_provider_works_acq = _provider_generation_freshness(
+                lib, active, cat, indexed_acq, exact_gen=current_gen
+            )
+        else:
+            stale_provider_works_acq = set()
     grouped = {}
     for file in cat.get('files', {}).values():
         grouped.setdefault(file.get('acquisition_id'), []).append(file)
@@ -1262,7 +1409,7 @@ def refresh_acquisition_statuses(lib, cat, *, published=None):
                         semantic_generation=primary_cand_gen,
                         semantic_exact_generation=primary_cand_exact_gen,
                     )
-            elif primary_cand_id is None and ready and text_ready:
+            elif primary_cand_id is None and ready and text_ready and work_id not in stale_provider_works_acq:
                 current_files = True
                 for file in files:
                     binding = covered.get(file['id'])
@@ -1446,22 +1593,9 @@ def source_coverage(
             indexed = set(indexed_opt) if indexed_opt is not None else set()
             if primary_is_external:
                 indexed -= restricted_set
-            excluded_works: set[str] = set()
-            if active.get('source_scope') == 'intake':
-                bindings = active.get('authorized_files', active.get('files', {}))
-                for fid, rec in cat.get('files', {}).items():
-                    if not rec.get('available') or rec.get('state') != 'ready':
-                        continue
-                    wid = rec.get('work_id')
-                    if primary_is_external and wid in restricted_set:
-                        continue
-                    if bindings.get(fid, {}).get('sha256') != rec.get('sha256') and wid:
-                        excluded_works.add(wid)
-            primary_ready_works = indexed - excluded_works
-            if exact_gen is not None and active.get('exact_generation') != exact_gen:
-                primary_stale_works = set(indexed)
-            else:
-                primary_stale_works = indexed & excluded_works
+            primary_ready_works, primary_stale_works = _provider_generation_freshness(
+                lib, active, cat, indexed, exact_gen=exact_gen
+            )
 
     rcfg = restricted_local_settings(lib.state)
     rcid = rcfg['candidate_id']
@@ -1745,7 +1879,14 @@ def status(lib):
         for fid in excluded
         if fid in catalog.get('files', {}) and catalog['files'][fid].get('work_id')
     }
-    indexed_eligible = (indexed_works & eligible_works) - excluded_work_ids
+    fresh_provider_works, stale_provider_works = (
+        _provider_generation_freshness(
+            lib, active, catalog, indexed_works & eligible_works, exact_gen=current_generation
+        )
+        if available
+        else (set(), set())
+    )
+    indexed_eligible = fresh_provider_works - excluded_work_ids
     stale_restricted = bool(indexed_works & skipped_works) or (unknown_indexed and bool(skipped_works))
     valid_excluded = _valid_work_id_set(active.get('excluded_local_only_work_ids', []), allow_empty=True)
     excluded_changed = (
@@ -1759,6 +1900,7 @@ def status(lib):
         or unknown_indexed
         or active.get('exact_generation') != current_generation
         or bool(excluded)
+        or bool(stale_provider_works)
         or stale_restricted
         or excluded_changed
     )
@@ -3343,7 +3485,7 @@ def build_index(lib, *, progress=None, force=False, batch_size=None, should_cont
         raise ValueError('Build the exact-text index before semantic indexing.')
     local_cand = _local_candidate_id(engine)
     if local_cand is not None:
-        from .local_embeddings import build_local_candidate_index, read_local_candidate_manifest
+        from .local_embeddings import build_local_candidate_index
         state_path = Path(lib.state)
         sem_json_path = state_path / 'semantic.json'
         cat_path = state_path / 'catalog.json'
@@ -3351,30 +3493,15 @@ def build_index(lib, *, progress=None, force=False, batch_size=None, should_cont
         _check_ordinary_file_if_present(state_path / 'writer.lock', 'Library writer lock')
         _check_ordinary_file_if_present(sem_json_path, 'Semantic status metadata')
         _check_ordinary_file_if_present(cat_path, 'Library catalog')
-        merged_file_ids = None
-        merged_bindings = None
-        if allowed_file_ids is not None or source_bindings is not None:
-            prev_manifest = read_local_candidate_manifest(lib, local_cand)
-            prior_current = (
-                {
-                    'engine': engine,
-                    'files': prev_manifest.get('files', {}),
-                    'authorized_files': prev_manifest.get('authorized_files', prev_manifest.get('files', {})),
-                }
-                if prev_manifest is not None
-                else {}
-            )
-            merged_file_ids, merged_bindings = _merge_intake_scope(
-                lib, allowed_file_ids, prior_current, engine, source_bindings
-            )
         local_batch = min(512, max(1, int(batch_size or 32)))
         built = build_local_candidate_index(
             lib,
             local_cand,
             force=force,
             batch_size=local_batch,
-            allowed_file_ids=merged_file_ids,
-            source_bindings=merged_bindings,
+            allowed_file_ids=allowed_file_ids,
+            source_bindings=source_bindings,
+            merge_existing_scope=(allowed_file_ids is not None or source_bindings is not None),
             should_continue=should_continue,
         )
         state_path = Path(lib.state)

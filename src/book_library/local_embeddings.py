@@ -2973,6 +2973,7 @@ def build_local_candidate_index(
     local_only: bool = False,
     allowed_file_ids: Sequence[str] | None = None,
     source_bindings: dict[str, dict[str, Any]] | None = None,
+    merge_existing_scope: bool = False,
     margin_bytes: int | None = None,
     free_space=None,
     should_continue: Callable[[], bool] | None = None,
@@ -2985,18 +2986,51 @@ def build_local_candidate_index(
     """
     if type(force) is not bool:
         raise ValueError('force must be true or false.')
+    if type(merge_existing_scope) is not bool:
+        raise ValueError('merge_existing_scope must be true or false.')
+    if merge_existing_scope and allowed_file_ids is None and source_bindings is None:
+        raise ValueError('merge_existing_scope requires an explicit intake file scope.')
     if not _is_strict_int(batch_size) or not 1 <= batch_size <= 512:
         raise ValueError('batch_size must be an integer between 1 and 512.')
     validated_device = _validate_device(device)
     validated_cache = _validate_cache_dir(cache_dir)
-    scope_label, scope_work_ids, allow_empty = _resolve_build_scope(
-        lib, work_ids=work_ids, local_only=local_only, allowed_file_ids=allowed_file_ids
-    )
-    normalized_allowed = _normalize_allowed_file_ids(allowed_file_ids)
-    authorized_files_pre = _resolve_authorized_file_bindings(lib, normalized_allowed, source_bindings)
-
     spec = get_candidate(candidate_id)
     cand_root = _ensure_ordinary_hierarchy(lib, spec.id)
+
+    def _merge_with_prev_manifest(
+        prev_manifest: dict[str, Any] | None,
+    ) -> tuple[list[str] | None, dict[str, dict[str, str]] | None]:
+        from .semantic_library import _merge_intake_scope
+
+        eng = f'local:{spec.id}'
+        prior_current = (
+            {
+                'engine': eng,
+                'files': prev_manifest.get('files', {}),
+                'authorized_files': prev_manifest.get('authorized_files', prev_manifest.get('files', {})),
+            }
+            if prev_manifest is not None
+            else {}
+        )
+        return _merge_intake_scope(lib, allowed_file_ids, prior_current, eng, source_bindings)
+
+    if merge_existing_scope:
+        if local_only:
+            raise ValueError('Do not combine --local-only with an intake file scope; choose one scope.')
+        if work_ids is not None:
+            raise ValueError('Do not combine --work-id with an intake file scope; choose one scope.')
+        pre_prev = read_local_candidate_manifest(lib, spec.id)
+        normalized_allowed, authorized_files_pre = _merge_with_prev_manifest(pre_prev)
+        scope_label, scope_work_ids, allow_empty = _resolve_build_scope(
+            lib, work_ids=None, local_only=False, allowed_file_ids=normalized_allowed
+        )
+    else:
+        scope_label, scope_work_ids, allow_empty = _resolve_build_scope(
+            lib, work_ids=work_ids, local_only=local_only, allowed_file_ids=allowed_file_ids
+        )
+        normalized_allowed = _normalize_allowed_file_ids(allowed_file_ids)
+        authorized_files_pre = _resolve_authorized_file_bindings(lib, normalized_allowed, source_bindings)
+
     effective_cache = validated_cache
     if effective_cache is None:
         effective_cache = _read_saved_model_cache_dir(cand_root, strict=True)
@@ -3089,10 +3123,30 @@ def build_local_candidate_index(
     shard_build_seconds = 0.0
 
     with _candidate_writer(cand_root):
-        scope_label, scope_work_ids, allow_empty = _resolve_build_scope(
-            lib, work_ids=work_ids, local_only=local_only, allowed_file_ids=normalized_allowed
-        )
-        authorized_files = _resolve_authorized_file_bindings(lib, normalized_allowed, source_bindings)
+        prev = _read_json_strict_dict(cand_root / 'current.json')
+        if prev is not None:
+            if merge_existing_scope:
+                prev = _validate_generation_manifest(cand_root, prev, spec=spec)
+            elif not isinstance(prev.get('works'), dict):
+                raise ValueError(f'Corrupt local semantic manifest for "{spec.id}" (works must be a JSON object).')
+        prev_works = prev['works'] if prev is not None else {}
+        active_ops, skipped_ops = _read_local_ops(cand_root)
+        if skipped_ops:
+            raise ValueError(
+                f'Local semantic operations directory for "{spec.id}" contains invalid or unreadable journals; '
+                'inspect before rebuilding.'
+            )
+
+        if merge_existing_scope:
+            normalized_allowed, authorized_files = _merge_with_prev_manifest(prev)
+            scope_label, scope_work_ids, allow_empty = _resolve_build_scope(
+                lib, work_ids=None, local_only=False, allowed_file_ids=normalized_allowed
+            )
+        else:
+            scope_label, scope_work_ids, allow_empty = _resolve_build_scope(
+                lib, work_ids=work_ids, local_only=local_only, allowed_file_ids=normalized_allowed
+            )
+            authorized_files = _resolve_authorized_file_bindings(lib, normalized_allowed, source_bindings)
         allowed_file_set = set(normalized_allowed) if normalized_allowed is not None else None
         exact_gen, works_passages, used_files = _collect_work_inputs(
             lib,
@@ -3124,17 +3178,6 @@ def build_local_candidate_index(
         _validate_work_source_files(lib, validation_bindings)
         files_cat = lib._catalog().get('files', {})
 
-        prev = _read_json_strict_dict(cand_root / 'current.json')
-        if prev is not None and not isinstance(prev.get('works'), dict):
-            raise ValueError(f'Corrupt local semantic manifest for "{spec.id}" (works must be a JSON object).')
-        prev_works = prev['works'] if prev is not None else {}
-        active_ops, skipped_ops = _read_local_ops(cand_root)
-        if skipped_ops:
-            raise ValueError(
-                f'Local semantic operations directory for "{spec.id}" contains invalid or unreadable journals; '
-                'inspect before rebuilding.'
-            )
-
         # Re-check saved model_cache_dir under the writer lock in case another build updated it concurrently.
         prev_cache_raw = prev.get('model_cache_dir') if isinstance(prev, dict) else None
         if validated_cache is None:
@@ -3154,17 +3197,49 @@ def build_local_candidate_index(
                     device=validated_device,
                     cache_dir=effective_cache,
                 )
-                if isinstance(resolved_encoder, SentenceTransformersLocalEncoder):
-                    if _resolve_cached_snapshot(spec, cache_dir=effective_cache) is None:
-                        raise LocalModelNotDownloadedError(
-                            f'Local embedding model "{spec.model_id}" (pinned revision {spec.revision[:12]}) '
-                            f'is not downloaded locally. Nothing was downloaded automatically. '
-                            f'Run `library local-embed download {spec.id} --confirm-download` first.'
-                        )
+        if isinstance(resolved_encoder, SentenceTransformersLocalEncoder) and preflight['rebuilt_works'] > 0:
+            if not dependencies_available(spec):
+                raise LocalModelDependencyError(
+                    f'Local embedding candidate "{spec.id}" requires optional dependencies '
+                    '"sentence-transformers" and "huggingface-hub" (Python <3.15). '
+                    'Install with `pip install -e ".[local-embeddings]"`.'
+                )
+            if _resolve_cached_snapshot(spec, cache_dir=effective_cache) is None:
+                raise LocalModelNotDownloadedError(
+                    f'Local embedding model "{spec.model_id}" (pinned revision {spec.revision[:12]}) '
+                    f'is not downloaded locally. Nothing was downloaded automatically. '
+                    f'Run `library local-embed download {spec.id} --confirm-download` first.'
+                )
 
-        # Fast no-op return if generation, config, scope, cache binding, and every shard already match.
+        # Fast no-op return if generation, config, scope, cache binding, and every shard already match,
+        # or if a concurrent whole-library build already covers every authorized work cleanly.
         effective_cache_str = str(effective_cache) if effective_cache is not None else None
         cache_dir_unchanged = (prev_cache_raw == effective_cache_str)
+        if (
+            merge_existing_scope
+            and not force
+            and prev is not None
+            and cache_dir_unchanged
+            and prev.get('source_scope', 'whole_library') == 'whole_library'
+            and prev.get('exact_generation') == exact_gen
+            and prev.get('config_hash') == config_hash
+            and prev.get('scoped_work_ids') is None
+            and set(works_passages).issubset(set(prev_works))
+            and all(
+                _can_reuse_shard(
+                    cand_root,
+                    prev_works.get(wid),
+                    work_id=wid,
+                    spec=spec,
+                    expected_fingerprint=bucket['fingerprint'],
+                    expected_config_hash=config_hash,
+                    active_ops=active_ops,
+                )
+                for wid, bucket in works_passages.items()
+            )
+        ):
+            _ensure_readers_lock_file(cand_root)
+            return {**prev, 'changed': False}
         if cache_dir_unchanged and _is_noop_build(
             cand_root,
             prev,

@@ -2414,3 +2414,175 @@ def test_disk_guard_and_evaluation_support_primary_local_candidate(tmp_path, mon
         assert metrics['candidate_id'] == 'qwen3-embedding-0.6b'
         assert metrics['coverage_books'] == 4
         assert metrics['local_only'] is True
+
+
+def test_concurrent_sync_and_local_intake_preserves_all_indexed_works(tmp_path, monkeypatch):
+    """Scoped local-primary intake merges the latest manifest inside _candidate_writer so concurrent builds never lose coverage."""
+    import contextlib
+
+    # Case 1: Concurrent whole-library sync completes right before intake acquires _candidate_writer.
+    root1 = tmp_path / 'concurrent_sync_wins'
+    a1 = docx(root1 / 'Alpha' / 'Alpha.docx', [('Heading1', 'Ch 1'), 'Alpha coastal ledger passage.'])
+    docx(root1 / 'Beta' / 'Beta.docx', [('Heading1', 'Ch 1'), 'Beta orchard chronicle passage.'])
+    docx(root1 / 'Gamma' / 'Gamma.docx', [('Heading1', 'Ch 1'), 'Gamma mountain survey passage.'])
+    lib1 = Library(root1)
+    lib1.sync(semantic=False)
+    cat1 = lib1._catalog()
+    f_alpha1 = next(fid for fid, rec in cat1['files'].items() if Path(rec['path']).resolve() == a1.resolve())
+    all_wids1 = set(cat1['works'])
+    assert len(all_wids1) == 3
+
+    sem.configure_engine(lib1, 'local:qwen3-embedding-0.6b', approval_evidence='Primary local concurrent test')
+    enc1 = ConfigurableFakeLocalEncoder(le.get_candidate('qwen3-embedding-0.6b'))
+    orig_writer = le._candidate_writer
+    injected = {'done': False}
+
+    @contextlib.contextmanager
+    def _race_sync_before_lock(cand_root: Path):
+        if not injected['done']:
+            injected['done'] = True
+            # Simulate a concurrent whole-library sync publishing while intake waited on _candidate_writer.
+            sem.build_index(lib1)
+        with orig_writer(cand_root):
+            yield
+
+    with le.use_local_encoder('qwen3-embedding-0.6b', enc1):
+        monkeypatch.setattr(le, '_candidate_writer', _race_sync_before_lock)
+        res1 = sem.build_index(
+            lib1,
+            allowed_file_ids=[f_alpha1],
+            source_bindings={f_alpha1: {'sha256': cat1['files'][f_alpha1]['sha256']}},
+        )
+        monkeypatch.setattr(le, '_candidate_writer', orig_writer)
+
+        assert injected['done'] is True
+        assert set(res1['work_ids']) == all_wids1
+        assert res1['source_scope'] == 'whole_library'
+        assert res1['changed'] is False
+        st1 = sem.status(lib1)
+        assert st1['state'] == 'ready'
+        assert st1['coverage_books'] == 3
+
+    # Case 2: Concurrent scoped intake for Beta finishes right before Alpha intake acquires _candidate_writer.
+    root2 = tmp_path / 'concurrent_intake_merge'
+    a2 = docx(root2 / 'Alpha' / 'Alpha.docx', [('Heading1', 'Ch 1'), 'Alpha intake concurrent prose.'])
+    b2 = docx(root2 / 'Beta' / 'Beta.docx', [('Heading1', 'Ch 1'), 'Beta intake concurrent prose.'])
+    docx(root2 / 'Gamma' / 'Gamma.docx', [('Heading1', 'Ch 1'), 'Gamma unindexed prose.'])
+    lib2 = Library(root2)
+    lib2.sync(semantic=False)
+    cat2 = lib2._catalog()
+    f_alpha2 = next(fid for fid, rec in cat2['files'].items() if Path(rec['path']).resolve() == a2.resolve())
+    f_beta2 = next(fid for fid, rec in cat2['files'].items() if Path(rec['path']).resolve() == b2.resolve())
+    w_alpha2 = cat2['files'][f_alpha2]['work_id']
+    w_beta2 = cat2['files'][f_beta2]['work_id']
+
+    sem.configure_engine(lib2, 'local:qwen3-embedding-0.6b', approval_evidence='Primary local concurrent intake test')
+    enc2 = ConfigurableFakeLocalEncoder(le.get_candidate('qwen3-embedding-0.6b'))
+    injected2 = {'done': False}
+    post_lock_scopes: list[list[str] | None] = []
+    orig_check_space = le.check_local_candidate_space
+
+    def _spy_check_space(*args, **kwargs):
+        if kwargs.get('post_lock'):
+            post_lock_scopes.append(list(kwargs['allowed_file_ids']) if kwargs.get('allowed_file_ids') is not None else None)
+        return orig_check_space(*args, **kwargs)
+
+    @contextlib.contextmanager
+    def _race_intake_before_lock(cand_root: Path):
+        if not injected2['done']:
+            injected2['done'] = True
+            sem.build_index(
+                lib2,
+                allowed_file_ids=[f_beta2],
+                source_bindings={f_beta2: {'sha256': cat2['files'][f_beta2]['sha256']}},
+            )
+        with orig_writer(cand_root):
+            yield
+
+    with le.use_local_encoder('qwen3-embedding-0.6b', enc2):
+        monkeypatch.setattr(le, '_candidate_writer', _race_intake_before_lock)
+        monkeypatch.setattr(le, 'check_local_candidate_space', _spy_check_space)
+        res2 = sem.build_index(
+            lib2,
+            allowed_file_ids=[f_alpha2],
+            source_bindings={f_alpha2: {'sha256': cat2['files'][f_alpha2]['sha256']}},
+        )
+        monkeypatch.setattr(le, '_candidate_writer', orig_writer)
+        monkeypatch.setattr(le, 'check_local_candidate_space', orig_check_space)
+
+        assert injected2['done'] is True
+        assert set(res2['work_ids']) == {w_alpha2, w_beta2}
+        assert res2['reused_works'] == 1
+        assert res2['rebuilt_works'] == 1
+        assert post_lock_scopes[-1] == sorted([f_alpha2, f_beta2])
+        manifest2 = le.read_local_candidate_manifest(lib2, 'qwen3-embedding-0.6b')
+        assert manifest2 is not None
+        assert set(manifest2['work_ids']) == {w_alpha2, w_beta2}
+        assert set(manifest2['allowed_file_ids']) == {f_alpha2, f_beta2}
+
+
+def test_openai_edited_source_reported_pending_while_unchanged_sibling_stays_ready(tmp_path, monkeypatch):
+    """Edited OpenAI-indexed sources report pending/covered=False after sync --exact while unchanged siblings stay ready."""
+    from book_library.public_config import accept_budget
+
+    lib, ids = _build_mixed_four_book_library(tmp_path / 'openai_edit_freshness')
+    _install_fake_openai(monkeypatch)
+    accept_budget(lib, approval_evidence='OpenAI freshness budget')
+    sem.configure_engine(lib, 'openai', approval_evidence='Primary OpenAI freshness test')
+    sem.build_index(lib)
+
+    w_alpha = ids['alpha']
+    w_beta = ids['beta']
+    cat = lib._catalog()
+    alpha_path = next(Path(rec['path']) for rec in cat['files'].values() if rec.get('work_id') == w_alpha)
+    beta_path = next(Path(rec['path']) for rec in cat['files'].values() if rec.get('work_id') == w_beta)
+
+    # Edit OpenAlpha and run exact-only sync.
+    docx(
+        alpha_path,
+        [('Heading1', 'Revised Tidal Lanterns'), 'Updated estuary charts after OpenAI build.'],
+    )
+    lib.sync(semantic=False)
+
+    cov_alpha = sem.source_coverage(lib, work_ids=[w_alpha])['sources'][0]
+    cov_beta = sem.source_coverage(lib, work_ids=[w_beta])['sources'][0]
+    assert cov_alpha['engine'] == 'pending'
+    assert cov_alpha['state'] == 'pending'
+    assert cov_alpha['covered'] is False
+    assert cov_alpha['stale'] is True
+    assert cov_beta['engine'] == 'openai'
+    assert cov_beta['state'] == 'ready'
+    assert cov_beta['covered'] is True
+    assert cov_beta['stale'] is False
+
+    st = sem.status(lib)
+    assert st['state'] == 'pending_update'
+    assert st['pending'] is True
+    assert st['coverage_books'] == 1
+    assert st['eligible_unindexed_books'] == 1
+    assert st['provider_covered_books'] == 1
+    assert st['by_engine']['openai'] == 1
+    assert st['by_engine']['pending'] == 1
+
+    cat_acq = lib._catalog()
+    for fid, frec in cat_acq['files'].items():
+        if frec.get('work_id') in (w_alpha, w_beta):
+            aid = f'acq_{frec["work_id"]}'
+            frec['acquisition_id'] = aid
+            cat_acq.setdefault('acquisitions', {})[aid] = {'id': aid, 'work_id': frec['work_id']}
+    sem.refresh_acquisition_statuses(lib, cat_acq)
+    acq_by_work = {a['work_id']: a for a in cat_acq['acquisitions'].values()}
+    assert acq_by_work[w_alpha]['semantic_status'] == 'pending'
+    assert acq_by_work[w_beta]['semantic_status'] == 'ready'
+
+    # Editing OpenBeta on disk BEFORE sync --exact also marks it pending immediately.
+    docx(
+        beta_path,
+        [('Heading1', 'Unsynced Edit'), 'Modified stone bridge notes not yet synchronized.'],
+    )
+    cov_beta_unsynced = sem.source_coverage(lib, work_ids=[w_beta])['sources'][0]
+    assert cov_beta_unsynced['engine'] == 'pending'
+    assert cov_beta_unsynced['state'] == 'pending'
+    assert cov_beta_unsynced['covered'] is False
+    assert cov_beta_unsynced['stale'] is True
+    assert sem.status(lib)['coverage_books'] == 0
