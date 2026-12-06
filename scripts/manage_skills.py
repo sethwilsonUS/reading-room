@@ -15,20 +15,30 @@ COMPANION_SCRIPTS = {
 CHECKOUT = Path(__file__).resolve().parents[1]
 
 
-def inspect_bundle(checkout, destination, *, legacy_roots=()):
+def inspect_bundle(checkout, destination, *, legacy_roots=(), require_companions=True):
     records = []
     for name in NAMES:
         source = checkout / 'skills' / name
         target = destination / name
-        if not (source / 'SKILL.md').is_file():
+        skill_ok = not source.is_symlink() and (source / 'SKILL.md').is_file()
+        if require_companions and not skill_ok:
             raise ValueError(f'The source skill {name} is incomplete. Restore the checkout before installing.')
         companions = list(COMPANION_SCRIPTS.get(name, ()))
+        companion_issues = []
+        if not skill_ok:
+            companion_issues.append('missing SKILL.md')
         for rel in companions:
             companion = source / rel
             if companion.is_symlink() or not companion.is_file():
-                raise ValueError(f'The source skill {name} is missing companion script {rel}. Restore the checkout before installing.')
-            if rel == 'scripts/library' and not os.access(companion, os.X_OK):
-                raise ValueError(f'The source skill {name} companion script {rel} must be executable. Restore the checkout before installing.')
+                msg = f'The source skill {name} is missing companion script {rel}. Restore the checkout before installing.'
+                if require_companions:
+                    raise ValueError(msg)
+                companion_issues.append(f'missing {rel}')
+            elif rel == 'scripts/library' and not os.access(companion, os.X_OK):
+                msg = f'The source skill {name} companion script {rel} must be executable. Restore the checkout before installing.'
+                if require_companions:
+                    raise ValueError(msg)
+                companion_issues.append(f'non-executable {rel}')
         if target.is_symlink() and target.resolve() == source.resolve():
             state = 'managed'
         elif target.exists() or target.is_symlink():
@@ -38,8 +48,17 @@ def inspect_bundle(checkout, destination, *, legacy_roots=()):
         duplicates = [str(root / name) for root in legacy_roots
                       if root != destination and ((root / name).exists() or (root / name).is_symlink())
                       and (root / name).resolve() != source.resolve()]
-        records.append({'name': name, 'source': str(source.resolve()), 'destination': str(target),
-                        'state': state, 'other_installed_copies': duplicates, 'companion_scripts': companions})
+        record = {
+            'name': name,
+            'source': str(source.resolve()),
+            'destination': str(target),
+            'state': state,
+            'other_installed_copies': duplicates,
+            'companion_scripts': companions,
+        }
+        if companion_issues:
+            record['companion_issues'] = companion_issues
+        records.append(record)
     return records
 
 
@@ -56,7 +75,12 @@ def manage(action, *, checkout=CHECKOUT, destination=None, home=None, project=Fa
                 raise ValueError('Project skill discovery needs ordinary .agents/skills directories inside the checkout. Existing paths were left untouched.')
     destination = Path(destination or default).expanduser().absolute()
     legacy = [Path(os.environ.get('CODEX_HOME', str(home / '.codex'))) / 'skills'] if destination == default else []
-    records = inspect_bundle(checkout, destination, legacy_roots=legacy)
+    records = inspect_bundle(
+        checkout,
+        destination,
+        legacy_roots=legacy,
+        require_companions=action in {'check', 'install'},
+    )
     if action == 'status':
         return {'destination': str(destination), 'skills': records}
     if action in {'check', 'install'}:

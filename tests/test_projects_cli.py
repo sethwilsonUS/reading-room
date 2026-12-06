@@ -212,6 +212,148 @@ def test_cli_course_show_with_holdings_unindexed_library_is_strictly_read_only(t
     assert shown['holdings']['summary']['unmatched_readings'] == 1
 
 
+def test_cli_course_show_with_holdings_filters_missing_uses_opf_isbn_and_enforces_editions_roles(
+    tmp_path,
+    monkeypatch,
+):
+    from zipfile import ZipFile
+    from book_library import ai_permissions, intake_provenance
+    from book_library.service import Library
+    from test_service import docx
+
+    root = tmp_path / 'books'
+    book_dir = root / 'Vance, Elena - Harbor Signals'
+    book_dir.mkdir(parents=True)
+    epub_path = book_dir / 'Harbor Signals.epub'
+    opf = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">'
+        '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
+        '<dc:title>Harbor Signals</dc:title>'
+        '<dc:creator>Elena Vance</dc:creator>'
+        '<dc:identifier id="uid">urn:isbn:978-0-13-110362-7</dc:identifier>'
+        '</metadata>'
+        '<manifest><item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest>'
+        '<spine><itemref idref="ch1"/></spine>'
+        '</package>'
+    )
+    ch1 = '<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Ch1</title></head><body><p>Bell buoy signals across the inlet.</p></body></html>'
+    with ZipFile(epub_path, 'w') as zf:
+        zf.writestr('mimetype', 'application/epub+zip')
+        zf.writestr('META-INF/container.xml', '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>')
+        zf.writestr('OEBPS/content.opf', opf)
+        zf.writestr('OEBPS/ch1.xhtml', ch1)
+
+    lib = Library(root)
+    lib.sync(semantic=False)
+    listed = lib.books()
+    assert len(listed) == 1
+    epub_work_id = listed[0]['id']
+
+    # Add a second work whose sole file is marked missing/unavailable.
+    missing_dir = root / 'Vale, Jordan - Vanished Edition'
+    missing_file = docx(
+        missing_dir / 'Vanished Edition.docx',
+        [('Heading1', 'Chapter 1'), 'Temporary holding before removal.'],
+    )
+    lib.sync(semantic=False)
+    missing_work_id = next(w['id'] for w in lib.books() if w['id'] != epub_work_id)
+    missing_file.unlink()
+    lib.sync(semantic=False)
+    cat_check = json.loads((lib.state / 'catalog.json').read_text(encoding='utf-8'))
+    assert missing_work_id in cat_check['works']
+    missing_files = [f for f in cat_check.get('files', {}).values() if f.get('work_id') == missing_work_id]
+    assert len(missing_files) == 1
+    assert all(f.get('available') is False or f.get('state') == 'missing' for f in missing_files)
+
+    # Set effective bibliography with distinct editor and translator, plus an edition and stale base title.
+    cat_path = lib.state / 'catalog.json'
+    cat_data = json.loads(cat_path.read_text(encoding='utf-8'))
+    cat_data['works'][epub_work_id]['title'] = 'Stale Base Catalog Title'
+    cat_data['works'][epub_work_id]['catalog_title'] = 'Stale Base Catalog Title'
+    cat_path.write_text(json.dumps(cat_data), encoding='utf-8')
+    lib.annotate(
+        epub_work_id,
+        {
+            'field': 'bibliography',
+            'value': {
+                'title': 'Harbor Signals',
+                'authors': [{'literal': 'Elena Vance'}],
+                'editors': [{'literal': 'Marcus Holt'}],
+                'translators': [{'literal': 'Clara Reed'}],
+                'edition': '1st ed.',
+            },
+            'origin': 'user',
+            'status': 'confirmed',
+            'evidence': 'Synthetic title page',
+        },
+    )
+
+    course = _cmd(root, 'course', 'create', '--term', 'Spring 2027', '--title', 'Harbor Survey')
+    # Empty reading list skips DB block scans and permission loads.
+    scan_calls: list[set[str] | None] = []
+    orig_scan = intake_provenance._printed_page_status_by_work
+
+    def _spy_scan(library, catalog, *, work_ids=None):
+        scan_calls.append(set(work_ids) if work_ids is not None else None)
+        return orig_scan(library, catalog, work_ids=work_ids)
+
+    monkeypatch.setattr(intake_provenance, '_printed_page_status_by_work', _spy_scan)
+    monkeypatch.setattr(
+        ai_permissions,
+        'list_work_permissions',
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError('should not load permissions for empty reading list')),
+    )
+    empty_shown = _cmd(root, 'course', 'show', course['id'], '--with-holdings')
+    assert empty_shown['holdings']['summary']['total_readings'] == 0
+    assert scan_calls == []
+
+    # Restore permission loader while keeping the block-scan spy.
+    monkeypatch.undo()
+    monkeypatch.setattr(intake_provenance, '_printed_page_status_by_work', _spy_scan)
+
+    _cmd(root, 'course', 'reading-add', course['id'], '--title', 'Completely Other', '--author', 'Nobody', '--isbn', '978-0-13-110362-7')
+    _cmd(root, 'course', 'reading-add', course['id'], '--title', 'Harbor Signals', '--author', 'Marcus Holt')
+    _cmd(root, 'course', 'reading-add', course['id'], '--title', 'Harbor Signals', '--author', 'Clara Reed')
+    _cmd(root, 'course', 'reading-add', course['id'], '--title', 'Stale Base Catalog Title', '--author', 'Elena Vance')
+    _cmd(root, 'course', 'reading-add', course['id'], '--title', 'Harbor Signals', '--author', 'Elena Vance', '--edition', '2nd ed.')
+    _cmd(root, 'course', 'reading-add', course['id'], '--title', 'Harbor Signals', '--author', 'Elena Vance', '--isbn', '978-0-201-63361-0')
+    _cmd(root, 'course', 'reading-add', course['id'], '--title', 'Vanished Edition', '--author', 'Jordan Vale')
+
+    shown = _cmd(root, 'course', 'show', course['id'], '--with-holdings')
+    readings = shown['holdings']['readings']
+    opf_isbn_match, editor_match, translator_nonmatch, stale_nonmatch, edition_mismatch, isbn_mismatch, missing_nonmatch = readings
+
+    # OPF extraction ISBN matched without catalog isbn field.
+    assert opf_isbn_match['matched'] is True
+    assert opf_isbn_match['match_basis'] == 'isbn'
+    assert opf_isbn_match['matches'][0]['work_id'] == epub_work_id
+
+    # Editor matches under title_editor; translator never counts as author.
+    assert editor_match['matched'] is True
+    assert editor_match['match_basis'] == 'title_editor'
+    assert translator_nonmatch['matched'] is False
+
+    # Stale superseded base catalog title does not match.
+    assert stale_nonmatch['matched'] is False
+
+    # Conflicting edition or conflicting ISBN stays unmatched and surfaces related_candidates.
+    assert edition_mismatch['matched'] is False
+    assert edition_mismatch['matches'] == []
+    assert edition_mismatch['related_candidates'][0]['mismatch_reason'] == 'edition_mismatch'
+    assert isbn_mismatch['matched'] is False
+    assert isbn_mismatch['matches'] == []
+    assert isbn_mismatch['related_candidates'][0]['mismatch_reason'] == 'isbn_mismatch'
+    assert '9780131103627' in isbn_mismatch['related_candidates'][0]['held_isbns']
+
+    # Work with zero available files is excluded.
+    assert missing_nonmatch['matched'] is False
+    assert missing_nonmatch['matches'] == []
+
+    # Block scan was scoped strictly to candidate matched/related works.
+    assert scan_calls == [{epub_work_id}]
+
+
 def test_cli_main_json_outputs_and_clean_errors(tmp_path, monkeypatch, capsys):
     root = tmp_path / 'books'
     root.mkdir()

@@ -356,6 +356,27 @@ def test_skill_bundle_rejects_missing_or_non_executable_companion_scripts(tmp_pa
         manager.manage('check', checkout=checkout, home=home)
     launcher.chmod(0o755)
     assert manager.manage('check', checkout=checkout, home=home)['ready'] is True
+    assert manager.manage('install', checkout=checkout, home=home)['created'] == 3
+
+    # Missing or non-executable companion scripts must still let status report issues and uninstall clean up.
+    inspect_script.unlink()
+    status_missing = manager.manage('status', checkout=checkout, home=home)
+    bd_status = next(r for r in status_missing['skills'] if r['name'] == 'bookshare-download')
+    assert any('inspect_book.py' in issue for issue in bd_status['companion_issues'])
+    with pytest.raises(ValueError, match='inspect_book.py'):
+        manager.manage('install', checkout=checkout, home=home)
+    uninstalled = manager.manage('uninstall', checkout=checkout, home=home)
+    assert len(uninstalled['removed']) == 3
+
+    inspect_script.write_text('#!/usr/bin/env python3\n', encoding='utf-8')
+    # Re-create managed symlinks cleanly, then verify status/uninstall with non-executable companion.
+    launcher.chmod(0o755)
+    assert manager.manage('install', checkout=checkout, home=home)['created'] == 3
+    launcher.chmod(0o644)
+    status_non_exec = manager.manage('status', checkout=checkout, home=home)
+    ls_status = next(r for r in status_non_exec['skills'] if r['name'] == 'library-search')
+    assert any('executable' in issue for issue in ls_status['companion_issues'])
+    assert len(manager.manage('uninstall', checkout=checkout, home=home)['removed']) == 3
 
 
 def test_project_discovery_links_move_with_checkout_and_install_idempotently(tmp_path):

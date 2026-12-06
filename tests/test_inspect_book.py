@@ -482,8 +482,13 @@ def test_bookshare_epub_e2e_inspect_intake_semantic_cite_deep_link_and_course_ho
     assert inspected['books'][0]['deep_link_readiness']['level'] == 'page_and_anchor'
     assert inspected['books'][0]['opening_paragraphs'][0]['text'] == 'Chapter One: Harbor Signals'
 
-    # 2. Place byte-identical copy in disposable library and build intake context JSON.
+    # Initialize empty index BEFORE placing the book so `intake --run-exact` indexes it from scratch.
     root = tmp_path / 'library'
+    root.mkdir()
+    lib = Library(root)
+    lib.sync(semantic=False)
+
+    # 2. Place byte-identical copy in disposable library and build intake context JSON.
     book_folder = root / 'Vance, Elena - Lanterns by the Harbor'
     book_folder.mkdir(parents=True)
     placed_epub = book_folder / 'Lanterns by the Harbor.epub'
@@ -522,9 +527,6 @@ def test_bookshare_epub_e2e_inspect_intake_semantic_cite_deep_link_and_course_ho
         }),
         encoding='utf-8',
     )
-
-    lib = Library(root)
-    lib.sync(semantic=False)  # initializes empty index cleanly before intake
 
     # 3. Run synchronous zero-paid `library intake --run-exact --json` as author.
     monkeypatch.delenv('LIBRARY_AGENT_NAME', raising=False)
@@ -761,3 +763,179 @@ def test_inspect_book_works_through_project_agents_skill_symlink(tmp_path):
     assert payload['all_selected_packages_valid'] is True
     assert payload['books'][0]['format'] == 'docx'
     assert _sha256(book) == before
+
+
+def test_printed_page_readiness_requires_usable_labels_and_valid_targets(tmp_path):
+    """Unusable placeholder labels, missing anchors, and non-spine targets must not report usable printed pages."""
+    epub = tmp_path / 'unusable_pages.epub'
+    nav = (
+        '<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">'
+        '<head><title>Nav</title></head><body>'
+        '<nav epub:type="page-list"><ol>'
+        '<li><a href="ch1.xhtml#missing">12</a></li>'
+        '<li><a href="ch1.xhtml#p1">block 4</a></li>'
+        '<li><a href="appendix.xhtml#p2">15</a></li>'
+        '</ol></nav>'
+        '</body></html>'
+    )
+    ch1 = (
+        '<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">'
+        '<head><title>Ch1</title></head><body>'
+        '<span id="p1" epub:type="pagebreak" title="pdf page 3"/>'
+        '<p id="para1">Signal smoke curled past the breakwater.</p>'
+        '</body></html>'
+    )
+    appendix = (
+        '<html xmlns="http://www.w3.org/1999/xhtml">'
+        '<head><title>Appendix</title></head><body><p id="p2">Non-spine content.</p></body></html>'
+    )
+    opf = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">'
+        '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
+        '<dc:title>Placeholder Labels</dc:title>'
+        '<dc:creator>Elena Vance</dc:creator>'
+        '<meta property="schema:accessibilityFeature">printPageNumbers</meta>'
+        '</metadata>'
+        '<manifest>'
+        '<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>'
+        '<item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>'
+        '<item id="app" href="appendix.xhtml" media-type="application/xhtml+xml"/>'
+        '</manifest>'
+        '<spine><itemref idref="ch1"/></spine>'
+        '</package>'
+    )
+    with ZipFile(epub, 'w') as zf:
+        zf.writestr('mimetype', 'application/epub+zip')
+        zf.writestr('META-INF/container.xml', '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>')
+        zf.writestr('OEBPS/content.opf', opf)
+        zf.writestr('OEBPS/nav.xhtml', nav)
+        zf.writestr('OEBPS/ch1.xhtml', ch1)
+        zf.writestr('OEBPS/appendix.xhtml', appendix)
+
+    code, data = _run_inspector(epub)
+    assert code == 0
+    pp = data['books'][0]['printed_pages']
+    assert pp['has_printed_pages'] is False
+    assert pp['epub3_page_list']['entry_count'] == 3
+    assert pp['epub3_page_list']['unresolved_anchor_count'] == 1
+    assert pp['epub3_page_list']['usable_entry_count'] == 0
+    assert pp['epub3_page_list']['sample_labels'] == []
+    assert pp['inline_pagebreaks']['count'] == 1
+    assert pp['inline_pagebreaks']['usable_count'] == 0
+    assert pp['inline_pagebreaks']['sample_labels'] == []
+    assert pp['sample_pages'] == []
+    assert data['books'][0]['deep_link_readiness']['level'] == 'page_and_anchor'
+
+
+def test_deep_link_readiness_filters_unsafe_hrefs_and_fragments(tmp_path):
+    """Deep-link readiness must ignore unsafe spine hrefs and unsafe/oversized fragment IDs."""
+    epub = tmp_path / 'unsafe_links.epub'
+    long_id = 'x' * 520
+    nav = (
+        '<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">'
+        '<head><title>Nav</title></head><body>'
+        '<nav epub:type="page-list"><ol>'
+        '<li><a href="good.xhtml#bad frag">10</a></li>'
+        f'<li><a href="good.xhtml#{long_id}">11</a></li>'
+        '</ol></nav>'
+        '</body></html>'
+    )
+    good = (
+        '<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">'
+        '<head><title>Good</title></head><body>'
+        '<span id="bad frag" epub:type="pagebreak" title="10"/>'
+        f'<span id="{long_id}" epub:type="pagebreak" title="11"/>'
+        '<p id="has%pct">Paragraph with invalid percent fragment.</p>'
+        '</body></html>'
+    )
+    bad_href_doc = (
+        '<html xmlns="http://www.w3.org/1999/xhtml">'
+        '<head><title>BadHref</title></head><body><p id="ok_inside_bad_file">Ignored file.</p></body></html>'
+    )
+    opf = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<package xmlns="http://www.idpf.org/2007/opf" version="3.0">'
+        '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Unsafe Links</dc:title></metadata>'
+        '<manifest>'
+        '<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>'
+        '<item id="good" href="good.xhtml" media-type="application/xhtml+xml"/>'
+        '<item id="bad" href="bad;name.xhtml" media-type="application/xhtml+xml"/>'
+        '</manifest>'
+        '<spine><itemref idref="good"/><itemref idref="bad"/></spine>'
+        '</package>'
+    )
+    with ZipFile(epub, 'w') as zf:
+        zf.writestr('mimetype', 'application/epub+zip')
+        zf.writestr('META-INF/container.xml', '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>')
+        zf.writestr('OEBPS/content.opf', opf)
+        zf.writestr('OEBPS/nav.xhtml', nav)
+        zf.writestr('OEBPS/good.xhtml', good)
+        zf.writestr('OEBPS/bad;name.xhtml', bad_href_doc)
+
+    code, data = _run_inspector(epub)
+    assert code == 0
+    dl = data['books'][0]['deep_link_readiness']
+    assert dl['opf_relative_spine_hrefs'] == ['good.xhtml']
+    assert dl['anchor_coverage']['total_anchor_ids'] == 0
+    assert dl['anchor_coverage']['pagebreaks_with_id_count'] == 0
+    assert dl['anchor_coverage']['page_list_resolved_anchor_count'] == 0
+    assert dl['level'] == 'chapter_only'
+
+
+def test_summarize_printed_pages_keeps_mechanism_sample_labels_separate():
+    """Multi-package aggregation must not copy combined sample_pages into absent mechanisms."""
+    inspector = _load_inspect_book()
+    summary = inspector._summarize_printed_pages([
+        {
+            'printed_pages': {
+                'has_printed_pages': True,
+                'sources': ['epub3_page_list'],
+                'epub3_page_list': {
+                    'present': True, 'non_spine_nav': False, 'nav_members': ['nav.xhtml'],
+                    'entry_count': 1, 'resolved_spine_entry_count': 1,
+                    'resolved_anchor_count': 1, 'valid_anchor_count': 1,
+                    'unresolved_anchor_count': 0, 'usable_entry_count': 1,
+                    'sample_labels': ['11'],
+                },
+                'inline_pagebreaks': {
+                    'present': False, 'count': 0, 'with_id_count': 0,
+                    'with_label_count': 0, 'usable_count': 0, 'sample_labels': [],
+                },
+                'ncx_page_list': {
+                    'present': False, 'ncx_members': [], 'entry_count': 0,
+                    'resolved_spine_entry_count': 0, 'resolved_anchor_count': 0,
+                    'valid_anchor_count': 0, 'usable_entry_count': 0, 'sample_labels': [],
+                },
+                'opf_accessibility': {'accessibility_features': [], 'has_print_page_numbers': False, 'page_break_sources': []},
+                'sample_pages': ['11'],
+            }
+        },
+        {
+            'printed_pages': {
+                'has_printed_pages': True,
+                'sources': ['ncx_page_list'],
+                'epub3_page_list': {
+                    'present': False, 'non_spine_nav': False, 'nav_members': [],
+                    'entry_count': 0, 'resolved_spine_entry_count': 0,
+                    'resolved_anchor_count': 0, 'valid_anchor_count': 0,
+                    'unresolved_anchor_count': 0, 'usable_entry_count': 0, 'sample_labels': [],
+                },
+                'inline_pagebreaks': {
+                    'present': False, 'count': 0, 'with_id_count': 0,
+                    'with_label_count': 0, 'usable_count': 0, 'sample_labels': [],
+                },
+                'ncx_page_list': {
+                    'present': True, 'ncx_members': ['toc.ncx'], 'entry_count': 1,
+                    'resolved_spine_entry_count': 1, 'resolved_anchor_count': 1,
+                    'valid_anchor_count': 1, 'usable_entry_count': 1, 'sample_labels': ['22'],
+                },
+                'opf_accessibility': {'accessibility_features': [], 'has_print_page_numbers': False, 'page_break_sources': []},
+                'sample_pages': ['22'],
+            }
+        },
+    ])
+    assert summary['epub3_page_list']['sample_labels'] == ['11']
+    assert summary['ncx_page_list']['sample_labels'] == ['22']
+    assert summary['inline_pagebreaks']['sample_labels'] == []
+    assert summary['sample_pages'] == ['11', '22']

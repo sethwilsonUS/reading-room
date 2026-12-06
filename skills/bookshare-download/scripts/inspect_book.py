@@ -33,6 +33,17 @@ SKIP = {'script', 'style', 'head', 'template'}
 _DRIVE_PREFIX_RE = re.compile(r'^[A-Za-z]:')
 _ENTITY_DECL_RE = re.compile(rb'<!\s*ENTITY\b', re.I)
 _XHTML_MEDIA_TYPES = frozenset({'application/xhtml+xml', 'text/html'})
+MAX_HREF_LENGTH = 2048
+MAX_FRAGMENT_LENGTH = 512
+_UNSAFE_PATH_CHARS = frozenset('?#&=<>"\'`\\;')
+_UNSAFE_FRAGMENT_CHARS = frozenset('#?&=/\\<>"\'`%')
+FORBIDDEN_PAGE_LABEL_RE = re.compile(
+    r'(?:^|[^a-z0-9])(?:'
+    r'(?:blocks?|paragraphs?|positions?|locations?|offsets?|rendered)(?:$|[^a-z])'
+    r'|pdf(?:\s*[-_./:#]*\s*(?:pages?|pgs?\.?|pp?\.?|index(?:es|ed)?|indices|num(?:ber)?s?|\d)|$|[^a-z])'
+    r')',
+    re.I,
+)
 
 
 def require(condition, message):
@@ -222,7 +233,68 @@ def resolve(base, reference):
     return target
 
 
+def _has_control_or_surrogate(value):
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        return True
+    try:
+        value.encode('utf-8')
+    except UnicodeEncodeError:
+        return True
+    return False
+
+
+def _is_valid_epub_path(path_part):
+    if not isinstance(path_part, str) or not path_part or len(path_part) > MAX_HREF_LENGTH:
+        return False
+    if _has_control_or_surrogate(path_part):
+        return False
+    if path_part != path_part.strip() or path_part.startswith('//') or path_part.startswith('/') or '\\' in path_part:
+        return False
+    if _DRIVE_PREFIX_RE.match(path_part) or any(ch in _UNSAFE_PATH_CHARS for ch in path_part):
+        return False
+    current = path_part
+    for _ in range(3):
+        if _has_control_or_surrogate(current):
+            return False
+        if current.startswith('/') or current.startswith('\\') or '\\' in current or _DRIVE_PREFIX_RE.match(current):
+            return False
+        if any(ch in _UNSAFE_PATH_CHARS for ch in current):
+            return False
+        parsed = urlsplit(current)
+        if parsed.scheme or parsed.netloc or parsed.query:
+            return False
+        if any(seg in ('', '.', '..') for seg in current.split('/')):
+            return False
+        try:
+            decoded = unquote(current, errors='strict')
+        except UnicodeDecodeError:
+            return False
+        if decoded == current:
+            break
+        current = decoded
+    return True
+
+
+def _is_valid_epub_fragment(frag_part):
+    if not isinstance(frag_part, str) or not frag_part or len(frag_part) > MAX_FRAGMENT_LENGTH:
+        return False
+    if _has_control_or_surrogate(frag_part):
+        return False
+    if any(ch.isspace() for ch in frag_part) or any(ch in _UNSAFE_FRAGMENT_CHARS for ch in frag_part):
+        return False
+    try:
+        return unquote(frag_part, errors='strict') == frag_part
+    except UnicodeDecodeError:
+        return False
+
+
+def _is_usable_page_label(label):
+    return bool(isinstance(label, str) and label.strip() and not FORBIDDEN_PAGE_LABEL_RE.search(label.strip()))
+
+
 def _opf_relative_href(opf_member, target_member):
+    if _has_control_or_surrogate(opf_member) or _has_control_or_surrogate(target_member):
+        return None
     opf_norm = posixpath.normpath(opf_member)
     target_norm = posixpath.normpath(target_member)
     if opf_norm.startswith(('/', '..')) or target_norm.startswith(('/', '..')):
@@ -235,7 +307,7 @@ def _opf_relative_href(opf_member, target_member):
         rel = target_norm[len(prefix):]
     else:
         rel = target_norm
-    if not rel or rel.startswith('/') or '\\' in rel or '\x00' in rel:
+    if not _is_valid_epub_path(rel):
         return None
     return rel
 
@@ -307,7 +379,7 @@ def _append_unique(items, value, limit=None):
         items.append(value)
 
 
-def _inspect_package_page_list(nav_docs, spine_member_set, doc_ids, warnings):
+def _inspect_package_page_list(nav_docs, spine_member_set, doc_ids, spine_opf_hrefs, warnings):
     """Inspect EPUB 3 <nav epub:type='page-list'> / role='doc-pagelist' across manifest HTML docs."""
     present = False
     non_spine_nav = False
@@ -315,7 +387,9 @@ def _inspect_package_page_list(nav_docs, spine_member_set, doc_ids, warnings):
     entry_count = 0
     resolved_spine_count = 0
     resolved_anchor_count = 0
+    valid_anchor_count = 0
     unresolved_anchor_count = 0
+    usable_entry_count = 0
     sample_labels = []
     mapped_labels = {}
 
@@ -346,15 +420,22 @@ def _inspect_package_page_list(nav_docs, spine_member_set, doc_ids, warnings):
                 label = clean(''.join(link.itertext()) or link.get('aria-label') or link.get('title') or '')
                 entry_count += 1
                 if label:
-                    _append_unique(sample_labels, clip(label, 40), 10)
                     mapped_labels.setdefault((target_member, target_frag), label)
-                if target_member in spine_member_set:
+                in_spine = target_member in spine_member_set
+                anchor_exists = (target_frag in doc_ids.get(target_member, ())) if target_frag else True
+                if in_spine:
                     resolved_spine_count += 1
                     if target_frag:
                         if target_frag in doc_ids.get(target_member, ()):
                             resolved_anchor_count += 1
+                            opf_rel = spine_opf_hrefs.get(target_member)
+                            if opf_rel and _is_valid_epub_fragment(target_frag) and len(f'{opf_rel}#{target_frag}') <= MAX_HREF_LENGTH:
+                                valid_anchor_count += 1
                         else:
                             unresolved_anchor_count += 1
+                    if anchor_exists and _is_usable_page_label(label):
+                        usable_entry_count += 1
+                        _append_unique(sample_labels, clip(label, 40), 10)
     return {
         'present': present,
         'non_spine_nav': non_spine_nav,
@@ -362,18 +443,22 @@ def _inspect_package_page_list(nav_docs, spine_member_set, doc_ids, warnings):
         'entry_count': entry_count,
         'resolved_spine_entry_count': resolved_spine_count,
         'resolved_anchor_count': resolved_anchor_count,
+        'valid_anchor_count': valid_anchor_count,
         'unresolved_anchor_count': unresolved_anchor_count,
+        'usable_entry_count': usable_entry_count,
         'sample_labels': sample_labels,
     }, mapped_labels
 
 
-def _inspect_ncx_page_list(archive, ncx_members, spine_member_set, doc_ids, warnings):
+def _inspect_ncx_page_list(archive, ncx_members, spine_member_set, doc_ids, spine_opf_hrefs, warnings):
     """Inspect EPUB 2 NCX <pageList> markers without failing on malformed optional NCX XML."""
     present = False
     parsed_ncx = []
     entry_count = 0
     resolved_spine_count = 0
     resolved_anchor_count = 0
+    valid_anchor_count = 0
+    usable_entry_count = 0
     sample_labels = []
     mapped_labels = {}
 
@@ -407,18 +492,27 @@ def _inspect_ncx_page_list(archive, ncx_members, spine_member_set, doc_ids, warn
                     continue
                 entry_count += 1
                 if label_text:
-                    _append_unique(sample_labels, clip(label_text, 40), 10)
                     mapped_labels.setdefault((target_member, target_frag), label_text)
-                if target_member in spine_member_set:
+                in_spine = target_member in spine_member_set
+                anchor_exists = (target_frag in doc_ids.get(target_member, ())) if target_frag else True
+                if in_spine:
                     resolved_spine_count += 1
                     if target_frag and target_frag in doc_ids.get(target_member, ()):
                         resolved_anchor_count += 1
+                        opf_rel = spine_opf_hrefs.get(target_member)
+                        if opf_rel and _is_valid_epub_fragment(target_frag) and len(f'{opf_rel}#{target_frag}') <= MAX_HREF_LENGTH:
+                            valid_anchor_count += 1
+                    if anchor_exists and _is_usable_page_label(label_text):
+                        usable_entry_count += 1
+                        _append_unique(sample_labels, clip(label_text, 40), 10)
     return {
         'present': present,
         'ncx_members': parsed_ncx,
         'entry_count': entry_count,
         'resolved_spine_entry_count': resolved_spine_count,
         'resolved_anchor_count': resolved_anchor_count,
+        'valid_anchor_count': valid_anchor_count,
+        'usable_entry_count': usable_entry_count,
         'sample_labels': sample_labels,
     }, mapped_labels
 
@@ -496,6 +590,7 @@ def inspect_epub(archive):
         spine_members = []
         spine_member_set = set()
         opf_relative_spine_hrefs = []
+        spine_opf_hrefs = {}
         doc_ids = {}
         inline_pagebreaks = []
         pkg_paragraphs = []
@@ -508,6 +603,7 @@ def inspect_epub(archive):
             opf_rel = _opf_relative_href(member, document_path)
             if opf_rel is not None:
                 _append_unique(opf_relative_spine_hrefs, opf_rel)
+                spine_opf_hrefs.setdefault(document_path, opf_rel)
             media = item.get('media-type')
             if media == 'image/svg+xml':
                 document = xml(read_member_bytes(archive, document_path))
@@ -528,27 +624,38 @@ def inspect_epub(archive):
                 paragraphs.append(entry)
                 pkg_paragraphs.append(entry)
 
-        epub3_page_list, pl_labels = _inspect_package_page_list(nav_docs, spine_member_set, doc_ids, warnings)
-        ncx_page_list, ncx_labels = _inspect_ncx_page_list(archive, ncx_members, spine_member_set, doc_ids, warnings)
+        epub3_page_list, pl_labels = _inspect_package_page_list(
+            nav_docs, spine_member_set, doc_ids, spine_opf_hrefs, warnings
+        )
+        ncx_page_list, ncx_labels = _inspect_ncx_page_list(
+            archive, ncx_members, spine_member_set, doc_ids, spine_opf_hrefs, warnings
+        )
 
         pb_with_id = 0
+        pb_with_valid_id = 0
         pb_with_label = 0
+        pb_usable = 0
         pb_samples = []
         for pb_member, pb_id, pb_label in inline_pagebreaks:
             resolved_label = pb_label or pl_labels.get((pb_member, pb_id), '') or ncx_labels.get((pb_member, pb_id), '')
+            opf_rel = spine_opf_hrefs.get(pb_member)
             if pb_id:
                 pb_with_id += 1
+                if opf_rel and _is_valid_epub_fragment(pb_id) and len(f'{opf_rel}#{pb_id}') <= MAX_HREF_LENGTH:
+                    pb_with_valid_id += 1
             if resolved_label:
                 pb_with_label += 1
+            if _is_usable_page_label(resolved_label):
+                pb_usable += 1
                 _append_unique(pb_samples, clip(resolved_label, 40), 10)
 
         has_print_page_numbers = any(f.casefold() == 'printpagenumbers' for f in accessibility_features)
         sources = []
-        if epub3_page_list['present']:
+        if epub3_page_list['usable_entry_count'] > 0:
             sources.append('epub3_page_list')
-        if inline_pagebreaks:
+        if pb_usable > 0:
             sources.append('inline_pagebreak')
-        if ncx_page_list['present']:
+        if ncx_page_list['usable_entry_count'] > 0:
             sources.append('ncx_page_list')
         if has_print_page_numbers:
             sources.append('opf_accessibility_feature')
@@ -558,10 +665,9 @@ def inspect_epub(archive):
             _append_unique(sample_pages, label, 10)
 
         has_printed_pages = bool(
-            epub3_page_list['entry_count'] > 0
-            or pb_with_label > 0
-            or inline_pagebreaks
-            or ncx_page_list['entry_count'] > 0
+            epub3_page_list['usable_entry_count'] > 0
+            or pb_usable > 0
+            or ncx_page_list['usable_entry_count'] > 0
         )
         pkg_printed_pages = {
             'has_printed_pages': has_printed_pages,
@@ -572,6 +678,7 @@ def inspect_epub(archive):
                 'count': len(inline_pagebreaks),
                 'with_id_count': pb_with_id,
                 'with_label_count': pb_with_label,
+                'usable_count': pb_usable,
                 'sample_labels': pb_samples,
             },
             'ncx_page_list': ncx_page_list,
@@ -583,14 +690,27 @@ def inspect_epub(archive):
             'sample_pages': sample_pages,
         }
 
-        total_anchor_ids = sum(len(ids) for ids in doc_ids.values())
+        def _valid_anchor_for(doc_member, frag):
+            opf_rel = spine_opf_hrefs.get(doc_member)
+            return bool(
+                opf_rel
+                and frag
+                and _is_valid_epub_fragment(frag)
+                and len(f'{opf_rel}#{frag}') <= MAX_HREF_LENGTH
+            )
+
+        valid_doc_ids = {
+            doc_member: {el_id for el_id in ids if _valid_anchor_for(doc_member, el_id)}
+            for doc_member, ids in doc_ids.items()
+        }
+        total_anchor_ids = sum(len(ids) for ids in valid_doc_ids.values())
         headings_in_pkg = [p for p in pkg_paragraphs if p.get('heading')]
-        headings_with_id = sum(1 for p in headings_in_pkg if p.get('fragment'))
-        paragraphs_with_id = sum(1 for p in pkg_paragraphs if p.get('fragment'))
+        headings_with_id = sum(1 for p in headings_in_pkg if _valid_anchor_for(p['member'], p.get('fragment')))
+        paragraphs_with_id = sum(1 for p in pkg_paragraphs if _valid_anchor_for(p['member'], p.get('fragment')))
         page_anchor_count = (
-            pb_with_id
-            + epub3_page_list['resolved_anchor_count']
-            + ncx_page_list['resolved_anchor_count']
+            pb_with_valid_id
+            + epub3_page_list['valid_anchor_count']
+            + ncx_page_list['valid_anchor_count']
         )
         if not opf_relative_spine_hrefs:
             deep_level = 'book_only'
@@ -609,14 +729,14 @@ def inspect_epub(archive):
             'opf_relative_spine_hrefs': opf_relative_spine_hrefs[:100],
             'opf_relative_spine_hrefs_omitted': max(0, len(opf_relative_spine_hrefs) - 100),
             'anchor_coverage': {
-                'spine_members_with_ids': sum(1 for ids in doc_ids.values() if ids),
+                'spine_members_with_ids': sum(1 for ids in valid_doc_ids.values() if ids),
                 'total_anchor_ids': total_anchor_ids,
                 'headings_with_id_count': headings_with_id,
                 'heading_count': len(headings_in_pkg),
                 'paragraphs_with_id_count': paragraphs_with_id,
-                'pagebreaks_with_id_count': pb_with_id,
-                'page_list_resolved_anchor_count': epub3_page_list['resolved_anchor_count'],
-                'ncx_resolved_anchor_count': ncx_page_list['resolved_anchor_count'],
+                'pagebreaks_with_id_count': pb_with_valid_id,
+                'page_list_resolved_anchor_count': epub3_page_list['valid_anchor_count'],
+                'ncx_resolved_anchor_count': ncx_page_list['valid_anchor_count'],
             },
             'level': deep_level,
         }
@@ -646,12 +766,21 @@ def _summarize_printed_pages(packages):
         return dict(packages[0]['printed_pages'])
     sources = []
     sample_pages = []
+    epub3_samples = []
+    pb_samples = []
+    ncx_samples = []
     features = []
     break_sources = []
     for pkg in packages:
         pp = pkg['printed_pages']
         for src in pp['sources']:
             _append_unique(sources, src)
+        for lbl in pp['epub3_page_list']['sample_labels']:
+            _append_unique(epub3_samples, lbl, 10)
+        for lbl in pp['inline_pagebreaks']['sample_labels']:
+            _append_unique(pb_samples, lbl, 10)
+        for lbl in pp['ncx_page_list']['sample_labels']:
+            _append_unique(ncx_samples, lbl, 10)
         for lbl in pp['sample_pages']:
             _append_unique(sample_pages, lbl, 10)
         for feat in pp['opf_accessibility']['accessibility_features']:
@@ -668,15 +797,18 @@ def _summarize_printed_pages(packages):
             'entry_count': sum(p['printed_pages']['epub3_page_list']['entry_count'] for p in packages),
             'resolved_spine_entry_count': sum(p['printed_pages']['epub3_page_list']['resolved_spine_entry_count'] for p in packages),
             'resolved_anchor_count': sum(p['printed_pages']['epub3_page_list']['resolved_anchor_count'] for p in packages),
+            'valid_anchor_count': sum(p['printed_pages']['epub3_page_list']['valid_anchor_count'] for p in packages),
             'unresolved_anchor_count': sum(p['printed_pages']['epub3_page_list']['unresolved_anchor_count'] for p in packages),
-            'sample_labels': sample_pages,
+            'usable_entry_count': sum(p['printed_pages']['epub3_page_list']['usable_entry_count'] for p in packages),
+            'sample_labels': epub3_samples,
         },
         'inline_pagebreaks': {
             'present': any(p['printed_pages']['inline_pagebreaks']['present'] for p in packages),
             'count': sum(p['printed_pages']['inline_pagebreaks']['count'] for p in packages),
             'with_id_count': sum(p['printed_pages']['inline_pagebreaks']['with_id_count'] for p in packages),
             'with_label_count': sum(p['printed_pages']['inline_pagebreaks']['with_label_count'] for p in packages),
-            'sample_labels': sample_pages,
+            'usable_count': sum(p['printed_pages']['inline_pagebreaks']['usable_count'] for p in packages),
+            'sample_labels': pb_samples,
         },
         'ncx_page_list': {
             'present': any(p['printed_pages']['ncx_page_list']['present'] for p in packages),
@@ -684,7 +816,9 @@ def _summarize_printed_pages(packages):
             'entry_count': sum(p['printed_pages']['ncx_page_list']['entry_count'] for p in packages),
             'resolved_spine_entry_count': sum(p['printed_pages']['ncx_page_list']['resolved_spine_entry_count'] for p in packages),
             'resolved_anchor_count': sum(p['printed_pages']['ncx_page_list']['resolved_anchor_count'] for p in packages),
-            'sample_labels': sample_pages,
+            'valid_anchor_count': sum(p['printed_pages']['ncx_page_list']['valid_anchor_count'] for p in packages),
+            'usable_entry_count': sum(p['printed_pages']['ncx_page_list']['usable_entry_count'] for p in packages),
+            'sample_labels': ncx_samples,
         },
         'opf_accessibility': {
             'accessibility_features': features,
