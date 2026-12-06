@@ -4,6 +4,8 @@ import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { apiAction, isPage, usePage } from '../api';
 import type { Fields, JsonObject, UiPage } from '../api';
 import { humanize, object, records, safeHref, strings, text } from '../data';
+import { BookshareReaderLink } from '../components/BookshareReaderLink';
+import { safeBookshareReaderHref } from '../data';
 import { ErrorMessage, FragmentLink, Limitations, ObjectDetails, PageState } from '../ui';
 import { SuggestionInput } from '../components/SuggestionInput';
 
@@ -620,9 +622,24 @@ function SearchResults({ result, query }: { result: JsonObject; query: string })
                             </p>
                           )}
                         <Limitations items={item.limitations} />
-                        <Link className="text-link" to={href}>
-                          Read {text(item.title)} in context <span aria-hidden="true">→</span>
-                        </Link>
+                        <div className="result-actions">
+                          <Link className="text-link" to={href}>
+                            Read {text(item.title)} in context <span aria-hidden="true">→</span>
+                          </Link>
+                          {safeBookshareReaderHref(item.bookshare_reader_url) && (
+                            <BookshareReaderLink
+                              url={item.bookshare_reader_url}
+                              destinationCue={[
+                                text(item.title),
+                                text(item.heading),
+                                text(item.location),
+                              ]
+                                .filter(Boolean)
+                                .join(', ')}
+                              variant="inline"
+                            />
+                          )}
+                        </div>
                       </article>
                     </li>
                   );

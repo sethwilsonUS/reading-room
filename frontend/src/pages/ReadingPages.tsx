@@ -32,9 +32,10 @@ import {
   type SourceRange,
 } from '../components/SourceBlocks';
 import { AiPermissionPanel } from '../components/AiPermissionPanel';
+import { BookshareReaderLink } from '../components/BookshareReaderLink';
 import { ReadAloudControls, useReadAloud } from '../components/ReadAloudControls';
 import { ReadingDisplayControls } from '../components/ReadingDisplayControls';
-import { fieldsSignature, newRequestId } from '../data';
+import { fieldsSignature, newRequestId, safeBookshareReaderHref } from '../data';
 import { SOURCE_NOTES_HEADING_ID, isLocalOnlySource, sourceLocalOnlyReason } from '../readAloud';
 import {
   ProjectActivityBar,
@@ -877,6 +878,15 @@ function BookContent({ data }: { data: DataRecord }) {
           {text(work.author) || text(work.attribution) || 'Author not yet recorded'}
         </p>
         {(edition || year) && <p>{[edition, year].filter(Boolean).join(' · ')}</p>}
+        {safeBookshareReaderHref(work.bookshare_reader_url) && (
+          <p className="bookshare-reader-actions">
+            <BookshareReaderLink
+              url={work.bookshare_reader_url}
+              destinationCue={text(work.title, 'this book')}
+              variant="button"
+            />
+          </p>
+        )}
       </section>
       <Limitations value={work.limitations} />
       {['source_quality_note', 'source_scope_note', 'catalog_discrepancy']
@@ -1130,11 +1140,20 @@ function PassageContent({ data }: { data: DataRecord }) {
           </ul>
         </details>
       )}
-      <p>
+      <div className="passage-actions">
         <Link className="button" to={`/cite/${id}`}>
           Cite this passage
         </Link>
-      </p>
+        <BookshareReaderLink
+          url={
+            reading.bookshare_reader_url ??
+            passage.bookshare_reader_url ??
+            record(reading.work).bookshare_reader_url
+          }
+          destinationCue={safeLocator || passageLabel || text(passage.title)}
+          variant="button"
+        />
+      </div>
       <ProjectActivityBar
         mode="read"
         scope="passage"
@@ -1362,6 +1381,13 @@ function UnitContent({ data }: { data: DataRecord }) {
         <Link className="button" to={`/cite/unit/${encode(unit.id)}`}>
           Cite this whole reading unit
         </Link>
+        <BookshareReaderLink
+          url={
+            reading.bookshare_reader_url ?? unit.bookshare_reader_url ?? work.bookshare_reader_url
+          }
+          destinationCue={text(unit.contextual_title) || text(unit.title) || text(work.title)}
+          variant="button"
+        />
         <a href="#research-record">Record use of the whole unit</a>
         {Boolean(reading.anchor) && (
           <a href={`#${encode(reading.anchor)}`}>Jump to the matched text</a>

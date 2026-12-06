@@ -956,6 +956,7 @@ class Library:
     def _index_work(self,db,w,files,edits):
         workid=w['id']; ordinal=0; section_no=0; passage_no=0; section=None; buffer=[]; occurrences=collections.Counter()
         block_writer=block_records.BlockWriter(workid)
+        epub_spine_hrefs={}
         # Feasting prints contributors at the end of each essay and gathers
         # several essays' notes afterward. Analyze the ordered work, including
         # split-file seams, before assigning section and note ownership.
@@ -1092,6 +1093,11 @@ class Library:
                 with gzip.open(self.state/'extractions'/f['cache'],'rt',encoding='utf-8') as inp:
                     extraction=json.load(inp)
             f['extraction_warnings']=extraction.get('warnings',[]);f['block_count']=len(extraction['blocks']);f['illustration_count']=len(extraction.get('images',[]))
+            if str(f.get('path','')).lower().endswith('.epub'):
+                from .bookshare_links import spine_hrefs_from_extraction_metadata
+                spine_map=spine_hrefs_from_extraction_metadata(extraction.get('metadata'))
+                if spine_map:
+                    epub_spine_hrefs[f['id']]=spine_map
             block_writer.register_file(f['id'],f['path'],f['extraction_warnings'])
             source_blocks=extraction['blocks']; heading_evidence={}; evidence_counts=collections.Counter()
             if not any(b['text'].strip() and not b.get('is_boilerplate') for b in source_blocks):
@@ -1192,6 +1198,17 @@ class Library:
                 if note:section=normal_section
         flush()
         block_writer.flush(db)
+        if epub_spine_hrefs:
+            existing_spine_row=db.execute("SELECT value FROM metadata WHERE key='epub_spine_hrefs'").fetchone()
+            merged_spine={}
+            if existing_spine_row and existing_spine_row[0]:
+                try:
+                    parsed_spine=json.loads(existing_spine_row[0])
+                    if isinstance(parsed_spine,dict): merged_spine.update(parsed_spine)
+                except (ValueError,TypeError):
+                    pass
+            merged_spine.update(epub_spine_hrefs)
+            db.execute("INSERT OR REPLACE INTO metadata VALUES('epub_spine_hrefs',?)",(compact(merged_spine),))
         index_work_structure(db,w,files,structure_report)
 
     def _facets(self,db,target,work,profile,event):
@@ -1597,7 +1614,11 @@ class Library:
                 rows=sorted(db.execute('SELECT title,data FROM works').fetchall(),key=lambda r:r['title'])
             else:
                 rows=db.execute('SELECT data FROM works ORDER BY title').fetchall()
+        from .bookshare_links import work_bookshare_reader_url
         books=[json.loads(r['data']) for r in rows]
+        for book in books:
+            if reader_url:=work_bookshare_reader_url(book):
+                book['bookshare_reader_url']=reader_url
         if structured_creators:
             # Match form suggestions, which expose saved book bibliography
             # corrections immediately without requiring a source/index rebuild.
@@ -1634,6 +1655,9 @@ class Library:
             w['sections_total']=db.execute('SELECT count(*) FROM sections WHERE work_id=?',(id,)).fetchone()[0]
             w['next_section_offset']=section_offset+section_limit if section_offset+section_limit<w['sections_total'] else None
             w['previous_section_offset']=max(0,section_offset-section_limit) if section_offset else None
+        from .bookshare_links import work_bookshare_reader_url
+        if reader_url:=work_bookshare_reader_url(w):
+            w['bookshare_reader_url']=reader_url
         from .ai_permissions import unavailable_permission, work_permission
         from .semantic_library import source_coverage
         try:
@@ -2622,10 +2646,19 @@ class Library:
                     warnings.append(f'A printed page folio on displayed pages came from low-confidence OCR{fsuffix}; verify the printed page against the original scanned PDF.')
             public_work={k:w[k] for k in ('id','edition_id','volume_id','title','author','contributors','profile','ai_processing_permission','local_only') if k in w}
             public_work['metadata']={k:w.get('metadata',{}).get(k) for k in ('edition','publication_year','publisher','isbn','source_url') if w.get('metadata',{}).get(k) is not None}
+            from .bookshare_links import resolve_block_bookshare_reader_url, work_bookshare_reader_url
+            book_reader_url=work_bookshare_reader_url(w)
+            passage_reader_url=None
+            if book_reader_url:
+                public_work['bookshare_reader_url']=book_reader_url
+                target_block=chosen[0] if chosen else (selected[0] if selected else (blocks[0] if blocks else None))
+                passage_reader_url=resolve_block_bookshare_reader_url(db,self.state,w,target_block,raw)
+                if passage_reader_url:
+                    hit['bookshare_reader_url']=passage_reader_url
         perm=self._reading_ai_permission(w['id'],w,include_default=False)
         if perm is not None:
             public_work['ai_processing_permission']=perm
-        return {'passage':hit,'blocks':blocks,'work':public_work,'section':section,'previous':prev[0] if prev else None,'next':nxt[0] if nxt else None,'context_limit':context,'truncated':end<len(p['text']) or offset>0 or omitted_context,'warnings':warnings,'offset':offset,'next_offset':end if end<len(p['text']) else None,'previous_offset':max(0,offset-max_chars) if offset else None,'passage_chars':len(p['text']),'max_chars':max_chars,**({'ocr':reading_ocr} if reading_ocr else {})}
+        return {'passage':hit,'blocks':blocks,'work':public_work,'section':section,'previous':prev[0] if prev else None,'next':nxt[0] if nxt else None,'context_limit':context,'truncated':end<len(p['text']) or offset>0 or omitted_context,'warnings':warnings,'offset':offset,'next_offset':end if end<len(p['text']) else None,'previous_offset':max(0,offset-max_chars) if offset else None,'passage_chars':len(p['text']),'max_chars':max_chars,**({'bookshare_reader_url':passage_reader_url} if passage_reader_url else {}),**({'ocr':reading_ocr} if reading_ocr else {})}
 
     def cite(self,passage_id,locator=None,segment_id=None,*,_include_warning_provenance=False):
         with self._db() as db:

@@ -986,6 +986,8 @@ def main():
                 if h.get('semantic_engine'):
                     rank_note=f" (#{h['semantic_rank']})" if h.get('semantic_rank') else ''
                     print(f"   Semantic engine: {h['semantic_engine']}{rank_note}")
+                if h.get('bookshare_reader_url'):
+                    print(f"   Bookshare Reader: {h['bookshare_reader_url']}")
                 if h.get('context'):
                     for part in ('before','passage','after'):
                         if h['context'][part]: print(f"   [{part}]\n   "+h['context'][part].replace('\n','\n   '))

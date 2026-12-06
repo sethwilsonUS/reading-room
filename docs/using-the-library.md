@@ -42,6 +42,15 @@ The CLI exposes the same source context. Replace the uppercase identifiers with 
 
 For long units, follow the returned continuation information. Source structure, text availability, semantic coverage, and verified bibliography are separate measurements. An exported heading does not prove authorship, and a source mention does not necessarily mean sustained coverage of a subject.
 
+### Open in Bookshare Reader
+
+For Bookshare books with a valid numeric `bookshare_id`, the book, reading-unit, passage, and search-result views include an **Open in Bookshare Reader** link (`bookshare_reader_url` in CLI/JSON outputs) that opens in a fresh browser tab (`target="_blank" rel="noopener noreferrer"`):
+
+- **Bookshare EPUBs:** book views link to `https://read.bookshare.org/?bookshareId=<id>`, while reading-unit, passage, printed-page, and search-result views add `&href=<url_encoded_opf_relative_member_and_optional_anchor>` using the extracted OPF-relative spine path and heading, element, or printed-page anchor ID.
+- **Bookshare Word (`.docx`) copies:** fall back to the book-level URL (`https://read.bookshare.org/?bookshareId=<id>`) alongside the existing human-readable chapter or section cue.
+- **Non-Bookshare PDFs and local works:** omit `bookshare_reader_url`.
+- **Scholarly citations stay separate:** `bookshare_reader_url` is strictly a personal navigation convenience link and is never included in Chicago citation drafts or exported citation fields.
+
 ### Reading themes and display scaling
 
 Use the **Appearance** control in the header or **Display options** inside a reading view to choose between **System** (follows macOS light or dark appearance by default), **Paper**, **Dark**, and **High contrast** themes. Reading views also provide in-app controls for text size (90%–270%), font family (Book serif, Clean sans, or locally bundled Atkinson Hyperlegible under SIL OFL 1.1), line spacing, and line length. Preferences are stored locally in the browser or desktop window and reflow reading text inside the window without horizontal panning; automated contrast and reflow checks supplement, rather than replace, manual zoom and screen-reader listening checks.

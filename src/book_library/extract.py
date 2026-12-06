@@ -662,7 +662,8 @@ class _Epub:
         _require(bool(roots), "Missing EPUB package path")
         if "META-INF/encryption.xml" in self.package.names:
             self.out.warn("EPUB encryption metadata is present; encrypted content is not decrypted.")
-        documents, order, metadata_packages = {}, [], []
+        from .bookshare_links import opf_relative_member
+        documents, order, metadata_packages, spine_hrefs = {}, [], [], {}
         ncx_members: list[str] = []
         for rf in roots:
             opf = _resolve("", rf.get("full-path", ""))["member"]
@@ -715,6 +716,9 @@ class _Epub:
                     self.out.warn(f"Unsupported spine media type for {member}: {item.get('media-type')}")
                 if member not in [m for m, _ in order]:
                     order.append((member, False))
+                opf_rel = opf_relative_member(opf, member)
+                if opf_rel is not None and member not in spine_hrefs:
+                    spine_hrefs[member] = opf_rel
         order.extend((member, True) for member in documents if member not in {m for m, _ in order})
         for member, document in documents.items():
             for node in document.iter():
@@ -774,6 +778,7 @@ class _Epub:
             self.positions[member] = 0
             self.walk(body, member, supplemental=supplemental)
         self.out.metadata.update(packages=metadata_packages, spine_members=[m for m, extra in order if not extra],
+                                 spine_hrefs=spine_hrefs,
                                  supplemental_members=[m for m, extra in order if extra],
                                  coverage={"spine_text": True, "manifest_supplemental_text": True,
                                            "tables": True, "image_text": False})

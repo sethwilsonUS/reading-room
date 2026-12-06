@@ -1296,6 +1296,63 @@ def blocks_matching_text(
     ]
 
 
+def block_by_id(db: sqlite3.Connection, work_id: str, block_id: str) -> dict[str, Any] | None:
+    """Return a single decoded block record by ID within ``work_id``, or None."""
+    target = _target_db_for_work(db, work_id)
+    if target is None:
+        return None
+    row = target.execute(
+        f'SELECT {_BLOCK_COLUMNS} FROM blocks WHERE id=? AND work_id=?',
+        (block_id, work_id),
+    ).fetchone()
+    if row is None:
+        return None
+    lookup = _LookupContext(target)
+    return _decode_columns(*row, lookup=lookup)
+
+
+def find_preceding_pagebreak(
+    db: sqlite3.Connection,
+    work_id: str,
+    target_ordinal: int,
+    *,
+    member: str,
+    page: Any,
+    file_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Return the nearest preceding ``pagebreak`` block matching member/page with an element ID."""
+    target = _target_db_for_work(db, work_id)
+    if target is None or not member or not page:
+        return None
+    sql = f'SELECT {_BLOCK_COLUMNS} FROM blocks WHERE work_id=? AND ordinal <= ? '
+    params: list[Any] = [work_id, target_ordinal]
+    if file_id is not None:
+        sql += 'AND file_id=? '
+        params.append(file_id)
+    sql += 'ORDER BY ordinal DESC'
+    lookup = _LookupContext(target)
+    cursor = target.execute(sql, params)
+    try:
+        for row in cursor:
+            raw_data = row[6]
+            if not isinstance(raw_data, str) or 'pagebreak' not in raw_data:
+                continue
+            decoded = _decode_columns(*row, lookup=lookup)
+            if decoded.get('kind') != 'pagebreak':
+                continue
+            loc = decoded.get('locator')
+            if not isinstance(loc, Mapping):
+                continue
+            if loc.get('member') != member or loc.get('page') != page:
+                continue
+            cand_el = loc.get('element_id')
+            if isinstance(cand_el, str) and cand_el:
+                return decoded
+    finally:
+        cursor.close()
+    return None
+
+
 def block_ordinal(db: sqlite3.Connection, work_id: str, block_id: str) -> int | None:
     """Return the work-wide ordinal for a block ID, or None if not present."""
     target = _target_db_for_work(db, work_id)
