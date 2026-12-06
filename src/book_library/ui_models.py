@@ -347,6 +347,7 @@ class ProjectData(Record):
     usage_entries: list[dict[str, JsonValue]] = Field(default_factory=list)
     work_record: dict[str, JsonValue] = Field(default_factory=dict)
     quotation_acknowledgments: list[dict[str, JsonValue]] = Field(default_factory=list)
+    produced_fingerprint: dict[str, JsonValue] | None = None
     fingerprint_verification: dict[str, JsonValue] | None = None
     message: str = ""
     error: str = ""

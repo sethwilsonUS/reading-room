@@ -1111,17 +1111,21 @@ test('project record fingerprint: produce, spoken summary, one-action copy live 
   await verifyBtn.click();
   await expect(
     page.getByRole('heading', {
-      name: 'Fingerprint verified — append-only growth confirmed',
+      name: 'Fingerprint verified — matching prefix intact',
       level: 4,
     }),
   ).toBeVisible();
   await expect(page.locator('.work-record-fingerprint-result')).toContainText('2 entries');
+  await expect(page.locator('.work-record-fingerprint-result')).toContainText(fpValue);
   await expect(verifyBtn).toBeFocused();
 
+  // Editing the verification input hides the stale verification result.
+  const verifyField = page.getByLabel('Verify against a Record fingerprint', { exact: true });
+  await verifyField.fill('');
+  await expect(page.locator('.work-record-fingerprint-result')).toHaveCount(0);
+
   // Malformed fingerprint reports typed failure message in text and role="alert".
-  await page
-    .getByLabel('Verify against a Record fingerprint', { exact: true })
-    .fill('not-a-fingerprint');
+  await verifyField.fill('not-a-fingerprint');
   await verifyBtn.click();
   await expect(
     page.getByRole('heading', { name: 'Verification failed — Malformed fingerprint', level: 4 }),

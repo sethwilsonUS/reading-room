@@ -2629,11 +2629,13 @@ class WorkRecordStore:
         """
         cleaned = validate_identifier(record_id, 'record')
         cleaned_entry_type = validate_entry_type(entry_type)
-        if cleaned_entry_type in ('redaction', 'redaction_removed'):
-            raise ValueError(
-                f"Entry type {cleaned_entry_type!r} cannot be recorded via append(); "
-                'use redact_entry(), redact_conversation_turn(), or remove_redaction() instead.'
+        if cleaned_entry_type in ('redaction', 'redaction_removed', 'record_fingerprint_shared'):
+            hint = (
+                'use produce_fingerprint() instead.'
+                if cleaned_entry_type == 'record_fingerprint_shared'
+                else 'use redact_entry(), redact_conversation_turn(), or remove_redaction() instead.'
             )
+            raise ValueError(f'Entry type {cleaned_entry_type!r} cannot be recorded via append(); {hint}')
         record_dir = self._record_dir(cleaned)
         with self._write_lock(record_dir):
             verification, parsed = self._recover_pending_unlocked(cleaned, record_dir)

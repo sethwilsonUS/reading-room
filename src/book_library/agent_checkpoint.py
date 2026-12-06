@@ -628,14 +628,18 @@ def resolve_agent_cli_checkpoint(
     agent_name: str | None = None,
     command_name: str | None = None,
     check_active_env_project: bool = True,
+    readonly: bool = False,
 ) -> AgentCheckpoint | None:
     """Return an ``AgentCheckpoint`` when invoked in Agent CLI mode, or ``None`` for human CLI.
 
     When ``check_active_env_project=True`` and ``LIBRARY_PROJECT`` names a different
     project than ``project_id``, the active session project's ``forbid_all_ai`` rule
     is also enforced before proceeding so an agent cannot bypass an active session ban
-    by targeting another project ID.
+    by targeting another project ID. When ``readonly=True``, Project policies are read
+    without calling write/recovery preflight so verification works on archived or
+    damaged work records.
     """
+    from .projects import get_project
     from .work_records import preflight_project_activity
 
     if agent_name is not None:
@@ -654,30 +658,48 @@ def resolve_agent_cli_checkpoint(
         cleaned_env_project = env_project
 
     if check_active_env_project and cleaned_env_project and project_id and cleaned_env_project != project_id:
-        active_project = preflight_project_activity(
+        if readonly:
+            active_project = get_project(lib, cleaned_env_project)
+        else:
+            active_project = preflight_project_activity(
+                lib,
+                cleaned_env_project,
+                actor=agent_actor,
+                producer=CLI_PRODUCER,
+                require_enabled=False,
+                return_disabled=True,
+            )
+        active_cp = AgentCheckpoint(
             lib,
-            cleaned_env_project,
             actor=agent_actor,
+            project=active_project,
             producer=CLI_PRODUCER,
-            require_enabled=False,
-            return_disabled=True,
+            log_refusals=not readonly,
         )
-        active_cp = AgentCheckpoint(lib, actor=agent_actor, project=active_project, producer=CLI_PRODUCER)
         if active_cp.effective_restrictions.get('forbid_all_ai'):
             active_cp._refuse_project_rule(command_name or 'agent', 'forbid_all_ai')
 
     effective_project_id = project_id if (isinstance(project_id, str) and project_id.strip()) else cleaned_env_project
     project = None
     if effective_project_id is not None:
-        project = preflight_project_activity(
-            lib,
-            effective_project_id,
-            actor=agent_actor,
-            producer=CLI_PRODUCER,
-            require_enabled=False,
-            return_disabled=True,
-        )
-    return AgentCheckpoint(lib, actor=agent_actor, project=project, producer=CLI_PRODUCER)
+        if readonly:
+            project = get_project(lib, effective_project_id)
+        else:
+            project = preflight_project_activity(
+                lib,
+                effective_project_id,
+                actor=agent_actor,
+                producer=CLI_PRODUCER,
+                require_enabled=False,
+                return_disabled=True,
+            )
+    return AgentCheckpoint(
+        lib,
+        actor=agent_actor,
+        project=project,
+        producer=CLI_PRODUCER,
+        log_refusals=not readonly,
+    )
 
 
 def _resolve_work_record_entry_work_id(
@@ -765,6 +787,7 @@ class AgentCheckpoint:
         actor: Actor,
         project: dict[str, Any] | None = None,
         producer: str = CLI_PRODUCER,
+        log_refusals: bool = True,
     ) -> None:
         if actor.kind != 'agent':
             raise ValueError('AgentCheckpoint requires an agent actor.')
@@ -772,6 +795,7 @@ class AgentCheckpoint:
         self.actor = actor
         self.project = project
         self.producer = producer
+        self._log_refusals = log_refusals
         self.agent_settings, self._catalog, self._perm_store = _load_verified_policy_snapshot(
             lib, check_projects=project is not None
         )
@@ -807,7 +831,7 @@ class AgentCheckpoint:
         override_allowed: bool,
         work_id: str | None = None,
     ) -> tuple[bool, str | None]:
-        if self.project is None or not self.project.get('work_record_enabled'):
+        if not self._log_refusals or self.project is None or not self.project.get('work_record_enabled'):
             return False, None
         details: dict[str, Any] = {
             'cli_command': command_name,
@@ -3934,6 +3958,39 @@ class AgentCheckpoint:
                     remaining = max(0, cap - budget.get(bucket_key, 0))
                     _, used = self._bound_work_record_entry_dict(entry, remaining)
                     budget[bucket_key] = budget.get(bucket_key, 0) + used
+
+        latest_fp = result.get('latest_fingerprint')
+        if isinstance(latest_fp, dict):
+            fp_entry_id = latest_fp.get('entry_id')
+            fp_entry_seq = latest_fp.get('entry_seq')
+            matched_entry = next(
+                (
+                    entry
+                    for entry in entries
+                    if isinstance(entry, dict)
+                    and (
+                        (isinstance(fp_entry_id, str) and fp_entry_id and entry.get('entry_id') == fp_entry_id)
+                        or (fp_entry_seq is not None and entry.get('seq') == fp_entry_seq)
+                    )
+                ),
+                None,
+            )
+            if matched_entry is not None:
+                matched_details = matched_entry.get('details')
+                latest_fp['note'] = (
+                    matched_details.get('note')
+                    if isinstance(matched_details, dict) and isinstance(matched_details.get('note'), str)
+                    else ''
+                )
+            elif proj_cap is not None and isinstance(latest_fp.get('note'), str) and latest_fp['note']:
+                any_bounded = True
+                reason = f'Bounded excerpt enforced by Project AI policy: at most {proj_cap} characters per agent call.'
+                if reason not in bound_reasons:
+                    bound_reasons.append(reason)
+                bucket_key = '__unresolved__'
+                remaining = max(0, proj_cap - budget.get(bucket_key, 0))
+                _, used = _clip_text_fields_in_budget(latest_fp, ('note',), remaining)
+                budget[bucket_key] = budget.get(bucket_key, 0) + used
 
         result['bounded'] = any_bounded
         result['bound_reason'] = (

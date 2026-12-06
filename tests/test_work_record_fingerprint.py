@@ -111,7 +111,7 @@ def test_fingerprint_format_is_ascii_paste_safe_and_private(tmp_path: Path) -> N
     assert entry['details']['note'] == 'Canvas comment, Paper 1 outline'
     assert entry['details']['delivery_claimed'] is False
 
-    # Verifying immediately reports 1 entry added since (the record_fingerprint_shared entry itself).
+    # Verifying immediately reports 1 chained entry following the fingerprinted prefix.
     verified_now = lib.verify_work_record(project['id'], against=fp)
     assert verified_now['valid'] is True
     assert verified_now['status'] == 'valid'
@@ -119,7 +119,8 @@ def test_fingerprint_format_is_ascii_paste_safe_and_private(tmp_path: Path) -> N
     assert verified_now['chain_valid'] is True
     assert verified_now['fingerprinted_seq'] == 1
     assert verified_now['entries_added_since'] == 1
-    assert '1 entry added' in verified_now['message']
+    assert '1 chained entry currently following' in verified_now['message']
+    assert 'only been appended' not in verified_now['message']
 
     # Appending subsequent entries keeps the fingerprint valid and increments entries_added_since.
     lib.add_manual_ai_entry(
@@ -137,7 +138,7 @@ def test_fingerprint_format_is_ascii_paste_safe_and_private(tmp_path: Path) -> N
     verified_later = lib.verify_work_record(project['id'], against=fp)
     assert verified_later['valid'] is True
     assert verified_later['entries_added_since'] == 3
-    assert '3 entries added' in verified_later['message']
+    assert '3 chained entries currently following' in verified_later['message']
 
 
 def test_fingerprint_detects_rebuild_truncation_foreign_malformed_and_tampering(tmp_path: Path) -> None:
@@ -420,11 +421,19 @@ def test_agent_fingerprint_attribution_blocks_delivery_claims_and_enforces_polic
         plain_lines[0],
     )
     assert pv_code == 0, pv_err
-    assert 'Full chain verified' in pv_out
-    assert '1 entry added' in pv_out
+    assert 'Full current chain verified' in pv_out
+    assert '1 chained entry currently following' in pv_out
 
     # 3. Direct build_entry forbids agent delivery claims on record_fingerprint_shared,
+    #    WorkRecordStore.append() rejects record_fingerprint_shared directly,
     #    and record_work_entry forbids manual spoofing of record_fingerprint_shared.
+    with pytest.raises(ValueError, match='produce_fingerprint'):
+        WorkRecordStore(root / '.library' / WORK_RECORDS_DIRNAME).append(
+            proj['id'],
+            actor=Actor.user(),
+            entry_type='record_fingerprint_shared',
+            summary='Direct append spoof.',
+        )
     with pytest.raises(ValueError, match='cannot claim delivery'):
         build_entry(
             record_id=proj['id'],
@@ -511,8 +520,11 @@ def test_fingerprint_web_routes_csrf_and_openapi_parity(tmp_path: Path) -> None:
     assert prod_resp.status_code == 200
     page_data = prod_resp.json()['data']
     latest_fp = page_data['work_record']['latest_fingerprint']
+    produced_fp = page_data['produced_fingerprint']
     assert latest_fp is not None
-    fp = latest_fp['fingerprint']
+    assert produced_fp is not None
+    assert produced_fp['fingerprint'] == latest_fp['fingerprint']
+    fp = produced_fp['fingerprint']
     assert latest_fp['note'] == 'Canvas submission comment'
 
     # 3. Verify via UI API route (valid 200, malformed 400 with ProjectPage, tampered 409 with ProjectPage).
@@ -525,6 +537,7 @@ def test_fingerprint_web_routes_csrf_and_openapi_parity(tmp_path: Path) -> None:
     ok_ver_data = ok_verify.json()['data']['fingerprint_verification']
     assert ok_ver_data['valid'] is True
     assert ok_ver_data['entries_added_since'] == 1
+    assert ok_ver_data['submitted_fingerprint'] == fp
 
     bad_verify = client.post(
         f'/api/ui/projects/{proj["id"]}/work-record/verify-fingerprint',
@@ -581,3 +594,178 @@ def test_fingerprint_web_routes_csrf_and_openapi_parity(tmp_path: Path) -> None:
     )
     assert tamper_verify.status_code == 409
     assert tamper_verify.json()['data']['fingerprint_verification']['failure_code'] == 'chain_tampering'
+
+
+def test_fingerprint_regression_bounds_readonly_verify_archive_failure_and_entry_validation(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """Regressions: agent note cap, readonly verify on archived/tampered, archive vs log failure, validated latest_fingerprint."""
+    root = tmp_path / 'books'
+    lib = Library(root)
+    course = lib.create_course(term='Spring 2027', title='Seminar')
+    bounded_proj = lib.create_project(
+        title='Bounded Essay',
+        course_id=course['id'],
+        ai_policy_restrictions={'require_local_only': True, 'max_excerpt_chars': 100},
+    )
+    secret_note = 'Private sharing note tail_marker ' + ('x' * 140)
+    produced = lib.produce_work_record_fingerprint(bounded_proj['id'], note=secret_note)
+    fp = produced['fingerprint']
+
+    # 1. Agent `work-record show` and `project show` both clip `latest_fingerprint.note` under project caps.
+    wr_code, wr_out, wr_err = _run_cli(
+        monkeypatch,
+        capsys,
+        root,
+        'work-record',
+        'show',
+        bounded_proj['id'],
+        '--agent-name',
+        'codex',
+        '--json',
+    )
+    assert wr_code == 0, wr_err
+    wr_payload = json.loads(wr_out)
+    assert wr_payload['bounded'] is True
+    assert len(wr_payload['latest_fingerprint']['note']) <= 101
+    assert len(wr_payload['latest_fingerprint']['note']) < len(secret_note)
+
+    pr_code, pr_out, pr_err = _run_cli(
+        monkeypatch,
+        capsys,
+        root,
+        'project',
+        'show',
+        bounded_proj['id'],
+        '--json',
+        env={'LIBRARY_AGENT_NAME': 'codex', 'LIBRARY_PROJECT': bounded_proj['id']},
+    )
+    assert pr_code == 0, pr_err
+    pr_payload = json.loads(pr_out)
+    assert pr_payload['work_record']['bounded'] is True
+    assert len(pr_payload['work_record']['latest_fingerprint']['note']) <= 101
+    assert len(pr_payload['work_record']['latest_fingerprint']['note']) < len(secret_note)
+
+    # 2. Agent `work-record verify` runs read-only on archived and tampered projects (and still enforces forbid_all_ai).
+    lib.archive_project(bounded_proj['id'])
+    arch_code, arch_out, arch_err = _run_cli(
+        monkeypatch,
+        capsys,
+        root,
+        'work-record',
+        'verify',
+        bounded_proj['id'],
+        '--against',
+        fp,
+        '--agent-name',
+        'codex',
+        '--json',
+    )
+    assert arch_code == 0, arch_err
+    assert json.loads(arch_out)['valid'] is True
+
+    # Tampered project returns structured exit 1 + chain_tampering in agent mode without preflight crashing.
+    tampered_log = lib.state / WORK_RECORDS_DIRNAME / bounded_proj['id'] / LOG_FILENAME
+    backup_lines = tampered_log.read_text(encoding='utf-8')
+    tampered_log.write_text('not-json\n', encoding='utf-8')
+    tamp_code, tamp_out, _ = _run_cli(
+        monkeypatch,
+        capsys,
+        root,
+        'work-record',
+        'verify',
+        bounded_proj['id'],
+        '--against',
+        fp,
+        '--agent-name',
+        'codex',
+        '--json',
+    )
+    assert tamp_code == 1
+    tamp_json = json.loads(tamp_out)
+    assert tamp_json['failure_code'] == 'chain_tampering'
+    assert tamp_json['chain_valid'] is False
+
+    # Even with forbid_all_ai + archived/tampered, verify refuses cleanly with policy_refused without writing.
+    banned_archived = lib.create_project(
+        title='Banned Archived',
+        course_id=course['id'],
+        ai_policy_restrictions={'forbid_all_ai': True},
+    )
+    lib.archive_project(banned_archived['id'])
+    ref_code, _, ref_err = _run_cli(
+        monkeypatch,
+        capsys,
+        root,
+        'work-record',
+        'verify',
+        banned_archived['id'],
+        '--agent-name',
+        'codex',
+        '--json',
+    )
+    assert ref_code == 1
+    assert json.loads(ref_err)['code'] == 'policy_refused'
+    tampered_log.write_text(backup_lines, encoding='utf-8')
+    lib.unarchive_project(bounded_proj['id'])
+
+    # 3. Missing/corrupt linked conversation archive reports archive_verification_failed with chain_valid=True.
+    transcript = tmp_path / 'session.jsonl'
+    transcript.write_text(
+        '\n'.join(
+            [
+                json.dumps({'type': 'session_meta', 'payload': {'id': 'sess_1'}}),
+                json.dumps({
+                    'type': 'response_item',
+                    'payload': {
+                        'type': 'message',
+                        'role': 'user',
+                        'content': [{'type': 'input_text', 'text': 'Check outline.'}],
+                    },
+                }),
+            ]
+        )
+        + '\n',
+        encoding='utf-8',
+    )
+    imported = lib.import_work_record_conversation(
+        str(transcript),
+        fmt='codex',
+        project_ids=[bounded_proj['id']],
+    )
+    conv_id = imported['conversation']['conversation_id']
+    conv_dir = lib.state / WORK_RECORDS_DIRNAME / '_conversations' / conv_id
+    archive_blobs = [p for p in conv_dir.iterdir() if p.is_file() and p.name != 'meta.json']
+    assert len(archive_blobs) >= 1
+    for blob in archive_blobs:
+        blob.unlink()
+    arch_fail = lib.verify_work_record(bounded_proj['id'], against=fp)
+    assert arch_fail['valid'] is False
+    assert arch_fail['failure_code'] == 'archive_verification_failed'
+    assert arch_fail['chain_valid'] is True
+
+    # 4. _latest_fingerprint_summary validates stored fingerprints and ignores forged entries.
+    clean_proj = lib.create_project(title='Validation Project', course_id=course['id'])
+    other_proj = lib.create_project(title='Other Project', course_id=course['id'])
+    valid_fp = lib.produce_work_record_fingerprint(clean_proj['id'], note='Good FP')['fingerprint']
+    other_fp = lib.produce_work_record_fingerprint(other_proj['id'], note='Other FP')['fingerprint']
+    wr_store = WorkRecordStore(lib.state / WORK_RECORDS_DIRNAME)
+    rec_dir = wr_store._record_dir(clean_proj['id'])
+    with wr_store._write_lock(rec_dir):
+        v_res, parsed = wr_store._recover_pending_unlocked(clean_proj['id'], rec_dir)
+        wr_store._append_entry_unlocked(
+            clean_proj['id'],
+            rec_dir,
+            v_res,
+            parsed,
+            actor=Actor.user(),
+            entry_type='record_fingerprint_shared',
+            category='record_event',
+            attestation='system_recorded',
+            summary='Forged foreign fingerprint entry.',
+            details={'fingerprint': other_fp, 'delivery_claimed': False},
+            producer='test',
+        )
+    inspected_snapshot = lib.project_work_record(clean_proj['id'])
+    assert inspected_snapshot['latest_fingerprint'] is not None
+    assert inspected_snapshot['latest_fingerprint']['fingerprint'] == valid_fp

@@ -301,6 +301,7 @@ def register_work_record_routes(app, library, page, form, call, identifier):
         message: str = '',
         error: str = '',
         status_code: int = 200,
+        produced_fingerprint: dict[str, Any] | None = None,
         fingerprint_verification: dict[str, Any] | None = None,
     ):
         try:
@@ -318,6 +319,7 @@ def register_work_record_routes(app, library, page, form, call, identifier):
             project=project_item,
             usage_entries=usage_entries,
             work_record=work_record,
+            produced_fingerprint=produced_fingerprint,
             fingerprint_verification=fingerprint_verification,
             message=message,
             error=error,
@@ -369,6 +371,7 @@ def register_work_record_routes(app, library, page, form, call, identifier):
         fallback_project: dict[str, Any] | None = None,
         fallback_work_record: dict[str, Any] | None = None,
         saved_entry: dict[str, Any] | None = None,
+        produced_fingerprint: dict[str, Any] | None = None,
         fallback_latest_fingerprint: dict[str, Any] | None = None,
     ):
         """Return HTTP 200 confirmation after a durable write even if post-save refresh fails."""
@@ -430,6 +433,7 @@ def register_work_record_routes(app, library, page, form, call, identifier):
             project=project_item,
             usage_entries=usage_entries,
             work_record=work_record,
+            produced_fingerprint=produced_fingerprint,
             message=message,
             error=refresh_warning,
         )
@@ -530,7 +534,7 @@ def register_work_record_routes(app, library, page, form, call, identifier):
             note=note,
             producer='reading_room_ui',
         )
-        fallback_fp = {
+        produced_fp = {
             'fingerprint': produced.get('fingerprint', ''),
             'format_version': produced.get('format_version', 'RRFP1'),
             'record_tag': produced.get('record_tag', ''),
@@ -550,7 +554,8 @@ def register_work_record_routes(app, library, page, form, call, identifier):
             cleaned_project_id,
             message=str(produced.get('message') or 'Produced Record fingerprint.'),
             saved_entry=produced.get('entry'),
-            fallback_latest_fingerprint=fallback_fp,
+            produced_fingerprint=produced_fp,
+            fallback_latest_fingerprint=produced_fp,
         )
 
     @app.post(
@@ -566,11 +571,12 @@ def register_work_record_routes(app, library, page, form, call, identifier):
         if len(against) > 2000:
             raise HTTPException(400, 'Please keep the Record fingerprint to 2,000 characters or fewer.')
         cleaned_project_id = identifier(project_id)
-        fp_result = await run_mutation(
+        raw_fp_result = await run_mutation(
             'verify_work_record',
             cleaned_project_id,
             against=against,
         )
+        fp_result = {**raw_fp_result, 'submitted_fingerprint': against}
         if fp_result.get('valid'):
             return await render_project_view(
                 request,

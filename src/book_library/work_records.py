@@ -52,6 +52,8 @@ from .work_record import (
     MAX_SUMMARY,
     WorkRecordIntegrityError,
     WorkRecordStore,
+    compute_record_tag,
+    parse_record_fingerprint,
     parse_strict_json,
     validate_attestation,
     validate_category,
@@ -1574,11 +1576,15 @@ def _chain_valid_from_verification(verification: dict[str, Any] | None) -> bool:
 def _latest_fingerprint_summary(
     entries: Sequence[dict[str, Any]] | None,
     chain_valid: bool,
+    *,
+    record_id: str | None = None,
 ) -> dict[str, Any] | None:
     """Return metadata for the most recent verified ``record_fingerprint_shared`` entry, if any."""
     if not chain_valid or not isinstance(entries, Sequence):
         return None
-    for entry in reversed(entries):
+    expected_tag = compute_record_tag(record_id) if isinstance(record_id, str) and record_id.strip() else None
+    for idx in range(len(entries) - 1, -1, -1):
+        entry = entries[idx]
         if not isinstance(entry, dict) or entry.get('entry_type') != 'record_fingerprint_shared':
             continue
         details = entry.get('details')
@@ -1587,15 +1593,30 @@ def _latest_fingerprint_summary(
         fp = details.get('fingerprint')
         if not isinstance(fp, str) or not fp.strip():
             continue
+        try:
+            parsed_fp = parse_record_fingerprint(fp)
+        except ValueError:
+            continue
+        if expected_tag is not None and parsed_fp.record_tag != expected_tag:
+            continue
+        if idx < 1:
+            continue
+        prev_entry = entries[idx - 1]
+        if not isinstance(prev_entry, dict):
+            continue
+        if prev_entry.get('seq') != parsed_fp.head_seq or prev_entry.get('content_hash') != parsed_fp.head_hash:
+            continue
+        if entry.get('seq') != parsed_fp.head_seq + 1:
+            continue
         return {
-            'fingerprint': fp,
-            'format_version': details.get('format_version') or 'RRFP1',
-            'record_tag': details.get('record_tag') or '',
-            'fingerprinted_seq': details.get('fingerprinted_seq'),
-            'fingerprinted_hash': details.get('fingerprinted_hash') or '',
-            'utc_time': details.get('captured_at') or '',
-            'spoken_summary': details.get('spoken_summary') or '',
-            'note': details.get('note') or '',
+            'fingerprint': parsed_fp.canonical,
+            'format_version': parsed_fp.format_version,
+            'record_tag': parsed_fp.record_tag,
+            'fingerprinted_seq': parsed_fp.head_seq,
+            'fingerprinted_hash': parsed_fp.head_hash,
+            'utc_time': parsed_fp.utc_time,
+            'spoken_summary': parsed_fp.spoken_summary,
+            'note': details.get('note') if isinstance(details.get('note'), str) else '',
             'delivery_claimed': bool(details.get('delivery_claimed', False)),
             'entry_id': entry.get('entry_id') or '',
             'entry_seq': entry.get('seq'),
@@ -1662,7 +1683,11 @@ def _with_optional_work_record_snapshot(
             'source': decorated.get('work_record_source', 'default'),
             'archived': bool(decorated.get('archived')),
             'retention': evaluate_work_record_retention(retention_project),
-            'latest_fingerprint': _latest_fingerprint_summary(inspected.get('entries'), chain_valid),
+            'latest_fingerprint': _latest_fingerprint_summary(
+                inspected.get('entries'),
+                chain_valid,
+                record_id=decorated['id'],
+            ),
             'available_conversations': available,
             'available_conversations_available': available_ok,
         },
@@ -4463,7 +4488,11 @@ def get_project_work_record(lib, project_id: str, *, today: dt.date | None = Non
         'source': project.get('work_record_source', 'default'),
         'archived': bool(project.get('archived')),
         'retention': evaluate_work_record_retention(retention_project, today=today),
-        'latest_fingerprint': _latest_fingerprint_summary(inspected.get('entries'), chain_valid),
+        'latest_fingerprint': _latest_fingerprint_summary(
+            inspected.get('entries'),
+            chain_valid,
+            record_id=project['id'],
+        ),
         'available_conversations': available,
         'available_conversations_available': available_ok,
     }

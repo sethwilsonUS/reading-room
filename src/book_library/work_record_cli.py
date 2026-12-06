@@ -380,6 +380,7 @@ def run(lib, args) -> dict[str, Any]:
             project_id=project_id,
             agent_name=args.agent_name,
             command_name='work-record verify',
+            readonly=True,
         )
         if checkpoint is not None:
             checkpoint.enforce_project_policy('work-record verify')

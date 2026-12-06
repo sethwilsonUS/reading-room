@@ -258,6 +258,7 @@ function getDialogFocusableElements(container: HTMLElement): HTMLElement[] {
 export function WorkRecordSection({
   project,
   workRecord,
+  producedFingerprint = null,
   fingerprintVerification = null,
   busy,
   runAction,
@@ -267,6 +268,7 @@ export function WorkRecordSection({
 }: {
   project: JsonObject;
   workRecord: JsonObject;
+  producedFingerprint?: JsonObject | null;
   fingerprintVerification?: JsonObject | null;
   busy: boolean;
   runAction: RunAction;
@@ -361,6 +363,7 @@ export function WorkRecordSection({
 
   const [fingerprintNote, setFingerprintNote] = useState('');
   const [verifyFingerprintInput, setVerifyFingerprintInput] = useState('');
+  const [lastVerifiedInput, setLastVerifiedInput] = useState<string | null>(null);
   const [copyingFingerprint, setCopyingFingerprint] = useState(false);
   const [fingerprintCopyMessage, setFingerprintCopyMessage] = useState('');
 
@@ -760,7 +763,14 @@ export function WorkRecordSection({
     );
   }
 
-  const latestFingerprintObj =
+  const producedFingerprintObj =
+    producedFingerprint &&
+    typeof producedFingerprint === 'object' &&
+    !Array.isArray(producedFingerprint) &&
+    text(producedFingerprint.fingerprint)
+      ? producedFingerprint
+      : null;
+  const latestWorkRecordFingerprintObj =
     !verificationUnavailable &&
     valid &&
     workRecord.latest_fingerprint &&
@@ -768,6 +778,12 @@ export function WorkRecordSection({
     !Array.isArray(workRecord.latest_fingerprint)
       ? workRecord.latest_fingerprint
       : null;
+  const latestFingerprintObj = producedFingerprintObj ?? latestWorkRecordFingerprintObj;
+  const latestFingerprintConcurrentNotice =
+    producedFingerprintObj !== null &&
+    latestWorkRecordFingerprintObj !== null &&
+    text(latestWorkRecordFingerprintObj.fingerprint) !== '' &&
+    text(latestWorkRecordFingerprintObj.fingerprint) !== text(producedFingerprintObj.fingerprint);
   const latestFingerprintValue = latestFingerprintObj ? text(latestFingerprintObj.fingerprint) : '';
   const latestFingerprintSpoken = latestFingerprintObj
     ? text(latestFingerprintObj.spoken_summary)
@@ -826,20 +842,37 @@ export function WorkRecordSection({
     !Array.isArray(fingerprintVerification)
       ? fingerprintVerification
       : null;
-  const fpVerValid = fpVerObj?.valid === true;
-  const fpVerFailureCode = fpVerObj ? text(fpVerObj.failure_code) : '';
-  const fpVerMessage = fpVerObj ? text(fpVerObj.message) : '';
-  const fpVerSpoken = fpVerObj ? text(fpVerObj.spoken_summary) : '';
+  const fpVerHasSubmitted = fpVerObj !== null && typeof fpVerObj.submitted_fingerprint === 'string';
+  const fpVerTargetInput = fpVerObj
+    ? fpVerHasSubmitted
+      ? text(fpVerObj.submitted_fingerprint)
+      : (lastVerifiedInput ?? '')
+    : '';
+  const fpVerMatchesInput =
+    fpVerObj !== null &&
+    activeConvAction?.kind !== 'verify_fingerprint' &&
+    (fpVerHasSubmitted || lastVerifiedInput !== null
+      ? verifyFingerprintInput.trim() === fpVerTargetInput.trim()
+      : true);
+  const activeFpVer = fpVerMatchesInput ? fpVerObj : null;
+  const fpVerValid = activeFpVer?.valid === true;
+  const fpVerFailureCode = activeFpVer ? text(activeFpVer.failure_code) : '';
+  const fpVerMessage = activeFpVer ? text(activeFpVer.message) : '';
+  const fpVerSpoken = activeFpVer ? text(activeFpVer.spoken_summary) : '';
   const fpVerAddedSince =
-    fpVerObj && typeof fpVerObj.entries_added_since === 'number'
-      ? fpVerObj.entries_added_since
+    activeFpVer && typeof activeFpVer.entries_added_since === 'number'
+      ? activeFpVer.entries_added_since
       : null;
   const fpVerSeq =
-    fpVerObj && typeof fpVerObj.fingerprinted_seq === 'number' ? fpVerObj.fingerprinted_seq : null;
+    activeFpVer && typeof activeFpVer.fingerprinted_seq === 'number'
+      ? activeFpVer.fingerprinted_seq
+      : null;
   const fpVerHeadSeq =
-    fpVerObj && typeof fpVerObj.current_head_seq === 'number' ? fpVerObj.current_head_seq : null;
+    activeFpVer && typeof activeFpVer.current_head_seq === 'number'
+      ? activeFpVer.current_head_seq
+      : null;
   const fpVerHeading = fpVerValid
-    ? 'Fingerprint verified — append-only growth confirmed'
+    ? 'Fingerprint verified — matching prefix intact'
     : fpVerFailureCode === 'malformed_fingerprint'
       ? 'Verification failed — Malformed fingerprint'
       : fpVerFailureCode === 'unknown_or_other_record'
@@ -848,9 +881,11 @@ export function WorkRecordSection({
           ? 'Verification failed — Sequence beyond current head'
           : fpVerFailureCode === 'hash_mismatch'
             ? 'Verification failed — Hash mismatch (rebuilt or altered)'
-            : fpVerFailureCode === 'chain_tampering'
-              ? 'Verification failed — Chain tampering detected'
-              : 'Verification failed';
+            : fpVerFailureCode === 'archive_verification_failed'
+              ? 'Verification failed — Linked conversation archive check failed'
+              : fpVerFailureCode === 'chain_tampering'
+                ? 'Verification failed — Chain tampering detected'
+                : 'Verification failed';
 
   const manualAiCount = number(summary.manual_ai_count);
   const agentActionCount = number(summary.agent_action_count);
@@ -1115,7 +1150,8 @@ export function WorkRecordSection({
           only an opaque record label, sequence number, SHA-256 head hash, and UTC time—never your
           project title, course name, or book text). Paste it into a Canvas comment or email to
           establish when the record existed; later, verify the record against that fingerprint to
-          confirm append-only growth.
+          confirm the full current chain verifies intact and starts with that exact fingerprinted
+          prefix.
         </p>
 
         {archived ? (
@@ -1153,7 +1189,7 @@ export function WorkRecordSection({
                     setFingerprintNote((prev) => (prev === submittedNote ? '' : prev));
                     setFingerprintCopyMessage('');
                   },
-                  focusFallback: () => produceFpButtonRef.current,
+                  focusFallback: () => produceFpButtonRef.current ?? workRecordHeadingRef.current,
                 },
               ).finally(() => {
                 if (mountedRef.current) {
@@ -1164,7 +1200,10 @@ export function WorkRecordSection({
           >
             <label htmlFor="work-record-fingerprint-note">
               Sharing note{' '}
-              <span className="optional">(optional — kept private in your record)</span>
+              <span className="optional">
+                (optional — excluded from the copied fingerprint; included in work-record exports
+                unless redacted)
+              </span>
             </label>
             <div className="work-record-unlink-row">
               <input
@@ -1217,6 +1256,11 @@ export function WorkRecordSection({
                 </>
               ) : null}
             </p>
+            {latestFingerprintConcurrentNotice && (
+              <p className="hint">
+                Showing the fingerprint produced by this request (another entry was also recorded).
+              </p>
+            )}
             {latestFingerprintNote && (
               <p className="hint">
                 <strong>Note:</strong> {latestFingerprintNote}
@@ -1249,12 +1293,13 @@ export function WorkRecordSection({
                 event.preventDefault();
                 if (busy) return;
                 const submittedAgainst = verifyFingerprintInput;
+                setLastVerifiedInput(submittedAgainst);
                 setPendingConvAction({ kind: 'verify_fingerprint' });
                 void runAction(
                   `/projects/${encodedId}/work-record/verify-fingerprint`,
                   { against: submittedAgainst },
                   {
-                    focusFallback: () => verifyFpSubmitRef.current,
+                    focusFallback: () => verifyFpSubmitRef.current ?? workRecordHeadingRef.current,
                   },
                 ).finally(() => {
                   if (mountedRef.current) {
@@ -1292,7 +1337,7 @@ export function WorkRecordSection({
             </form>
           )}
 
-          {fpVerObj && (
+          {activeFpVer && (
             <aside
               className={
                 fpVerValid
@@ -1305,6 +1350,14 @@ export function WorkRecordSection({
               <p>{fpVerMessage}</p>
               <dl className="work-record-entry-meta">
                 <div>
+                  <dt>Checked fingerprint</dt>
+                  <dd>
+                    <code className="work-record-hash">
+                      {fpVerTargetInput.trim() || '(empty input)'}
+                    </code>
+                  </dd>
+                </div>
+                <div>
                   <dt>Verification outcome</dt>
                   <dd>
                     {fpVerValid
@@ -1313,9 +1366,13 @@ export function WorkRecordSection({
                   </dd>
                 </div>
                 <div>
-                  <dt>Full chain integrity</dt>
+                  <dt>Entry hash chain</dt>
                   <dd>
-                    {fpVerObj.chain_valid === true ? 'Verified intact' : 'Failed (chain tampering)'}
+                    {activeFpVer.chain_valid === true
+                      ? fpVerFailureCode === 'archive_verification_failed'
+                        ? 'Entry chain intact (linked conversation archive failed verification)'
+                        : 'Verified intact'
+                      : 'Failed (chain tampering)'}
                   </dd>
                 </div>
                 {fpVerSeq !== null && (
@@ -1332,7 +1389,7 @@ export function WorkRecordSection({
                 )}
                 {fpVerAddedSince !== null && (
                   <div>
-                    <dt>Entries added since fingerprint</dt>
+                    <dt>Chained entries following fingerprint</dt>
                     <dd>
                       {fpVerAddedSince} {fpVerAddedSince === 1 ? 'entry' : 'entries'}
                     </dd>

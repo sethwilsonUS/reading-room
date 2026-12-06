@@ -120,7 +120,11 @@ Integrity, retention, and export:
   **Record fingerprints** that the author pastes into external systems with
   their own clocks (such as a learning-management-system submission comment or an email).
   This keeps sealing and verification wholly offline and avoids external timestamping
-  services unless needed later ([deferred work](../deferred.md)).
+  services unless needed later ([deferred work](../deferred.md)). A fingerprint commits
+  to the prefix up through the fingerprinted sequence (`1..N`), proving that prefix
+  existed by the external timestamp and still starts the current valid chain; it does not
+  rule out replacing subsequent entries (`N+1..M`) unless a newer fingerprint commits to
+  them.
 - **Author-controlled disclosure:** The author keeps the work record's contents in
   private local storage and reveals them only when asked. Sharing or pasting a
   fingerprint reveals no record contents.

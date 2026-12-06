@@ -11,6 +11,7 @@ import hashlib
 import re
 from typing import Any, Literal, Sequence
 
+from .export import is_entry_chain_tampered
 from .models import (
     VerificationIssue,
     VerificationResult,
@@ -33,6 +34,7 @@ FINGERPRINT_FAILURE_CODES: tuple[str, ...] = (
     'sequence_beyond_head',
     'hash_mismatch',
     'chain_tampering',
+    'archive_verification_failed',
 )
 
 _RECORD_TAG_RE = re.compile(r'^[a-f0-9]{16}$')
@@ -92,6 +94,7 @@ class FingerprintVerificationResult:
         'sequence_beyond_head',
         'hash_mismatch',
         'chain_tampering',
+        'archive_verification_failed',
     ]
     failure_code: str | None
     message: str
@@ -264,7 +267,7 @@ def verify_fingerprint_against_chain(
             status='malformed_fingerprint',
             failure_code='malformed_fingerprint',
             message=str(exc),
-            chain_valid=verification.valid,
+            chain_valid=not is_entry_chain_tampered(verification),
             chain_status=verification.status,
             current_entry_count=verification.entry_count,
             current_head_seq=verification.head_seq,
@@ -279,12 +282,36 @@ def verify_fingerprint_against_chain(
             if verification.issues
             else 'Work-record hash-chain verification failed.'
         )
+        entry_tampered = is_entry_chain_tampered(verification)
+        if not entry_tampered:
+            return FingerprintVerificationResult(
+                record_id=cleaned_record_id,
+                valid=False,
+                status='archive_verification_failed',
+                failure_code='archive_verification_failed',
+                message=(
+                    'Work-record entry hash chain is intact, but linked conversation archive '
+                    f'verification failed: {first_issue}'
+                ),
+                chain_valid=True,
+                chain_status=verification.status,
+                current_entry_count=verification.entry_count,
+                current_head_seq=verification.head_seq,
+                current_head_hash=verification.head_hash,
+                fingerprinted_seq=parsed_fp.head_seq,
+                fingerprinted_hash=parsed_fp.head_hash,
+                fingerprinted_utc=parsed_fp.utc_time,
+                fingerprinted_record_tag=parsed_fp.record_tag,
+                expected_record_tag=expected_tag,
+                spoken_summary=parsed_fp.spoken_summary,
+                issues=verification.issues,
+            )
         return FingerprintVerificationResult(
             record_id=cleaned_record_id,
             valid=False,
             status='chain_tampering',
             failure_code='chain_tampering',
-            message=f'Work-record verification failed due to chain tampering or corruption: {first_issue}',
+            message=f'Work-record verification failed due to entry-chain tampering or corruption: {first_issue}',
             chain_valid=False,
             chain_status=verification.status,
             current_entry_count=verification.entry_count,
@@ -406,15 +433,15 @@ def verify_fingerprint_against_chain(
     total_unit = 'entry' if verification.entry_count == 1 else 'entries'
     if added_since == 0:
         success_msg = (
-            f'Full chain verified ({verification.entry_count} {total_unit}). '
-            f'Entry #{parsed_fp.head_seq} carries the exact fingerprinted hash; '
-            '0 entries have been added since this fingerprint.'
+            f'Full current chain verified ({verification.entry_count} {total_unit}). '
+            f'Entry #{parsed_fp.head_seq} matches the exact fingerprinted prefix hash; '
+            '0 chained entries currently follow it.'
         )
     else:
         success_msg = (
-            f'Full chain verified ({verification.entry_count} {total_unit}). '
-            f'Entry #{parsed_fp.head_seq} carries the exact fingerprinted hash, '
-            f'and the record has only been appended to since then ({added_since} {added_unit} added).'
+            f'Full current chain verified ({verification.entry_count} {total_unit}). '
+            f'Entry #{parsed_fp.head_seq} matches the exact fingerprinted prefix hash, '
+            f'with {added_since} chained {added_unit} currently following it.'
         )
     return FingerprintVerificationResult(
         record_id=cleaned_record_id,
