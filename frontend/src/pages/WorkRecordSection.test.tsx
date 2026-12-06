@@ -3206,4 +3206,97 @@ describe('Project work record UI controls', () => {
       'true',
     );
   });
+
+  it('restores focus to the originating edit button on Cancel and preserves in-flight Work note edits', async () => {
+    const confirmedNote = {
+      note_id: 'wrn_focus01',
+      status: 'confirmed',
+      attribution: 'attested by author',
+      note_date: '2026-12-01',
+      note_category: 'reading',
+      note_category_label: 'Reading',
+      text: 'Initial confirmed note text.',
+      source: 'Logos',
+      dictated_by: null,
+      revision_count: 0,
+    };
+    const initialPage = makeProjectPage({
+      work_record: {
+        has_record_files: true,
+        work_notes: [confirmedNote],
+        pending_work_notes: [],
+        evidence_attachments: [],
+        unlinked_evidence_attachments: [],
+      },
+    });
+
+    let resolveEditSave!: (resp: Response) => void;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/ui/bootstrap') return Response.json({ csrf: 'test-token' });
+        if (init?.method === 'POST' && url.endsWith('/work-record/notes/edit')) {
+          return await new Promise<Response>((resolve) => {
+            resolveEditSave = resolve;
+          });
+        }
+        return Response.json(initialPage);
+      }),
+    );
+
+    const client = new QueryClient({
+      defaultOptions: {
+        queries: { staleTime: Infinity, retry: false },
+        mutations: { retry: false },
+      },
+    });
+    client.setQueryData(pageKey('/projects/project_01'), initialPage);
+    const router = createMemoryRouter([{ path: '*', element: <ProjectDetailPage /> }], {
+      initialEntries: ['/projects/project_01'],
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>,
+    );
+
+    // 1. Open Edit note -> click Cancel -> focus returns to Edit note button.
+    const editBtn = await screen.findByRole('button', { name: /Edit note/i });
+    fireEvent.click(editBtn);
+    const cancelBtn = screen.getByRole('button', { name: 'Cancel' });
+    cancelBtn.focus();
+    fireEvent.click(cancelBtn);
+    await waitFor(() => {
+      expect(screen.queryByRole('button', { name: 'Save revision' })).not.toBeInTheDocument();
+      expect(editBtn).toHaveFocus();
+    });
+
+    // 2. Re-open Edit note, submit, and type newer edits while in flight -> draft stays open!
+    fireEvent.click(editBtn);
+    const editTextArea = document.getElementById('edit-note-text-wrn_focus01');
+    if (!(editTextArea instanceof HTMLTextAreaElement)) {
+      throw new Error('Expected edit-note textarea');
+    }
+    fireEvent.change(editTextArea, { target: { value: 'First saved revision.' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save revision' }));
+    await waitFor(() => expect(resolveEditSave).toBeTypeOf('function'));
+
+    fireEvent.change(editTextArea, { target: { value: 'Newer in-flight typing.' } });
+    resolveEditSave(
+      Response.json(
+        makeProjectPage({
+          message: 'Recorded revision for Work note wrn_focus01 (attested by author).',
+          work_record: {
+            work_notes: [{ ...confirmedNote, text: 'First saved revision.', revision_count: 1 }],
+          },
+        }),
+      ),
+    );
+    await waitFor(() =>
+      expect(screen.getByRole('status')).toHaveTextContent('Recorded revision for Work note'),
+    );
+    expect(screen.getByRole('button', { name: 'Save revision' })).toBeInTheDocument();
+    expect(editTextArea.value).toBe('Newer in-flight typing.');
+  });
 });

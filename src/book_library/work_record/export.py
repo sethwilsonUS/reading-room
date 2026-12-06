@@ -87,7 +87,14 @@ def summarize_entries(entries: list[WorkRecordEntry]) -> dict[str, Any]:
     agent_entries = [
         e
         for e in ai_entries
-        if e.entry_type not in ('manual_ai_entry', 'conversation_linked', 'conversation_unlinked')
+        if e.entry_type
+        not in (
+            'manual_ai_entry',
+            'conversation_linked',
+            'conversation_unlinked',
+            'work_note',
+            'evidence_attached',
+        )
     ]
     conversation_links = derive_conversation_links(entries)
     work_notes_state = derive_work_notes(entries)
@@ -435,6 +442,16 @@ _SUMMARY_DETAIL_KEYS: frozenset[str] = frozenset({
     'rule',
     'reason',
     'revoked_reason',
+    'note_id',
+    'note_date',
+    'note_category',
+    'text',
+    'source',
+    'revision_note',
+    'attachment_id',
+    'source_label',
+    'raw_filename',
+    'archived_at',
 })
 
 
@@ -1438,6 +1455,145 @@ def _entry_summary_segments(
                 )
             )
 
+    if has_detail_redaction and entry.entry_type in (
+        'work_note',
+        'work_note_confirmed',
+        'work_note_edited',
+        'work_note_dismissed',
+        'evidence_attached',
+        'evidence_unlinked',
+    ):
+        details = entry.details
+        matched_hybrid: list[ActiveRedaction] | None = None
+        if entry.entry_type in ('work_note', 'work_note_confirmed', 'work_note_edited'):
+            raw_date = normalize_redactable_text(str(details.get('note_date') or ''))
+            raw_cat = normalize_redactable_text(str(details.get('note_category') or ''))
+            raw_source = normalize_redactable_text(str(details.get('source') or ''))
+            raw_text = str(details.get('text') or '')
+            first_line = ' '.join(
+                next((line for line in normalize_redactable_text(raw_text).split('\n') if line.strip()), '').split()
+            )
+            if entry.entry_type == 'work_note':
+                prefix = f'[pending {raw_cat}] ' if entry.actor.kind == 'agent' else f'[{raw_cat}] '
+                source_part = f' ({raw_source})' if raw_source else ''
+            elif entry.entry_type == 'work_note_confirmed':
+                prefix = f'Confirmed Work note [{raw_cat}] '
+                source_part = ''
+            else:
+                prefix = f'Revised Work note [{raw_cat}] '
+                source_part = f' ({raw_source})' if raw_source else ''
+            expected = _clip_summary_expected(f'{prefix}{raw_date}{source_part}: {first_line}')
+            if summary_text == expected:
+                matched_hybrid = []
+                date_offset = len(prefix)
+                matched_hybrid.extend(
+                    _project_linear_redactions(
+                        entry_map.get((entry.entry_id, 'details.note_date'), []),
+                        offset=date_offset,
+                        field_len=len(raw_date),
+                        summary_len=summary_len,
+                    )
+                )
+                if source_part:
+                    source_offset = date_offset + len(raw_date) + 2
+                    matched_hybrid.extend(
+                        _project_linear_redactions(
+                            entry_map.get((entry.entry_id, 'details.source'), []),
+                            offset=source_offset,
+                            field_len=len(raw_source),
+                            summary_len=summary_len,
+                        )
+                    )
+                text_offset = date_offset + len(raw_date) + len(source_part) + 2
+                matched_hybrid.extend(
+                    _project_collapsed_line_redactions(
+                        raw_text,
+                        entry_map.get((entry.entry_id, 'details.text'), []),
+                        summary_offset=text_offset,
+                        summary_len=summary_len,
+                    )
+                )
+        elif entry.entry_type == 'work_note_dismissed':
+            raw_nid = normalize_redactable_text(str(details.get('note_id') or ''))
+            raw_reason = normalize_redactable_text(str(details.get('reason') or ''))
+            collapsed_reason = ' '.join(raw_reason.split()) if raw_reason else ''
+            prefix = 'Dismissed pending agent Work note ('
+            if collapsed_reason:
+                expected = _clip_summary_expected(f'{prefix}{raw_nid}). Reason: {collapsed_reason}')
+                if summary_text == expected:
+                    matched_hybrid = _project_parts_into_prefix(
+                        [(None, prefix), ('note_id', raw_nid), (None, '). Reason: ')],
+                        entry_id=entry.entry_id,
+                        entry_map=entry_map,
+                        summary_len=summary_len,
+                    )
+                    reason_offset = len(prefix) + len(raw_nid) + len('). Reason: ')
+                    reason_reds = entry_map.get((entry.entry_id, 'details.reason'), [])
+                    if reason_reds:
+                        if raw_reason == collapsed_reason:
+                            matched_hybrid.extend(
+                                _project_linear_redactions(
+                                    reason_reds,
+                                    offset=reason_offset,
+                                    field_len=len(raw_reason),
+                                    summary_len=summary_len,
+                                )
+                            )
+                        elif reason_offset < summary_len:
+                            for item in reason_reds:
+                                matched_hybrid.append(_project_redaction(item, reason_offset, summary_len))
+            else:
+                matched_hybrid = _project_template_parts(
+                    summary_text,
+                    [(None, prefix), ('note_id', raw_nid), (None, ').')],
+                    entry.entry_id,
+                    entry_map,
+                )
+        elif entry.entry_type == 'evidence_attached':
+            kind_label = 'External chat' if details.get('kind') == 'external_chat' else 'Process evidence'
+            raw_src_label = normalize_redactable_text(str(details.get('source_label') or ''))
+            raw_fn = normalize_redactable_text(str(details.get('raw_filename') or ''))
+            raw_date = normalize_redactable_text(str(details.get('event_date') or ''))
+            matched_hybrid = _project_template_parts(
+                summary_text,
+                [
+                    (None, f'Attached {kind_label}: '),
+                    ('source_label', raw_src_label),
+                    (None, ' — '),
+                    ('raw_filename', raw_fn),
+                    (None, ' ('),
+                    ('event_date', raw_date),
+                    (None, ')'),
+                ],
+                entry.entry_id,
+                entry_map,
+            )
+        elif entry.entry_type == 'evidence_unlinked':
+            raw_src_label = normalize_redactable_text(str(details.get('source_label') or ''))
+            raw_fn = normalize_redactable_text(str(details.get('raw_filename') or ''))
+            raw_aid = normalize_redactable_text(str(details.get('attachment_id') or ''))
+            matched_hybrid = _project_template_parts(
+                summary_text,
+                [
+                    (None, 'Unlinked evidence attachment: '),
+                    ('source_label', raw_src_label),
+                    (None, ' — '),
+                    ('raw_filename', raw_fn),
+                    (None, ' ('),
+                    ('attachment_id', raw_aid),
+                    (None, ')'),
+                ],
+                entry.entry_id,
+                entry_map,
+            )
+
+        if matched_hybrid:
+            combined.extend(matched_hybrid)
+        elif matched_hybrid is None and summary_len >= MAX_SUMMARY - 1 and summary_text.endswith('…'):
+            for key in _SUMMARY_DETAIL_KEYS:
+                for item in entry_map.get((entry.entry_id, f'details.{key}'), []):
+                    combined.append(_project_redaction(item, 0, summary_len))
+
     # Library-generated Reading Room, CLI, agent, and policy-override activity summaries
     # (template-anchored to avoid false-positive boilerplate hits).
     if has_detail_redaction and entry.entry_type in (
@@ -1897,21 +2053,55 @@ def _md_escaped_blockquote(value: str) -> str:
     return '\n'.join(f'> {line}' if line else '>' for line in lines)
 
 
+def _matching_note_entry_ids(
+    note: dict[str, Any],
+    field: str,
+    raw_value: str,
+) -> list[str]:
+    """Return entry IDs whose recorded field snapshot matches the currently rendered note value."""
+    normalized_target = normalize_redactable_text(raw_value)
+    revisions = note.get('revisions')
+    if isinstance(revisions, list) and revisions:
+        matched: list[str] = []
+        for rev in revisions:
+            if not isinstance(rev, dict):
+                continue
+            eid = str(rev.get('entry_id') or '').strip()
+            if not eid or eid in matched:
+                continue
+            if field in rev and normalize_redactable_text(str(rev.get(field) or '')) == normalized_target:
+                matched.append(eid)
+        if matched:
+            return matched
+    fallback: list[str] = []
+    for key in ('content_entry_id', 'latest_entry_id', 'created_entry_id'):
+        eid = str(note.get(key) or '').strip()
+        if eid and eid not in fallback:
+            fallback.append(eid)
+            break
+    return fallback
+
+
+def _note_field_redactions(
+    note: dict[str, Any],
+    field: str,
+    raw_value: str,
+    entry_redactions: dict[tuple[str, str], list[ActiveRedaction]],
+) -> list[ActiveRedaction]:
+    combined: list[ActiveRedaction] = []
+    for eid in _matching_note_entry_ids(note, field, raw_value):
+        combined.extend(entry_redactions.get((eid, f'details.{field}'), []))
+    return combined
+
+
 def _apply_note_field_redactions(
     note: dict[str, Any],
     field: str,
     raw_value: str,
     entry_redactions: dict[tuple[str, str], list[ActiveRedaction]],
 ) -> str:
-    """Apply active entry redactions targeting either the authoring entry or latest confirming entry."""
-    candidate_ids: list[str] = []
-    for key in ('content_entry_id', 'latest_entry_id', 'created_entry_id'):
-        eid = str(note.get(key) or '').strip()
-        if eid and eid not in candidate_ids:
-            candidate_ids.append(eid)
-    combined: list[ActiveRedaction] = []
-    for eid in candidate_ids:
-        combined.extend(entry_redactions.get((eid, f'details.{field}'), []))
+    """Apply active entry redactions matching the rendered Work note revision."""
+    combined = _note_field_redactions(note, field, raw_value, entry_redactions)
     if not combined:
         return raw_value
     rendered, _ = apply_redactions_to_text(raw_value, combined)
@@ -1959,19 +2149,25 @@ def _render_markdown_attachment(
 
     src_label = _attachment_detail_text(att, 'source_label', att.source_label, entry_redactions)
     raw_fn = _attachment_detail_text(att, 'raw_filename', att.raw_filename, entry_redactions)
+    event_date_text = _attachment_detail_text(att, 'event_date', att.event_date, entry_redactions)
+    archived_at_text = (
+        _attachment_detail_text(att, 'archived_at', att.archived_at, entry_redactions)
+        if att.archived_at
+        else 'Not recorded'
+    )
     sha = _attachment_detail_text(att, 'content_sha256', att.content_sha256, entry_redactions)
     note_text = _attachment_detail_text(att, 'note', att.attach_note, entry_redactions)
     out.extend([
-        f'#### Evidence attachment: {_md_inline(src_label)} — {_md_inline(raw_fn)} ({_md_inline(att.event_date)})',
+        f'#### Evidence attachment: {_md_inline(src_label)} — {_md_inline(raw_fn)} ({_md_inline(event_date_text)})',
         '',
         f'- **Attachment ID:** {_md_code_span(att.attachment_id)}',
         f'- **Kind:** {_md_inline(kind_label)}',
         f'- **Source label:** {_md_inline(src_label)}',
-        f'- **Date:** {_md_inline(att.event_date)}',
+        f'- **Date:** {_md_inline(event_date_text)}',
         f'- **Filename:** {_md_inline(raw_fn)} ({_md_code_span(att.extension)})',
         f'- **Byte size:** {att.byte_size:,} bytes',
         f'- **Content SHA-256:** {_md_code_span(sha)}',
-        f'- **Archived (UTC):** {_md_inline(att.archived_at or "Not recorded")}',
+        f'- **Archived (UTC):** {_md_inline(archived_at_text)}',
         f'- **Attached in entry:** #{att.attached_seq} ({_md_inline(att.attached_at)}, {_md_inline(att.attached_by)})',
     ])
     if note_text:
@@ -2196,6 +2392,7 @@ def render_markdown(
                 ])
                 continue
             cat_label = WORK_NOTE_CATEGORY_LABELS.get(note['note_category'], note['note_category'])
+            note_date_text = _apply_note_field_redactions(note, 'note_date', note['note_date'], entry_redactions)
             note_source = _apply_note_field_redactions(note, 'source', note['source'], entry_redactions)
             note_text = _apply_note_field_redactions(note, 'text', note['text'], entry_redactions)
             origin_note = (
@@ -2206,12 +2403,12 @@ def render_markdown(
             if note.get('revision_count'):
                 origin_note += f' (revised {note["revision_count"]} {"time" if note["revision_count"] == 1 else "times"})'
             out.extend([
-                f'#### Work note ({_md_inline(cat_label)} — {_md_inline(note["note_date"])})',
+                f'#### Work note ({_md_inline(cat_label)} — {_md_inline(note_date_text)})',
                 '',
                 f'- **Attribution:** {_md_inline(note["attribution"])}',
                 f'- **Origin:** {_md_inline(origin_note)}',
                 f'- **Category:** {_md_inline(cat_label)}',
-                f'- **Date:** {_md_inline(note["note_date"])}',
+                f'- **Date:** {_md_inline(note_date_text)}',
             ])
             if note_source:
                 out.append(f'- **Source / surface:** {_md_inline(note_source)}')
@@ -2308,16 +2505,17 @@ def render_markdown(
                 ])
                 continue
             cat_label = WORK_NOTE_CATEGORY_LABELS.get(note['note_category'], note['note_category'])
+            note_date_text = _apply_note_field_redactions(note, 'note_date', note['note_date'], entry_redactions)
             note_source = _apply_note_field_redactions(note, 'source', note['source'], entry_redactions)
             note_text = _apply_note_field_redactions(note, 'text', note['text'], entry_redactions)
             agent_name = note['dictated_by']['name'] if note.get('dictated_by') else 'Agent'
             out.extend([
-                f'#### Pending Work note ({_md_inline(cat_label)} — {_md_inline(note["note_date"])})',
+                f'#### Pending Work note ({_md_inline(cat_label)} — {_md_inline(note_date_text)})',
                 '',
                 f'- **Attribution:** {_md_inline(note["attribution"])}',
                 f'- **Dictated by:** Agent: {_md_inline(agent_name)}',
                 f'- **Category:** {_md_inline(cat_label)}',
-                f'- **Date:** {_md_inline(note["note_date"])}',
+                f'- **Date:** {_md_inline(note_date_text)}',
             ])
             if note_source:
                 out.append(f'- **Source / surface:** {_md_inline(note_source)}')
@@ -3609,16 +3807,15 @@ def _apply_note_field_segments(
     raw_value: str,
     entry_redactions: dict[tuple[str, str], list[ActiveRedaction]],
 ) -> list[RedactedSegment]:
-    candidate_ids: list[str] = []
-    for key in ('content_entry_id', 'latest_entry_id', 'created_entry_id'):
-        eid = str(note.get(key) or '').strip()
-        if eid and eid not in candidate_ids:
-            candidate_ids.append(eid)
-    combined: list[ActiveRedaction] = []
-    for eid in candidate_ids:
-        combined.extend(entry_redactions.get((eid, f'details.{field}'), []))
+    combined = _note_field_redactions(note, field, raw_value, entry_redactions)
     segments, _ = apply_redactions_to_segments(raw_value, combined)
     return segments
+
+
+def _html_time_or_redacted_segments(raw_iso: str, segs: list[RedactedSegment]) -> _TrustedHtml:
+    if any(seg.kind == 'redaction' for seg in segs):
+        return _html_segments(segs)
+    return _html_time(raw_iso)
 
 
 def _render_html_work_note(
@@ -3643,6 +3840,8 @@ def _render_html_work_note(
             '</article></li>'
         )
     cat_label = WORK_NOTE_CATEGORY_LABELS.get(note['note_category'], note['note_category'])
+    date_segs = _apply_note_field_segments(note, 'note_date', note['note_date'], entry_redactions)
+    date_display = _segments_to_text(date_segs)
     source_segs = (
         _apply_note_field_segments(note, 'source', note['source'], entry_redactions)
         if note.get('source')
@@ -3652,7 +3851,7 @@ def _render_html_work_note(
     pairs = [
         ('Attribution', note['attribution']),
         ('Category', cat_label),
-        ('Date', _html_time(note['note_date'])),
+        ('Date', _html_time_or_redacted_segments(note['note_date'], date_segs)),
     ]
     if pending:
         agent_name = note['dictated_by']['name'] if note.get('dictated_by') else 'Agent'
@@ -3673,9 +3872,9 @@ def _render_html_work_note(
         ('Dictated text (unconfirmed)' if pending else 'Note text', _html_value_from_segments(text_segs))
     )
     heading = (
-        f'Pending Work note ({cat_label} — {note["note_date"]})'
+        f'Pending Work note ({cat_label} — {date_display})'
         if pending
-        else f'Work note ({cat_label} — {note["note_date"]})'
+        else f'Work note ({cat_label} — {date_display})'
     )
     return (
         f'<li id="{_esc(anchor_id)}"><article class="entry-card">'
@@ -3724,18 +3923,25 @@ def _render_html_attachment(
         return segs
 
     src_segs = _att_detail_segs('source_label', att.source_label)
+    date_segs = _att_detail_segs('event_date', att.event_date)
     fn_segs = _att_detail_segs('raw_filename', att.raw_filename)
     sha_segs = _att_detail_segs('content_sha256', att.content_sha256)
+    archived_segs = _att_detail_segs('archived_at', att.archived_at) if att.archived_at else []
     note_segs = _att_detail_segs('note', att.attach_note)
     pairs = [
         ('Attachment ID', _html_code(att.attachment_id)),
         ('Kind', kind_label),
         ('Source label', _html_segments(src_segs)),
-        ('Date', _html_time(att.event_date)),
+        ('Date', _html_time_or_redacted_segments(att.event_date, date_segs)),
         ('Filename', _TrustedHtml(f'{_html_segments(fn_segs).html} ({_html_code(att.extension).html})')),
         ('Byte size', f'{att.byte_size:,} bytes'),
         ('Content SHA-256', _html_code_segments(sha_segs)),
-        ('Archived (UTC)', _html_time(att.archived_at) if att.archived_at else 'Not recorded'),
+        (
+            'Archived (UTC)',
+            _html_time_or_redacted_segments(att.archived_at, archived_segs)
+            if att.archived_at
+            else 'Not recorded',
+        ),
         (
             'Attached in entry',
             _TrustedHtml(f'#{att.attached_seq} ({_html_time(att.attached_at).html}, {_esc(att.attached_by)})'),
@@ -3773,7 +3979,7 @@ def _render_html_attachment(
                 '(binary/structured attachment is preserved byte-identically in private archive without inline rendering).'
             ),
         ))
-    heading = f'Evidence attachment: {_segments_to_text(src_segs)} — {_segments_to_text(fn_segs)} ({att.event_date})'
+    heading = f'Evidence attachment: {_segments_to_text(src_segs)} — {_segments_to_text(fn_segs)} ({_segments_to_text(date_segs)})'
     return (
         f'<li id="{_esc(anchor_id)}"><article class="entry-card">'
         f'<h4>{_esc(heading)}</h4>'

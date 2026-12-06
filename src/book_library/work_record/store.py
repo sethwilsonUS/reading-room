@@ -49,6 +49,7 @@ from .conversations import (
     validate_conversation_id,
     validate_conversation_title,
     validate_link_note,
+    validate_source_path_string,
 )
 from .export import is_entry_chain_tampered, render_html, render_markdown, safe_export_filename, summarize_entries
 from .fingerprint import (
@@ -108,6 +109,7 @@ from .models import (
     validate_iso_date,
     validate_line,
     validate_multiline,
+    validate_preserved_line,
     validate_producer,
     validate_timestamp,
     validate_work_note_category,
@@ -1992,6 +1994,8 @@ class WorkRecordStore:
         expected_source_label: str | None = None,
         expected_event_date: str | None = None,
         expected_raw_filename: str | None = None,
+        expected_source_path: str | None = None,
+        expected_archived_at: str | None = None,
     ) -> tuple[ArchivedAttachment | None, bytes | None, str | None, str]:
         """Verify an archived evidence attachment directory on disk without mutating anything."""
         try:
@@ -2146,7 +2150,36 @@ class WorkRecordStore:
                 'attachment_meta_mismatch',
                 f'Archived attachment filename for {cleaned_aid!r} does not match its chained work-record entry.',
             )
+        if expected_source_path and meta.source_path != expected_source_path:
+            return (
+                meta,
+                raw_bytes,
+                'attachment_meta_mismatch',
+                f'Archived attachment source path for {cleaned_aid!r} does not match its chained work-record entry.',
+            )
+        if expected_archived_at and meta.archived_at != expected_archived_at:
+            return (
+                meta,
+                raw_bytes,
+                'attachment_meta_mismatch',
+                f'Archived attachment timestamp for {cleaned_aid!r} does not match its chained work-record entry.',
+            )
         return meta, raw_bytes, None, ''
+
+    _STRUCTURED_WORK_NOTE_KEYS: frozenset[str] = frozenset({
+        'note_id',
+        'note_date',
+        'note_category',
+        'text',
+        'confirmation_status',
+    })
+    _STRUCTURED_ATTACHMENT_KEYS: frozenset[str] = frozenset({
+        'attachment_id',
+        'kind',
+        'content_sha256',
+        'byte_size',
+        'raw_filename',
+    })
 
     def _verify_referenced_attachments_with_cache(
         self,
@@ -2154,16 +2187,18 @@ class WorkRecordStore:
         entries: list[WorkRecordEntry],
     ) -> tuple[
         list[VerificationIssue],
-        dict[tuple[str, str, int, str, str, str, str, str], tuple[ArchivedAttachment | None, str | None, str]],
+        dict[tuple[str, str, int, str, str, str, str, str, str, str], tuple[ArchivedAttachment | None, str | None, str]],
     ]:
         malformed_issues: list[VerificationIssue] = []
-        to_check: list[tuple[int, str, str, int, str, str, str, str, str]] = []
-        checked: set[tuple[str, str, int, str, str, str, str, str]] = set()
+        to_check: list[tuple[int, str, str, int, str, str, str, str, str, str, str]] = []
+        checked: set[tuple[str, str, int, str, str, str, str, str, str, str]] = set()
         linked_ids: set[str] = set()
 
         for entry in entries:
             if entry.entry_type == 'evidence_attached':
                 details = entry.details
+                if not (set(details.keys()) & self._STRUCTURED_ATTACHMENT_KEYS):
+                    continue
                 try:
                     aid = validate_attachment_id(details.get('attachment_id'))
                     expected_sha = validate_hex64(details.get('content_sha256'), 'Evidence attachment SHA-256')
@@ -2179,7 +2214,9 @@ class WorkRecordStore:
                         required=True,
                     )
                     expected_date = validate_iso_date(details.get('event_date'), 'Evidence attachment date')
-                    expected_fn = validate_line(details.get('raw_filename'), 'Evidence filename', maximum=255, required=True)
+                    expected_fn = validate_preserved_line(details.get('raw_filename'), 'Evidence filename', maximum=255, required=True)
+                    expected_src_path = validate_source_path_string(details.get('source_path'))
+                    expected_archived_at = validate_timestamp(details.get('archived_at'), 'Archived timestamp')
                 except ValueError as exc:
                     malformed_issues.append(
                         VerificationIssue(
@@ -2199,11 +2236,15 @@ class WorkRecordStore:
                     expected_src,
                     expected_date,
                     expected_fn,
+                    expected_src_path,
+                    expected_archived_at,
                 )
                 if key not in checked:
                     checked.add(key)
                     to_check.append((entry.seq, *key))
             elif entry.entry_type == 'evidence_unlinked':
+                if not (set(entry.details.keys()) & self._STRUCTURED_ATTACHMENT_KEYS):
+                    continue
                 try:
                     aid = validate_attachment_id(entry.details.get('attachment_id'))
                 except ValueError as exc:
@@ -2233,14 +2274,14 @@ class WorkRecordStore:
             _att_root: Path,
         ) -> tuple[
             list[VerificationIssue],
-            dict[tuple[str, str, int, str, str, str, str, str], tuple[ArchivedAttachment | None, str | None, str]],
+            dict[tuple[str, str, int, str, str, str, str, str, str, str], tuple[ArchivedAttachment | None, str | None, str]],
         ]:
             issues: list[VerificationIssue] = []
             cache: dict[
-                tuple[str, str, int, str, str, str, str, str],
+                tuple[str, str, int, str, str, str, str, str, str, str],
                 tuple[ArchivedAttachment | None, str | None, str],
             ] = {}
-            for seq, aid, exp_sha, exp_size, exp_kind, exp_ext, exp_src, exp_date, exp_fn in to_check:
+            for seq, aid, exp_sha, exp_size, exp_kind, exp_ext, exp_src, exp_date, exp_fn, exp_src_path, exp_arch_at in to_check:
                 meta, _, code, message = self._inspect_attachment_archive(
                     record_id,
                     aid,
@@ -2251,8 +2292,10 @@ class WorkRecordStore:
                     expected_source_label=exp_src,
                     expected_event_date=exp_date,
                     expected_raw_filename=exp_fn,
+                    expected_source_path=exp_src_path,
+                    expected_archived_at=exp_arch_at,
                 )
-                cache[(aid, exp_sha, exp_size, exp_kind, exp_ext, exp_src, exp_date, exp_fn)] = (
+                cache[(aid, exp_sha, exp_size, exp_kind, exp_ext, exp_src, exp_date, exp_fn, exp_src_path, exp_arch_at)] = (
                     meta,
                     code,
                     message,
@@ -2264,8 +2307,8 @@ class WorkRecordStore:
         archive_issues, archive_cache = self._read_attachments_synchronized(record_id, _check_all)
         return malformed_issues + archive_issues, archive_cache
 
-    @staticmethod
-    def _verify_work_notes(entries: list[WorkRecordEntry]) -> list[VerificationIssue]:
+    @classmethod
+    def _verify_work_notes(cls, entries: list[WorkRecordEntry]) -> list[VerificationIssue]:
         """Verify append-only state transitions across Work note entries."""
         issues: list[VerificationIssue] = []
         note_states: dict[str, str] = {}
@@ -2273,6 +2316,8 @@ class WorkRecordStore:
             etype = entry.entry_type
             details = entry.details
             if etype == 'work_note':
+                if not (set(details.keys()) & cls._STRUCTURED_WORK_NOTE_KEYS):
+                    continue
                 raw_nid = details.get('note_id')
                 if not isinstance(raw_nid, str) or not raw_nid.strip():
                     issues.append(
@@ -2295,6 +2340,8 @@ class WorkRecordStore:
                     continue
                 note_states[nid] = 'pending_confirmation' if entry.actor.kind == 'agent' else 'confirmed'
             elif etype == 'work_note_confirmed':
+                if not (set(details.keys()) & cls._STRUCTURED_WORK_NOTE_KEYS):
+                    continue
                 nid = str(details.get('note_id') or '').strip()
                 if nid not in note_states or note_states[nid] != 'pending_confirmation':
                     issues.append(
@@ -2307,6 +2354,8 @@ class WorkRecordStore:
                     continue
                 note_states[nid] = 'confirmed'
             elif etype == 'work_note_edited':
+                if not (set(details.keys()) & cls._STRUCTURED_WORK_NOTE_KEYS):
+                    continue
                 nid = str(details.get('note_id') or '').strip()
                 if nid not in note_states or note_states[nid] == 'dismissed':
                     issues.append(
@@ -2319,6 +2368,8 @@ class WorkRecordStore:
                     continue
                 note_states[nid] = 'confirmed'
             elif etype == 'work_note_dismissed':
+                if not (set(details.keys()) & cls._STRUCTURED_WORK_NOTE_KEYS):
+                    continue
                 nid = str(details.get('note_id') or '').strip()
                 if nid not in note_states or note_states[nid] != 'pending_confirmation':
                     issues.append(
@@ -2595,9 +2646,27 @@ class WorkRecordStore:
                             )
                         )
                         continue
+                    resolved_fields: dict[str, tuple[str | None, ValueError | None]] = {}
                     for red in reds:
+                        if red.field not in resolved_fields:
+                            try:
+                                resolved_fields[red.field] = (
+                                    resolve_attachment_field_text(raw_bytes, meta.extension, red.field),
+                                    None,
+                                )
+                            except ValueError as exc:
+                                resolved_fields[red.field] = (None, exc)
+                        target_text, resolve_err = resolved_fields[red.field]
+                        if resolve_err is not None or target_text is None:
+                            att_issues.append(
+                                VerificationIssue(
+                                    code='invalid_redaction_target',
+                                    message=f'Redaction entry #{red.seq} has an invalid attachment target or span: {resolve_err}',
+                                    seq=red.seq,
+                                )
+                            )
+                            continue
                         try:
-                            target_text = resolve_attachment_field_text(raw_bytes, meta.extension, red.field)
                             validate_char_range(red.start, red.end, target_text)
                             expected_digest = validate_hex64(red.span_sha256, 'Redacted span SHA-256')
                         except ValueError as exc:
@@ -2636,7 +2705,7 @@ class WorkRecordStore:
         list[WorkRecordEntry],
         bool,
         dict[tuple[str, str, int | None, str, str, str], tuple[ArchivedConversation | None, str | None, str]],
-        dict[tuple[str, str, int, str, str, str, str, str], tuple[ArchivedAttachment | None, str | None, str]],
+        dict[tuple[str, str, int, str, str, str, str, str, str, str], tuple[ArchivedAttachment | None, str | None, str]],
     ]:
         result, parsed = self._read_chain_only_unlocked(record_id, record_dir)
         chain_valid = result.valid
@@ -2671,7 +2740,7 @@ class WorkRecordStore:
         list[WorkRecordEntry],
         bool,
         dict[tuple[str, str, int | None, str, str, str], tuple[ArchivedConversation | None, str | None, str]],
-        dict[tuple[str, str, int, str, str, str, str, str], tuple[ArchivedAttachment | None, str | None, str]],
+        dict[tuple[str, str, int, str, str, str, str, str, str, str], tuple[ArchivedAttachment | None, str | None, str]],
     ]:
         """Read and verify a record (retaining request-local archive check results) safely against lock creation."""
         lock_path = record_dir / LOCK_FILENAME
@@ -3047,7 +3116,7 @@ class WorkRecordStore:
         *,
         att_issues_by_seq: dict[int, str] | None = None,
         verified_archive_cache: dict[
-            tuple[str, str, int, str, str, str, str, str],
+            tuple[str, str, int, str, str, str, str, str, str, str],
             tuple[ArchivedAttachment | None, str | None, str],
         ] | None = None,
     ) -> list[dict[str, Any]]:
@@ -3097,7 +3166,7 @@ class WorkRecordStore:
                 'integrity_error': integrity_error,
             }
 
-        pending_keys: list[tuple[dict[str, Any], tuple[str, str, int, str, str, str, str, str]]] = []
+        pending_keys: list[tuple[dict[str, Any], tuple[str, str, int, str, str, str, str, str, str, str]]] = []
         all_cached = True
         for item in items:
             aid = item['attachment_id']
@@ -3110,6 +3179,8 @@ class WorkRecordStore:
                 str(item.get('source_label') or ''),
                 str(item.get('event_date') or ''),
                 str(item.get('raw_filename') or ''),
+                str(item.get('source_path') or ''),
+                str(item.get('archived_at') or ''),
             )
             pending_keys.append((item, key))
             if key not in cache:
@@ -3124,7 +3195,18 @@ class WorkRecordStore:
                 if key in cache:
                     meta, code, err_msg = cache[key]
                 else:
-                    aid, exp_sha, exp_size, exp_kind, exp_ext, exp_src, exp_date, exp_fn = key
+                    (
+                        aid,
+                        exp_sha,
+                        exp_size,
+                        exp_kind,
+                        exp_ext,
+                        exp_src,
+                        exp_date,
+                        exp_fn,
+                        exp_src_path,
+                        exp_arch_at,
+                    ) = key
                     meta, _, code, err_msg = self._inspect_attachment_archive(
                         record_id,
                         aid,
@@ -3135,6 +3217,8 @@ class WorkRecordStore:
                         expected_source_label=exp_src or None,
                         expected_event_date=exp_date or None,
                         expected_raw_filename=exp_fn or None,
+                        expected_source_path=exp_src_path or None,
+                        expected_archived_at=exp_arch_at or None,
                     )
                 enriched.append(_build_row(item, meta, code, err_msg))
             return enriched
@@ -3150,7 +3234,7 @@ class WorkRecordStore:
         list[WorkRecordEntry],
         bool,
         dict[tuple[str, str, int | None, str, str, str], tuple[ArchivedConversation | None, str | None, str]],
-        dict[tuple[str, str, int, str, str, str, str, str], tuple[ArchivedAttachment | None, str | None, str]],
+        dict[tuple[str, str, int, str, str, str, str, str, str, str], tuple[ArchivedAttachment | None, str | None, str]],
         bool,
     ]:
         """Read verification, archive caches, entries, and file presence atomically with lock-creation retry."""
@@ -3200,7 +3284,7 @@ class WorkRecordStore:
                 tuple[ArchivedConversation | None, str | None, str],
             ] = {}
             att_cache: dict[
-                tuple[str, str, int, str, str, str, str, str],
+                tuple[str, str, int, str, str, str, str, str, str, str],
                 tuple[ArchivedAttachment | None, str | None, str],
             ] = {}
         else:
@@ -3805,7 +3889,8 @@ class WorkRecordStore:
 
             summary_candidate = f'Dismissed pending agent Work note ({cleaned_nid}).'
             if cleaned_reason:
-                summary_candidate = f'{summary_candidate} Reason: {cleaned_reason}'
+                collapsed_reason = ' '.join(cleaned_reason.split())
+                summary_candidate = f'{summary_candidate} Reason: {collapsed_reason}'
             if len(summary_candidate) > MAX_SUMMARY:
                 summary_candidate = summary_candidate[: MAX_SUMMARY - 1].rstrip() + '…'
 
@@ -3965,6 +4050,7 @@ class WorkRecordStore:
         if cleaned_note:
             details['note'] = cleaned_note
 
+        append_attempted = False
         try:
             with self._write_lock(record_dir):
                 verification, parsed = self._recover_pending_unlocked(cleaned_record_id, record_dir)
@@ -3974,6 +4060,7 @@ class WorkRecordStore:
                         f'Cannot attach evidence to tampered work record {cleaned_record_id!r}: {first_msg}',
                         verification=verification,
                     )
+                append_attempted = True
                 entry = self._append_entry_unlocked(
                     cleaned_record_id,
                     record_dir,
@@ -3989,8 +4076,22 @@ class WorkRecordStore:
                     timestamp=timestamp,
                 )
         except Exception:
-            if _lstat_optional(att_dir) is not None:
-                shutil.rmtree(att_dir, ignore_errors=True)
+            if not append_attempted:
+                if _lstat_optional(att_dir) is not None:
+                    shutil.rmtree(att_dir, ignore_errors=True)
+            else:
+                definitive_no_commit = False
+                try:
+                    has_pending = _lstat_optional(record_dir / PENDING_FILENAME) is not None
+                    log_path = record_dir / LOG_FILENAME
+                    if not has_pending:
+                        has_log, raw_log = _read_optional_ordinary_bytes(log_path, 'Work-record log file')
+                        if not has_log or att_id.encode('utf-8') not in (raw_log or b''):
+                            definitive_no_commit = True
+                except OSError:
+                    definitive_no_commit = False
+                if definitive_no_commit and _lstat_optional(att_dir) is not None:
+                    shutil.rmtree(att_dir, ignore_errors=True)
             raise
 
         return {
@@ -4167,6 +4268,8 @@ class WorkRecordStore:
                 expected_src = item.get('source_label') or None
                 expected_date = item.get('event_date') or None
                 expected_fn = item.get('raw_filename') or None
+                expected_src_path = item.get('source_path') or None
+                expected_arch_at = item.get('archived_at') or None
                 meta, raw_bytes, code, err_msg = self._inspect_attachment_archive(
                     record_id,
                     aid,
@@ -4177,6 +4280,8 @@ class WorkRecordStore:
                     expected_source_label=expected_src,
                     expected_event_date=expected_date,
                     expected_raw_filename=expected_fn,
+                    expected_source_path=expected_src_path,
+                    expected_archived_at=expected_arch_at,
                 )
                 attached_seq = item.get('attached_seq')
                 link_issue = issue_map.get(attached_seq) if is_strict_int(attached_seq) else None

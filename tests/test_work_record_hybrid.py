@@ -612,3 +612,224 @@ def test_work_record_package_pure_stdlib_and_agent_show_bounding(tmp_path: Path,
     payload = json.loads(out)
     assert payload.get('bounded') is True
     assert len(payload['work_notes'][0]['text']) < len(long_text)
+
+
+def test_audit_regressions_summary_date_redactions_legacy_rollback_budget_whitespace_and_provenance(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+):
+    from book_library.work_record import store as store_mod
+    from book_library.work_record.hybrid import ATTACHMENT_META_FILENAME, read_attachment_source_file
+
+    root, lib, _course_id, pid = _setup_course_project(tmp_path)
+    store = work_records.work_record_store(lib)
+    ext_dir = tmp_path / 'external'
+    ext_dir.mkdir()
+
+    # #10: max_bytes > MAX_ATTACHMENT_BYTES rejected
+    ok_file = ext_dir / 'ok.txt'
+    ok_file.write_text('normal text', encoding='utf-8')
+    with pytest.raises(ValueError, match='between 1 and'):
+        read_attachment_source_file(ok_file, max_bytes=MAX_ATTACHMENT_BYTES + 1)
+
+    # #7: filename with leading whitespace archives and verifies cleanly
+    ws_file = ext_dir / ' leading.txt'
+    ws_file.write_text('Leading space filename content.', encoding='utf-8')
+    att_ws = lib.attach_work_record_evidence(
+        pid,
+        str(ws_file),
+        kind='external_chat',
+        source_label='SecretChatLabel99',
+        event_date='2026-12-09',
+        note='SecretAttachmentNote88 ' + ('N' * 120),
+    )
+    aid_ws = att_ws['attachment']['attachment_id']
+    assert att_ws['attachment']['raw_filename'] == ' leading.txt'
+    assert lib.verify_work_record(pid)['valid'] is True
+
+    # #12: external_chat attachment & agent-dictated pending work note MUST NOT inflate agent_action_count
+    agent_note = store.add_work_note(
+        pid,
+        note_category='research',
+        text='OriginalSecretText77 before revision.',
+        note_date='2026-12-08',
+        source='OriginalSource66',
+        actor=Actor.agent('codex'),
+    )
+    nid_edited = agent_note.details['note_id']
+    shown_pre = lib.project_work_record(pid)
+    assert shown_pre['summary']['agent_action_count'] == 0
+
+    # #8: redact original agent note text BEFORE editing it, then edit text & verify old offsets do NOT corrupt revised text!
+    orig_off = agent_note.details['text'].index('OriginalSecretText77')
+    lib.redact_work_record_entry(
+        pid,
+        entry_id=agent_note.entry_id,
+        field='details.text',
+        start=orig_off,
+        end=orig_off + len('OriginalSecretText77'),
+        reason='Hide draft token',
+    )
+    edited_entry = lib.edit_work_note(
+        pid,
+        nid_edited,
+        text='CleanRevisedText44 with SensitiveNew55.',
+        note_date='2026-12-07',
+        revision_note='SensitiveRevNote33',
+    )
+
+    # #1 & #2: Redact note_date, edited text, attachment event_date, and attachment source_label ->
+    # verify BOTH cards (including <time>!) and generated timeline summaries redact every span!
+    lib.redact_work_record_entry(
+        pid,
+        entry_id=edited_entry['entry_id'],
+        field='details.text',
+        start=edited_entry['details']['text'].index('SensitiveNew55'),
+        end=edited_entry['details']['text'].index('SensitiveNew55') + len('SensitiveNew55'),
+        reason='Hide revised secret',
+    )
+    lib.redact_work_record_entry(
+        pid,
+        entry_id=edited_entry['entry_id'],
+        field='details.note_date',
+        start=0,
+        end=len('2026-12-07'),
+        reason='Hide note date',
+    )
+    att_entry_id = att_ws['entry']['entry_id']
+    lib.redact_work_record_entry(
+        pid,
+        entry_id=att_entry_id,
+        field='details.event_date',
+        start=0,
+        end=len('2026-12-09'),
+        reason='Hide att date',
+    )
+    lib.redact_work_record_entry(
+        pid,
+        entry_id=att_entry_id,
+        field='details.source_label',
+        start=0,
+        end=len('SecretChatLabel99'),
+        reason='Hide label',
+    )
+
+    md_out = lib.export_work_record(pid, fmt='markdown')['content']
+    html_out = lib.export_work_record(pid, fmt='html')['content']
+    for secret in ('OriginalSecretText77', 'SensitiveNew55', 'SecretChatLabel99', '2026-12-07', '2026-12-09'):
+        assert secret not in md_out, f'{secret} leaked in Markdown export'
+        assert secret not in html_out, f'{secret} leaked in HTML export'
+    assert 'CleanRevisedText44' in md_out
+    assert 'CleanRevisedText44' in html_out
+
+    # #11: multiline dismiss_work_note reason preserves newlines in details while collapsing in summary
+    agent_note2 = store.add_work_note(
+        pid,
+        note_category='discussion',
+        text='Pending note to dismiss.',
+        actor=Actor.agent('codex'),
+    )
+    dismissed = lib.dismiss_work_note(
+        pid,
+        agent_note2.details['note_id'],
+        reason='Line one\n\tLine two secret',
+    )
+    assert '\n' in dismissed['details']['reason']
+    assert '\n' not in dismissed['summary']
+    assert 'Line one Line two secret' in dismissed['summary']
+
+    # #5 & #6: Agent CLI list-evidence & work-record show enforce ONE cumulative budget
+    # and include revision_note / reason / source_label / attachment notes.
+    lib.update_project(pid, ai_policy_restrictions={'max_excerpt_chars': 100, 'max_excerpt_blocks': 1})
+    monkeypatch.setenv('LIBRARY_AGENT_NAME', 'codex')
+    rc_list, out_list, _ = _cli_main(monkeypatch, capsys, root, 'work-record', 'list-evidence', pid, '--json')
+    assert rc_list == 0
+    list_payload = json.loads(out_list)
+    assert list_payload['bounded'] is True
+    att_row = list_payload['linked_attachments'][0]
+    total_att_chars = len(att_row.get('source_label', '')) + len(att_row.get('note', ''))
+    assert total_att_chars <= 100
+
+    rc_show, out_show, _ = _cli_main(monkeypatch, capsys, root, 'work-record', 'show', pid, '--json')
+    assert rc_show == 0
+    show_payload = json.loads(out_show)
+    assert show_payload['bounded'] is True
+    # Entry prose consumed the shared 100-char unresolved budget before evidence_attachments!
+    assert show_payload['evidence_attachments'][0]['source_label'] == ''
+    assert show_payload['evidence_attachments'][0]['note'] == ''
+    monkeypatch.delenv('LIBRARY_AGENT_NAME', raising=False)
+
+    # #9: source_path / archived_at tampering in meta.json fails verify()
+    meta_path = root / '.library' / 'work-records' / ATTACHMENTS_DIRNAME / pid / aid_ws / ATTACHMENT_META_FILENAME
+    orig_meta_text = meta_path.read_text(encoding='utf-8')
+    bad_meta = json.loads(orig_meta_text)
+    bad_meta['source_path'] = '/tampered/elsewhere.txt'
+    meta_path.write_text(json.dumps(bad_meta), encoding='utf-8')
+    tampered_prov = lib.verify_work_record(pid)
+    assert tampered_prov['valid'] is False
+    assert any(i['code'] == 'attachment_meta_mismatch' for i in tampered_prov['issues'])
+    meta_path.write_text(orig_meta_text, encoding='utf-8')
+    assert lib.verify_work_record(pid)['valid'] is True
+
+    # #3: Uncertain chain failure after writing log retains archived bytes so recovery & verify succeed
+    uncertain_file = ext_dir / 'uncertain.txt'
+    uncertain_file.write_text('Uncertain commit attachment.', encoding='utf-8')
+    orig_atomic = store_mod._atomic_write_json
+
+    def _fail_on_head_json(target_path: Path, payload: dict):
+        if target_path.name == 'head.json':
+            raise OSError('simulated head write failure after log append')
+        return orig_atomic(target_path, payload)
+
+    monkeypatch.setattr(store_mod, '_atomic_write_json', _fail_on_head_json)
+    with pytest.raises(OSError, match='simulated head write failure'):
+        store.attach_evidence(
+            pid,
+            uncertain_file,
+            kind='process_evidence',
+            source_label='Uncertain commit file',
+        )
+    monkeypatch.undo()
+    # Recover pending/head -> attachment archive MUST still exist and pass verify!
+    lib.recover_work_record(pid)
+    rec_verify = lib.verify_work_record(pid)
+    assert rec_verify['valid'] is True
+    assert any(a['source_label'] == 'Uncertain commit file' for a in lib.list_work_record_attachments(pid)['linked_attachments'])
+
+    # #4: Legacy custom entry with entry_type='work_note' and empty details={} verifies cleanly
+    from book_library.work_record.chain import build_head, canonical_json, compute_content_hash
+    from book_library.work_record import GENESIS_HASH, HEAD_FILENAME, LOG_FILENAME, SCHEMA_VERSION
+    hist_dir = store.base_dir / 'legacy_rec_01'
+    hist_dir.mkdir(parents=True, exist_ok=True)
+    hist_payload = {
+        'schema_version': SCHEMA_VERSION,
+        'record_id': 'legacy_rec_01',
+        'seq': 1,
+        'entry_id': 'wre_legacy0001',
+        'timestamp': '2026-12-01T10:00:00+00:00',
+        'actor': Actor.user().to_dict(),
+        'producer': 'work_record',
+        'category': 'author_work',
+        'entry_type': 'work_note',
+        'attestation': 'user_attested',
+        'summary': 'Legacy unstructured note',
+        'details': {},
+        'prev_hash': GENESIS_HASH,
+    }
+    hist_payload['content_hash'] = compute_content_hash(hist_payload)
+    (hist_dir / LOG_FILENAME).write_text(canonical_json(hist_payload) + '\n', encoding='utf-8')
+    (hist_dir / HEAD_FILENAME).write_text(
+        canonical_json(
+            build_head(
+                record_id='legacy_rec_01',
+                entry_count=1,
+                head_seq=1,
+                head_hash=hist_payload['content_hash'],
+                updated_at=hist_payload['timestamp'],
+            )
+        )
+        + '\n',
+        encoding='utf-8',
+    )
+    assert store.verify('legacy_rec_01').valid is True

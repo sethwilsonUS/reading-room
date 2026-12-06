@@ -23,7 +23,6 @@ from .conversations import (
     _READ_CHUNK_BYTES,
     _open_parent_dir_no_symlink,
     _sanitize_utf8_text,
-    _validate_preserved_line,
     utc_imported_timestamp,
     validate_source_path_string,
 )
@@ -48,6 +47,7 @@ from .models import (
     validate_iso_date,
     validate_line,
     validate_multiline,
+    validate_preserved_line,
     validate_timestamp,
     validate_work_note_category,
 )
@@ -137,7 +137,7 @@ class ArchivedAttachment:
             extension=validate_attachment_extension(raw['extension']),
             content_sha256=validate_hex64(raw['content_sha256'], 'Evidence attachment SHA-256'),
             byte_size=raw['byte_size'],
-            raw_filename=_validate_preserved_line(raw['raw_filename'], 'Filename', maximum=255, required=True),
+            raw_filename=validate_preserved_line(raw['raw_filename'], 'Filename', maximum=255, required=True),
             source_path=validate_source_path_string(raw['source_path']),
             archived_at=validate_timestamp(raw['archived_at'], 'Archived timestamp'),
         )
@@ -191,7 +191,14 @@ def read_attachment_source_file(
 
     Returns ``(raw_bytes, sha256_hex, recorded_source_path, raw_filename, extension)``.
     """
-    cap = MAX_ATTACHMENT_BYTES if max_bytes is None else max_bytes
+    if max_bytes is None:
+        cap = MAX_ATTACHMENT_BYTES
+    else:
+        if not is_strict_int(max_bytes) or max_bytes < 1 or max_bytes > MAX_ATTACHMENT_BYTES:
+            raise ValueError(
+                f'Maximum attachment size override must be between 1 and {MAX_ATTACHMENT_BYTES:,} bytes.'
+            )
+        cap = max_bytes
     if isinstance(source_path, Path):
         raw_str = str(source_path)
     elif isinstance(source_path, str):
@@ -283,7 +290,7 @@ def read_attachment_source_file(
     else:
         recorded_path = str(Path.cwd() / candidate)
     recorded_path = validate_source_path_string(recorded_path)
-    raw_filename = _validate_preserved_line(leaf_name, 'Filename', maximum=255, required=True)
+    raw_filename = validate_preserved_line(leaf_name, 'Filename', maximum=255, required=True)
     return raw_bytes, hasher.hexdigest(), recorded_path, raw_filename, extension
 
 

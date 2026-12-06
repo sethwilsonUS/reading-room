@@ -744,6 +744,10 @@ _WORK_RECORD_DETAIL_PROSE_FIELDS: tuple[str, ...] = (
     'text',
     'page_witness_edition_evidence',
     'page_witness_identity',
+    'revision_note',
+    'reason',
+    'source',
+    'source_label',
 )
 
 
@@ -3994,6 +3998,7 @@ class AgentCheckpoint:
 
         result['bounded'] = any_bounded
         if proj_cap is not None:
+            remaining_proj = max(0, proj_cap - budget.get('__unresolved__', 0))
             for list_key in ('work_notes', 'pending_work_notes'):
                 note_list = result.get(list_key)
                 if not isinstance(note_list, list):
@@ -4001,24 +4006,45 @@ class AgentCheckpoint:
                 for note_item in note_list:
                     if not isinstance(note_item, dict):
                         continue
-                    clipped_note, _ = _clip_text_fields_in_budget(
+                    has_note_prose = any(
+                        isinstance(note_item.get(f), str) and bool(note_item.get(f))
+                        for f in ('text', 'source', 'dismiss_reason')
+                    )
+                    clipped_note, used_note = _clip_text_fields_in_budget(
                         note_item,
                         ('text', 'source', 'dismiss_reason'),
-                        proj_cap,
+                        remaining_proj,
                     )
-                    if clipped_note:
+                    remaining_proj = max(0, remaining_proj - used_note)
+                    if clipped_note or has_note_prose:
                         any_bounded = True
                     revs = note_item.get('revisions')
                     if isinstance(revs, list):
                         for rev in revs:
                             if isinstance(rev, dict):
-                                clipped_rev, _ = _clip_text_fields_in_budget(
+                                has_rev_prose = any(
+                                    isinstance(rev.get(f), str) and bool(rev.get(f))
+                                    for f in ('text', 'source', 'note')
+                                )
+                                clipped_rev, used_rev = _clip_text_fields_in_budget(
                                     rev,
                                     ('text', 'source', 'note'),
-                                    proj_cap,
+                                    remaining_proj,
                                 )
-                                if clipped_rev:
+                                remaining_proj = max(0, remaining_proj - used_rev)
+                                if clipped_rev or has_rev_prose:
                                     any_bounded = True
+            att_bounded, remaining_proj = self._bound_attachment_lists_in_budget(
+                result,
+                (
+                    ('evidence_attachments', ('source_label', 'note')),
+                    ('unlinked_evidence_attachments', ('source_label', 'note', 'unlink_reason')),
+                    ('evidence_history', ('source_label', 'note', 'reason')),
+                ),
+                remaining_proj,
+            )
+            if att_bounded:
+                any_bounded = True
             if any_bounded:
                 proj_reason = f'Bounded excerpt enforced by Project AI policy: at most {proj_cap} characters per agent call.'
                 if proj_reason not in bound_reasons:
@@ -4032,6 +4058,53 @@ class AgentCheckpoint:
                 if any_bounded
                 else None
             )
+        )
+        return result
+
+    @staticmethod
+    def _bound_attachment_lists_in_budget(
+        container: dict[str, Any],
+        list_specs: tuple[tuple[str, tuple[str, ...]], ...],
+        remaining: int,
+    ) -> tuple[bool, int]:
+        """Bound evidence attachment prose fields under a single shared character budget."""
+        any_bounded = False
+        cur_remaining = max(0, remaining)
+        for list_key, fields in list_specs:
+            items = container.get(list_key)
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                has_prose = any(isinstance(item.get(f), str) and bool(item.get(f)) for f in fields)
+                clipped, used = _clip_text_fields_in_budget(item, fields, cur_remaining)
+                cur_remaining = max(0, cur_remaining - used)
+                if clipped or has_prose:
+                    any_bounded = True
+        return any_bounded, cur_remaining
+
+    def apply_attachment_list_bounds(self, result: dict[str, Any]) -> dict[str, Any]:
+        """Bound evidence attachment listings returned by ``work-record list-evidence`` under Project AI policy."""
+        proj_cap = self._project_excerpt_cap()
+        if proj_cap is None:
+            result['bounded'] = False
+            result['bound_reason'] = None
+            return result
+        any_bounded, _ = self._bound_attachment_lists_in_budget(
+            result,
+            (
+                ('linked_attachments', ('source_label', 'note')),
+                ('unlinked_attachments', ('source_label', 'note', 'unlink_reason')),
+                ('history', ('source_label', 'note', 'reason')),
+            ),
+            proj_cap,
+        )
+        result['bounded'] = any_bounded
+        result['bound_reason'] = (
+            f'Bounded excerpt enforced by Project AI policy: at most {proj_cap} characters per agent call.'
+            if any_bounded
+            else None
         )
         return result
 

@@ -548,6 +548,7 @@ export function WorkRecordSection({
   const helperFrameRef = useRef<number | null>(null);
   const dialogErrorFrameRef = useRef<number | null>(null);
   const copyFrameRef = useRef<number | null>(null);
+  const cancelEditFrameRef = useRef<number | null>(null);
 
   const workRecordHeadingRef = useRef<HTMLHeadingElement>(null);
   const toggleButtonRef = useRef<HTMLButtonElement>(null);
@@ -557,6 +558,7 @@ export function WorkRecordSection({
   const fingerprintInputRef = useRef<HTMLInputElement>(null);
   const verifyFpSubmitRef = useRef<HTMLButtonElement>(null);
   const workNotesHeadingRef = useRef<HTMLHeadingElement>(null);
+  const editNoteTriggerRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const addNoteSubmitRef = useRef<HTMLButtonElement>(null);
   const attachmentsHeadingRef = useRef<HTMLHeadingElement>(null);
   const attachSubmitRef = useRef<HTMLButtonElement>(null);
@@ -579,8 +581,47 @@ export function WorkRecordSection({
       if (helperFrameRef.current !== null) cancelAnimationFrame(helperFrameRef.current);
       if (dialogErrorFrameRef.current !== null) cancelAnimationFrame(dialogErrorFrameRef.current);
       if (copyFrameRef.current !== null) cancelAnimationFrame(copyFrameRef.current);
+      if (cancelEditFrameRef.current !== null) cancelAnimationFrame(cancelEditFrameRef.current);
     };
   }, []);
+
+  const cancelNoteEdit = useCallback((noteId: string) => {
+    setEditingNote(null);
+    if (cancelEditFrameRef.current !== null) cancelAnimationFrame(cancelEditFrameRef.current);
+    cancelEditFrameRef.current = requestAnimationFrame(() => {
+      cancelEditFrameRef.current = null;
+      if (mountedRef.current) {
+        editNoteTriggerRefs.current[noteId]?.focus();
+      }
+    });
+  }, []);
+
+  const closeNoteEditIfUnchanged = useCallback(
+    (
+      noteId: string,
+      submitted: {
+        noteId: string;
+        noteDate: string;
+        noteCategory: string;
+        source: string;
+        text: string;
+        revisionNote: string;
+      },
+    ) => {
+      setEditingNote((cur) =>
+        cur &&
+        cur.noteId === noteId &&
+        cur.noteDate === submitted.noteDate &&
+        cur.noteCategory === submitted.noteCategory &&
+        cur.source === submitted.source &&
+        cur.text === submitted.text &&
+        cur.revisionNote === submitted.revisionNote
+          ? null
+          : cur,
+      );
+    },
+    [],
+  );
 
   function clearHelperStatus() {
     if (helperFrameRef.current !== null) {
@@ -1774,6 +1815,9 @@ export function WorkRecordSection({
                             </button>
 
                             <button
+                              ref={(el) => {
+                                editNoteTriggerRefs.current[nid] = el;
+                              }}
                               type="button"
                               className="secondary"
                               aria-expanded={isEditingThis}
@@ -1821,9 +1865,11 @@ export function WorkRecordSection({
                                   },
                                   {
                                     onSuccess: () => {
-                                      setEditingNote((cur) => (cur?.noteId === nid ? null : cur));
+                                      closeNoteEditIfUnchanged(nid, submittedDraft);
                                     },
-                                    focusFallback: () => workNotesHeadingRef.current,
+                                    focusFallback: () =>
+                                      editNoteTriggerRefs.current[nid] ??
+                                      workNotesHeadingRef.current,
                                   },
                                 ).finally(() => {
                                   if (mountedRef.current) {
@@ -1919,7 +1965,7 @@ export function WorkRecordSection({
                                 <button
                                   type="button"
                                   className="secondary"
-                                  onClick={() => setEditingNote(null)}
+                                  onClick={() => cancelNoteEdit(nid)}
                                 >
                                   Cancel
                                 </button>
@@ -2083,6 +2129,9 @@ export function WorkRecordSection({
                       <>
                         <div className="work-record-note-actions">
                           <button
+                            ref={(el) => {
+                              editNoteTriggerRefs.current[nid] = el;
+                            }}
                             type="button"
                             className="secondary"
                             aria-expanded={isEditingThis}
@@ -2129,9 +2178,10 @@ export function WorkRecordSection({
                                 },
                                 {
                                   onSuccess: () => {
-                                    setEditingNote((cur) => (cur?.noteId === nid ? null : cur));
+                                    closeNoteEditIfUnchanged(nid, submittedDraft);
                                   },
-                                  focusFallback: () => workNotesHeadingRef.current,
+                                  focusFallback: () =>
+                                    editNoteTriggerRefs.current[nid] ?? workNotesHeadingRef.current,
                                 },
                               ).finally(() => {
                                 if (mountedRef.current) {
@@ -2227,7 +2277,7 @@ export function WorkRecordSection({
                               <button
                                 type="button"
                                 className="secondary"
-                                onClick={() => setEditingNote(null)}
+                                onClick={() => cancelNoteEdit(nid)}
                               >
                                 Cancel
                               </button>

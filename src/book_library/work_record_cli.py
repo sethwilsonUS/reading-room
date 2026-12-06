@@ -435,6 +435,7 @@ def run(lib, args) -> dict[str, Any]:
         )
         if checkpoint is not None:
             checkpoint.enforce_project_policy('work-record list-evidence')
+            return checkpoint.apply_attachment_list_bounds(lib.list_work_record_attachments(project_id))
         return lib.list_work_record_attachments(project_id)
     if action == 'enable':
         assert_author_only_cli(

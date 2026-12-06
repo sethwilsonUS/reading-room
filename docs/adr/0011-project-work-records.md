@@ -131,10 +131,9 @@ Integrity, retention, and export:
 - **Author-controlled disclosure:** The author keeps the work record's contents in
   private local storage and reveals them only when asked. Sharing or pasting a
   fingerprint reveals no record contents.
-- **Honest status scope:** **Work notes** (including agent-dictated pending
-  confirmation), **Evidence attachments**, local snapshot-and-diff proofreading
-  reconciliation, and local `.docx`/`.pdf` **Submission seals** remain **planned**
-  until implemented in subsequent releases.
+- **Honest status scope:** Local snapshot-and-diff proofreading reconciliation and
+  local `.docx`/`.pdf` **Submission seals** remain **planned** until implemented in
+  subsequent releases.
 
 ## Considered options
 
