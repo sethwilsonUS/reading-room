@@ -596,6 +596,7 @@ describe('reading page behavior carried forward from server-rendered markup', ()
     expect(screen.queryByText(/Exact-text search only/i)).toBeNull();
   });
 
+<<<<<<< HEAD
   it('sends book records to local Zotero with graceful unavailable feedback and downloads CSL-JSON', async () => {
     const user = userEvent.setup();
     const unavailablePayload = {
@@ -784,6 +785,7 @@ describe('reading page behavior carried forward from server-rendered markup', ()
     }
   });
 
+<<<<<<< HEAD
   it('displays quotation receipt metadata on SelectionPage and resolves receipts cleanly on SelectionResolvePage', () => {
     const receipt = {
       receipt_id: 'receipt_abc123',
@@ -962,5 +964,93 @@ describe('reading page behavior carried forward from server-rendered markup', ()
     } finally {
       fetchMock.mockRestore();
     }
+  });
+
+  it('displays locator ladder provenance, distinct page-witness details, and standard_reference option on CitationPage', () => {
+    const citation = {
+      full_note: 'J. Synthetic, Synthetic Book, 42.',
+      short_note: 'Synthetic, Book, 42.',
+      bibliography: 'Synthetic, J. Synthetic Book.',
+      needs_review: false,
+      warnings: [
+        'Locator rung 1 (printed page): uses a recorded same-edition page witness rather than source page markers in this copy; verify the witness identity, edition evidence, and check date before submission.',
+      ],
+      locator: {
+        type: 'page',
+        value: '42',
+        display: '42',
+        verified: true,
+        origin: 'page_witness',
+        origin_label: 'Page witness',
+        rung: 'printed_page',
+        ladder_reason:
+          'Locator rung 1 (printed page): same-edition page witness “Logos Bible Software” checked by Jordan Reviewer on 2026-12-05.',
+        witness: {
+          witness_id: 'witness_123',
+          witness_identity: 'Logos Bible Software',
+          witness_kind: 'logos',
+          edition_evidence: 'Matched 2024 1st edition imprint.',
+          checked_by: 'Jordan Reviewer',
+          checked_at: '2026-12-05',
+          page: '42',
+        },
+      },
+    };
+    const { container } = view(
+      '/cite/p1?witness_saved=true',
+      'citation',
+      {
+        passage: {
+          id: 'p1',
+          work_id: 'w1',
+          title: 'Synthetic Book',
+          location: 'Book.docx · block 1',
+        },
+        section: { id: 's1', title: 'Chapter One' },
+        citation,
+        locator: {},
+        locator_type: '',
+        locator_value: '',
+        saved: false,
+        segment_id: '',
+        witness_saved: true,
+        page_witness: {
+          id: 'witness_123',
+          witness_identity: 'Logos Bible Software',
+          witness_kind: 'logos',
+          edition_evidence: 'Matched 2024 1st edition imprint.',
+          checked_by: 'Jordan Reviewer',
+          checked_at: '2026-12-05',
+          page: '42',
+        },
+      },
+      <CitationPage />,
+    );
+    expect(screen.getByRole('heading', { name: 'Locator ladder and provenance' })).toBeVisible();
+    expect(screen.getByText('Rung 1: Printed page')).toBeVisible();
+    expect(screen.getByText('Page witness')).toBeVisible();
+    expect(
+      screen.getByRole('heading', {
+        name: 'Recorded page witness (distinct from source page markers)',
+      }),
+    ).toBeVisible();
+    expect(screen.getByText('Logos Bible Software (logos)')).toBeVisible();
+    expect(screen.getByText('Jordan Reviewer')).toBeVisible();
+    expect(screen.getByText('2026-12-05')).toBeVisible();
+    expect(
+      screen.getByText(/Same-edition page witness recorded\. Citation formats below/i),
+    ).toBeVisible();
+    expect(
+      within(screen.getByRole('combobox', { name: 'Locator type' }))
+        .getAllByRole('option')
+        .map((opt) => opt.getAttribute('value')),
+    ).toEqual(['page', 'standard_reference', 'chapter', 'section', 'paragraph', 'verse']);
+    for (const control of container.querySelectorAll(
+      'input:not([type="hidden"]),textarea,select',
+    )) {
+      expect(control).toHaveAccessibleName();
+    }
+    expect(screen.getByRole('button', { name: 'Revoke page witness' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Record page witness' })).toBeInTheDocument();
   });
 });

@@ -4661,8 +4661,8 @@ def test_append_jsonl_syncs_parent_dir_for_zero_length_leftover_and_preview_veri
                 'field': 'bibliography',
                 'value': {
                     'locator': {
-                        'type': 'section',
-                        'value': '7.2',
+                        'type': 'page',
+                        'value': '42–44',
                         'verified': True,
                         'evidence': 'Updated section bibliography locator.',
                     },
@@ -4673,7 +4673,7 @@ def test_append_jsonl_syncs_parent_dir_for_zero_length_leftover_and_preview_veri
             },
         )
         fresh_citation = lib.cite(passage_a)
-        assert fresh_citation['locator']['display'] == 'sec. 7.2'
+        assert fresh_citation['locator']['display'] == '42–44'
         assert fresh_citation['locator']['display'] != saved_derived_locator
         no_override_replay = lib.record_quotation_verification(
             proj['id'],

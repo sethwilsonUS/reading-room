@@ -305,6 +305,9 @@ def install_ui_routes(app: FastAPI, bundle_dir: Path) -> None:
             ("/api/ui/projects/{project_id}/work-record/redactions/remove", "post"),
             ("/api/ui/projects/{project_id}/work-record/delete", "post"),
             ("/api/ui/evaluation", "get"),
+            ("/api/page-witnesses", "get"),
+            ("/api/page-witnesses", "post"),
+            ("/api/page-witnesses/{witness_id}/revoke", "post"),
         ):
             op = schema.get("paths", {}).get(activity_path, {}).get(method)
             if isinstance(op, dict) and isinstance(op.get("responses"), dict):

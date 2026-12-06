@@ -1,19 +1,68 @@
 """Accessible citation views; the renderer and durable metadata live in shared services."""
 from __future__ import annotations
+from copy import deepcopy
 import json
 from urllib.parse import quote
 from fastapi import HTTPException, Query, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from .citations import _display as contributor_name
+from .page_witness import witness_payload_from_fields
 from .project_web import optional_project_choices
 from .projects import ProjectNotFoundError
 from .storage import stable
+from .ui_models import UiAction, UiError
 from .work_record import WorkRecordIntegrityError
 
 TEXT_FIELDS={'title':'Title','short_title':'Short title (optional)','publisher':'Publisher','year':'Publication year of this edition','edition':'Edition statement (optional)','volume':'Volume number (optional)','volume_title':'Volume title (optional)','url':'Stable source URL (optional)','doi':'DOI (optional)','format':'Format (for example, EPUB)'}
 SCRIPTURE_FIELDS={'bible_translation':'Bible translation — full name (Scripture only)', 'bible_translation_short':'Bible translation — abbreviation (optional)'}
-TEXT_FIELDS.update(SCRIPTURE_FIELDS)
-CONTRIBUTION_FIELDS=('title','short_title',*SCRIPTURE_FIELDS)
+SECTION_ONLY_FIELDS={**SCRIPTURE_FIELDS,'standard_reference':'Standard reference (optional, e.g. 3.21.5)'}
+TEXT_FIELDS.update(SECTION_ONLY_FIELDS)
+CONTRIBUTION_FIELDS=('title','short_title',*SECTION_ONLY_FIELDS)
+
+_WITNESS_POST_OPENAPI={
+    'requestBody':{'required':True,'content':{'application/json':{'schema':deepcopy(UiAction.model_json_schema())}}},
+    'parameters':[{'in':'header','name':'X-CSRF-Token','required':True,'schema':{'type':'string'}}],
+}
+_WITNESS_ERROR_RESPONSES={
+    400:{'model':UiError,'description':'Invalid page witness payload or edition mismatch'},
+    403:{'model':UiError,'description':'CSRF or origin check failed'},
+    404:{'model':UiError,'description':'Unknown target or witness'},
+    413:{'model':UiError,'description':'Request body too large'},
+    415:{'model':UiError,'description':'Unsupported request content type'},
+}
+
+
+async def load_target_witnesses(library, call, target_scope: str, target_id: str):
+    if not hasattr(library, 'page_witnesses'):
+        return None, []
+    try:
+        history = await call('page_witnesses', target_scope=target_scope, target_id=target_id, include_revoked=True)
+    except ValueError:
+        return None, []
+    active = next((w for w in history if w.get('active')), None)
+    return active, history
+
+
+def parse_witness_revoke_fields(data, identifier, *, witness_id: str | None = None):
+    if witness_id is None:
+        raw_wid = data.get('witness_id', '')
+        if not isinstance(raw_wid, str):
+            raise HTTPException(400, 'Invalid witness identifier.')
+        witness_id = identifier(raw_wid.strip())
+    raw_reason = data.get('reason', '')
+    if raw_reason is None:
+        raw_reason = ''
+    if not isinstance(raw_reason, str):
+        raise HTTPException(400, 'Revocation reason must be text.')
+    raw_req = data.get('request_id', '')
+    if raw_req is None:
+        raw_req = ''
+    if not isinstance(raw_req, str):
+        raise HTTPException(400, 'Request ID must be text.')
+    req_id = raw_req.strip() or None
+    if req_id:
+        identifier(req_id)
+    return witness_id, raw_reason.strip(), req_id
 
 
 def register_citation_routes(app, library, page, form, call, identifier):
@@ -23,16 +72,18 @@ def register_citation_routes(app, library, page, form, call, identifier):
         return {'type':data.get('locator_type','section'),'value':value,
                 'verified':data.get('locator_verified')=='yes','evidence':data.get('locator_evidence','').strip()}
 
-    async def render_citation(request,passage_id,locator=None,saved=False,segment=None,message=''):
-        result=await call('cite',identifier(passage_id),locator=locator,segment_id=identifier(segment) if segment else None)
+    async def render_citation(request,passage_id,locator=None,saved=False,segment=None,message='',witness_saved=False,witness_revoked=False):
+        clean_passage=identifier(passage_id)
+        result=await call('cite',clean_passage,locator=locator,segment_id=identifier(segment) if segment else None)
         reading=await call('read',passage_id,context=0)
         projects,projects_error=await optional_project_choices(library,call)
-        return page(request,'citation.html',title='Cite this passage',nav='books',citation=result,passage=reading['passage'],section=reading['section'],locator=locator or {},locator_type=(locator or {}).get('type',''),locator_value=(locator or {}).get('value',''),saved=saved,segment_id=segment or result.get('segment_id',''),projects=projects,projects_error=projects_error,message=message)
+        active_witness,witness_history=await load_target_witnesses(library,call,'passage',clean_passage)
+        return page(request,'citation.html',title='Cite this passage',nav='books',citation=result,passage=reading['passage'],section=reading['section'],locator=locator or {},locator_type=(locator or {}).get('type',''),locator_value=(locator or {}).get('value',''),saved=saved,segment_id=segment or result.get('segment_id',''),projects=projects,projects_error=projects_error,message=message,page_witness=active_witness,witness_history=witness_history,witness_saved=witness_saved,witness_revoked=witness_revoked)
 
     @app.get('/cite/{passage_id}')
-    async def citation_page(request:Request,passage_id:str,locator_type:str=Query('',max_length=20),locator_value:str=Query('',max_length=300),saved:bool=False,segment:str=Query('',max_length=160)):
+    async def citation_page(request:Request,passage_id:str,locator_type:str=Query('',max_length=20),locator_value:str=Query('',max_length=300),saved:bool=False,segment:str=Query('',max_length=160),witness_saved:bool=False,witness_revoked:bool=False):
         locator={'type':locator_type,'value':locator_value,'verified':False} if locator_value else None
-        return await render_citation(request,passage_id,locator,saved,segment)
+        return await render_citation(request,passage_id,locator,saved,segment,witness_saved=witness_saved,witness_revoked=witness_revoked)
 
     @app.post('/cite/{passage_id}/preview')
     async def preview_citation(request:Request,passage_id:str):
@@ -112,6 +163,55 @@ def register_citation_routes(app, library, page, form, call, identifier):
                 )
             raise
 
+    @app.post('/cite/{passage_id}/page-witness')
+    async def record_passage_witness(request:Request,passage_id:str):
+        clean_passage=identifier(passage_id)
+        data=await form(request)
+        payload=witness_payload_from_fields(data,target_scope='passage',target_id=clean_passage)
+        try:
+            await call('record_page_witness',payload)
+        except ValueError as exc:
+            raise HTTPException(400,str(exc)) from None
+        return RedirectResponse('/cite/'+quote(clean_passage,safe='')+'?witness_saved=true#citation-location',status_code=303)
+
+    @app.post('/cite/{passage_id}/page-witness/revoke')
+    async def revoke_passage_witness(request:Request,passage_id:str):
+        clean_passage=identifier(passage_id)
+        data=await form(request)
+        witness_id,reason,req_id=parse_witness_revoke_fields(data,identifier)
+        try:
+            await call('revoke_page_witness',witness_id,reason=reason,request_id=req_id)
+        except ValueError as exc:
+            raise HTTPException(400,str(exc)) from None
+        return RedirectResponse('/cite/'+quote(clean_passage,safe='')+'?witness_revoked=true#citation-location',status_code=303)
+
+    @app.get('/api/page-witnesses',responses={400:{'model':UiError,'description':'Invalid page witness query parameter or corrupt store'}})
+    async def api_list_page_witnesses(work_id:str|None=None,target_scope:str|None=None,target_id:str|None=None,include_revoked:bool=False):
+        try:
+            witnesses=await call('page_witnesses',work_id=identifier(work_id) if work_id else None,target_scope=target_scope,target_id=identifier(target_id) if target_id else None,include_revoked=include_revoked)
+        except ValueError as exc:
+            raise HTTPException(400,str(exc)) from None
+        return {'witnesses':witnesses,'count':len(witnesses)}
+
+    @app.post('/api/page-witnesses',openapi_extra=_WITNESS_POST_OPENAPI,responses=_WITNESS_ERROR_RESPONSES)
+    async def api_record_page_witness(request:Request):
+        data=await form(request)
+        payload=witness_payload_from_fields(data)
+        try:
+            return await call('record_page_witness',payload)
+        except ValueError as exc:
+            raise HTTPException(400,str(exc)) from None
+
+    @app.post('/api/page-witnesses/{witness_id}/revoke',openapi_extra=_WITNESS_POST_OPENAPI,responses=_WITNESS_ERROR_RESPONSES)
+    async def api_revoke_page_witness(request:Request,witness_id:str):
+        clean_id=identifier(witness_id)
+        data=await form(request)
+        _,reason,req_id=parse_witness_revoke_fields(data,identifier,witness_id=clean_id)
+        try:
+            return await call('revoke_page_witness',clean_id,reason=reason,request_id=req_id)
+        except ValueError as exc:
+            raise HTTPException(400,str(exc)) from None
+
     @app.get('/api/cite/{passage_id}')
     async def api_citation(passage_id:str,segment:str=Query('',max_length=160)):
         return await call('cite',identifier(passage_id),segment_id=identifier(segment) if segment else None)
@@ -127,6 +227,16 @@ def register_citation_routes(app, library, page, form, call, identifier):
         content='\n\n'.join(label+'\n'+values.get(key,result[key]) for label,key in [('Full note','full_note'),('Shortened note','short_note'),('Bibliography','bibliography')])
         if result.get('component_citations'):
             content='Choose the source component you used.\n\n'+'\n\n'.join(item['text_type'].replace('_',' ').capitalize()+': '+item['attribution']+'\n'+(item.get('markdown',item) if format=='md' else item)['full_note']+'\n'+item['links']['local_citation'] for item in result['component_citations'])
+        else:
+            loc=result.get('locator') if isinstance(result.get('locator'),dict) else {}
+            if loc:
+                origin_label=loc.get('origin_label') or loc.get('origin') or ''
+                rung=loc.get('rung') or ''
+                display=loc.get('display') or loc.get('value') or 'none'
+                content+=f"\n\nLocator ({rung}: {origin_label}): {display}"
+                if loc.get('origin')=='page_witness' and isinstance(loc.get('witness'),dict):
+                    w=loc['witness']
+                    content+=f"\nPage witness: {w.get('witness_identity','')} (checked by {w.get('checked_by','')} on {w.get('checked_at','')}; {w.get('edition_evidence','')})"
         if result.get('warnings'):content+='\n\nReview before citing:\n'+'\n'.join('- '+str(w) for w in result['warnings'])
         return Response(content+'\n',media_type='text/plain; charset=utf-8',headers={'Content-Disposition':f'attachment; filename="citation.{format}"'})
 
@@ -145,7 +255,7 @@ def register_citation_routes(app, library, page, form, call, identifier):
         target=await call('bibliography_record',identifier(target_id))
         container=await call('bibliography_record',target['work_id']) if target['is_section'] else target
         projects,projects_error=await optional_project_choices(library,call)
-        return page(request,'bibliography.html',title='Citation details',nav='books',target=target,fields={k:v for k,v in TEXT_FIELDS.items() if (target['is_section'] and k in CONTRIBUTION_FIELDS) or (not target['is_section'] and k not in SCRIPTURE_FIELDS)},roles=('authors','translators') if target['is_section'] else ('authors','editors','translators'),contributor_name=contributor_name,inherited_translators=container['record'].get('translators') or [],passage_id=identifier(passage) if passage else '',saved=saved,unchanged=unchanged,projects=projects,projects_error=projects_error)
+        return page(request,'bibliography.html',title='Citation details',nav='books',target=target,fields={k:v for k,v in TEXT_FIELDS.items() if (target['is_section'] and k in CONTRIBUTION_FIELDS) or (not target['is_section'] and k not in SECTION_ONLY_FIELDS)},roles=('authors','translators') if target['is_section'] else ('authors','editors','translators'),contributor_name=contributor_name,inherited_translators=container['record'].get('translators') or [],passage_id=identifier(passage) if passage else '',saved=saved,unchanged=unchanged,projects=projects,projects_error=projects_error)
 
     @app.post('/bibliography/{target_id}')
     async def save_bibliography(request:Request,target_id:str):
@@ -153,7 +263,7 @@ def register_citation_routes(app, library, page, form, call, identifier):
         passage=identifier(data['passage_id']) if data.get('passage_id') else ''
         evidence=data.get('evidence','').strip()
         if not evidence or len(evidence)>4000:raise HTTPException(400,'Give the title-page or publication details you checked, with a source location.')
-        text_fields={key:data.get(key,'').strip() for key in TEXT_FIELDS if (target['is_section'] and key in CONTRIBUTION_FIELDS) or (not target['is_section'] and key not in SCRIPTURE_FIELDS)}
+        text_fields={key:data.get(key,'').strip() for key in TEXT_FIELDS if (target['is_section'] and key in CONTRIBUTION_FIELDS) or (not target['is_section'] and key not in SECTION_ONLY_FIELDS)}
         if any(len(value)>2000 for value in text_fields.values()):raise HTTPException(400,'Please shorten the citation field to 2,000 characters or fewer.')
         patch=dict(text_fields)
         roles=('authors','translators') if target['is_section'] else ('authors','editors','translators')

@@ -2692,6 +2692,24 @@ class Library:
         from .unit_citations import record_target_usage
         return record_target_usage(self,scope,target_id,event,actor=actor,producer=producer)
 
+    def record_page_witness(self,payload):
+        from .page_witness import record_page_witness
+        return record_page_witness(self,payload)
+
+    def revoke_page_witness(self,witness_id,*,reason='',request_id=None):
+        from .page_witness import revoke_page_witness
+        return revoke_page_witness(self,witness_id,reason=reason,request_id=request_id)
+
+    def page_witnesses(self,*,work_id=None,target_scope=None,target_id=None,include_revoked=False):
+        from .page_witness import list_page_witnesses
+        return list_page_witnesses(
+            self,
+            work_id=work_id,
+            target_scope=target_scope,
+            target_id=target_id,
+            include_revoked=include_revoked,
+        )
+
     def bibliography_record(self,target_id):
         works,edits=self._effective(self._catalog())
         is_passage=False;section_id=None

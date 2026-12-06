@@ -40,12 +40,13 @@ RULE_URLS = [
     'https://guides.smu.edu/theologycitations/home',
 ]
 SCHEMA = {
-    'text_fields': ['title', 'short_title', 'publisher', 'year', 'edition', 'volume', 'volume_title', 'url', 'doi', 'format', 'bible_translation', 'bible_translation_short'],
+    'text_fields': ['title', 'short_title', 'publisher', 'year', 'edition', 'volume', 'volume_title', 'url', 'doi', 'format', 'standard_reference', 'bible_translation', 'bible_translation_short'],
     'name_fields': ['authors', 'editors', 'translators'],
     'name_examples': [{'given': 'Jane', 'family': 'Doe'}, {'literal': 'Liu Xinwu', 'short': 'Liu'}],
     'types': ['book', 'chapter', 'poem', 'entry', 'scripture'],
     'scripture_scopes': ['text_only', 'mixed'],
-    'locator_types': ['page', 'chapter', 'section', 'paragraph', 'verse'],
+    'locator_types': ['page', 'standard_reference', 'chapter', 'section', 'paragraph', 'verse'],
+    'locator_rungs': ['printed_page', 'standard_reference', 'chapter_or_section', 'unavailable'],
     'verification': 'Use a confirmed bibliography annotation with source evidence. Unknown fields stay unknown.',
 }
 _FIELDS = set(SCHEMA['text_fields'] + SCHEMA['name_fields'] + ['type', 'locator', 'scripture_scope'])
@@ -53,6 +54,14 @@ _NAME_FIELDS = set(SCHEMA['name_fields'])
 _LOCATOR_TYPES = set(SCHEMA['locator_types'])
 _BAD_HEADINGS = re.compile(r'^(?:front matter|(?:table of )?contents|list of (?:figures|illustrations|tables)|index|untitled)$', re.I)
 FORBIDDEN_PAGE_LABEL_RE = block_records.FORBIDDEN_PAGE_LABEL_RE
+_FORBIDDEN_ORDINAL_RE = re.compile(
+    r'(?:^|[^a-z0-9])(?:'
+    r'(?:blocks?|paragraphs?|positions?|locations?|offsets?)\s*[-_./:#]*\s*\d+'
+    r'|rendered'
+    r'|pdf(?:\s*[-_./:#]*\s*(?:pages?|pgs?\.?|pp?\.?|index(?:es|ed)?|indices|num(?:ber)?s?|\d)|$|[^a-z])'
+    r')',
+    re.I,
+)
 
 
 def _text(value, limit=2000):
@@ -82,6 +91,8 @@ def validate_locator(value):
         raise ValueError('A verified locator requires source evidence.')
     if value.get('type') == 'page' and FORBIDDEN_PAGE_LABEL_RE.search(value['value']):
         raise ValueError('Extraction, layout, and PDF page indices cannot be used as printed page numbers.')
+    if value.get('type') == 'standard_reference' and _FORBIDDEN_ORDINAL_RE.search(value['value']):
+        raise ValueError('Extraction ordinals and PDF page indices cannot be used as standard references.')
 
 
 def validate_bibliography(value):
@@ -123,6 +134,8 @@ def validate_bibliography(value):
             raise ValueError('Citation URL must be an HTTP or HTTPS URL without embedded credentials.')
         if key == 'doi' and item and not re.fullmatch(r'(?:https://doi\.org/)?10\.\d{4,9}/\S+', item):
             raise ValueError('Use a DOI beginning with 10. or https://doi.org/.')
+        if key == 'standard_reference' and item and _FORBIDDEN_ORDINAL_RE.search(item):
+            raise ValueError('Extraction ordinals and PDF page indices cannot be used as standard references.')
 
 
 def _display(person):
@@ -306,16 +319,87 @@ def _merge_component_ocr(components):
     }
 
 
-def _locator(lib, row, block_rows, section, override, warnings):
-    if override is not None:
-        validate_locator(override)
-        if isinstance(override, str):
-            return {'type': 'section', 'value': _text(override, 500), 'verified': False, 'origin': 'supplied_override', 'evidence': '', 'display': _text(override, 500)}
-        result = {**override, 'value': _text(override['value'], 500), 'origin': 'supplied_override'}
-        labels = {'page': '', 'chapter': 'chap. ', 'section': 'sec. ', 'paragraph': 'para. ', 'verse': ''}
-        result['display'] = labels[result['type']] + result['value']
-        return result
+_LOCATOR_LABELS = {
+    'page': '',
+    'standard_reference': '',
+    'chapter': 'chap. ',
+    'section': 'sec. ',
+    'paragraph': 'para. ',
+    'verse': '',
+}
+
+
+def locator_rung(locator_type):
+    if locator_type == 'page':
+        return 'printed_page'
+    if locator_type in ('standard_reference', 'verse'):
+        return 'standard_reference'
+    if locator_type in ('chapter', 'section', 'paragraph'):
+        return 'chapter_or_section'
+    return 'unavailable'
+
+
+def _format_override_locator(override):
+    validate_locator(override)
+    if isinstance(override, str):
+        val = _text(override, 500)
+        return {
+            'type': 'section',
+            'value': val,
+            'verified': False,
+            'origin': 'supplied_override',
+            'origin_label': 'Supplied locator (unverified)',
+            'rung': 'chapter_or_section',
+            'evidence': '',
+            'display': val,
+            'ladder_reason': 'Supplied locator override (unverified text).',
+        }
+    loc_type = override['type']
+    val = _text(override['value'], 500)
+    rung = locator_rung(loc_type)
+    verified = bool(override.get('verified', False))
+    result = {
+        **override,
+        'value': val,
+        'origin': 'supplied_override',
+        'rung': rung,
+        'origin_label': (
+            'Supplied printed page'
+            if loc_type == 'page'
+            else 'Standard reference'
+            if rung == 'standard_reference'
+            else 'Supplied chapter or section'
+        ),
+        'display': _LOCATOR_LABELS[loc_type] + val,
+        'ladder_reason': (
+            f'Locator rung {1 if rung == "printed_page" else 2 if rung == "standard_reference" else 3} '
+            f'({rung.replace("_", " ")}): uses supplied {"verified " if verified else "unverified "}locator.'
+        ),
+    }
+    return result
+
+
+def resolve_locator_ladder(
+    lib,
+    block_rows,
+    section,
+    *,
+    explicit_override=None,
+    bib_locator=None,
+    bib_standard_reference=None,
+    bib_standard_reference_verified=False,
+    bib_standard_reference_evidence='',
+    warnings=None,
+    work_id=None,
+    edition_id=None,
+    source_hashes=None,
+    witness_targets=None,
+):
+    """Resolve the best citation locator: printed page -> standard reference -> chapter/section."""
+    if warnings is None:
+        warnings = []
     pages = []
+    epub_rejected_label = False
     pdf_labels = []
     pdf_sources = set()
     pdf_pages = []
@@ -324,6 +408,8 @@ def _locator(lib, row, block_rows, section, override, warnings):
     has_pdf_blocks = False
     pdf_has_unlabelled = False
     non_pdf_unlabelled = False
+    block_std_refs = []
+
     for raw in block_rows:
         block = block_records.decode_block_row(raw)
         # A terminal marker announces the next page but is not content on it.
@@ -332,10 +418,16 @@ def _locator(lib, row, block_rows, section, override, warnings):
             continue
         suffix = Path(block.get('path', '')).suffix.lower()
         loc = block.get('locator') or {}
+        raw_std = _text(loc.get('standard_reference'), 500)
+        if raw_std and not _FORBIDDEN_ORDINAL_RE.search(raw_std) and raw_std not in block_std_refs:
+            block_std_refs.append(raw_std)
         # extractor v2 locator.page means an explicit EPUB marker, never Word layout or PDF index.
         epub_page = _text(loc.get('page'), 100) if suffix == '.epub' and loc.get('page') else ''
         if epub_page:
-            if epub_page not in pages:
+            if FORBIDDEN_PAGE_LABEL_RE.search(epub_page):
+                epub_rejected_label = True
+                non_pdf_unlabelled = True
+            elif epub_page not in pages:
                 pages.append(epub_page)
         elif suffix == '.pdf':
             has_pdf_blocks = True
@@ -359,11 +451,61 @@ def _locator(lib, row, block_rows, section, override, warnings):
                 pdf_has_unlabelled = True
         else:
             non_pdf_unlabelled = True
+
+    if epub_rejected_label:
+        warnings.append(
+            'Ignored an EPUB page marker that refers to an index or layout position rather than a printed page.'
+        )
+    if pdf_rejected_label:
+        warnings.append(
+            'Ignored a PDF page label that refers to a PDF page index or layout position rather than a printed page.'
+        )
+
+    active_witness = None
+    witness_warning = None
+    if lib is not None and work_id and source_hashes and witness_targets:
+        from . import page_witness
+        active_witness, witness_warning = page_witness.resolve_target_witness(
+            lib,
+            work_id=work_id,
+            edition_id=edition_id,
+            source_hashes=source_hashes,
+            targets=witness_targets,
+        )
+        if witness_warning == 'stale_witness':
+            warnings.append(
+                'A previously recorded page witness for this target does not match the current source file version and was not applied.'
+            )
+        elif witness_warning == 'witness_store_unreadable':
+            warnings.append(
+                'Recorded page witnesses could not be loaded; verify page witness state before relying on this locator.'
+            )
+
+    if explicit_override is not None:
+        result = _format_override_locator(explicit_override)
+        if pdf_pages and 'pdf_pages' not in result:
+            result['pdf_pages'] = pdf_pages[:20]
+        if result['rung'] != 'printed_page' and (pages or active_witness is not None):
+            warnings.append(
+                'Previewing a non-page locator while printed page evidence is available on this source; prefer printed pages when available.'
+            )
+        return result
+
+    parsed_bib_locator = None
+    if bib_locator is not None:
+        parsed_bib_locator = _format_override_locator(bib_locator)
+
+    # Rung 1: Printed page (verified override -> source EPUB markers -> durable same-edition witness -> PDF page evidence -> unverified page override)
+    if parsed_bib_locator is not None and parsed_bib_locator['type'] == 'page' and parsed_bib_locator.get('verified') is True:
+        warnings.append(
+            'Locator rung 1 (printed page): uses verified printed page curation checked against this edition.'
+        )
+        if pdf_pages and 'pdf_pages' not in parsed_bib_locator:
+            parsed_bib_locator['pdf_pages'] = pdf_pages[:20]
+        return parsed_bib_locator
+
     if pages:
-        if all(p.isdecimal() for p in pages) and [int(p) for p in pages] == sorted(int(p) for p in pages):
-            value = pages[0] if len(pages) == 1 else pages[0] + '–' + pages[-1]
-        else:
-            value = ', '.join(pages[:20])
+        value = _format_page_labels(pages)
         if has_pdf_blocks:
             warnings.append(
                 'This passage spans both EPUB page markers and PDF blocks; printed page coverage '
@@ -376,6 +518,9 @@ def _locator(lib, row, block_rows, section, override, warnings):
                 'verified': False,
                 'status': 'pending_verification',
                 'origin': 'mixed_epub_pdf_partial',
+                'origin_label': 'Partial source page markers (mixed EPUB/PDF)',
+                'rung': 'printed_page',
+                'ladder_reason': 'Locator rung 1 (printed page, incomplete): explicit EPUB page markers cover only the EPUB portion of a mixed EPUB/PDF passage.',
                 'evidence': (
                     'Explicit EPUB page labels cover only the EPUB portion of this mixed EPUB/PDF '
                     'passage; PDF blocks lack verified printed page numbers.'
@@ -384,22 +529,63 @@ def _locator(lib, row, block_rows, section, override, warnings):
                 'pdf_pages': pdf_pages[:20],
                 'partial_coverage': True,
             }
-        return {'type': 'page', 'value': value, 'display': value, 'verified': True, 'origin': 'source_page_markers', 'evidence': 'Explicit EPUB page labels attached to the selected passage; not reflow or extraction ordinals.', 'source_labels': pages[:20]}
-    if pdf_rejected_label:
         warnings.append(
-            'Ignored a PDF page label that refers to a PDF page index or layout position rather than a printed page.'
+            'Locator rung 1 (printed page): uses explicit source page markers from this copy, rather than extraction ordinals or reflowed screen positions.'
         )
+        return {
+            'type': 'page',
+            'value': value,
+            'display': value,
+            'verified': True,
+            'origin': 'source_page_markers',
+            'origin_label': 'Source page markers',
+            'rung': 'printed_page',
+            'ladder_reason': 'Locator rung 1 (printed page): explicit source page markers attached to the selected text.',
+            'evidence': 'Explicit EPUB page labels attached to the selected passage; not reflow or extraction ordinals.',
+            'source_labels': pages[:20],
+        }
+
+    if active_witness is not None:
+        from . import page_witness
+        witness_summary = page_witness.public_witness_summary(active_witness)
+        w_page = witness_summary['page']
+        warnings.append(
+            'Locator rung 1 (printed page): uses a recorded same-edition page witness rather than source page markers in this copy; verify the witness identity, edition evidence, and check date before submission.'
+        )
+        return {
+            'type': 'page',
+            'value': w_page,
+            'display': w_page,
+            'verified': True,
+            'origin': 'page_witness',
+            'origin_label': 'Page witness',
+            'rung': 'printed_page',
+            'ladder_reason': (
+                f"Locator rung 1 (printed page): same-edition page witness “{witness_summary['witness_identity']}” "
+                f"checked by {witness_summary['checked_by']} on {witness_summary['checked_at']}."
+            ),
+            'evidence': (
+                f"Page witness ({witness_summary['witness_identity']}, checked by {witness_summary['checked_by']} "
+                f"on {witness_summary['checked_at']}): {witness_summary['edition_evidence']}"
+            ),
+            'witness': witness_summary,
+            **({'pdf_pages': pdf_pages[:20]} if pdf_pages else {}),
+        }
+
     if pdf_labels:
         value = _format_page_labels(pdf_labels)
         if pdf_sources == {'pdf_page_labels'}:
             origin = 'pdf_page_labels'
             source_desc = 'PDF page labels'
+            origin_label = 'PDF page labels (pending verification)'
         elif pdf_sources == {'printed_folio'}:
             origin = 'pdf_printed_folio'
             source_desc = 'detected printed folios'
+            origin_label = 'Detected printed folios (pending verification)'
         else:
             origin = 'pdf_page_evidence'
             source_desc = 'PDF page labels and detected printed folios'
+            origin_label = 'PDF page labels and detected printed folios (pending verification)'
         evidence_text = (
             f'Unverified printed page evidence from {source_desc} (pending verification; distinct from '
             'PDF page indices). Verify against the printed page before citing.'
@@ -407,6 +593,9 @@ def _locator(lib, row, block_rows, section, override, warnings):
         warnings.append(
             f'Printed page locator comes from {source_desc} and is pending verification against the '
             'source copy before submission.'
+        )
+        warnings.append(
+            'Locator rung 1 (printed page, pending verification): uses unverified PDF printed page evidence rather than raw PDF page indices.'
         )
         if pdf_has_conflict:
             warnings.append(
@@ -426,12 +615,91 @@ def _locator(lib, row, block_rows, section, override, warnings):
             'verified': False,
             'status': 'pending_verification',
             'origin': origin,
+            'origin_label': origin_label,
+            'rung': 'printed_page',
+            'ladder_reason': f'Locator rung 1 (printed page, pending verification): {source_desc}.',
             'evidence': evidence_text,
             'source_labels': pdf_labels[:20],
             'pdf_pages': pdf_pages[:20],
             **({'has_conflict': True} if pdf_has_conflict else {}),
             **({'partial_coverage': True} if partial_coverage else {}),
         }
+
+    if parsed_bib_locator is not None and parsed_bib_locator['type'] == 'page':
+        warnings.append(
+            'Locator rung 1 (printed page, unverified): uses an unverified printed page candidate; verify against the source copy or a same-edition page witness.'
+        )
+        if pdf_pages and 'pdf_pages' not in parsed_bib_locator:
+            parsed_bib_locator['pdf_pages'] = pdf_pages[:20]
+        return parsed_bib_locator
+
+    # Rung 2: Standard reference (when no printed page or witness is available)
+    if parsed_bib_locator is not None and parsed_bib_locator['rung'] == 'standard_reference':
+        if parsed_bib_locator.get('verified'):
+            warnings.append(
+                'Locator rung 2 (standard reference): no printed page markers or page witness are available for this copy, so this citation uses an edition-independent standard reference.'
+            )
+        else:
+            warnings.append(
+                'Locator rung 2 (standard reference, unverified): no printed page markers or page witness are available for this copy; verify this standard reference against the source text and numbering convention before submission.'
+            )
+        if pdf_pages and 'pdf_pages' not in parsed_bib_locator:
+            parsed_bib_locator['pdf_pages'] = pdf_pages[:20]
+        return parsed_bib_locator
+
+    cleaned_bib_std = _text(bib_standard_reference, 500)
+    if cleaned_bib_std and not _FORBIDDEN_ORDINAL_RE.search(cleaned_bib_std):
+        if bib_standard_reference_verified:
+            warnings.append(
+                'Locator rung 2 (standard reference): no printed page markers or page witness are available for this copy, so this citation uses an edition-independent standard reference.'
+            )
+        else:
+            warnings.append(
+                'Locator rung 2 (standard reference, unverified): no printed page markers or page witness are available for this copy; verify this standard reference against the source text and numbering convention before submission.'
+            )
+        return {
+            'type': 'standard_reference',
+            'value': cleaned_bib_std,
+            'display': cleaned_bib_std,
+            'verified': bool(bib_standard_reference_verified),
+            'origin': 'standard_reference',
+            'origin_label': 'Standard reference',
+            'rung': 'standard_reference',
+            'ladder_reason': 'Locator rung 2 (standard reference): no printed page or page witness is available; uses recorded standard reference.',
+            'evidence': _text(bib_standard_reference_evidence, 4000) or 'Standard reference recorded for this target.',
+            **({'pdf_pages': pdf_pages[:20]} if pdf_pages else {}),
+        }
+
+    section_std_ref = _text(section.get('standard_reference'), 500)
+    if section_std_ref and _FORBIDDEN_ORDINAL_RE.search(section_std_ref):
+        section_std_ref = ''
+    if block_std_refs or section_std_ref:
+        ref_val = ', '.join(block_std_refs[:20])[:500] if block_std_refs else section_std_ref
+        warnings.append(
+            'Locator rung 2 (standard reference, unverified): no printed page markers or page witness are available for this copy; verify this standard reference against the source text and numbering convention before submission.'
+        )
+        return {
+            'type': 'standard_reference',
+            'value': ref_val,
+            'display': ref_val,
+            'verified': False,
+            'origin': 'standard_reference',
+            'origin_label': 'Standard reference (source metadata, unverified)',
+            'rung': 'standard_reference',
+            'ladder_reason': 'Locator rung 2 (standard reference): no printed page or page witness is available; uses source-derived standard reference.',
+            'evidence': 'Source-derived standard reference; verify numbering convention against the source text.',
+            **({'pdf_pages': pdf_pages[:20]} if pdf_pages else {}),
+        }
+
+    # Rung 3: Chapter or section (when neither printed page nor standard reference is available)
+    if parsed_bib_locator is not None:
+        warnings.append(
+            'Locator rung 3 (chapter or section): neither a printed page (or page witness) nor a standard reference is available for this copy, so this citation falls back to chapter or section identification.'
+        )
+        if pdf_pages and 'pdf_pages' not in parsed_bib_locator:
+            parsed_bib_locator['pdf_pages'] = pdf_pages[:20]
+        return parsed_bib_locator
+
     heading = _text(section.get('title'), 500)
     if heading and not _BAD_HEADINGS.fullmatch(heading) and len(heading) < 300:
         if has_pdf_blocks:
@@ -442,7 +710,29 @@ def _locator(lib, row, block_rows, section, override, warnings):
             )
         else:
             warnings.append('No fixed page marker is available. This citation uses the indexed section heading; verify that heading in the source before submission.')
-        return {'type': 'section', 'value': heading, 'display': 'sec. “' + heading + '”', 'verified': False, 'origin': 'indexed_heading', 'evidence': 'Source-derived heading; may be provisional or broader than the quoted passage.', **({'pdf_pages': pdf_pages[:20]} if pdf_pages else {})}
+        warnings.append(
+            'Locator rung 3 (chapter or section): neither a printed page (or page witness) nor a standard reference is available for this copy, so this citation falls back to chapter or section identification.'
+        )
+        is_chapter = section.get('structure_role') == 'chapter'
+        loc_type = 'chapter' if is_chapter else 'section'
+        display = (
+            ('“' + heading + '”' if heading.casefold().startswith('chapter ') else 'chap. “' + heading + '”')
+            if is_chapter
+            else ('sec. “' + heading + '”')
+        )
+        return {
+            'type': loc_type,
+            'value': heading,
+            'display': display,
+            'verified': False,
+            'origin': 'indexed_heading',
+            'origin_label': 'Chapter or section heading',
+            'rung': 'chapter_or_section',
+            'ladder_reason': 'Locator rung 3 (chapter or section): no printed page, page witness, or standard reference is available; falls back to indexed heading.',
+            'evidence': 'Source-derived heading; may be provisional or broader than the quoted passage.',
+            **({'pdf_pages': pdf_pages[:20]} if pdf_pages else {}),
+        }
+
     if has_pdf_blocks:
         warnings.append(
             'No printed page label, folio, or section locator is recorded for this PDF. Extraction '
@@ -450,7 +740,39 @@ def _locator(lib, row, block_rows, section, override, warnings):
         )
     else:
         warnings.append('No reliable page or section locator is recorded. Extraction blocks and Word layout pages are not scholarly page numbers.')
-    return {'type': None, 'value': None, 'display': '', 'verified': False, 'origin': 'unavailable', 'evidence': '', **({'pdf_pages': pdf_pages[:20]} if pdf_pages else {})}
+    warnings.append(
+        'Locator rung unavailable: no printed page, page witness, standard reference, or chapter/section heading is available. Extraction ordinals and reflowed screen positions are never used as citation locators.'
+    )
+    return {
+        'type': None,
+        'value': None,
+        'display': '',
+        'verified': False,
+        'origin': 'unavailable',
+        'origin_label': 'Unavailable',
+        'rung': 'unavailable',
+        'ladder_reason': 'Locator rung unavailable: no printed page, page witness, standard reference, or chapter/section heading is available.',
+        'evidence': '',
+        **({'pdf_pages': pdf_pages[:20]} if pdf_pages else {}),
+    }
+
+
+def _locator(lib, row, block_rows, section, override, warnings, *, explicit_override=None, bib_standard_reference=None, bib_standard_reference_verified=False, bib_standard_reference_evidence='', work_id=None, edition_id=None, source_hashes=None, witness_targets=None):
+    return resolve_locator_ladder(
+        lib,
+        block_rows,
+        section,
+        explicit_override=explicit_override,
+        bib_locator=override,
+        bib_standard_reference=bib_standard_reference,
+        bib_standard_reference_verified=bib_standard_reference_verified,
+        bib_standard_reference_evidence=bib_standard_reference_evidence,
+        warnings=warnings,
+        work_id=work_id,
+        edition_id=edition_id,
+        source_hashes=source_hashes,
+        witness_targets=witness_targets,
+    )
 
 
 def _sentence(text):
@@ -548,7 +870,15 @@ def _cite_scripture(lib, passage_id, row, block_rows, section, work, cat,
         review.append('section.scripture_scope')
         warnings.append('This target is not verified as Scripture text only. Separate commentary, quotations, and translation notes before treating this as a citation of the complete passage.')
     chosen = locator if locator is not None else bibliography.get('locator')
-    resolved = _locator(lib, row, block_rows[:2000], section, chosen, warnings)
+    resolved = _locator(
+        lib,
+        row,
+        block_rows[:2000],
+        section,
+        None,
+        warnings,
+        explicit_override=chosen,
+    )
     if not resolved.get('value'):
         missing.append('locator')
     if resolved.get('type') != 'verse' or not re.search(r'\S.*\s+\d+:\d+', resolved.get('value') or ''):
@@ -662,7 +992,7 @@ def cite_passage(lib, passage_id, locator=None, segment_id=None, *, _include_war
                   missing_fields=[], review_fields=mixed_review,
                   component_citations=components,
                   warnings=mixed_warnings,
-                  locator={'type':None,'value':None,'display':'','verified':False},
+                  locator={'type':None,'value':None,'display':'','verified':False,'origin':'unavailable','origin_label':'Unavailable','rung':'unavailable'},
                   bibliography_required=False)
     if _include_warning_provenance:
         result['_segment_warning_notes'] = []
@@ -807,9 +1137,32 @@ def _cite_passage(lib, passage_id, locator=None, _segment=None):
     for label, people in [('authors', authors), ('editors', editors), ('translators', translators)]:
         if people and label not in wb and not (label in sb and citation_type != 'book'):
             warnings.append('Catalog ' + label + ' retain their supplied name order. Verify structured names for bibliography inversion and shortened notes.')
-    chosen_locator = locator if locator is not None else sb.get('locator')
-    resolved_locator = _locator(lib, row, block_rows[:2000], section, chosen_locator, warnings)
-    if len(block_rows) > 2000:
+    file_ids = json.loads(row['data'])['file_ids']
+    files = [cat['files'][fid] for fid in file_ids]
+    source_hashes = {f['id']: f.get('sha256') for f in files if f.get('sha256')}
+    witness_targets = getattr(lib, '_witness_targets', None)
+    if witness_targets is None:
+        witness_targets = [] if _segment is not None else [('passage', passage_id), ('section', section['id'])]
+    std_ref_event = section_event.get('field_events', {}).get('standard_reference', section_event)
+    full_extent_blocks = getattr(lib, '_full_extent_blocks', None)
+    locator_blocks = full_extent_blocks if full_extent_blocks is not None else block_rows[:2000]
+    resolved_locator = _locator(
+        lib,
+        row,
+        locator_blocks,
+        section,
+        sb.get('locator'),
+        warnings,
+        explicit_override=locator,
+        bib_standard_reference=sb.get('standard_reference'),
+        bib_standard_reference_verified=_verified(section_event, 'standard_reference'),
+        bib_standard_reference_evidence=std_ref_event.get('evidence', ''),
+        work_id=work['id'],
+        edition_id=work.get('edition_id'),
+        source_hashes=source_hashes,
+        witness_targets=witness_targets,
+    )
+    if full_extent_blocks is None and len(block_rows) > 2000:
         warnings.append('The passage spans more than 2,000 source blocks; locator coverage is incomplete. Supply a verified pinpoint locator.')
         review.append('locator.coverage')
     ocr_info = _ocr_citation_assessment(block_rows, review, warnings, precomputed=ocr_precomputed)
@@ -825,8 +1178,6 @@ def _cite_passage(lib, passage_id, locator=None, _segment=None):
     doi = field('doi')
     if doi:
         canonical_url = doi if doi.startswith('https://doi.org/') else 'https://doi.org/' + doi
-    file_ids = json.loads(row['data'])['file_ids']
-    files = [cat['files'][fid] for fid in file_ids]
     formats = list(dict.fromkeys(Path(f['path']).suffix.lower().lstrip('.') for f in files))
     format_name = _text(field('format')) or ('EPUB' if formats == ['epub'] else 'PDF' if formats == ['pdf'] else ('Bookshare Word edition' if meta.get('bookshare_id') else 'Microsoft Word document') if formats == ['docx'] else 'Electronic edition')
     if 'url' in wb and canonical_url and not _verified(work_event, 'url'):

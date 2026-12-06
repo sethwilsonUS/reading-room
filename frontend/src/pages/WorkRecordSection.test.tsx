@@ -2636,4 +2636,47 @@ describe('Project work record UI controls', () => {
     expect(ackCheckbox).not.toHaveAttribute('aria-invalid', 'true');
     expect(ackCheckbox).not.toHaveAttribute('aria-describedby', 'delete-dialog-error');
   });
+
+  it('labels page-witness printed pages distinctly from source page markers in work-record entries', async () => {
+    const witnessProjectPage = makeProjectPage({
+      work_record: {
+        entries: [
+          {
+            seq: 1,
+            entry_id: 'entry_pw_1',
+            timestamp: '2026-12-05T12:00:00+00:00',
+            actor: { kind: 'user', name: 'Jordan Reviewer' },
+            category: 'author_work',
+            entry_type: 'quotation_verified',
+            attestation: 'system_recorded',
+            summary:
+              'Verified quotation and citation for selection in “Ch 1” (p. 42 via page witness).',
+            details: {
+              scope: 'selection',
+              work_title: 'Synthetic Work',
+              unit_title: 'Ch 1',
+              printed_page: '42',
+              locator: '42',
+              locator_origin: 'page_witness',
+              locator_rung: 'printed_page',
+              page_witness: {
+                witness_id: 'witness_1',
+                witness_identity: 'Logos Bible Software',
+                checked_by: 'Jordan Reviewer',
+                checked_at: '2026-12-05',
+              },
+            },
+          },
+        ],
+      },
+    });
+    renderWithMockFetch(<ProjectDetailPage />, witnessProjectPage, '/projects/project_01', () =>
+      Response.json(witnessProjectPage),
+    );
+    expect(await screen.findByText('Printed page (page witness)')).toBeVisible();
+    expect(screen.getByText('Page witness')).toBeVisible();
+    expect(
+      screen.getByText('Logos Bible Software · Checked by Jordan Reviewer on 2026-12-05'),
+    ).toBeVisible();
+  });
 });

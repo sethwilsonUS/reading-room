@@ -2255,8 +2255,26 @@ export function WorkRecordSection({
                           )}
                           {text(details.printed_page) && (
                             <div>
-                              <dt>Printed page</dt>
+                              <dt>
+                                {text(details.locator_origin) === 'page_witness'
+                                  ? 'Printed page (page witness)'
+                                  : 'Printed page'}
+                              </dt>
                               <dd>{text(details.printed_page)}</dd>
+                            </div>
+                          )}
+                          {text(object(details.page_witness).witness_identity) && (
+                            <div>
+                              <dt>Page witness</dt>
+                              <dd>
+                                {text(object(details.page_witness).witness_identity)}
+                                {text(object(details.page_witness).checked_by)
+                                  ? ` · Checked by ${text(object(details.page_witness).checked_by)}`
+                                  : ''}
+                                {text(object(details.page_witness).checked_at)
+                                  ? ` on ${text(object(details.page_witness).checked_at)}`
+                                  : ''}
+                              </dd>
                             </div>
                           )}
                           {text(details.locator) &&

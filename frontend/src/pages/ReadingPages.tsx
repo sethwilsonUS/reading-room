@@ -2076,6 +2076,45 @@ function CitationContent({ data }: { data: DataRecord }) {
   const citationScope: 'selection' | 'unit' | 'passage' =
     scope === 'selection' ? 'selection' : scope === 'unit' ? 'unit' : 'passage';
   const citLocator = record(citation.locator);
+  const citRung = text(citLocator.rung);
+  const citOrigin = text(citLocator.origin);
+  const citOriginLabel =
+    text(citLocator.origin_label) ||
+    (citOrigin === 'page_witness'
+      ? 'Page witness'
+      : citOrigin === 'source_page_markers'
+        ? 'Source page markers'
+        : citOrigin === 'standard_reference'
+          ? 'Standard reference'
+          : citOrigin === 'indexed_heading'
+            ? 'Chapter or section heading'
+            : citOrigin === 'supplied_override'
+              ? 'Supplied locator'
+              : '');
+  const citRungLabel =
+    citRung === 'printed_page'
+      ? 'Rung 1: Printed page'
+      : citRung === 'standard_reference'
+        ? 'Rung 2: Standard reference'
+        : citRung === 'chapter_or_section'
+          ? 'Rung 3: Chapter or section'
+          : citRung === 'unavailable'
+            ? 'Unavailable'
+            : '';
+  const activeWitnessData = record(citLocator.witness);
+  const pageWitnessRecord = record(data.page_witness);
+  const witnessData = Object.keys(activeWitnessData).length ? activeWitnessData : pageWitnessRecord;
+  const activeWitnessId = text(witnessData.witness_id) || text(pageWitnessRecord.id);
+  const witnessUrl = text(witnessData.witness_url);
+  const safeWitnessUrl =
+    witnessUrl.startsWith('https://') || witnessUrl.startsWith('http://') ? witnessUrl : '';
+  const liveNotice =
+    text(data.message) ||
+    (data.witness_saved === true
+      ? 'Same-edition page witness recorded. Citation formats below use the witnessed printed page.'
+      : data.witness_revoked === true
+        ? 'Page witness revoked. Citation formats below reflect the remaining source locator.'
+        : '');
   const citationLocatorDisplay =
     citLocator.origin === 'supplied_override' && citLocator.verified !== true
       ? ''
@@ -2126,7 +2165,7 @@ function CitationContent({ data }: { data: DataRecord }) {
         </p>
       </section>
       <div className="live-region" role="status" aria-live="polite" aria-atomic="true">
-        {text(data.message) ? <p className="notice">{text(data.message)}</p> : null}
+        {liveNotice ? <p className="notice">{liveNotice}</p> : null}
       </div>
       {data.saved === true && (
         <p role="status" className="notice">
@@ -2244,7 +2283,12 @@ function CitationContent({ data }: { data: DataRecord }) {
                   <li key={i}>
                     <h3>{humanize(component.text_type)}</h3>
                     <p>{text(component.attribution)}</p>
-                    <p>{text(record(component.locator).display)}</p>
+                    <p>
+                      {text(record(component.locator).display)}
+                      {text(record(component.locator).origin_label)
+                        ? ` (${text(record(component.locator).origin_label)})`
+                        : ''}
+                    </p>
                     <blockquote>{text(component.excerpt)}</blockquote>
                     <p>
                       {component.ready
@@ -2283,11 +2327,115 @@ function CitationContent({ data }: { data: DataRecord }) {
           </p>
           <section aria-labelledby="citation-location">
             <h2 id="citation-location">Exact location</h2>
+            {(citRungLabel || citOriginLabel || text(citLocator.ladder_reason)) && (
+              <aside className="locator-ladder-summary" aria-labelledby="locator-ladder-heading">
+                <h3 id="locator-ladder-heading">Locator ladder and provenance</h3>
+                <dl className="locator-provenance-list">
+                  {citRungLabel && (
+                    <div>
+                      <dt>Ladder rung</dt>
+                      <dd>{citRungLabel}</dd>
+                    </div>
+                  )}
+                  {citOriginLabel && (
+                    <div>
+                      <dt>Locator source</dt>
+                      <dd>
+                        <span
+                          className={
+                            citOrigin === 'page_witness'
+                              ? 'locator-badge locator-badge-witness'
+                              : 'locator-badge'
+                          }
+                        >
+                          {citOriginLabel}
+                        </span>
+                      </dd>
+                    </div>
+                  )}
+                  <div>
+                    <dt>Resolved locator</dt>
+                    <dd>{text(citLocator.display) || text(citLocator.value) || 'None recorded'}</dd>
+                  </div>
+                  {text(citLocator.ladder_reason) && (
+                    <div>
+                      <dt>Why this rung was used</dt>
+                      <dd>{text(citLocator.ladder_reason)}</dd>
+                    </div>
+                  )}
+                </dl>
+              </aside>
+            )}
+            {(citOrigin === 'page_witness' || Boolean(activeWitnessId)) && (
+              <aside
+                className="notice page-witness-panel"
+                aria-labelledby="page-witness-active-heading"
+              >
+                <h3 id="page-witness-active-heading">
+                  Recorded page witness (distinct from source page markers)
+                </h3>
+                <dl className="page-witness-details">
+                  <div>
+                    <dt>Witnessed printed page</dt>
+                    <dd>{text(witnessData.page)}</dd>
+                  </div>
+                  <div>
+                    <dt>Witness identity</dt>
+                    <dd>
+                      {text(witnessData.witness_identity)}
+                      {text(witnessData.witness_kind) && text(witnessData.witness_kind) !== 'other'
+                        ? ` (${humanize(witnessData.witness_kind)})`
+                        : ''}
+                      {safeWitnessUrl ? (
+                        <>
+                          {' '}
+                          <a href={safeWitnessUrl} target="_blank" rel="noopener noreferrer">
+                            Open witness link
+                          </a>
+                        </>
+                      ) : null}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Edition evidence</dt>
+                    <dd>
+                      {text(witnessData.edition_evidence)}
+                      {text(witnessData.witness_edition)
+                        ? ` · Edition: ${text(witnessData.witness_edition)}`
+                        : ''}
+                      {text(witnessData.witness_year)
+                        ? ` · Year: ${text(witnessData.witness_year)}`
+                        : ''}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Checked by</dt>
+                    <dd>{text(witnessData.checked_by)}</dd>
+                  </div>
+                  <div>
+                    <dt>Check date</dt>
+                    <dd>{text(witnessData.checked_at)}</dd>
+                  </div>
+                </dl>
+                {activeWitnessId && (
+                  <LocalForm action={`${base}/page-witness/revoke`} requestIdPrefix="pwrev">
+                    <input type="hidden" name="witness_id" value={activeWitnessId} />
+                    <label htmlFor="witness-revoke-reason">
+                      Reason for revoking page witness (optional)
+                    </label>
+                    <input id="witness-revoke-reason" name="reason" maxLength={1000} />
+                    <button className="secondary" type="submit">
+                      Revoke page witness
+                    </button>
+                  </LocalForm>
+                )}
+              </aside>
+            )}
             {passageScope && <p>{text(passage.location)}</p>}
             <p>
               {passageScope
-                ? 'Source page markers can support page citations. Word layout pages and extraction block numbers are navigation aids, not printed pages.'
-                : 'Text selection preserves the exact words. Printed pages and other bibliographic locators still require source evidence.'}
+                ? 'Citations follow the locator ladder: printed page (source markers or a same-edition page witness), then standard reference, then chapter or section. Word layout pages, PDF page indices, and extraction block numbers are never scholarly page numbers.'
+                : 'Citations follow the locator ladder: printed page (source markers or a same-edition page witness), then standard reference, then chapter or section. Text selection preserves exact words; printed pages still require source evidence or a same-edition witness.'}
             </p>
             <LocalForm action={`${base}/preview`} requestIdPrefix="citeprev">
               {passageScope && <input type="hidden" name="segment" value={text(data.segment_id)} />}
@@ -2300,11 +2448,13 @@ function CitationContent({ data }: { data: DataRecord }) {
                 name="locator_type"
                 defaultValue={text(locator.type) || text(data.locator_type) || 'page'}
               >
-                {['page', 'chapter', 'section', 'paragraph', 'verse'].map((kind) => (
-                  <option key={kind} value={kind}>
-                    {humanize(kind)}
-                  </option>
-                ))}
+                {['page', 'standard_reference', 'chapter', 'section', 'paragraph', 'verse'].map(
+                  (kind) => (
+                    <option key={kind} value={kind}>
+                      {humanize(kind)}
+                    </option>
+                  ),
+                )}
               </select>
               <label htmlFor="locator-value">Citation location (optional)</label>
               <input
@@ -2339,6 +2489,73 @@ function CitationContent({ data }: { data: DataRecord }) {
                 Preview this location
               </button>
             </LocalForm>
+            {!needsComponentChoice && (
+              <details className="page-witness-form-panel">
+                <summary>
+                  Record a same-edition page witness (Logos, search-inside, or print copy)
+                </summary>
+                {citOrigin === 'source_page_markers' && (
+                  <p className="hint">
+                    This source copy already carries explicit source page markers. Source page
+                    markers remain preferred over a page witness on Rung 1.
+                  </p>
+                )}
+                <p className="hint">
+                  Use a page witness only when consulting another identified copy of the exact same
+                  edition. A different edition is strictly rejected.
+                </p>
+                <LocalForm action={`${base}/page-witness`} requestIdPrefix="pwrec">
+                  <label htmlFor="witness-page">Witnessed printed page</label>
+                  <input id="witness-page" name="page" maxLength={500} required />
+                  <label htmlFor="witness-identity">
+                    Witness identity (for example, Logos Bible Software or Publisher Search Inside)
+                  </label>
+                  <input id="witness-identity" name="witness_identity" maxLength={500} required />
+                  <label htmlFor="witness-kind">Witness type</label>
+                  <select id="witness-kind" name="witness_kind" defaultValue="logos">
+                    <option value="logos">Logos</option>
+                    <option value="search_inside">Same-edition search inside</option>
+                    <option value="print_copy">Print copy</option>
+                    <option value="library_copy">Library copy</option>
+                    <option value="other">Other same-edition copy</option>
+                  </select>
+                  <label htmlFor="witness-edition-evidence">Same-edition evidence (required)</label>
+                  <textarea
+                    id="witness-edition-evidence"
+                    name="edition_evidence"
+                    rows={2}
+                    maxLength={4000}
+                    required
+                  />
+                  <label htmlFor="witness-edition">Witness edition statement (optional)</label>
+                  <input id="witness-edition" name="witness_edition" maxLength={500} />
+                  <label htmlFor="witness-year">Witness publication year (optional)</label>
+                  <input id="witness-year" name="witness_year" maxLength={40} />
+                  <label className="checkbox-label" htmlFor="witness-same-edition">
+                    <input
+                      type="checkbox"
+                      id="witness-same-edition"
+                      name="same_edition"
+                      value="yes"
+                    />{' '}
+                    I confirmed this witness is the same edition as this source copy (different
+                    editions are rejected).
+                  </label>
+                  <label htmlFor="witness-checked-by">Checked by</label>
+                  <input id="witness-checked-by" name="checked_by" maxLength={200} required />
+                  <label htmlFor="witness-checked-at">Check date (YYYY-MM-DD, optional)</label>
+                  <input
+                    id="witness-checked-at"
+                    name="checked_at"
+                    maxLength={64}
+                    placeholder="YYYY-MM-DD"
+                  />
+                  <button className="secondary" type="submit">
+                    Record page witness
+                  </button>
+                </LocalForm>
+              </details>
+            )}
           </section>
           {passageScope ? (
             <>

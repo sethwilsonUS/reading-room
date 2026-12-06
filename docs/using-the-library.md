@@ -62,7 +62,17 @@ Choose **Cite this passage** or a reading unit's citation action for Chicago not
 ./bin/library cite PASSAGE_ID --json
 ./bin/library cite PASSAGE_ID --format note
 ./bin/library cite-unit UNIT_ID --json
+./bin/library page-witness record --passage PASSAGE_ID --page 42 --witness-identity "Logos Bible Software" --witness-kind logos --edition-evidence "Confirmed identical 2024 edition text and imprint." --same-edition --checked-by "Reader Name" --json
+./bin/library page-witness list --passage PASSAGE_ID --json
 ```
+
+Citation drafts follow the locator ladder strictly in order of preference: (1) **printed page** (explicit source page markers, a recorded same-edition **page witness**, or PDF page evidence pending verification), (2) **standard reference** (edition-independent numbering such as `3.21.5`), and (3) **chapter or section** heading. Extraction block numbers, Word layout breaks, PDF page indices, and reflowed screen positions are navigation aids, never citation locators. Warnings explain which rung of the ladder was used and why.
+
+A **page witness** (such as Logos or same-edition search-inside) records witness identity, same-edition evidence, who checked, and the check date, and is labeled distinctly from source page markers in CLI output, API payloads, exports, citation views, and Project work records. A witness from a different edition is strictly rejected.
+
+Read the warnings. Unknown contributors, provisional publication facts, and missing page locators remain visible. An editor is not automatically the author of an essay.
+
+Verify the edition you used. Where an edition has no printed page markers or same-edition page witness, use a standard reference or a supported chapter or section locator rather than inventing a page. The [contributor guide](../skills/library-search/references/contributors.md) explains scoped credits; the [glossary](../GLOSSARY.md) distinguishes a reading unit, indexed passage, citation locator, page witness, and contribution.
 
 ### Export verified records to Zotero
 
@@ -78,10 +88,6 @@ The Reading Room is the evidence layer; Zotero remains your bibliography of reco
 Exports preserve distinct contributor roles (`author`, `editor`, `translator`, and `container-author` / Zotero `bookAuthor`), the edition and book format actually read, and Reading Room verification status in Zotero's `Extra` field. An edited volume's editors are never turned into chapter authors. Unverified, provisional, or disputed fields stay clearly marked rather than exported as verified fact, and unverified DOIs, URLs, catalog ISBNs, or page locators are kept in notes rather than placed in verified bibliographic fields. `--output` writes to a new file path and refuses to overwrite an existing file.
 
 Direct send talks strictly to Zotero on localhost (`127.0.0.1`, `localhost`, or `::1`), creates new items in Zotero's currently selected collection without altering existing entries, and returns a clear fallback message to import CSL-JSON when Zotero is not running. Both **Download CSL-JSON for Zotero** and **Send to Zotero** are available on book pages and citation views in the Reading Room.
-
-Read the warnings. Unknown contributors, provisional publication facts, and missing page locators remain visible. An editor is not automatically the author of an essay. Extraction block numbers and reflowed screen positions are navigation aids, not printed page numbers.
-
-Verify the edition you used. Where an edition has no printed page markers, use a supported chapter or section locator rather than inventing a page. The [contributor guide](../skills/library-search/references/contributors.md) explains scoped credits; the [glossary](../GLOSSARY.md) distinguishes a reading unit, indexed passage, and contribution.
 
 Exact quotation selection currently uses mouse highlighting in the interface (or `create-selection` in the CLI). Select contiguous source text, choose **Cite selected text**, and confirm the reconstructed quotation and its **quotation receipt** (`receipt_id`, content fingerprint, source coordinates, and citation locator). Saved selections preserve source coordinates and fingerprints; a changed source leaves the selection and receipt explicitly **unresolved** (verify via `selection resolve RECEIPT` or `/selections/resolve` in the interface) instead of silently moving it to similar wording. A dedicated keyboard/screen-reader range-selection workflow is not part of this preview. Passage and whole-unit citations remain separate routes.
 

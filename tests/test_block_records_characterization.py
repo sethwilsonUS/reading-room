@@ -21,22 +21,20 @@ from book_library import pilot, structure
 from book_library.service import Library
 
 # Per-surface (utf8_byte_length, sha256) captured on the canonical synthetic library.
-# Updated for per-source `ai_processing_permission` (including `inferred_pdf_default`)
-# on read/review payloads, per-source local/provider engine coverage fields on
-# search semantic coverage, and structured quotation receipts (`quotation_receipt`,
-# `receipt_id`, `quotation_sha256`, `locator`, `locator_verified`) on selection
-# payloads; all underlying block records, passages, citations, and evidence spans
+# Updated for citation locator ladder fields (`rung`, `origin_label`, `ladder_reason`),
+# `standard_reference` schema support, structured quotation receipts on selection payloads,
+# EXTRACT_VERSION='3', and explicit ladder warnings; all underlying block records and spans
 # remain byte-identical.
 EXPECTED_SURFACE_DIGESTS: dict[str, tuple[int, str]] = {
-    'cite_epub_passage': (5401, 'be42678e4f3c511ecb54cee87e3e07269462acc9ee7c8b9143bb6d43726af6ed'),
-    'cite_psalm_commentary': (7047, 'f03a422a392b937910612cd257b453c838e3d29c97e5d85164f3682fb13fc68e'),
-    'cite_psalm_mixed': (15335, '9f75ed195a37c508193cbc0fb6f2551b2e23fed0753496b60b984e0d60b2aeac'),
-    'cite_psalm_scripture': (4574, 'dcaac37bcd9de2d2699e18ace66569a39ac96db416b964a81873eb4fda117a6e'),
-    'cite_selection_narrow': (7492, 'af173405d84125bf4c53da2b7b3e5605fa4e25361a80c838b96ab463e0b7cf5d'),
-    'cite_selection_span': (10029, '178d57031e4abd82de3a5c7eb2383b44934e7f136fb3728d0370918508a3a72f'),
-    'cite_unit_ch1': (5767, '97a5a881b5c6c86c496df72258e2f4ad4e390afb221ddb183f093b52c900e705'),
+    'cite_epub_passage': (6181, 'e7ae96e3cec578acf8af65000b7e6263955347e2507572dbe8a23caa078a702b'),
+    'cite_psalm_commentary': (8052, '505f23bef218bda255486cf4fdc25611a8de494a880141d34120dab82cf441e6'),
+    'cite_psalm_mixed': (17279, 'a3678bd7f0a4f5a05df6fae8ad4668b30d11e3d9dd2c9f971ea9e76c6f9bd960'),
+    'cite_psalm_scripture': (5158, '1eb91077416586e919144571a721ab731267e5117d52bb9a3f35d85a978749fc'),
+    'cite_selection_narrow': (6742, '4119e4d35fa251776dde90e32cdab125d54c0dcfcfeb411bf617d3de30df1a8c'),
+    'cite_selection_span': (8325, '87c8e55c81e30d28ac5cab03b3df2b203b2931cdb48c10870c19b61f297fdeb4'),
+    'cite_unit_ch1': (6582, '4cec313de4ad4ca26fa4ccf8430df2a2c14a61af528537ee15a0fbbcebf7236f'),
     'contents_epub': (15502, 'dea4ca56c315d1d5460c01ad0e8c44fa45677b597425468299f915dae7c2f81c'),
-    'historical_cite': (5570, 'b410de54daeea5840c5a479305f38315707c967a3e574def58eb63825f5c3e79'),
+    'historical_cite': (6338, 'eb71802422d6ebdca1fddc99462c95259fd29ac3405333914764e23f1917f850'),
     'historical_read': (4410, '223607190eaf753adf8fddb9aa920e2bd9660e5806893b6e007c5ec1e78ebb16'),
     'migrated_registry': (1466, '3b13c285c8fabb578d093f52e8a89982ff25d9f6710dea162c55318ea781a0c6'),
     'pilot_mapped': (1934, '8794107fa22502dc55f831acb1e45eac6ffbabd355837d518fd30ea50db6f0b1'),

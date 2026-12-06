@@ -75,8 +75,8 @@ MAX_QUOTATION_EXCERPT = 500
 CLI_PRODUCER = 'reading_room_cli'
 MAX_LOGGED_PASSAGE_IDS = 100
 _PENDING_ACTIVITY_KINDS = frozenset({'review_apply', 'annotation', 'usage', 'selection'})
-_SUPPORTED_LOCATOR_TYPES = frozenset({'page', 'chapter', 'section', 'paragraph', 'verse'})
-_LOCATOR_DISPLAY_PREFIXES = {'page': '', 'chapter': 'chap. ', 'section': 'sec. ', 'paragraph': 'para. ', 'verse': ''}
+_SUPPORTED_LOCATOR_TYPES = frozenset({'page', 'standard_reference', 'chapter', 'section', 'paragraph', 'verse'})
+_LOCATOR_DISPLAY_PREFIXES = {'page': '', 'standard_reference': '', 'chapter': 'chap. ', 'section': 'sec. ', 'paragraph': 'para. ', 'verse': ''}
 _EXTRACTION_PAGE_RE = re.compile(r'\b(block|paragraph|position|location|offset|rendered)\b', re.IGNORECASE)
 
 
@@ -377,12 +377,55 @@ def _extract_locator_info(
     return loc_display, loc_type, loc_origin, printed_page
 
 
-def _locator_suffix(locator_display: str, printed_page: str | None) -> str:
+def _locator_suffix(
+    locator_display: str,
+    printed_page: str | None,
+    locator_origin: str | None = None,
+) -> str:
     if printed_page:
+        if locator_origin == 'page_witness':
+            return f' (p. {printed_page} via page witness)'
         return f' (p. {printed_page})'
     if locator_display:
         return f' ({locator_display})'
     return ''
+
+
+def _attach_locator_details(
+    details: dict[str, Any],
+    citation: dict[str, Any] | None,
+    locator_display: str,
+    loc_type: str | None,
+    loc_origin: str | None,
+    printed_page: str | None,
+) -> None:
+    loc = (citation or {}).get('locator')
+    if locator_display:
+        details['locator'] = locator_display
+        if loc_type:
+            details['locator_type'] = loc_type
+        if loc_origin:
+            details['locator_origin'] = loc_origin
+    if isinstance(loc, dict) and isinstance(loc.get('rung'), str) and loc['rung']:
+        details['locator_rung'] = _clip_line(loc['rung'], 40)
+    if printed_page:
+        details['printed_page'] = printed_page
+    if loc_origin == 'page_witness' and isinstance(loc, dict) and isinstance(loc.get('witness'), dict):
+        w = loc['witness']
+        witness_detail: dict[str, Any] = {}
+        for key, maximum in (
+            ('witness_id', 160),
+            ('witness_identity', 300),
+            ('witness_kind', 40),
+            ('edition_evidence', 1000),
+            ('checked_by', 200),
+            ('checked_at', 64),
+            ('page', 200),
+        ):
+            if isinstance(w.get(key), str) and w[key].strip():
+                witness_detail[key] = _clip_line(w[key], maximum)
+        if witness_detail:
+            details['page_witness'] = witness_detail
 
 
 _ORDINARY_TYPE_ERRNOS = frozenset({
@@ -2077,19 +2120,12 @@ def mark_source_read(
         }
         if unit.get('attribution'):
             details['attribution'] = _clip_line(unit['attribution'], 300)
-        if locator_display:
-            details['locator'] = locator_display
-            if loc_type:
-                details['locator_type'] = loc_type
-            if loc_origin:
-                details['locator_origin'] = loc_origin
-        if printed_page:
-            details['printed_page'] = printed_page
+        _attach_locator_details(details, citation, locator_display, loc_type, loc_origin, printed_page)
         if cleaned_note:
             details['note'] = cleaned_note
         scope_phrase = f'reading unit “{unit_title}”'
         summary = _clip_line(
-            f'Marked reading unit as read: “{unit_title}” in {work_title}{_locator_suffix(locator_display, printed_page)}.'
+            f'Marked reading unit as read: “{unit_title}” in {work_title}{_locator_suffix(locator_display, printed_page, loc_origin)}.'
         )
     else:
         assert passage_id is not None
@@ -2118,20 +2154,13 @@ def mark_source_read(
             details['section_title'] = section_title
         if passage.get('attribution'):
             details['attribution'] = _clip_line(passage['attribution'], 300)
-        if locator_display:
-            details['locator'] = locator_display
-            if loc_type:
-                details['locator_type'] = loc_type
-            if loc_origin:
-                details['locator_origin'] = loc_origin
-        if printed_page:
-            details['printed_page'] = printed_page
+        _attach_locator_details(details, citation, locator_display, loc_type, loc_origin, printed_page)
         if cleaned_note:
             details['note'] = cleaned_note
         section_part = f' — {section_title}' if section_title else ''
         scope_phrase = f'passage in “{work_title}”{section_part}'
         summary = _clip_line(
-            f'Marked passage as read: {work_title}{section_part}{_locator_suffix(locator_display, printed_page)}.'
+            f'Marked passage as read: {work_title}{section_part}{_locator_suffix(locator_display, printed_page, loc_origin)}.'
         )
 
     entry = record_project_activity(
@@ -2367,7 +2396,7 @@ def record_quotation_verification(
         scope_phrase = f'selection from “{unit_title or work_title}”'
         summary = _clip_line(
             f'Verified quotation and citation for selection in “{unit_title or work_title}” ({work_title})'
-            f'{_locator_suffix(locator_display, printed_page)}.'
+            f'{_locator_suffix(locator_display, printed_page, loc_origin)}.'
         )
     elif scope == 'unit':
         reading = lib.read_unit(target_id, max_chars=500)
@@ -2397,7 +2426,7 @@ def record_quotation_verification(
         scope_phrase = f'citation for reading unit “{unit_title}”'
         summary = _clip_line(
             f'Verified citation for reading unit “{unit_title}” in {work_title}'
-            f'{_locator_suffix(locator_display, printed_page)}.'
+            f'{_locator_suffix(locator_display, printed_page, loc_origin)}.'
         )
     else:
         reading = lib.read(target_id, context=0)
@@ -2429,17 +2458,10 @@ def record_quotation_verification(
         scope_phrase = f'citation for passage in “{work_title}”{section_part}'
         summary = _clip_line(
             f'Verified quotation and citation for passage in {work_title}{section_part}'
-            f'{_locator_suffix(locator_display, printed_page)}.'
+            f'{_locator_suffix(locator_display, printed_page, loc_origin)}.'
         )
 
-    if locator_display:
-        details['locator'] = locator_display
-        if loc_type:
-            details['locator_type'] = loc_type
-        if loc_origin:
-            details['locator_origin'] = loc_origin
-    if printed_page:
-        details['printed_page'] = printed_page
+    _attach_locator_details(details, citation, locator_display, loc_type, loc_origin, printed_page)
     if citation.get('full_note'):
         details['full_note'] = _clip_line(citation['full_note'], 600)
     resolved_evidence = cleaned_evidence or (
@@ -2587,18 +2609,11 @@ def prepare_selection_activity(
         details['work_id'] = work_id
     if unresolved_target:
         details['unresolved_target'] = True
-    if locator_display:
-        details['locator'] = locator_display
-        if loc_type:
-            details['locator_type'] = loc_type
-        if loc_origin:
-            details['locator_origin'] = loc_origin
-    if printed_page:
-        details['printed_page'] = printed_page
+    _attach_locator_details(details, citation, locator_display, loc_type, loc_origin, printed_page)
     entry_type = 'selection_created' if resolved_actor.kind == 'user' else 'agent_selection'
     summary = _clip_line(
         f'Created exact source selection in “{unit_title}” ({work_title})'
-        f'{_locator_suffix(locator_display, printed_page)}.'
+        f'{_locator_suffix(locator_display, printed_page, loc_origin)}.'
     )
     return _validated_activity_payload(
         actor=resolved_actor,
@@ -3075,14 +3090,7 @@ def prepare_usage_activity(
             locator_display, loc_type, loc_origin, printed_page = _extract_locator_info(
                 {'locator': usage_record['locator']}
             )
-    if locator_display:
-        details['locator'] = locator_display
-        if loc_type:
-            details['locator_type'] = loc_type
-        if loc_origin:
-            details['locator_origin'] = loc_origin
-    if printed_page:
-        details['printed_page'] = printed_page
+    _attach_locator_details(details, citation, locator_display, loc_type, loc_origin, printed_page)
     raw_loc = _clip_line(usage_record.get('location'), 400)
     if raw_loc and raw_loc != locator_display:
         details['usage_location'] = raw_loc
@@ -3667,6 +3675,8 @@ def record_cli_project_activity(
             'review_fields': [_clip_line(f, 80) for f in (result.get('review_fields') or [])],
             'locator_type': _clip_line(locator['type'], 80) if locator.get('type') is not None else None,
             'locator_value': _clip_line(locator['value'], 240) if locator.get('value') is not None else None,
+            'locator_rung': _clip_line(locator['rung'], 40) if locator.get('rung') is not None else None,
+            'locator_origin': _clip_line(locator['origin'], 80) if locator.get('origin') is not None else None,
             'locator_verified': bool(locator.get('verified', False)),
             'warning_count': len(warnings),
         }

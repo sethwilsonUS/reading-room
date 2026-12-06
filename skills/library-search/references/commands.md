@@ -237,9 +237,14 @@ distinct roles, unresolved names, and section- or passage-level bibliography
 annotations. A study-note contributor does not author neighboring Scripture;
 an indexed section can contain both.
 
-Use source-supplied printed pages only when their meaning is verified. Otherwise
-use the actual chapter/section locator. Do not turn extraction block numbers,
-Word parts, reader offsets, or reflowed pagination into print pages. A local
+Citations follow the locator ladder strictly: (1) **printed page** (explicit
+source page markers, an author-recorded same-edition **page witness**, or PDF
+page evidence pending verification), (2) **standard reference**, then (3)
+**chapter or section** heading. Do not turn extraction block numbers, Word
+layout breaks, PDF page indices, or reflowed pagination into print pages.
+Inspect recorded page witnesses with `library page-witness list --json`
+(author-only mutations `page-witness record` and `page-witness revoke` are
+refused in Agent CLI mode, and different editions are rejected). A local
 reading link aids resumption, while a catalog link identifies an edition; neither
 proves a claim without the inspected passage. Respect task-specific output and
 instructor style requirements; the library's Chicago default does not change

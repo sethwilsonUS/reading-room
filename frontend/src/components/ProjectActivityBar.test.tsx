@@ -247,6 +247,9 @@ describe('ProjectActivityBar and explicit Mark as read controls', () => {
         projects: makeProjects(),
         projects_error: '',
         message: '',
+        page_witness: null,
+        witness_saved: false,
+        witness_revoked: false,
       },
     } as UiPage;
 
@@ -374,6 +377,9 @@ describe('ProjectActivityBar and explicit Mark as read controls', () => {
         projects: makeProjects(),
         projects_error: '',
         message: '',
+        page_witness: null,
+        witness_saved: false,
+        witness_revoked: false,
       },
     } as UiPage;
 
@@ -487,6 +493,9 @@ describe('ProjectActivityBar and explicit Mark as read controls', () => {
         projects: makeProjects(),
         projects_error: '',
         message: '',
+        page_witness: null,
+        witness_saved: false,
+        witness_revoked: false,
       },
     } as UiPage;
 
@@ -705,6 +714,9 @@ describe('ProjectActivityBar and explicit Mark as read controls', () => {
         projects: [],
         projects_error: errorMessage,
         message: '',
+        page_witness: null,
+        witness_saved: false,
+        witness_revoked: false,
       },
     } as UiPage;
 
@@ -761,6 +773,9 @@ describe('ProjectActivityBar and explicit Mark as read controls', () => {
         projects: makeProjects(),
         projects_error: '',
         message: '',
+        page_witness: null,
+        witness_saved: false,
+        witness_revoked: false,
       },
     } as UiPage;
 
@@ -1025,6 +1040,9 @@ describe('ProjectActivityBar and explicit Mark as read controls', () => {
         projects: makeProjects(),
         projects_error: '',
         message: '',
+        page_witness: null,
+        witness_saved: false,
+        witness_revoked: false,
       },
     };
     const previewView = renderReading(<CitationPage />, unverifiedPreviewPage, '/cite/p_1');
@@ -1067,6 +1085,9 @@ describe('ProjectActivityBar and explicit Mark as read controls', () => {
         projects: makeProjects(),
         projects_error: '',
         message: '',
+        page_witness: null,
+        witness_saved: false,
+        witness_revoked: false,
       },
     };
     renderReading(<CitationPage />, multiUnitCitePage, '/cite/unit/unit_multi');

@@ -1274,11 +1274,13 @@ class _CitationContext:
     The private SQLite database contains only the actual chosen blocks, with
     temporary sequential ordinals. No source or published index is modified.
     """
-    def __init__(self, lib, work, section, blocks, passage_id, edits, *, db, attribution=None):
+    def __init__(self, lib, work, section, blocks, passage_id, edits, *, db, attribution=None, witness_targets=None, full_extent_blocks=None):
         self.lib = lib
         self.edits = edits
         self.work = work
         self.db = db
+        self._witness_targets = witness_targets
+        self._full_extent_blocks = full_extent_blocks
         self.db.row_factory = sqlite3.Row
         self.db.executescript('''CREATE TABLE passages(id,work_id,section_id,first_ordinal,last_ordinal,data);
             CREATE TABLE sections(id,data);''')
@@ -1303,51 +1305,21 @@ class _CitationContext:
         return {'passage': self.passage}
 
 
-def _render_extent(lib, work, section, blocks, edits, *, passage_id=None, component=None, locator=None):
+def _render_extent(lib, work, section, blocks, edits, *, passage_id=None, component=None, locator=None, witness_targets=None):
     fake_id = passage_id or stable('extent', section['id'], *(b['id'] for b in blocks))
     with open_sqlite(':memory:') as db:
-        context = _CitationContext(lib, work, section, blocks, fake_id, edits, db=db)
-        # A source-marked pinpoint takes priority over a broader inherited section
-        # locator for selected prose. Scripture still needs its canonical reference.
-        event, bibliography = citations._annotation(edits, section['id'], section.get('source_bibliography'))
-        if passage_id and edits.get((passage_id, 'bibliography')):
-            event, bibliography = citations._annotation(edits, passage_id, event)
-        if component:
-            bibliography = component['bibliography']
-        resolved = None
-        locator_warnings = []
-        if locator is None and bibliography.get('type') != 'scripture':
-            candidate = citations._locator(lib, {}, blocks, section, None, locator_warnings)
-            if candidate['origin'] == 'source_page_markers':
-                # Verified endnotes may be far from the body. Express disjoint
-                # printed pages as disjoint ranges, never a misleading envelope.
-                pages = list(dict.fromkeys(str(b['locator']['page']) for b in blocks
-                             if Path(b.get('path', '')).suffix.lower() == '.epub' and b.get('locator', {}).get('page')))
-                if pages:
-                    value = citations._format_page_labels(pages)
-                    candidate.update(value=value, display=value, source_labels=pages)
-                resolved = candidate
-                locator = {k: candidate[k] for k in ('type', 'value', 'verified', 'evidence')}
-            elif candidate['origin'] in citations.PDF_PAGE_EVIDENCE_ORIGINS and not bibliography.get('locator'):
-                resolved = candidate
-                override_candidate = {k: candidate[k] for k in ('type', 'value', 'verified', 'evidence')}
-                try:
-                    citations.validate_locator(override_candidate)
-                    locator = override_candidate
-                except ValueError:
-                    resolved = None
-                    locator_warnings.clear()
+        context = _CitationContext(
+            lib,
+            work,
+            section,
+            blocks,
+            fake_id,
+            edits,
+            db=db,
+            witness_targets=witness_targets,
+            full_extent_blocks=None if component is not None else blocks,
+        )
         result = citations._cite_passage(context, fake_id, locator, _segment=component)
-    if resolved:
-        result['locator'] = resolved
-        result['metadata']['locator'] = resolved
-        if resolved.get('origin') in citations.PDF_PAGE_EVIDENCE_ORIGINS:
-            result['source_identity']['locator'] = resolved
-        if locator_warnings:
-            result['warnings'] = list(dict.fromkeys([*locator_warnings, *result['warnings']]))[:30]
-        result['review_fields'] = [f for f in result['review_fields'] if f != 'locator.coverage']
-        result['warnings'] = [w for w in result['warnings'] if '2,000 source blocks' not in w and 'source-block inspection limit' not in w]
-        result.update(ready=not(result['missing_fields'] or result['review_fields']), needs_review=bool(result['missing_fields'] or result['review_fields']))
     if component:
         result.update(metadata_scope='segment', segment_id=component['segment_id'], text_type=component['text_type'])
         if component['text_type'] == 'unknown' or 'unverified' in component['attribution'].lower():
@@ -1440,7 +1412,7 @@ def _mixed_result(components):
                   metadata={'type': 'mixed', 'authors': [], 'editors': [], 'translators': []},
                   attribution='Separately credited source components', component_citations=components,
                   missing_fields=[], review_fields=mixed_review, bibliography_required=False,
-                  locator={'type': None, 'value': None, 'display': '', 'verified': False},
+                  locator={'type': None, 'value': None, 'display': '', 'verified': False, 'origin': 'unavailable', 'origin_label': 'Unavailable', 'rung': 'unavailable'},
                   warnings=mixed_warnings)
     if mixed_ocr:
         result['ocr'] = mixed_ocr
@@ -1494,7 +1466,8 @@ def _cite_selection_data(lib, saved, locator=None):
         if component:
             component['blocks'] = group['blocks']
         result = _render_extent(lib, work, group['section'], group['blocks'], edits,
-                                passage_id=group['passage_id'], component=component, locator=locator)
+                                passage_id=group['passage_id'], component=component, locator=locator,
+                                witness_targets=[('selection', selection_id)] if len(groups) == 1 and not component else [])
         if group['conflict']:
             _review(result, 'component.user_correction', group['conflict'])
         selected_ids = {b['id'] for b in group['blocks']}
@@ -1532,7 +1505,15 @@ def cite_unit(lib, unit_id, locator=None):
     _verify_files(lib, work, blocks)
     _, edits = lib._effective(lib._catalog())
     section = copy.deepcopy(sections[unit['root_section_id']])
-    result = _render_extent(lib, work, section, blocks, edits, locator=locator)
+    result = _render_extent(
+        lib,
+        work,
+        section,
+        blocks,
+        edits,
+        locator=locator,
+        witness_targets=[('unit', unit_id), ('section', unit['root_section_id'])],
+    )
     if unit.get('structure_status') != 'supported':
         _review(result, 'unit.boundaries', 'The reading unit’s complete boundaries require review; its source text remains available.')
     # Publication metadata can honestly cite the enclosing volume, but must not

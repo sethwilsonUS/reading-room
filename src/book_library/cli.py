@@ -13,7 +13,7 @@ def _add_project_tracking_args(cmd):
 def parser():
     p=argparse.ArgumentParser(prog='library',description='Local book research: exact sources, explicit connections.')
     p.add_argument('--root',type=Path); sub=p.add_subparsers(dest='command',required=True)
-    from . import agent_cli, correction_cli, evaluation_cli, local_embeddings_cli, onboarding, paid_cli, project_cli, work_record_cli, zotero_export
+    from . import agent_cli, correction_cli, evaluation_cli, local_embeddings_cli, onboarding, page_witness_cli, paid_cli, project_cli, work_record_cli, zotero_export
     onboarding.add_parsers(sub)
     paid_cli.add_parsers(sub)
     correction_cli.add_parser(sub)
@@ -23,6 +23,7 @@ def parser():
     work_record_cli.add_parsers(sub)
     agent_cli.add_parsers(sub)
     zotero_export.add_zotero_parser(sub)
+    page_witness_cli.add_parsers(sub)
     sync=sub.add_parser('sync'); sync.add_argument('--path'); sync.add_argument('--rebuild',action='store_true'); sync.add_argument('--exact',action='store_true',help='Update exact index only; leave semantic work pending')
     intake=sub.add_parser('intake',help='Prepare a book using your saved optional AI choices')
     intake.add_argument('action',nargs='?',choices=['add','status','pause','resume','undo','review'],default='add')
@@ -281,6 +282,9 @@ def run(args):
     if args.command=='zotero':
         from . import zotero_export
         return zotero_export.run_zotero_cli(lib,args)
+    if args.command=='page-witness':
+        from . import page_witness_cli
+        return page_witness_cli.run(lib,args)
     match args.command:
         case 'sync':
             if not args.exact:
@@ -956,6 +960,15 @@ def main():
         elif args.format=='markdown':print(json.dumps(result.get('markdown',{}),ensure_ascii=False,indent=2))
         else:
             for label,key in [('Full note','full_note'),('Shortened note','short_note'),('Bibliography','bibliography')]:print(label+'\n'+result[key]+'\n')
+            loc=result.get('locator') if isinstance(result.get('locator'),dict) else {}
+            if loc:
+                origin_label=loc.get('origin_label') or loc.get('origin') or ''
+                rung=loc.get('rung') or ''
+                display=loc.get('display') or loc.get('value') or 'none'
+                print(f"Locator ({rung}: {origin_label}): {display}")
+                if loc.get('origin')=='page_witness' and isinstance(loc.get('witness'),dict):
+                    w=loc['witness']
+                    print(f"Page witness: {w.get('witness_identity','')} (checked by {w.get('checked_by','')} on {w.get('checked_at','')}; {w.get('edition_evidence','')})")
         for warning in result.get('warnings',[]):print('Review: '+str(warning),file=sys.stderr)
     elif args.command=='search':
         if result['holdings_gap']: print(result['holdings_gap']+'\n')
