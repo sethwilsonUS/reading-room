@@ -20,7 +20,7 @@ VERSIFICATION_NOTE = (
     'Uses English Bible chapter and verse numbering; '
     'Hebrew and Septuagint versification mapping is deferred.'
 )
-SCRIPTURE_INDEX_VERSION = '2'
+SCRIPTURE_INDEX_VERSION = '3'
 RESOLUTION_KINDS = ('explicit', 'inferred')
 
 MAX_SCRIPTURE_QUERY_CHARS = 500
@@ -591,6 +591,7 @@ class ScriptureReference:
     inferred_from_ref: str | None = None
     inferred_from_block_id: str | None = None
     inferred_from_heading: str | None = None
+    inferred_chain_block_ids: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -625,6 +626,18 @@ class ScriptureContextAnchor:
     ref_label: str
     block_id: str | None = None
     heading_text: str | None = None
+    ancestor_block_ids: tuple[str, ...] = ()
+
+
+def _merge_anchor_chain(anchor: ScriptureContextAnchor) -> tuple[str, ...]:
+    """Return deduplicated upstream dependency block IDs anchored by ``anchor``."""
+    chain: list[str] = []
+    for bid in anchor.ancestor_block_ids:
+        if bid and bid not in chain:
+            chain.append(bid)
+    if anchor.block_id and anchor.block_id not in chain:
+        chain.append(anchor.block_id)
+    return tuple(chain)
 
 
 def make_range_keys(
@@ -1226,6 +1239,7 @@ def _build_ref_from_span(
     inferred_from_ref: str | None = None,
     inferred_from_block_id: str | None = None,
     inferred_from_heading: str | None = None,
+    inferred_chain_block_ids: tuple[str, ...] = (),
 ) -> ScriptureReference:
     eff_spec = spec
     eff_sc = sp.start_chapter
@@ -1267,6 +1281,7 @@ def _build_ref_from_span(
         inferred_from_ref=inferred_from_ref,
         inferred_from_block_id=inferred_from_block_id,
         inferred_from_heading=inferred_from_heading,
+        inferred_chain_block_ids=inferred_chain_block_ids,
     )
 
 
@@ -1654,6 +1669,9 @@ def extract_block_scripture_references(
     results: list[ScriptureReference] = []
     cur_anchor = anchor
     consumed_until = -1
+    heading_explicit_targets: set[tuple[str, int | None]] = set()
+    heading_book_targets: set[str] = set()
+    heading_ctx_ch_targets: set[tuple[str, int | None]] = set()
 
     for pos, _prio, kind, payload in events:
         if pos < consumed_until:
@@ -1662,23 +1680,30 @@ def extract_block_scripture_references(
             group = payload
             for ref in group:
                 results.append(ref)
+                ch_target = _anchor_chapter_from_ref(ref)
+                if source_kind == 'heading':
+                    heading_explicit_targets.add((ref.book_code, ch_target))
                 cur_anchor = ScriptureContextAnchor(
                     book_code=ref.book_code,
-                    chapter=_anchor_chapter_from_ref(ref),
+                    chapter=ch_target,
                     ref_label=ref.normalized_ref,
                     block_id=block_id,
                     heading_text=heading_label,
+                    ancestor_block_ids=(),
                 )
                 consumed_until = max(consumed_until, ref.char_end)
         elif kind == 'book_heading':
             b_end, book_code = payload
             spec = BOOKS_BY_CODE[book_code]
+            if source_kind == 'heading':
+                heading_book_targets.add(book_code)
             cur_anchor = ScriptureContextAnchor(
                 book_code=book_code,
                 chapter=1 if spec.is_single_chapter else None,
                 ref_label=spec.sbl_abbr,
                 block_id=block_id,
                 heading_text=heading_label,
+                ancestor_block_ids=(),
             )
             consumed_until = max(consumed_until, b_end)
         elif kind == 'context':
@@ -1699,6 +1724,7 @@ def extract_block_scripture_references(
                 continue
             spec = BOOKS_BY_CODE[cur_anchor.book_code]
             raw_phrase = text[pos:span_end]
+            dep_chain = _merge_anchor_chain(cur_anchor)
             last_inferred: ScriptureReference | None = None
             for sp in spans:
                 ref = _build_ref_from_span(
@@ -1711,8 +1737,11 @@ def extract_block_scripture_references(
                     inferred_from_ref=cur_anchor.ref_label,
                     inferred_from_block_id=cur_anchor.block_id,
                     inferred_from_heading=cur_anchor.heading_text,
+                    inferred_chain_block_ids=dep_chain,
                 )
                 results.append(ref)
+                if source_kind == 'heading' and is_ch:
+                    heading_ctx_ch_targets.add((ref.book_code, _anchor_chapter_from_ref(ref)))
                 last_inferred = ref
             consumed_until = span_end
             if is_ch and last_inferred is not None:
@@ -1722,7 +1751,16 @@ def extract_block_scripture_references(
                     ref_label=last_inferred.normalized_ref,
                     block_id=block_id,
                     heading_text=cur_anchor.heading_text or heading_label,
+                    ancestor_block_ids=dep_chain,
                 )
+
+    if source_kind == 'heading':
+        explicit_books = {bc for bc, _ch in heading_explicit_targets}
+        ctx_ch_books = {bc for bc, _ch in heading_ctx_ch_targets}
+        all_heading_books = explicit_books | heading_book_targets | ctx_ch_books
+        combined_ch_targets = heading_explicit_targets | heading_ctx_ch_targets
+        if len(all_heading_books) > 1 or len(combined_ch_targets) > 1:
+            cur_anchor = None
 
     return results, cur_anchor
 

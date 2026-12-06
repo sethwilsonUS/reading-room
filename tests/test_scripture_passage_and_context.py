@@ -259,14 +259,48 @@ def test_contextual_parser_unit_patterns_and_negative_guards():
     )
     assert [(r.normalized_ref, r.resolution_kind) for r in qual_refs] == [('John 3:16', 'explicit')]
 
+    # Ambiguous multi-chapter / multi-book headings clear active context rather than guessing the last item
+    for ambig_heading in ('Romans 8, 12', 'Genesis 1 and Exodus 20', 'Romans 8 and 1 Corinthians'):
+        _h_refs, ambig_anchor = scripture_refs.extract_block_scripture_references(
+            ambig_heading,
+            source_kind='heading',
+            anchor=anchor,
+            block_id='blk_ambig',
+        )
+        assert ambig_anchor is None
+        follow_refs, _ = scripture_refs.extract_block_scripture_references(
+            'In v. 25 we wait.',
+            source_kind='paragraph',
+            anchor=ambig_anchor,
+            block_id='blk_follow',
+        )
+        assert follow_refs == []
+
+    # Multi-verse heading in the SAME single chapter keeps unambiguous chapter anchor active
+    _same_ch_refs, same_ch_anchor = scripture_refs.extract_block_scripture_references(
+        'Romans 8:1, 4',
+        source_kind='heading',
+        anchor=None,
+        block_id='blk_same_ch',
+    )
+    assert same_ch_anchor is not None
+    assert same_ch_anchor.book_code == 'Rom' and same_ch_anchor.chapter == 8
+    same_follow, _ = scripture_refs.extract_block_scripture_references(
+        'Look closely at v. 25.',
+        source_kind='paragraph',
+        anchor=same_ch_anchor,
+        block_id='blk_same_follow',
+    )
+    assert [(r.normalized_ref, r.resolution_kind) for r in same_follow] == [('Rom 8:25', 'inferred')]
+
 
 def test_contextual_indexing_boundaries_provenance_and_text_type_groups(tmp_path):
     lib, by_title = _build_context_library(tmp_path / 'books')
     romans_id = by_title['Synthetic Romans Study']
 
-    # Verify SCRIPTURE_INDEX_VERSION is '2' and unchanged sync reuses shards cleanly
-    assert scripture_refs.SCRIPTURE_INDEX_VERSION == '2'
-    assert lib._active()['scripture_index_version'] == '2'
+    # Verify SCRIPTURE_INDEX_VERSION is '3' and unchanged sync reuses shards cleanly
+    assert scripture_refs.SCRIPTURE_INDEX_VERSION == '3'
+    assert lib._active()['scripture_index_version'] == '3'
     second_sync = lib.sync(semantic=False)
     assert second_sync['changed'] is False
 
@@ -673,3 +707,119 @@ def test_multi_unit_boundary_isolation_segment_text_types_and_stale_anchor_file(
     after_stale = lib.scripture_passage('Rom 8:25', work_id=split_id)
     assert after_stale['inferred_matches'] == 0
     assert any('changed or disappeared since the last sync' in w for w in after_stale['warnings'])
+
+
+def test_transitive_chained_anchor_staleness_and_ambiguous_heading_index(tmp_path):
+    root = tmp_path / 'books_chain'
+    (root / '.catalog').mkdir(parents=True, exist_ok=True)
+
+    # 3-file book sharing one reading unit:
+    # File A: heading "Romans" (no chapter)
+    # File B: paragraph "ch. 8" (inferred from File A, becomes chapter anchor)
+    # File C: paragraph "v. 25" (inferred from File B, transitively dependent on File A)
+    file_a = _synthetic_epub(
+        root / 'ChainedStudy' / '01-heading.epub',
+        {'a.xhtml': '<h1>Chapter 1: Study on Romans</h1>'},
+        ['a.xhtml'],
+        title='Chained Romans Notes',
+        author='Dr. Chain',
+    )
+    file_b = _synthetic_epub(
+        root / 'ChainedStudy' / '02-chapter.epub',
+        {'b.xhtml': '<p id="pb">In ch. 8 Paul turns to life in the Spirit.</p>'},
+        ['b.xhtml'],
+        title='Chained Romans Notes',
+        author='Dr. Chain',
+    )
+    file_c = _synthetic_epub(
+        root / 'ChainedStudy' / '03-verse.epub',
+        {'c.xhtml': '<p id="pc">Notice v. 25 on patient hope.</p>'},
+        ['c.xhtml'],
+        title='Chained Romans Notes',
+        author='Dr. Chain',
+    )
+
+    # Separate book testing ambiguous heading inside an index build:
+    # <h1>Romans 8</h1> -> <h2>Romans 8, 12</h2> -> <p>In v. 12...</p> must not infer Rom 12:12 or Rom 8:12.
+    ambig_epub = _synthetic_epub(
+        root / 'AmbiguousHeadings' / 'ambig.epub',
+        {
+            'h.xhtml': (
+                '<h1>Romans 8</h1>'
+                '<h2>Romans 8, 12</h2>'
+                '<p>In v. 12 we are debtors.</p>'
+                '<h2>Romans 8:1, 4</h2>'
+                '<p>And v. 12 again stands firm.</p>'
+            ),
+        },
+        ['h.xhtml'],
+        title='Heading Scope Study',
+        author='Dr. Scope',
+    )
+
+    (root / '.catalog' / 'library.json').write_text(
+        json.dumps({
+            'books': [
+                {
+                    'title': 'Chained Romans Notes',
+                    'author': 'Dr. Chain',
+                    'contributors': [{'name': 'Dr. Chain', 'role': 'author'}],
+                    'folder': str(file_a.parent),
+                    'files': [
+                        {'path': str(file_a), 'name': file_a.name, 'format': 'epub'},
+                        {'path': str(file_b), 'name': file_b.name, 'format': 'epub'},
+                        {'path': str(file_c), 'name': file_c.name, 'format': 'epub'},
+                    ],
+                },
+                {
+                    'title': 'Heading Scope Study',
+                    'author': 'Dr. Scope',
+                    'contributors': [{'name': 'Dr. Scope', 'role': 'author'}],
+                    'folder': str(ambig_epub.parent),
+                    'files': [{'path': str(ambig_epub), 'name': ambig_epub.name, 'format': 'epub'}],
+                },
+            ]
+        }),
+        encoding='utf-8',
+    )
+    lib = Library(root)
+    lib.sync(semantic=False)
+    by_title = {b['title']: b['id'] for b in lib.books()}
+
+    chain_id = by_title['Chained Romans Notes']
+    ambig_id = by_title['Heading Scope Study']
+
+    # Confirm ambiguous heading <h2>Romans 8, 12</h2> suppresses v. 12 while <h2>Romans 8:1, 4</h2> enables it
+    ambig_res_12 = lib.scripture_passage('Rom 12:12', work_id=ambig_id, resolution_kind='inferred')
+    assert ambig_res_12['total_matches'] == 0
+    ambig_res_8 = lib.scripture_passage('Rom 8:12', work_id=ambig_id, resolution_kind='inferred')
+    assert ambig_res_8['total_matches'] == 1
+    assert ambig_res_8['books'][0]['matches'][0]['inferred_from_heading'] == 'Romans 8:1, 4'
+
+    # Before mutation: File B's ch. 8 (Rom 8) and File C's v. 25 (Rom 8:25) both resolve
+    before_chain = lib.scripture_passage('Rom 8:25', work_id=chain_id, resolution_kind='inferred')
+    assert before_chain['total_matches'] == 2
+    assert before_chain['warnings'] == []
+    chain_matches = before_chain['books'][0]['matches']
+    assert [(m['normalized_ref'], m['inferred_from_ref']) for m in chain_matches] == [
+        ('Rom 8', 'Rom'),
+        ('Rom 8:25', 'Rom 8'),
+    ]
+
+    # Modify File A without syncing -> File C's inferred Rom 8:25 MUST be skipped as stale with warning
+    _synthetic_epub(
+        file_a,
+        {'a.xhtml': '<h1>Chapter 1: Study on Galatians</h1>'},
+        ['a.xhtml'],
+        title='Chained Romans Notes',
+        author='Dr. Chain',
+    )
+    after_mod = lib.scripture_passage('Rom 8:25', work_id=chain_id, resolution_kind='inferred')
+    assert after_mod['total_matches'] == 0
+    assert any('changed or disappeared since the last sync' in w for w in after_mod['warnings'])
+
+    # Deleting File A completely also keeps File C's stale transitive match hidden with warning
+    file_a.unlink()
+    after_unlink = lib.scripture_passage('Rom 8:25', work_id=chain_id, resolution_kind='inferred')
+    assert after_unlink['total_matches'] == 0
+    assert any('changed or disappeared since the last sync' in w for w in after_unlink['warnings'])

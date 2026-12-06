@@ -78,7 +78,7 @@ CREATE TABLE outline_nodes(id TEXT PRIMARY KEY,work_id TEXT,parent_id TEXT,ordin
 CREATE TABLE reading_units(id TEXT PRIMARY KEY,work_id TEXT,node_id TEXT,title TEXT,ordinal INTEGER,data TEXT) WITHOUT ROWID;
 CREATE TABLE unit_blocks(unit_id TEXT,block_id TEXT,ordinal INTEGER,role TEXT,PRIMARY KEY(unit_id,block_id)) WITHOUT ROWID;
 CREATE INDEX unit_blocks_block ON unit_blocks(block_id);
-CREATE TABLE scripture_refs(id TEXT PRIMARY KEY,work_id TEXT NOT NULL,section_id TEXT NOT NULL,block_id TEXT NOT NULL,ordinal INTEGER NOT NULL,source_kind TEXT NOT NULL,resolution_kind TEXT NOT NULL DEFAULT 'explicit',raw_text TEXT NOT NULL,normalized_ref TEXT NOT NULL,book_code TEXT NOT NULL,start_chapter INTEGER NOT NULL,start_verse INTEGER,end_chapter INTEGER NOT NULL,end_verse INTEGER,start_key INTEGER NOT NULL,end_key INTEGER NOT NULL,open_ended INTEGER NOT NULL DEFAULT 0,locator_json TEXT NOT NULL,inferred_from_ref TEXT,inferred_from_block_id TEXT,inferred_from_heading TEXT) WITHOUT ROWID;
+CREATE TABLE scripture_refs(id TEXT PRIMARY KEY,work_id TEXT NOT NULL,section_id TEXT NOT NULL,block_id TEXT NOT NULL,ordinal INTEGER NOT NULL,source_kind TEXT NOT NULL,resolution_kind TEXT NOT NULL DEFAULT 'explicit',raw_text TEXT NOT NULL,normalized_ref TEXT NOT NULL,book_code TEXT NOT NULL,start_chapter INTEGER NOT NULL,start_verse INTEGER,end_chapter INTEGER NOT NULL,end_verse INTEGER,start_key INTEGER NOT NULL,end_key INTEGER NOT NULL,open_ended INTEGER NOT NULL DEFAULT 0,locator_json TEXT NOT NULL,inferred_from_ref TEXT,inferred_from_block_id TEXT,inferred_from_heading TEXT,inferred_chain_block_ids TEXT) WITHOUT ROWID;
 CREATE INDEX scripture_refs_range ON scripture_refs(book_code,start_key,end_key);
 CREATE INDEX scripture_refs_block ON scripture_refs(block_id);
 '''
@@ -519,7 +519,7 @@ def populate_work_scripture_refs(
             unit_by_block[blk_id] = uid_val
 
     # Stack entries: (heading_path, section_id, unit_id, is_heading_anchor, anchor)
-    anchor_stack: list[tuple[tuple[str, ...], str, str | None, bool, ScriptureContextAnchor]] = []
+    anchor_stack: list[tuple[tuple[str, ...], str, str | None, bool, ScriptureContextAnchor | None]] = []
     prev_unit_id: str | None = None
     prev_sec_id: str | None = None
     prev_file_id: str | None = None
@@ -583,7 +583,7 @@ def populate_work_scripture_refs(
             block_id=block_id,
             current_heading=current_heading,
         )
-        if next_anchor is not None and next_anchor != active_anchor:
+        if next_anchor != active_anchor:
             is_h = kind == 'heading'
             if is_h:
                 anchor_stack = [
@@ -645,6 +645,11 @@ def populate_work_scripture_refs(
                 ref.start_key,
                 ref.end_key,
             )
+            chain_json = (
+                json.dumps(list(ref.inferred_chain_block_ids), ensure_ascii=False, separators=(',', ':'))
+                if ref.inferred_chain_block_ids
+                else None
+            )
             rows.append((
                 ref_id,
                 work_id,
@@ -667,11 +672,12 @@ def populate_work_scripture_refs(
                 ref.inferred_from_ref,
                 ref.inferred_from_block_id,
                 ref.inferred_from_heading,
+                chain_json,
             ))
 
     if rows:
         db.executemany(
-            'INSERT INTO scripture_refs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            'INSERT INTO scripture_refs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
             rows,
         )
     return len(rows)
@@ -3251,30 +3257,25 @@ def _collect_work_scripture_matches(
 
     cols = _scripture_refs_columns(conn)
     has_inferred_cols = {'inferred_from_ref', 'inferred_from_block_id', 'inferred_from_heading'}.issubset(cols)
+    has_chain_col = 'inferred_chain_block_ids' in cols
     inferred_select = (
         's.inferred_from_ref, s.inferred_from_block_id, s.inferred_from_heading'
         if has_inferred_cols
         else 'NULL AS inferred_from_ref, NULL AS inferred_from_block_id, NULL AS inferred_from_heading'
     )
-    anchor_join = (
-        'LEFT JOIN blocks ib ON ib.id = s.inferred_from_block_id '
-        if has_inferred_cols
-        else ''
-    )
-    anchor_select = (
-        'b.file_id, ib.id, ib.file_id'
-        if has_inferred_cols
-        else 'b.file_id, NULL AS anchor_block_id, NULL AS anchor_file_id'
+    chain_select = (
+        's.inferred_chain_block_ids'
+        if has_chain_col
+        else 'NULL AS inferred_chain_block_ids'
     )
     sql = (
         'SELECT s.id, s.work_id, s.section_id, s.block_id, s.ordinal, s.source_kind, '
         's.resolution_kind, s.raw_text, s.normalized_ref, s.book_code, '
         's.start_chapter, s.start_verse, s.end_chapter, s.end_verse, '
         f's.start_key, s.end_key, s.open_ended, s.locator_json, {inferred_select}, '
-        f'{anchor_select} '
+        f'b.file_id, {chain_select} '
         'FROM scripture_refs s '
         'LEFT JOIN blocks b ON b.id = s.block_id '
-        f'{anchor_join}'
         'WHERE s.work_id = ? AND s.book_code = ? AND s.start_key <= ? AND s.end_key >= ?'
     )
     if source_kind is not None:
@@ -3283,7 +3284,8 @@ def _collect_work_scripture_matches(
         sql += ' AND s.resolution_kind = ?'
 
     seen_ids: set[str] = set()
-    valid_rows: list[tuple[Any, ...]] = []
+    candidate_rows: list[tuple[tuple[Any, ...], tuple[str, ...]]] = []
+    all_dep_ids: set[str] = set()
     file_currency_cache: dict[str, bool] = {}
     stale_skipped = 0
 
@@ -3304,19 +3306,90 @@ def _collect_work_scripture_matches(
                 continue
             seen_ids.add(row_id)
             file_id = row[21]
-            inferred_block_id = row[19]
-            anchor_block_row_id = row[22]
-            inferred_file_id = row[23]
             if not _is_source_file_current(file_id, file_lookup, file_currency_cache):
                 stale_skipped += 1
                 continue
-            if has_inferred_cols and inferred_block_id and (
-                anchor_block_row_id is None
-                or not _is_source_file_current(inferred_file_id, file_lookup, file_currency_cache)
+            dep_ids: list[str] = []
+            raw_chain = row[22]
+            if has_chain_col and isinstance(raw_chain, str) and raw_chain.strip():
+                try:
+                    parsed_chain = json.loads(raw_chain)
+                    if isinstance(parsed_chain, list):
+                        for item in parsed_chain:
+                            if isinstance(item, str) and item and item not in dep_ids:
+                                dep_ids.append(item)
+                except (ValueError, TypeError):
+                    pass
+            inferred_block_id = row[19] if has_inferred_cols else None
+            if isinstance(inferred_block_id, str) and inferred_block_id and inferred_block_id not in dep_ids:
+                dep_ids.append(inferred_block_id)
+            all_dep_ids.update(dep_ids)
+            candidate_rows.append((row, tuple(dep_ids)))
+
+    # For pre-v3 shards lacking inferred_chain_block_ids, walk upstream inferred_from_block_id
+    # links across scripture_refs with cycle/depth protection so chained anchors still verify cleanly.
+    if not has_chain_col and has_inferred_cols and all_dep_ids:
+        legacy_upstream: dict[str, list[str]] = {}
+        frontier = set(all_dep_ids)
+        visited_blocks: set[str] = set()
+        for _depth in range(16):
+            pending = sorted(frontier - visited_blocks)
+            if not pending:
+                break
+            visited_blocks.update(pending)
+            next_frontier: set[str] = set()
+            for offset in range(0, len(pending), 500):
+                chunk = pending[offset:offset + 500]
+                placeholders = ','.join('?' for _ in chunk)
+                for blk_id, anc_id in conn.execute(
+                    f'SELECT block_id, inferred_from_block_id FROM scripture_refs '
+                    f'WHERE work_id=? AND block_id IN ({placeholders}) AND inferred_from_block_id IS NOT NULL',
+                    [work_id, *chunk],
+                ):
+                    if isinstance(anc_id, str) and anc_id:
+                        legacy_upstream.setdefault(blk_id, []).append(anc_id)
+                        if anc_id not in visited_blocks:
+                            next_frontier.add(anc_id)
+            frontier = next_frontier
+        if legacy_upstream:
+            expanded_rows: list[tuple[tuple[Any, ...], tuple[str, ...]]] = []
+            for row, dep_ids in candidate_rows:
+                expanded = list(dep_ids)
+                queue = list(dep_ids)
+                seen_dep = set(dep_ids)
+                while queue:
+                    cur = queue.pop(0)
+                    for anc_id in legacy_upstream.get(cur, ()):
+                        if anc_id not in seen_dep:
+                            seen_dep.add(anc_id)
+                            expanded.append(anc_id)
+                            queue.append(anc_id)
+                all_dep_ids.update(expanded)
+                expanded_rows.append((row, tuple(expanded)))
+            candidate_rows = expanded_rows
+
+    dep_block_files: dict[str, str | None] = {}
+    if all_dep_ids:
+        dep_list = sorted(all_dep_ids)
+        for offset in range(0, len(dep_list), 500):
+            chunk = dep_list[offset:offset + 500]
+            placeholders = ','.join('?' for _ in chunk)
+            for blk_id, blk_file_id in conn.execute(
+                f'SELECT id, file_id FROM blocks WHERE work_id=? AND id IN ({placeholders})',
+                [work_id, *chunk],
             ):
-                stale_skipped += 1
-                continue
-            valid_rows.append(row)
+                dep_block_files[blk_id] = blk_file_id
+
+    valid_rows: list[tuple[Any, ...]] = []
+    for row, dep_ids in candidate_rows:
+        if any(
+            (dep_id not in dep_block_files)
+            or not _is_source_file_current(dep_block_files[dep_id], file_lookup, file_currency_cache)
+            for dep_id in dep_ids
+        ):
+            stale_skipped += 1
+            continue
+        valid_rows.append(row)
 
     if not valid_rows:
         return [], False, stale_skipped
@@ -3415,8 +3488,7 @@ def _collect_work_scripture_matches(
         inferred_from_block_id,
         inferred_from_heading,
         _file_id,
-        _anchor_block_row_id,
-        _inferred_file_id,
+        _chain_json,
     ) in winners:
         passage_id = _passage_for_ordinal(ordinal)
         if block_id not in unit_cache:
