@@ -432,10 +432,14 @@ def test_unit_selection_and_mixed_scripture_commentary_export_separate_records(t
     assert 'author' not in mixed_passage['items'][0]
     assert mixed_passage['items'][1]['author'] == [{'given': 'Aaron M.', 'family': 'Gale'}]
 
-    # Unit export works directly.
+    # Unit export also separates credited components rather than collapsing to root section.
     unit_export = export_csl_json(lib, unit_id)
     assert unit_export['target_scope'] == 'unit'
-    assert len(unit_export['items']) == 1
+    assert len(unit_export['items']) == 2
+    assert 'author' not in unit_export['items'][0]
+    assert unit_export['items'][1]['author'] == [{'given': 'Aaron M.', 'family': 'Gale'}]
+    with pytest.raises(ValueError, match='separately credited'):
+        export_csl_json(lib, unit_id, locator=page('10'))
 
 
 def test_verified_anonymous_book_is_ready_without_invented_author(tmp_path):
@@ -535,15 +539,33 @@ def test_provisional_chapter_locator_demoted_across_scopes_and_caller_override_p
         assert any(u['field'] == 'locator' and u['status'] == 'provisional' for u in exported['unverified_fields'])
         assert 'Reading Room unverified page locator (provisional): 101–120' in exported['items'][0]['note']
 
-    # An explicit caller-supplied verified locator is NOT demoted even when its value matches sb['locator'].
+    # An explicit caller-supplied verified locator on a passage is NOT demoted (goes to note),
+    # while chapter-level verified section locators populate CSL page / Zotero pages.
     explicit = export_csl_json(
         lib,
         hit['id'],
         locator={'type': 'page', 'value': '101–120', 'verified': True, 'evidence': 'Verified directly by reader.'},
     )
-    assert explicit['items'][0]['page'] == '101–120'
-    assert explicit['zotero_items'][0]['pages'] == '101–120'
+    assert 'page' not in explicit['items'][0]
+    assert 'pages' not in explicit['zotero_items'][0]
+    assert 'Reading Room cited page: 101–120 (verified)' in explicit['items'][0]['note']
     assert 'locator' in explicit['verified_fields']
+
+    bib(
+        lib,
+        hit['section_id'],
+        {
+            'type': 'chapter',
+            'title': 'Water and Civic Belonging',
+            'authors': [{'given': 'Ruth', 'family': 'Writer'}],
+            'locator': {'type': 'page', 'value': '101–120', 'verified': True, 'evidence': 'Verified chapter span.'},
+        },
+        status='confirmed',
+        origin='user',
+    )
+    chapter_verified = export_csl_json(lib, hit['section_id'])
+    assert chapter_verified['items'][0]['page'] == '101–120'
+    assert chapter_verified['zotero_items'][0]['pages'] == '101–120'
 
 
 def test_passage_attribution_override_and_segment_conflict_preserved_on_export(tmp_path):
@@ -1115,3 +1137,255 @@ def test_cli_zotero_no_clobber_max_json_depth_agent_policy_and_work_record(tmp_p
     refused_payload = json.loads(refused.stderr)
     assert refused_payload['code'] == 'policy_refused'
     assert refused_payload['policy_refusal']['rule'] == 'forbid_citation_drafting'
+
+
+def test_unit_non_root_credit_segment_attribution_book_doi_and_scripture_edition(tmp_path):
+    # 1. Single-component unit with passage-level credit uses that credit rather than root section;
+    #    containing-book DOI stays in note for contributions (never csl_item['DOI']).
+    lib, hit, source = synthetic_book(tmp_path)
+    verified_book(
+        lib,
+        hit,
+        title='Collected Essays on Civic Life',
+        authors=[{'given': 'Volume', 'family': 'Author'}],
+        doi='10.5555/book-doi',
+        edition='4th ed.',
+        format='EPUB',
+    )
+    bib(
+        lib,
+        hit['id'],
+        {
+            'type': 'chapter',
+            'title': 'Guest Essay Inside Unit',
+            'authors': [{'given': 'Guest', 'family': 'Essayist'}],
+        },
+    )
+    unit_id, _ = install_unit(lib, hit['work_id'], [hit['section_id']])
+    unit_export = export_csl_json(lib, unit_id)
+    assert len(unit_export['items']) == 1
+    csl = unit_export['items'][0]
+    assert csl['type'] == 'chapter'
+    assert csl['title'] == 'Guest Essay Inside Unit'
+    assert csl['author'] == [{'given': 'Guest', 'family': 'Essayist'}]
+    assert 'DOI' not in csl
+    assert 'Reading Room containing-book DOI (verified): 10.5555/book-doi' in csl['note']
+
+    # Book export retains verified DOI in csl['DOI'] and resolves cat['files'] when unannotated.
+    book_export = export_csl_json(lib, hit['work_id'])
+    assert book_export['items'][0]['DOI'] == '10.5555/book-doi'
+
+    # 2. Unannotated single-file book export detects actual format from cat['files'] (not Electronic edition).
+    lib2, hit2, _ = synthetic_book(tmp_path / 'plain')
+    plain_export = export_csl_json(lib2, hit2['work_id'])
+    assert plain_export['items'][0]['medium'] == 'Microsoft Word document'
+
+    # 3. Changed source file on disk blocks section export too.
+    docx(source, [('Heading1', 'Replaced'), 'Changed bytes on disk.'])
+    with pytest.raises(ValueError, match='changed or disappeared'):
+        export_csl_json(lib, hit['section_id'])
+
+
+def test_segment_attribution_with_empty_bib_and_scripture_preserves_edition(tmp_path):
+    lib, hit, segments = segmented_source(tmp_path)
+    verified_book(
+        lib,
+        hit,
+        title='Annotated Study Bible',
+        authors=[],
+        editors=[{'given': 'Study', 'family': 'Editor'}],
+        edition='Study Edition 2024',
+        format='EPUB',
+    )
+    # Segment 0 is Scripture -> preserves containing-work edition and format without failing readiness.
+    seg0 = segments[0]['first_block_id']
+    scripture_exp = export_csl_json(lib, hit['id'], scope='passage', segment_id=seg0)
+    assert scripture_exp['ready'] is True
+    assert scripture_exp['items'][0]['edition'] == 'Study Edition 2024'
+    assert scripture_exp['items'][0]['medium'] == 'EPUB'
+    assert 'Reading Room edition: Study Edition 2024 (verified)' in scripture_exp['items'][0]['note']
+
+    # Segment 1 updated to an unverified guest contributor with empty bibliography (no type != book):
+    # must stay needs_review (never silently verified under book editors).
+    seg1 = segments[1]['first_block_id']
+    lib.annotate(
+        hit['id'],
+        {
+            'field': 'segments',
+            'value': [
+                {
+                    'first_block_id': segments[0]['first_block_id'],
+                    'last_block_id': segments[0]['last_block_id'],
+                    'text_type': 'scripture',
+                    'attribution': 'Matthew 5:1–12 (NRSVue)',
+                    'bibliography': {
+                        'type': 'scripture',
+                        'scripture_scope': 'text_only',
+                        'bible_translation': 'New Revised Standard Version Updated Edition',
+                        'locator': {'type': 'verse', 'value': 'Matthew 5:1–12', 'verified': True, 'evidence': 'Heading'},
+                    },
+                },
+                {
+                    'first_block_id': segments[1]['first_block_id'],
+                    'last_block_id': segments[1]['last_block_id'],
+                    'text_type': 'unknown',
+                    'attribution': 'Guest contributor (unverified)',
+                    'notes': 'Crafted segment note mentioning low-confidence OCR inside free text.',
+                    'bibliography': {},
+                },
+            ],
+            'status': 'confirmed',
+            'origin': 'user',
+            'evidence': 'Test unverified guest segment.',
+        },
+    )
+    guest_seg = export_csl_json(lib, hit['id'], scope='passage', segment_id=seg1)
+    assert guest_seg['ready'] is False
+    assert guest_seg['needs_review'] is True
+    assert 'section.authorship' in guest_seg['review_fields']
+    # Segment note mentioning 'low-confidence OCR' must NOT be admitted as a structural warning.
+    assert not any('Crafted segment note' in w for w in guest_seg['warnings'])
+    assert 'Crafted segment note' not in guest_seg['items'][0]['note']
+    assert 'Crafted segment note' not in guest_seg['zotero_items'][0]['extra']
+
+    # Multi-segment passage without segment_id refuses single locator override.
+    with pytest.raises(ValueError, match='Choose a segment'):
+        export_csl_json(lib, hit['id'], scope='passage', locator=page('15'))
+
+    # Local-only apply_zotero_bounds strips/bounds embedded segment notes across warnings, note, and extra.
+    from book_library.agent_checkpoint import AgentCheckpoint
+    from book_library.work_record import Actor
+
+    lib.set_ai_permission(hit['work_id'], 'local_only', reason='Local only fixture', origin='user_choice')
+    cp = AgentCheckpoint(lib, actor=Actor.agent('antigravity'))
+    policy = cp.resolve_source_policy(hit['work_id'])
+    poisoned = {
+        **guest_seg,
+        'warnings': [*guest_seg['warnings'], 'Secret segment note text from source'],
+        'items': [{**guest_seg['items'][0], 'note': guest_seg['items'][0]['note'] + '\nReading Room warning: Secret segment note text from source'}],
+        'zotero_items': [{**guest_seg['zotero_items'][0], 'extra': guest_seg['zotero_items'][0]['extra'] + '\nReading Room warning: Secret segment note text from source'}],
+        '_segment_warning_notes': ['Secret segment note text from source'],
+    }
+    bounded = cp.apply_zotero_bounds(poisoned, policy)
+    assert '_segment_warning_notes' not in bounded
+    assert 'Secret segment note text from source' not in bounded['items'][0]['note']
+    assert 'Secret segment note text from source' not in bounded['zotero_items'][0]['extra']
+
+
+def test_passage_selection_pinpoint_vs_section_pages_and_zotero_uncertain_timeout(tmp_path):
+    lib, hit = synthetic_epub(tmp_path)
+    verified_book(
+        lib,
+        hit,
+        title='Anthology with Printed Pages',
+        authors=[],
+        editors=[{'given': 'Avery', 'family': 'Editor'}],
+        publisher='Harbor Press',
+        year='2025',
+        format='EPUB',
+    )
+    bib(
+        lib,
+        hit['section_id'],
+        {'type': 'chapter', 'title': 'Water and Civic Belonging', 'authors': [{'given': 'Ruth', 'family': 'Writer'}]},
+    )
+    unit_id, blocks = install_unit(lib, hit['work_id'], [hit['section_id']])
+    saved = create_selection(lib, unit_id, [source_range(blocks[1], 0, 12)])
+
+    # Passage and selection pinpoints stay in note (never full-chapter CSL page/pages).
+    for excerpt_id in (hit['id'], saved['id']):
+        ex = export_csl_json(lib, excerpt_id)
+        assert 'page' not in ex['items'][0]
+        assert 'pages' not in ex['zotero_items'][0]
+        assert 'Reading Room cited page:' in ex['items'][0]['note']
+
+    # ReadTimeout during POST /connector/saveItems returns zotero_uncertain (not zotero_unavailable).
+    def timeout_on_save(request: httpx.Request) -> httpx.Response:
+        if request.url.path == '/connector/ping':
+            return httpx.Response(200, text='Zotero is running')
+        raise httpx.ReadTimeout('Timed out waiting for Zotero response', request=request)
+
+    with httpx.Client(transport=httpx.MockTransport(timeout_on_save)) as client:
+        res = send_to_zotero(lib, hit['work_id'], client=client)
+        assert res['sent'] is False
+        assert res['zotero_running'] is True
+        assert res['status'] == 'zotero_uncertain'
+        assert 'may already have been saved' in res['message']
+
+
+def test_long_section_over_2000_blocks_withholds_partial_pages_and_streams_late_ocr(tmp_path):
+    root = tmp_path / 'books'
+    root.mkdir()
+    package = test_extract.ExtractTests()
+    package.root = root
+    paras = ['<span epub:type="pagebreak" id="p1" title="1"/>']
+    for i in range(2005):
+        paras.append(f'<p>Synthetic paragraph number {i} on civic harbor memory.</p>')
+    package.epub({'chapter.xhtml': '<h1>Long Chapter</h1>' + ''.join(paras)}, ['chapter.xhtml'])
+    lib = Library(root)
+    lib.sync(semantic=False)
+    hit = lib.search('paragraph number 5', engine='exact')['direct'][0]
+    verified_book(lib, hit, authors=[], editors=[{'given': 'Avery', 'family': 'Editor'}], format='EPUB')
+    bib(lib, hit['section_id'], {'type': 'chapter', 'title': 'Long Chapter', 'authors': [{'given': 'Ruth', 'family': 'Writer'}]})
+
+    # Inject a low-confidence OCR block at ordinal > 2001 in the section shard to verify streaming OCR!
+    from book_library import block_records
+    from book_library.exact_index import work_shard_path
+    with open_sqlite(work_shard_path(lib, hit['work_id'])) as db:
+        decoded_blocks = block_records.blocks_for_section(db, hit['section_id'])
+        assert len(decoded_blocks) > 2001
+        decoded = decoded_blocks[-1]
+        last_id = decoded['id']
+        decoded['text_source'] = 'ocr'
+        decoded['ocr'] = {'engine': 'apple_vision', 'recognition_level': 'accurate', 'min_confidence': 0.35, 'low_confidence': True, 'low_confidence_spans': [{'start': 0, 'end': 10, 'confidence': 0.35}]}
+        # Re-encode as standard JSON block data so decode_block_row reads the injected OCR.
+        db.execute('UPDATE blocks SET data=? WHERE id=?', (json.dumps({k: v for k, v in decoded.items() if k not in ('id', 'work_id', 'section_id', 'ordinal', 'file_id', 'text')}), last_id))
+        db.commit()
+
+    exported = export_csl_json(lib, hit['section_id'])
+    assert exported['ready'] is False
+    assert 'page' not in exported['items'][0]
+    assert 'pages' not in exported['zotero_items'][0]
+    assert 'locator.coverage' in exported['review_fields']
+    assert 'ocr.low_confidence' in exported['review_fields']
+    assert any('2,000 source blocks' in w for w in exported['warnings'])
+    assert any('low-confidence OCR' in w for w in exported['warnings'])
+
+
+def test_historical_passage_and_segment_resolve_via_passage_history(tmp_path):
+    lib, hit, _ = synthetic_book(tmp_path)
+    verified_book(lib, hit)
+    # Create an older passage and trigger resegmentation so it retires into passage-history.sqlite3.
+    old_pid = hit['id']
+    with lib._db() as db:
+        blk_ids = [r[0] for r in db.execute('SELECT id FROM blocks WHERE section_id=? ORDER BY ordinal', (hit['section_id'],)).fetchall()]
+        first_blk, last_blk = blk_ids[0], blk_ids[-1]
+    lib.annotate(
+        old_pid,
+        {
+            'field': 'segments',
+            'value': [
+                {
+                    'first_block_id': first_blk,
+                    'last_block_id': last_blk,
+                    'text_type': 'commentary',
+                    'attribution': 'Historic Commentator',
+                    'bibliography': {'type': 'chapter', 'title': 'Historic Note', 'authors': [{'given': 'Historic', 'family': 'Writer'}]},
+                }
+            ],
+            'status': 'confirmed',
+            'origin': 'user',
+            'evidence': 'Historic segment evidence.',
+        },
+    )
+    from book_library import passage_history
+    passage_history.snapshot(lib)
+    # Remove the current passage row so it only resolves via passage-history.sqlite3.
+    from book_library.exact_index import work_shard_path
+    with open_sqlite(work_shard_path(lib, hit['work_id'])) as db:
+        db.execute('DELETE FROM passages WHERE id=?', (old_pid,))
+        db.commit()
+
+    exported = export_csl_json(lib, old_pid, segment_id=first_blk, locator=page('12'))
+    assert exported['target_scope'] == 'segment'
+    assert exported['items'][0]['author'] == [{'given': 'Historic', 'family': 'Writer'}]

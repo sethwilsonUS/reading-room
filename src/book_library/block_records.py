@@ -1148,6 +1148,42 @@ def blocks_for_work(
     return list(iter_blocks_for_work(db, work_id, limit=limit))
 
 
+def iter_blocks_for_section(
+    db: sqlite3.Connection,
+    section_id: str,
+    *,
+    limit: int | None = None,
+) -> Iterator[dict[str, Any]]:
+    """Stream decoded block records for a section in reading order."""
+    checked_limit = _validate_limit(limit)
+    if checked_limit == 0:
+        return
+    target = _target_db_for_entity(db, 'section', section_id)
+    if target is None:
+        return
+    sql = f'SELECT {_BLOCK_COLUMNS} FROM blocks WHERE section_id=? ORDER BY ordinal'
+    params: list[Any] = [section_id]
+    if checked_limit is not None:
+        sql += ' LIMIT ?'
+        params.append(checked_limit)
+    lookup = _LookupContext(target)
+    cursor = target.execute(sql, params)
+    try:
+        for block_id, work_id, row_section_id, global_ordinal, file_id, text, raw_data in cursor:
+            yield _decode_columns(
+                block_id,
+                work_id,
+                row_section_id,
+                global_ordinal,
+                file_id,
+                text,
+                raw_data,
+                lookup=lookup,
+            )
+    finally:
+        cursor.close()
+
+
 def blocks_for_section(
     db: sqlite3.Connection,
     section_id: str,
@@ -1155,31 +1191,7 @@ def blocks_for_section(
     limit: int | None = None,
 ) -> list[dict[str, Any]]:
     """Return decoded block records for a section in reading order."""
-    checked_limit = _validate_limit(limit)
-    if checked_limit == 0:
-        return []
-    target = _target_db_for_entity(db, 'section', section_id)
-    if target is None:
-        return []
-    sql = f'SELECT {_BLOCK_COLUMNS} FROM blocks WHERE section_id=? ORDER BY ordinal'
-    params: list[Any] = [section_id]
-    if checked_limit is not None:
-        sql += ' LIMIT ?'
-        params.append(checked_limit)
-    lookup = _LookupContext(target)
-    return [
-        _decode_columns(
-            block_id,
-            work_id,
-            row_section_id,
-            global_ordinal,
-            file_id,
-            text,
-            raw_data,
-            lookup=lookup,
-        )
-        for block_id, work_id, row_section_id, global_ordinal, file_id, text, raw_data in target.execute(sql, params)
-    ]
+    return list(iter_blocks_for_section(db, section_id, limit=limit))
 
 
 def blocks_for_unit(

@@ -765,6 +765,19 @@ describe('reading page behavior carried forward from server-rendered markup', ()
       );
       expect(sendSignal?.aborted).toBe(true);
       expect(screen.queryByText('Sent 1 verified record to Zotero.')).toBeNull();
+
+      // Switching back to the first target must NOT resurrect stale busyState or feedback.
+      setPage('seg-1', '42');
+      rerender(
+        <QueryClientProvider client={client}>
+          <MemoryRouter initialEntries={['/cite/p1']}>
+            <CitationPage />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+      const resetSend = screen.getByRole('button', { name: 'Send to Zotero' });
+      expect(resetSend).toHaveAttribute('aria-disabled', 'false');
+      expect(screen.queryByText('Sending record to Zotero…')).toBeNull();
     } finally {
       vi.unstubAllGlobals();
     }

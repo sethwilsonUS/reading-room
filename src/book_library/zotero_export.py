@@ -280,10 +280,13 @@ def _epub_page_locator(blocks: list[dict]) -> dict[str, Any] | None:
     for block in blocks:
         if block.get('kind') == 'pagebreak' or block.get('is_boilerplate'):
             continue
-        if Path(block.get('path', '')).suffix.lower() == '.epub' and block.get('locator', {}).get('page'):
-            page = _clean(block['locator']['page'], 100)
-            if page and page not in pages:
-                pages.append(page)
+        if Path((block.get('path') or '')).suffix.lower() == '.epub':
+            loc = block.get('locator')
+            raw_page = loc.get('page') if isinstance(loc, dict) else None
+            if raw_page:
+                page = _clean(raw_page, 100)
+                if page and page not in pages:
+                    pages.append(page)
     if not pages:
         return None
     if all(p.isdecimal() for p in pages) and [int(p) for p in pages] == sorted(int(p) for p in pages):
@@ -339,13 +342,51 @@ def _work_files(cat: dict, work: dict, file_ids: list[str] | None = None) -> lis
     if file_ids:
         return [cat['files'][fid] for fid in file_ids if fid in cat.get('files', {})]
     files = []
+    seen_ids: set[str] = set()
     for entry in work.get('files', []):
         fid = entry.get('id') if isinstance(entry, dict) else entry
         if fid in cat.get('files', {}):
             files.append(cat['files'][fid])
+            seen_ids.add(fid)
         elif isinstance(entry, dict):
             files.append(entry)
+            if fid:
+                seen_ids.add(fid)
+    if not files:
+        catalog_files = [
+            f
+            for f in cat.get('files', {}).values()
+            if isinstance(f, dict) and f.get('work_id') == work.get('id') and f.get('id') not in seen_ids
+        ]
+        catalog_files.sort(key=lambda f: (f.get('sequence', 0), f.get('path', '')))
+        files.extend(catalog_files)
     return files
+
+
+def _verify_section_files(cat: dict, work: dict, files: list[dict]) -> None:
+    from .storage import digest
+
+    indexed = {f['id']: f for f in work.get('files', []) if isinstance(f, dict) and f.get('id')}
+    for file_rec in files:
+        fid = file_rec.get('id')
+        live = cat.get('files', {}).get(fid) if fid else file_rec
+        old = indexed.get(fid) if fid else None
+        if (
+            not live
+            or not live.get('available', True)
+            or (live.get('state') is not None and live.get('state') != 'ready')
+            or (old is not None and live.get('sha256') != old.get('sha256'))
+        ):
+            raise ValueError('Source version is unavailable or changed; synchronize and review the section.')
+        path_str = live.get('path')
+        expected_sha = live.get('sha256')
+        if path_str and expected_sha:
+            try:
+                unchanged = digest(Path(path_str)) == expected_sha
+            except OSError:
+                unchanged = False
+            if not unchanged:
+                raise ValueError('Source file changed or disappeared; synchronize before using this text.')
 
 
 def _resolve_scope(lib, target_id: str, scope: str | None, effective: dict) -> str:
@@ -367,7 +408,8 @@ def _resolve_scope(lib, target_id: str, scope: str | None, effective: dict) -> s
             return 'passage'
     if any(r.get('id') == target_id for r in jsonl(lib.state / 'selections.jsonl')):
         return 'selection'
-    if any(r.get('id') == target_id for r in jsonl(lib.state / 'passage_history.jsonl')):
+    from . import passage_history
+    if passage_history.resolve(lib, target_id, verify_bytes=True) is not None:
         return 'passage'
     raise ValueError('Unknown book, section, reading unit, selection, or passage.')
 
@@ -589,6 +631,8 @@ def csl_item_to_zotero_item(
 def _build_scripture_entry(
     *,
     work: dict,
+    work_event: dict,
+    wb: dict,
     section_event: dict,
     sb: dict,
     locator: dict[str, Any] | None,
@@ -667,7 +711,28 @@ def _build_scripture_entry(
     title = f'{ref_display} ({trans_display})'
 
     meta = work.get('metadata', {})
-    format_name = _observed_format(files, meta)
+    if 'format' in wb and wb['format']:
+        format_name = _clean(wb['format'])
+        format_status = _field_status(work_event, 'format', has_value=True)
+        provenance['format'] = citations._provenance(work_event, 'format', meta.get('edition_verification'))
+    else:
+        format_name = _observed_format(files, meta)
+        format_status = 'observed'
+        provenance['format'] = {
+            'origin': 'local_source_files',
+            'status': 'observed',
+            'evidence': 'Observed from the local source file format on disk.',
+        }
+    in_wb_edition = 'edition' in wb
+    edition_raw = wb['edition'] if in_wb_edition else meta.get('edition')
+    edition_status = _field_status(
+        work_event,
+        'edition',
+        has_value=bool(edition_raw),
+        from_catalog=not in_wb_edition and bool(edition_raw),
+    )
+    if edition_raw:
+        provenance['edition'] = citations._provenance(work_event, 'edition', meta.get('edition_verification'))
     warnings.append(
         'Scripture is normally cited in text or notes without a separate bibliography entry. Cite study notes and commentary separately.'
     )
@@ -683,9 +748,9 @@ def _build_scripture_entry(
         record_scope='scripture',
         target_scope=target_scope,
         format_name=format_name,
-        format_status='observed',
-        edition='',
-        edition_status='missing',
+        format_status=format_status,
+        edition=_clean(edition_raw),
+        edition_status=edition_status,
         work_id=work['id'],
         edition_id=work.get('edition_id'),
         section_id=section_id,
@@ -704,9 +769,11 @@ def _build_scripture_entry(
         'id': _csl_item_id(target_scope, target_id, id_suffix),
         'type': 'book',
         'title': title,
-        'medium': format_name,
+        'medium': _mark_text(format_name, format_status),
         'note': note,
     }
+    if edition_raw:
+        csl_item['edition'] = _mark_text(edition_raw, edition_status)
     zotero_item = csl_item_to_zotero_item(
         csl_item,
         ready=ready,
@@ -762,6 +829,8 @@ def _build_record_entry(
     if sb.get('type') == 'scripture':
         return _build_scripture_entry(
             work=work,
+            work_event=work_event,
+            wb=wb,
             section_event=section_event,
             sb=sb,
             locator=locator,
@@ -940,7 +1009,7 @@ def _build_record_entry(
         # override: never attribute to volume editors or silently present as verified.
         has_volume_editors = bool(editors) or any(c.get('role') == 'editor' for c in work.get('contributors', []))
         section_attr = section.get('attribution', '') or ''
-        has_passage_override = bool(passage_id and target_scope != 'unit' and edits.get((passage_id, 'attribution')))
+        has_passage_override = bool(passage_id and edits.get((passage_id, 'attribution')))
         has_distinct_credit = (
             has_volume_editors
             or section_attr != work.get('author')
@@ -1015,7 +1084,16 @@ def _build_record_entry(
         if loc_type == 'page':
             if loc_verified:
                 verified.append('locator')
-                if is_contribution:
+                full_contribution_pages = (
+                    is_contribution
+                    and not caller_locator_supplied
+                    and not locator.get('partial_coverage')
+                    and (
+                        target_scope == 'section'
+                        or (locator.get('origin') == 'supplied_override' and sb.get('locator') is not None)
+                    )
+                )
+                if full_contribution_pages:
                     csl_page = loc_val
                 else:
                     locator_line = f'Reading Room cited page: {loc_val} (verified)'
@@ -1038,10 +1116,15 @@ def _build_record_entry(
         missing.append('locator')
 
     # Structured DOI and URL: export into CSL slots only when verified; otherwise note explicitly.
+    # For contributions, wb['doi'] belongs to the containing book, not the chapter/poem/entry.
     verified_doi = ''
     if doi_raw:
         normalized_doi = _normalize_doi(doi_raw)
-        if doi_status == 'verified':
+        if is_contribution:
+            withheld_lines.append(
+                f'Reading Room containing-book DOI ({_STATUS_LABEL.get(doi_status, doi_status)}): {normalized_doi}'
+            )
+        elif doi_status == 'verified':
             verified_doi = normalized_doi
         else:
             withheld_lines.append(f'Reading Room unverified DOI ({_STATUS_LABEL.get(doi_status, doi_status)}): {normalized_doi}')
@@ -1184,6 +1267,7 @@ def _entry_from_citation(
     target_id: str,
     caller_locator_supplied: bool = False,
     id_suffix: str = '',
+    extra_segment_notes: set[str] | None = None,
 ) -> dict[str, Any]:
     identity = citation.get('source_identity', {})
     work_id = identity['work_id']
@@ -1206,23 +1290,42 @@ def _entry_from_citation(
     work_event, wb = citations._annotation(edits, work_id)
     unresolved_segment = False
     credit = None
+    segment_credit = None
+    seg_notes: set[str] = {str(n) for n in (extra_segment_notes or set()) if n}
+    for note_val in citation.get('_segment_warning_notes') or []:
+        if isinstance(note_val, str) and note_val:
+            seg_notes.add(note_val)
     if segment_id:
         # Resolve exact component bibliography from the passage's recorded segments.
         from .passage_segments import segments_for_passage
         with lib._db() as db:
             prow = db.execute('SELECT * FROM passages WHERE id=?', (passage_id,)).fetchone()
             blocks = block_records.blocks_in_range(db, prow['work_id'], prow['first_ordinal'], prow['last_ordinal']) if prow else []
+        if prow is None and passage_id:
+            from . import passage_history
+            hist = passage_history.resolve(lib, passage_id, verify_bytes=True)
+            if hist is not None:
+                blocks = hist.get('blocks') or []
+                if section is None and isinstance(hist.get('section'), dict) and hist['section'].get('data'):
+                    section = json.loads(hist['section']['data'])
         segment = next((s for s in segments_for_passage(passage_id, edits, blocks) if s['segment_id'] == segment_id), None)
         if segment is not None:
             sb = copy.deepcopy(segment['bibliography'])
             section_event = {k: v for k, v in segment['event'].items() if k not in ('value', 'field_events')}
             section_event['value'] = sb
+            if segment.get('notes'):
+                seg_notes.add(str(segment['notes']))
+            section = {
+                **(section or {'id': section_id or passage_id or target_id}),
+                'attribution': segment.get('attribution', ''),
+            }
+            segment_credit = {'attribution': segment.get('attribution', ''), 'event': section_event}
         else:
             section_event, sb = {}, {}
             unresolved_segment = True
     else:
         section_event, sb = citations._annotation(edits, section_id, section.get('source_bibliography') if section else None) if section_id else ({}, {})
-        if passage_id and target_scope != 'unit':
+        if passage_id:
             if edits.get((passage_id, 'bibliography')):
                 section_event, sb = citations._annotation(edits, passage_id, section_event)
             from .passage_curation import passage_credit
@@ -1247,7 +1350,7 @@ def _entry_from_citation(
     ]
     extra_warnings = [
         w for w in citation.get('warnings', [])
-        if any(phrase in w for phrase in (
+        if w not in seg_notes and any(phrase in w for phrase in (
             'boundaries require review',
             'containing-volume citation',
             'unresolved source type or credit',
@@ -1273,6 +1376,9 @@ def _entry_from_citation(
             'No printed page label',
         ))
     ]
+    if segment_credit is not None:
+        from .passage_curation import credit_limitations
+        extra_warnings = credit_limitations(extra_warnings, segment_credit)
     if credit:
         from .passage_curation import credit_limitations
         extra_warnings = credit_limitations(extra_warnings, credit)
@@ -1284,7 +1390,7 @@ def _entry_from_citation(
     if unresolved_segment:
         extra_review.append('component.attribution')
         extra_warnings.append('This source component could not be resolved against the current passage blocks; verify its credit before citing.')
-    return _build_record_entry(
+    entry = _build_record_entry(
         work=work,
         work_event=work_event,
         wb=wb,
@@ -1308,6 +1414,9 @@ def _entry_from_citation(
         extra_warnings=extra_warnings,
         extra_review_fields=extra_review,
     )
+    if seg_notes:
+        entry['_segment_warning_notes'] = sorted(seg_notes)
+    return entry
 
 
 def export_csl_json(
@@ -1317,6 +1426,7 @@ def export_csl_json(
     scope: str | None = None,
     locator: Any = None,
     segment_id: str | None = None,
+    _include_warning_provenance: bool = False,
 ) -> dict[str, Any]:
     """Build a CSL-JSON 1.0.2 export package for a book, section, unit, selection, or passage."""
     cat = lib._catalog()
@@ -1357,6 +1467,11 @@ def export_csl_json(
         local_url = local_base_url(lib) + '/books/' + work_id
 
     elif resolved_scope == 'section':
+        from .pdf_ocr import summarize_blocks_ocr
+
+        ocr_precomputed = None
+        all_file_ids: list[str] = []
+        has_pdf_beyond_2000 = False
         with lib._db() as db:
             row = db.execute('SELECT work_id, data FROM sections WHERE id=?', (target_id,)).fetchone()
             if row is None:
@@ -1364,28 +1479,71 @@ def export_csl_json(
             work_id = row['work_id']
             section = json.loads(row['data'])
             section_blocks = block_records.blocks_for_section(db, target_id, limit=2001)
+            if len(section_blocks) > 2000:
+                seen_fids: set[str] = set()
+
+                def _stream_section_ocr():
+                    nonlocal has_pdf_beyond_2000
+                    for idx, blk in enumerate(block_records.iter_blocks_for_section(db, target_id)):
+                        fid = blk.get('file_id')
+                        if fid and fid not in seen_fids:
+                            seen_fids.add(fid)
+                            all_file_ids.append(fid)
+                        if idx >= 2000 and Path(blk.get('path') or '').suffix.lower() == '.pdf' and blk.get('kind') != 'pagebreak' and not blk.get('is_boilerplate'):
+                            has_pdf_beyond_2000 = True
+                        yield blk
+
+                ocr_precomputed = summarize_blocks_ocr(_stream_section_ocr())
+            else:
+                all_file_ids = list(dict.fromkeys(b['file_id'] for b in section_blocks if b.get('file_id')))
+                ocr_precomputed = summarize_blocks_ocr(section_blocks)
         if work_id not in effective:
             raise ValueError('Unknown book for this section.')
         work = effective[work_id]
         section_id = target_id
+        files = _work_files(cat, work, all_file_ids or None)
+        _verify_section_files(cat, work, files)
         work_event, wb = citations._annotation(edits, work_id)
         section_event, sb = citations._annotation(edits, target_id, section.get('source_bibliography'))
-        file_ids = list(dict.fromkeys(b['file_id'] for b in section_blocks if b.get('file_id')))
-        files = _work_files(cat, work, file_ids or None)
         resolved_locator = _resolve_supplied_locator(locator)
         extra_warnings: list[str] = []
         extra_review: list[str] = []
-        citations._ocr_citation_assessment(section_blocks, extra_review, extra_warnings)
+        citations._ocr_citation_assessment(section_blocks, extra_review, extra_warnings, precomputed=ocr_precomputed)
         if resolved_locator is None:
-            resolved_locator = _resolve_supplied_locator(sb.get('locator')) or _epub_page_locator(section_blocks[:2000])
+            resolved_locator = _resolve_supplied_locator(sb.get('locator'))
             if resolved_locator is None and sb.get('type') != 'scripture':
-                pdf_warnings: list[str] = []
-                pdf_candidate = citations._locator(lib, {}, section_blocks[:2000], section, None, pdf_warnings)
-                if pdf_candidate.get('origin') in citations.PDF_PAGE_EVIDENCE_ORIGINS:
-                    resolved_locator = pdf_candidate
-                    extra_warnings.extend(pdf_warnings)
-            if len(section_blocks) > 2000 and resolved_locator and resolved_locator.get('origin') in ('source_page_markers', *citations.PDF_PAGE_EVIDENCE_ORIGINS):
-                extra_warnings.append('This section spans more than 2,000 source blocks; page-range coverage is incomplete. Verify the full page range against the source.')
+                cand_warnings: list[str] = []
+                cand = citations._locator(lib, {}, section_blocks[:2000], section, None, cand_warnings)
+                if cand.get('origin') == 'source_page_markers':
+                    if has_pdf_beyond_2000:
+                        resolved_locator = {
+                            **cand,
+                            'verified': False,
+                            'status': 'pending_verification',
+                            'origin': 'mixed_epub_pdf_partial',
+                            'partial_coverage': True,
+                            'evidence': 'Explicit EPUB page labels cover only the EPUB portion of this mixed EPUB/PDF section; PDF blocks lack verified printed page numbers.',
+                        }
+                        extra_warnings.append(
+                            'This section spans both EPUB page markers and PDF blocks; printed page coverage is incomplete and requires verification against both sources before submission.'
+                        )
+                    else:
+                        resolved_locator = _epub_page_locator(section_blocks[:2000])
+                elif cand.get('origin') in citations.PDF_PAGE_EVIDENCE_ORIGINS:
+                    resolved_locator = cand
+                    extra_warnings.extend(cand_warnings)
+            if len(section_blocks) > 2000 and resolved_locator and resolved_locator.get('origin') in (
+                'source_page_markers',
+                *citations.PDF_PAGE_EVIDENCE_ORIGINS,
+            ):
+                resolved_locator = {
+                    **resolved_locator,
+                    'verified': False,
+                    'partial_coverage': True,
+                }
+                extra_warnings.append(
+                    'This section spans more than 2,000 source blocks; page-range coverage is incomplete. Verify the full page range against the source.'
+                )
                 extra_review.append('locator.coverage')
         entries.append(_build_record_entry(
             work=work,
@@ -1408,14 +1566,87 @@ def export_csl_json(
         local_url = local_base_url(lib) + '/bibliography/' + target_id
 
     elif resolved_scope == 'unit':
-        citation = lib.cite_unit(target_id, locator=locator)
-        work_id = citation['source_identity']['work_id']
-        section_id = citation['source_identity'].get('section_id')
-        entries.append(_entry_from_citation(
-            lib, citation, cat, effective, edits,
-            target_scope='unit', target_id=target_id, caller_locator_supplied=caller_locator_supplied,
-        ))
-        local_url = citation.get('links', {}).get('local_citation') or (local_base_url(lib) + '/cite/unit/' + target_id)
+        from . import unit_citations
+
+        unit, work, blocks, sections = unit_citations._load_unit(lib, target_id)
+        unit_citations._verify_files(lib, work, blocks)
+        groups = unit_citations._credit_groups(lib, unit, blocks, sections, edits)
+        if len(groups) > 1 or (len(groups) == 1 and groups[0]['key'] != ('section', unit['root_section_id'])):
+            if len(groups) > 1 and locator is not None:
+                raise ValueError('A single locator override cannot cover separately credited reading-unit components.')
+            work_id = work['id']
+            section_id = unit['root_section_id']
+            seen_suffixes: set[str] = set()
+            for idx, group in enumerate(groups):
+                component = group['component']
+                if component:
+                    component['blocks'] = group['blocks']
+                rendered = unit_citations._render_extent(
+                    lib,
+                    work,
+                    group['section'],
+                    group['blocks'],
+                    edits,
+                    passage_id=group['passage_id'],
+                    component=component,
+                    locator=locator,
+                )
+                if group['conflict']:
+                    unit_citations._review(rendered, 'component.user_correction', group['conflict'])
+                if unit.get('structure_status') != 'supported':
+                    unit_citations._review(
+                        rendered,
+                        'unit.boundaries',
+                        'The reading unit’s complete boundaries require review; its source text remains available.',
+                    )
+                if rendered['metadata']['type'] == 'book' and any(
+                    c.get('role') == 'editor' for c in work.get('contributors', [])
+                ):
+                    rendered['citation_extent'] = 'containing_work'
+                    unit_citations._review(
+                        rendered,
+                        'unit.bibliography',
+                        'This is a containing-volume citation. The complete unit has no independently verified contribution bibliography; a passage-specific credit does not establish it.',
+                    )
+                unit_citations._decorate(lib, rendered, unit, 'unit', target_id, group['blocks'])
+                group_notes: set[str] = set()
+                if component and component.get('notes'):
+                    group_notes.add(str(component['notes']))
+                base_suffix = ''
+                if len(groups) > 1:
+                    raw_suffix = (component.get('segment_id') if component else None) or group['passage_id'] or f'part-{idx + 1}'
+                    base_suffix = raw_suffix
+                    if base_suffix in seen_suffixes:
+                        base_suffix = f'{raw_suffix}-{idx + 1}'
+                    seen_suffixes.add(base_suffix)
+                entries.append(_entry_from_citation(
+                    lib,
+                    rendered,
+                    cat,
+                    effective,
+                    edits,
+                    target_scope='unit',
+                    target_id=target_id,
+                    caller_locator_supplied=caller_locator_supplied and len(groups) == 1,
+                    id_suffix=base_suffix,
+                    extra_segment_notes=group_notes or None,
+                ))
+            local_url = local_base_url(lib) + '/cite/unit/' + target_id
+        else:
+            citation = lib.cite_unit(target_id, locator=locator)
+            work_id = citation['source_identity']['work_id']
+            section_id = citation['source_identity'].get('section_id')
+            entries.append(_entry_from_citation(
+                lib,
+                citation,
+                cat,
+                effective,
+                edits,
+                target_scope='unit',
+                target_id=target_id,
+                caller_locator_supplied=caller_locator_supplied,
+            ))
+            local_url = citation.get('links', {}).get('local_citation') or (local_base_url(lib) + '/cite/unit/' + target_id)
 
     elif resolved_scope == 'selection':
         citation = lib.cite_selection(target_id, locator=locator)
@@ -1425,33 +1656,64 @@ def export_csl_json(
             for idx, component in enumerate(citation['component_citations']):
                 suffix = component.get('segment_id') or f'part-{idx + 1}'
                 entries.append(_entry_from_citation(
-                    lib, component, cat, effective, edits,
-                    target_scope='selection', target_id=target_id,
-                    caller_locator_supplied=caller_locator_supplied, id_suffix=suffix,
+                    lib,
+                    component,
+                    cat,
+                    effective,
+                    edits,
+                    target_scope='selection',
+                    target_id=target_id,
+                    caller_locator_supplied=False,
+                    id_suffix=suffix,
                 ))
         else:
             entries.append(_entry_from_citation(
-                lib, citation, cat, effective, edits,
-                target_scope='selection', target_id=target_id, caller_locator_supplied=caller_locator_supplied,
+                lib,
+                citation,
+                cat,
+                effective,
+                edits,
+                target_scope='selection',
+                target_id=target_id,
+                caller_locator_supplied=caller_locator_supplied,
             ))
         local_url = citation.get('links', {}).get('local_citation') or (local_base_url(lib) + '/cite/selection/' + target_id)
 
     else:  # passage
-        citation = lib.cite(target_id, locator=locator, segment_id=segment_id)
+        try:
+            citation = lib.cite(target_id, locator=locator, segment_id=segment_id, _include_warning_provenance=True)
+        except TypeError as exc:
+            if '_include_warning_provenance' not in str(exc):
+                raise
+            citation = lib.cite(target_id, locator=locator, segment_id=segment_id)
         work_id = citation['source_identity']['work_id']
         section_id = citation['source_identity'].get('section_id')
         if citation.get('component_citations') and not segment_id:
+            if locator is not None:
+                raise ValueError('A single locator override cannot cover separately credited passage components. Choose a segment with --segment.')
             for idx, component in enumerate(citation['component_citations']):
                 suffix = component.get('segment_id') or f'part-{idx + 1}'
                 entries.append(_entry_from_citation(
-                    lib, component, cat, effective, edits,
-                    target_scope='passage', target_id=target_id,
-                    caller_locator_supplied=caller_locator_supplied, id_suffix=suffix,
+                    lib,
+                    component,
+                    cat,
+                    effective,
+                    edits,
+                    target_scope='passage',
+                    target_id=target_id,
+                    caller_locator_supplied=False,
+                    id_suffix=suffix,
                 ))
         else:
             entries.append(_entry_from_citation(
-                lib, citation, cat, effective, edits,
-                target_scope='passage', target_id=target_id, caller_locator_supplied=caller_locator_supplied,
+                lib,
+                citation,
+                cat,
+                effective,
+                edits,
+                target_scope='passage',
+                target_id=target_id,
+                caller_locator_supplied=caller_locator_supplied,
             ))
         local_url = citation.get('links', {}).get('local_citation') or (local_base_url(lib) + '/cite/' + target_id)
 
@@ -1480,7 +1742,7 @@ def export_csl_json(
     }
     target_scope_out = 'segment' if segment_id else resolved_scope
     filename = _safe_filename(entries[0]['title_for_filename'], target_scope_out, target_id)
-    return {
+    package = {
         'schema': CSL_SCHEMA_VERSION,
         'target_id': target_id,
         'target_scope': target_scope_out,
@@ -1501,6 +1763,11 @@ def export_csl_json(
         'filename': filename,
         'local_url': local_url,
     }
+    if _include_warning_provenance:
+        package['_segment_warning_notes'] = list(
+            dict.fromkeys(note for e in entries for note in e.get('_segment_warning_notes', ()))
+        )
+    return package
 
 
 def _http_client(timeout: float, client: httpx.Client | None):
@@ -1573,9 +1840,17 @@ def send_to_zotero(
     zotero_url: str | None = None,
     timeout: float = 5.0,
     client: httpx.Client | None = None,
+    _include_warning_provenance: bool = False,
 ) -> dict[str, Any]:
     """Send a Reading Room record directly to a running local Zotero desktop instance."""
-    exported = export_csl_json(lib, target_id, scope=scope, locator=locator, segment_id=segment_id)
+    exported = export_csl_json(
+        lib,
+        target_id,
+        scope=scope,
+        locator=locator,
+        segment_id=segment_id,
+        _include_warning_provenance=_include_warning_provenance,
+    )
     base = zotero_base_url(lib, zotero_url)
     ping = check_zotero_local(base, timeout=min(timeout, 2.0), client=client)
     if not ping['running']:
@@ -1603,7 +1878,7 @@ def send_to_zotero(
     try:
         with _http_client(timeout, client) as http:
             response = http.post(f'{base}/connector/saveItems', json=payload, headers=headers)
-    except (httpx.HTTPError, OSError):
+    except (httpx.ConnectError, httpx.ConnectTimeout):
         return {
             'sent': False,
             'zotero_running': False,
@@ -1612,6 +1887,20 @@ def send_to_zotero(
             'message': (
                 f'Lost connection to Zotero at {base} before saving. '
                 'Check that Zotero desktop is still open, or download CSL-JSON and import it with File → Import.'
+            ),
+            'items_sent': 0,
+            'session_id': session_id,
+            'export': exported,
+        }
+    except (httpx.HTTPError, OSError):
+        return {
+            'sent': False,
+            'zotero_running': True,
+            'status': 'zotero_uncertain',
+            'endpoint': base,
+            'message': (
+                f'The request to Zotero at {base} timed out or closed before a confirmation arrived; '
+                'the record may already have been saved. Check your selected Zotero collection before retrying or importing CSL-JSON.'
             ),
             'items_sent': 0,
             'session_id': session_id,
@@ -1700,27 +1989,46 @@ def run_zotero_cli(lib, args):
     if args.action == 'export':
         if args.zotero_url is not None:
             raise ValueError('--zotero-url applies to zotero send and zotero status, not CSL-JSON export.')
-        result = lib.export_csl_json(args.target_id, scope=args.scope, locator=locator, segment_id=args.segment)
         if checkpoint is not None:
+            result = export_csl_json(
+                lib,
+                args.target_id,
+                scope=args.scope,
+                locator=locator,
+                segment_id=args.segment,
+                _include_warning_provenance=True,
+            )
             source_policy = checkpoint.resolve_source_policy(str(result.get('work_id') or ''))
             result = checkpoint.apply_zotero_bounds(result, source_policy)
+        else:
+            result = lib.export_csl_json(args.target_id, scope=args.scope, locator=locator, segment_id=args.segment)
         if args.output is not None:
             _write_export_file(args.output, json.dumps(result['items'], ensure_ascii=False, indent=2) + '\n')
             result = {**result, 'output_path': str(args.output)}
     else:
         if args.output is not None:
             raise ValueError('--output applies to zotero export, not zotero send.')
-        result = lib.send_to_zotero(
-            args.target_id,
-            scope=args.scope,
-            locator=locator,
-            segment_id=args.segment,
-            zotero_url=args.zotero_url,
-        )
         if checkpoint is not None:
+            result = send_to_zotero(
+                lib,
+                args.target_id,
+                scope=args.scope,
+                locator=locator,
+                segment_id=args.segment,
+                zotero_url=args.zotero_url,
+                _include_warning_provenance=True,
+            )
             work_id = str((result.get('export') or {}).get('work_id') or '')
             source_policy = checkpoint.resolve_source_policy(work_id)
             result = checkpoint.apply_zotero_bounds(result, source_policy)
+        else:
+            result = lib.send_to_zotero(
+                args.target_id,
+                scope=args.scope,
+                locator=locator,
+                segment_id=args.segment,
+                zotero_url=args.zotero_url,
+            )
     if project_id is not None:
         assert actor is not None
         record_cli_project_activity(

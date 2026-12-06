@@ -95,6 +95,8 @@ function ZoteroExportControls({
     mountedRef.current = true;
     activeKeyRef.current = entityKey;
     busyRef.current = false;
+    setBusyState(null);
+    setFeedback(null);
     return () => {
       mountedRef.current = false;
       busyRef.current = false;
