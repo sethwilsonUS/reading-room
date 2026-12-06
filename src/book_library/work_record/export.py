@@ -23,10 +23,18 @@ from .conversations import (
     conversation_format_label,
     derive_conversation_links,
 )
+from .hybrid import (
+    LinkedAttachmentExport,
+    derive_evidence_attachments,
+    derive_work_notes,
+)
 from .models import (
+    ATTACHMENT_KIND_LABELS,
     ExportContext,
     GLOBAL_EXPORT_SCOPE,
+    INLINE_TEXT_ATTACHMENT_EXTENSIONS,
     MAX_SUMMARY,
+    WORK_NOTE_CATEGORY_LABELS,
     VerificationResult,
     WorkRecordEntry,
     entry_type_label,
@@ -82,6 +90,8 @@ def summarize_entries(entries: list[WorkRecordEntry]) -> dict[str, Any]:
         if e.entry_type not in ('manual_ai_entry', 'conversation_linked', 'conversation_unlinked')
     ]
     conversation_links = derive_conversation_links(entries)
+    work_notes_state = derive_work_notes(entries)
+    attachment_state = derive_evidence_attachments(entries)
     redaction_state = derive_redactions(entries)
     redaction_events = [
         e for e in record_events if e.entry_type in ('redaction', 'redaction_removed')
@@ -99,6 +109,7 @@ def summarize_entries(entries: list[WorkRecordEntry]) -> dict[str, Any]:
 
     author_dates = sorted({e.timestamp[:10] for e in author_entries if len(e.timestamp) >= 10})
     all_dates = sorted({e.timestamp[:10] for e in entries if len(e.timestamp) >= 10})
+    linked_attachments = attachment_state['linked']
 
     return {
         'total_entries': len(entries),
@@ -108,6 +119,16 @@ def summarize_entries(entries: list[WorkRecordEntry]) -> dict[str, Any]:
         'agent_action_count': len(agent_entries),
         'conversation_link_event_count': len(conversation_events),
         'linked_conversation_count': len(conversation_links['linked']),
+        'work_note_confirmed_count': work_notes_state['counts']['confirmed'],
+        'work_note_pending_count': work_notes_state['counts']['pending'],
+        'work_note_dismissed_count': work_notes_state['counts']['dismissed'],
+        'linked_attachment_count': len(linked_attachments),
+        'process_evidence_attachment_count': sum(
+            1 for item in linked_attachments if item.get('kind') == 'process_evidence'
+        ),
+        'external_chat_attachment_count': sum(
+            1 for item in linked_attachments if item.get('kind') == 'external_chat'
+        ),
         'active_redaction_count': len(redaction_state['active']),
         'redaction_event_count': len(redaction_events),
         'record_event_count': len(record_events),
@@ -164,6 +185,11 @@ ARCHIVE_ONLY_ISSUE_CODES: frozenset[str] = frozenset({
     'conversation_hash_mismatch',
     'conversation_size_mismatch',
     'conversation_meta_mismatch',
+    'attachment_archive_corrupt',
+    'missing_attachment_archive',
+    'attachment_hash_mismatch',
+    'attachment_size_mismatch',
+    'attachment_meta_mismatch',
 })
 
 _TAMPERED_ENTRY_WITHHELD_NOTICE = (
@@ -171,6 +197,9 @@ _TAMPERED_ENTRY_WITHHELD_NOTICE = (
 )
 _TAMPERED_TRANSCRIPT_WITHHELD_NOTICE = (
     'Transcript content withheld because work-record hash-chain verification failed and active redactions cannot be verified.'
+)
+_TAMPERED_ATTACHMENT_WITHHELD_NOTICE = (
+    'Attachment content withheld because work-record hash-chain verification failed and active redactions cannot be verified.'
 )
 
 
@@ -249,8 +278,21 @@ def _detail_pairs(entry: WorkRecordEntry) -> list[tuple[str, str, str]]:
         'note': 'Note',
         'full_note': 'Citation note',
         'enabled': 'Recording enabled',
-        'source': 'Setting source',
+        'source': 'Source / setting',
         'reason': 'Reason',
+        'note_id': 'Work note ID',
+        'note_date': 'Work note date',
+        'note_category': 'Work note category',
+        'text': 'Work note text',
+        'confirmation_status': 'Confirmation status',
+        'dictated_by': 'Dictated by agent',
+        'revision_note': 'Revision note',
+        'dismissed_by': 'Dismissed by',
+        'attachment_id': 'Attachment ID',
+        'source_label': 'Source label',
+        'extension': 'File extension',
+        'raw_filename': 'Filename',
+        'archived_at': 'Archived (UTC)',
         'retained': 'Existing entries retained',
         'redaction_id': 'Redaction ID',
         'target_kind': 'Redaction target',
@@ -436,6 +478,16 @@ def _build_redaction_indexes(
         elif item.target_kind == 'conversation_turn' and item.conversation_id and item.turn_index is not None:
             by_turn.setdefault((item.conversation_id, item.turn_index, item.field), []).append(item)
     return by_entry, by_turn, frozenset(detail_redacted_ids)
+
+
+def _build_attachment_redaction_index(
+    active: Sequence[ActiveRedaction],
+) -> dict[tuple[str, str], list[ActiveRedaction]]:
+    by_attachment: dict[tuple[str, str], list[ActiveRedaction]] = {}
+    for item in active:
+        if item.target_kind == 'attachment' and item.attachment_id:
+            by_attachment.setdefault((item.attachment_id, item.field), []).append(item)
+    return by_attachment
 
 
 def _segments_to_text(segments: Sequence[RedactedSegment]) -> str:
@@ -1738,6 +1790,8 @@ def _redaction_target_summary(item: ActiveRedaction) -> str:
     if item.target_kind == 'entry':
         seq_part = f'Entry #{item.target_seq} ({item.entry_id})' if item.target_seq else f'Entry {item.entry_id}'
         return f'{seq_part}, field {item.field}, characters {item.start}–{item.end}'
+    if item.target_kind == 'attachment':
+        return f'Evidence attachment {item.attachment_id}, field {item.field}, characters {item.start}–{item.end}'
     return (
         f'Conversation {item.conversation_id}, turn {item.turn_index}, '
         f'field {item.field}, characters {item.start}–{item.end}'
@@ -1821,23 +1875,156 @@ def _md_verbatim_block(value: str, *, info: str = 'text') -> str:
     return f'{fence}{info}\n{normalized}\n{fence}'
 
 
+def _md_escaped_blockquote(value: str) -> str:
+    """Render untrusted multiline text inside a Markdown blockquote with HTML and Markdown escaping."""
+    escaped = (
+        value.replace('\r\n', '\n')
+        .replace('\r', '\n')
+        .replace('&', '&amp;')
+        .replace('<', '&lt;')
+        .replace('>', '&gt;')
+        .replace('\\', '\\\\')
+        .replace('!', '\\!')
+        .replace('[', '\\[')
+        .replace(']', '\\]')
+        .replace('`', '\\`')
+        .replace('*', '\\*')
+        .replace('_', '\\_')
+        .replace('#', '\\#')
+        .replace('~', '\\~')
+    )
+    lines = escaped.split('\n')
+    return '\n'.join(f'> {line}' if line else '>' for line in lines)
+
+
+def _apply_note_field_redactions(
+    note: dict[str, Any],
+    field: str,
+    raw_value: str,
+    entry_redactions: dict[tuple[str, str], list[ActiveRedaction]],
+) -> str:
+    """Apply active entry redactions targeting either the authoring entry or latest confirming entry."""
+    candidate_ids: list[str] = []
+    for key in ('content_entry_id', 'latest_entry_id', 'created_entry_id'):
+        eid = str(note.get(key) or '').strip()
+        if eid and eid not in candidate_ids:
+            candidate_ids.append(eid)
+    combined: list[ActiveRedaction] = []
+    for eid in candidate_ids:
+        combined.extend(entry_redactions.get((eid, f'details.{field}'), []))
+    if not combined:
+        return raw_value
+    rendered, _ = apply_redactions_to_text(raw_value, combined)
+    return rendered
+
+
+def _attachment_detail_text(
+    att: LinkedAttachmentExport,
+    field: str,
+    raw_value: str,
+    entry_redactions: dict[tuple[str, str], list[ActiveRedaction]],
+) -> str:
+    if not att.attached_entry_id or not raw_value:
+        return raw_value
+    rendered, _ = apply_redactions_to_text(
+        raw_value,
+        entry_redactions.get((att.attached_entry_id, f'details.{field}'), []),
+    )
+    return rendered
+
+
+def _render_markdown_attachment(
+    out: list[str],
+    att: LinkedAttachmentExport,
+    *,
+    entry_redactions: dict[tuple[str, str], list[ActiveRedaction]],
+    att_redactions: dict[tuple[str, str], list[ActiveRedaction]],
+    withhold_content: bool,
+) -> None:
+    kind_label = ATTACHMENT_KIND_LABELS.get(att.kind, att.kind)
+    if withhold_content:
+        out.extend([
+            f'#### Evidence attachment ({_md_inline(kind_label)}, {_md_inline(att.extension or "file")})',
+            '',
+            f'- **Recorded (UTC):** {_md_inline(att.attached_at or "Not recorded")}',
+            f'- **Content:** {_TAMPERED_ATTACHMENT_WITHHELD_NOTICE}',
+            '',
+        ])
+        if att.integrity_error:
+            out.extend([
+                f'> **Attachment integrity warning:** {_TAMPERED_ATTACHMENT_WITHHELD_NOTICE}',
+                '',
+            ])
+        return
+
+    src_label = _attachment_detail_text(att, 'source_label', att.source_label, entry_redactions)
+    raw_fn = _attachment_detail_text(att, 'raw_filename', att.raw_filename, entry_redactions)
+    sha = _attachment_detail_text(att, 'content_sha256', att.content_sha256, entry_redactions)
+    note_text = _attachment_detail_text(att, 'note', att.attach_note, entry_redactions)
+    out.extend([
+        f'#### Evidence attachment: {_md_inline(src_label)} — {_md_inline(raw_fn)} ({_md_inline(att.event_date)})',
+        '',
+        f'- **Attachment ID:** {_md_code_span(att.attachment_id)}',
+        f'- **Kind:** {_md_inline(kind_label)}',
+        f'- **Source label:** {_md_inline(src_label)}',
+        f'- **Date:** {_md_inline(att.event_date)}',
+        f'- **Filename:** {_md_inline(raw_fn)} ({_md_code_span(att.extension)})',
+        f'- **Byte size:** {att.byte_size:,} bytes',
+        f'- **Content SHA-256:** {_md_code_span(sha)}',
+        f'- **Archived (UTC):** {_md_inline(att.archived_at or "Not recorded")}',
+        f'- **Attached in entry:** #{att.attached_seq} ({_md_inline(att.attached_at)}, {_md_inline(att.attached_by)})',
+    ])
+    if note_text:
+        out.append(f'- **Note:** {_md_inline(note_text)}')
+    if att.integrity_error:
+        out.extend([
+            '',
+            f'> **Attachment integrity warning:** {_md_inline(att.integrity_error)}',
+            '',
+        ])
+        return
+    if att.extension in INLINE_TEXT_ATTACHMENT_EXTENSIONS and att.inline_text is not None:
+        segments, _ = apply_redactions_to_segments(
+            att.inline_text,
+            att_redactions.get((att.attachment_id, 'content'), []),
+        )
+        out.append('- **Archived text content (escaped inline):**')
+        if att.has_escaped_surrogates:
+            out.append('- **Encoding note:** Non-UTF-8 bytes or control characters were escaped for UTF-8 export (original bytes preserved in archive).')
+        out.append('')
+        out.append(_md_escaped_blockquote(_segments_to_text(segments)))
+    else:
+        out.append(
+            f'- **Archived artifact:** Referenced by SHA-256 digest {_md_code_span(sha)} '
+            '(binary/structured attachment is preserved byte-identically in private archive without inline rendering).'
+        )
+    out.append('')
+
+
 def render_markdown(
     entries: list[WorkRecordEntry],
     verification: VerificationResult,
     *,
     context: ExportContext | None = None,
     linked_conversations: list[LinkedConversationExport] | None = None,
+    linked_attachments: list[LinkedAttachmentExport] | None = None,
     export_scope: str | None = None,
 ) -> str:
     """Render a readable, structured Markdown timeline with the author's work first."""
     ctx = context or ExportContext(project_id=verification.record_id)
     conversations = list(linked_conversations or [])
+    attachments = list(linked_attachments or [])
     withhold_content = is_entry_chain_tampered(verification)
     raw_scope = export_scope if export_scope is not None else ctx.export_scope
     rendered_conv_ids = (
         set()
         if withhold_content
         else {conv.conversation_id for conv in conversations if conv.parsed is not None}
+    )
+    rendered_att_ids = (
+        set()
+        if withhold_content
+        else {att.attachment_id for att in attachments if not att.integrity_error}
     )
     if withhold_content:
         resolved_scope = raw_scope.strip() if isinstance(raw_scope, str) and raw_scope.strip() else GLOBAL_EXPORT_SCOPE
@@ -1847,14 +2034,29 @@ def render_markdown(
             entries,
             export_scope=raw_scope,
             linked_conversation_ids=rendered_conv_ids,
+            linked_attachment_ids=rendered_att_ids,
         )
-    entry_redactions, turn_redactions, detail_redacted_ids = _build_redaction_indexes(matching_redactions)
+    entry_redactions, turn_redactions, detail_redacted_ids = _build_redaction_indexes(
+        matching_redactions
+    )
+    att_redactions = _build_attachment_redaction_index(matching_redactions)
     known_conv_ids = _collect_known_conversation_ids(entries, conversations) if withhold_content else set()
 
     title = ctx.project_title.strip() or ctx.project_id
     generated_at = ctx.generated_at or utc_now()
     stats = summarize_entries(entries)
-    author_entries = [e for e in entries if e.category == 'author_work']
+    notes_state = derive_work_notes(entries)
+    confirmed_work_notes = notes_state['confirmed']
+    pending_work_notes = notes_state['pending']
+    process_attachments = [att for att in attachments if att.kind == 'process_evidence']
+    external_chat_attachments = [att for att in attachments if att.kind == 'external_chat']
+
+    author_entries = [
+        e
+        for e in entries
+        if e.category == 'author_work'
+        and e.entry_type not in ('work_note', 'work_note_confirmed', 'work_note_edited', 'evidence_attached')
+    ]
     ai_entries = [e for e in entries if e.category == 'ai_assistance']
     manual_ai_entries = [e for e in ai_entries if e.entry_type == 'manual_ai_entry']
     conversation_events = [
@@ -1863,7 +2065,14 @@ def render_markdown(
     agent_entries = [
         e
         for e in ai_entries
-        if e.entry_type not in ('manual_ai_entry', 'conversation_linked', 'conversation_unlinked')
+        if e.entry_type
+        not in (
+            'manual_ai_entry',
+            'conversation_linked',
+            'conversation_unlinked',
+            'work_note',
+            'evidence_attached',
+        )
     ]
     redacted_manual_tools = (
         []
@@ -1948,7 +2157,14 @@ def render_markdown(
         'A work record evidences recorded process steps rather than complete authorship or the origin of ideas.',
         '',
         f'- **Author-attributed entries:** {stats["author_work_count"]}',
+        f'- **Confirmed Work notes (attested by author):** {stats["work_note_confirmed_count"]}',
+        f'- **Process-evidence attachments:** {len(process_attachments)}',
     ])
+    if stats['work_note_pending_count']:
+        out.append(
+            f'- **Unconfirmed agent-dictated Work notes (pending confirmation):** {stats["work_note_pending_count"]} '
+            '(listed under AI assistance; not counted as confirmed author work)'
+        )
     if stats['author_first_date']:
         if stats['author_first_date'] == stats['author_last_date']:
             out.append(f'- **Recorded author activity date:** {stats["author_first_date"]}')
@@ -1958,6 +2174,65 @@ def render_markdown(
         breakdown = ', '.join(f'{entry_type_label(k)} ({v})' for k, v in stats['author_type_counts'].items())
         out.append(f'- **Activity breakdown:** {breakdown}')
     out.append('')
+
+    if pending_work_notes and not withhold_content:
+        unit = 'note awaits' if len(pending_work_notes) == 1 else 'notes await'
+        out.extend([
+            f'> **Pending agent-dictated Work notes:** {len(pending_work_notes)} agent-dictated Work {unit} '
+            'author confirmation and are kept separate under AI assistance rather than presented as confirmed author work.',
+            '',
+        ])
+
+    if confirmed_work_notes:
+        out.extend(['### Work notes (attested by author)', ''])
+        for note in confirmed_work_notes:
+            if withhold_content:
+                out.extend([
+                    f'#### Work note ({_md_inline(note["note_date"])})',
+                    '',
+                    f'- **Recorded (UTC):** {_md_inline(note["latest_at"])}',
+                    f'- **Content:** {_TAMPERED_ENTRY_WITHHELD_NOTICE}',
+                    '',
+                ])
+                continue
+            cat_label = WORK_NOTE_CATEGORY_LABELS.get(note['note_category'], note['note_category'])
+            note_source = _apply_note_field_redactions(note, 'source', note['source'], entry_redactions)
+            note_text = _apply_note_field_redactions(note, 'text', note['text'], entry_redactions)
+            origin_note = (
+                f'Initially dictated by Agent: {note["dictated_by"]["name"]}; confirmed by author'
+                if note.get('dictated_by')
+                else 'Entered directly by author'
+            )
+            if note.get('revision_count'):
+                origin_note += f' (revised {note["revision_count"]} {"time" if note["revision_count"] == 1 else "times"})'
+            out.extend([
+                f'#### Work note ({_md_inline(cat_label)} — {_md_inline(note["note_date"])})',
+                '',
+                f'- **Attribution:** {_md_inline(note["attribution"])}',
+                f'- **Origin:** {_md_inline(origin_note)}',
+                f'- **Category:** {_md_inline(cat_label)}',
+                f'- **Date:** {_md_inline(note["note_date"])}',
+            ])
+            if note_source:
+                out.append(f'- **Source / surface:** {_md_inline(note_source)}')
+            out.extend([
+                f'- **Note ID:** {_md_code_span(note["note_id"])}',
+                '- **Note text:**',
+                '',
+                _md_escaped_blockquote(note_text),
+                '',
+            ])
+
+    if process_attachments:
+        out.extend(["### Process-evidence attachments (Author's work)", ''])
+        for att in process_attachments:
+            _render_markdown_attachment(
+                out,
+                att,
+                entry_redactions=entry_redactions,
+                att_redactions=att_redactions,
+                withhold_content=withhold_content,
+            )
 
     if author_entries:
         for entry in author_entries:
@@ -1989,7 +2264,7 @@ def render_markdown(
                 else:
                     out.append(f'- **{label}:** {_md_inline(rendered_val)}')
             out.append('')
-    else:
+    elif not confirmed_work_notes and not process_attachments:
         out.extend([
             'No author-work entries have been recorded in this chain yet.',
             '',
@@ -1999,14 +2274,19 @@ def render_markdown(
     out.extend([
         '## AI assistance',
         '',
-        'System-recorded agent actions, linked conversations, and author-attested Manual AI entries are kept distinct. '
-        'A Manual AI entry is attested by the author, not verified by the library.',
+        'System-recorded agent actions, linked conversations, external chat attachments, unconfirmed agent-dictated Work notes, '
+        'and author-attested Manual AI entries are kept distinct. A Manual AI entry is attested by the author, not verified by the library.',
         '',
         f'- **Total AI-assistance entries:** {stats["ai_assistance_count"]}',
         f'- **Manual AI entries (attested by author):** {stats["manual_ai_count"]}',
         f'- **Recorded agent actions:** {stats["agent_action_count"]}',
         f'- **Currently linked conversations:** {len(conversations)}',
+        f'- **External-chat attachments:** {len(external_chat_attachments)}',
     ])
+    if stats['work_note_pending_count']:
+        out.append(
+            f'- **Pending agent-dictated Work notes (unconfirmed):** {stats["work_note_pending_count"]}'
+        )
     if stats['conversation_link_event_count']:
         out.append(f'- **Conversation link / unlink events:** {stats["conversation_link_event_count"]}')
     if redacted_manual_tools:
@@ -2014,6 +2294,51 @@ def render_markdown(
     if stats['named_agents']:
         out.append(f'- **Named agents recorded:** {", ".join(_md_inline(a) for a in stats["named_agents"])}')
     out.append('')
+
+    if pending_work_notes:
+        out.extend(['### Unconfirmed agent-dictated Work notes (pending author confirmation)', ''])
+        for note in pending_work_notes:
+            if withhold_content:
+                out.extend([
+                    f'#### Pending Work note ({_md_inline(note["note_date"])})',
+                    '',
+                    f'- **Recorded (UTC):** {_md_inline(note["created_at"])}',
+                    f'- **Content:** {_TAMPERED_ENTRY_WITHHELD_NOTICE}',
+                    '',
+                ])
+                continue
+            cat_label = WORK_NOTE_CATEGORY_LABELS.get(note['note_category'], note['note_category'])
+            note_source = _apply_note_field_redactions(note, 'source', note['source'], entry_redactions)
+            note_text = _apply_note_field_redactions(note, 'text', note['text'], entry_redactions)
+            agent_name = note['dictated_by']['name'] if note.get('dictated_by') else 'Agent'
+            out.extend([
+                f'#### Pending Work note ({_md_inline(cat_label)} — {_md_inline(note["note_date"])})',
+                '',
+                f'- **Attribution:** {_md_inline(note["attribution"])}',
+                f'- **Dictated by:** Agent: {_md_inline(agent_name)}',
+                f'- **Category:** {_md_inline(cat_label)}',
+                f'- **Date:** {_md_inline(note["note_date"])}',
+            ])
+            if note_source:
+                out.append(f'- **Source / surface:** {_md_inline(note_source)}')
+            out.extend([
+                f'- **Note ID:** {_md_code_span(note["note_id"])}',
+                '- **Dictated text (unconfirmed):**',
+                '',
+                _md_escaped_blockquote(note_text),
+                '',
+            ])
+
+    if external_chat_attachments:
+        out.extend(['### External-chat evidence attachments (AI assistance)', ''])
+        for att in external_chat_attachments:
+            _render_markdown_attachment(
+                out,
+                att,
+                entry_redactions=entry_redactions,
+                att_redactions=att_redactions,
+                withhold_content=withhold_content,
+            )
 
     if manual_ai_entries:
         out.extend(['### Manual AI entries (attested by author)', ''])
@@ -2671,7 +2996,8 @@ article.transcript-turn--system {
   margin: 0.35rem 0 0;
   padding-left: 1.25rem;
 }
-.turn-tool-args {
+.turn-tool-args,
+.attachment-content {
   margin: 0.35rem 0 0.5rem;
   padding: 0.55rem 0.7rem;
   background: var(--surface);
@@ -3277,23 +3603,209 @@ def _render_html_conversation(
     )
 
 
+def _apply_note_field_segments(
+    note: dict[str, Any],
+    field: str,
+    raw_value: str,
+    entry_redactions: dict[tuple[str, str], list[ActiveRedaction]],
+) -> list[RedactedSegment]:
+    candidate_ids: list[str] = []
+    for key in ('content_entry_id', 'latest_entry_id', 'created_entry_id'):
+        eid = str(note.get(key) or '').strip()
+        if eid and eid not in candidate_ids:
+            candidate_ids.append(eid)
+    combined: list[ActiveRedaction] = []
+    for eid in candidate_ids:
+        combined.extend(entry_redactions.get((eid, f'details.{field}'), []))
+    segments, _ = apply_redactions_to_segments(raw_value, combined)
+    return segments
+
+
+def _render_html_work_note(
+    note: dict[str, Any],
+    *,
+    index: int,
+    pending: bool,
+    entry_redactions: dict[tuple[str, str], list[ActiveRedaction]],
+    withhold_content: bool,
+) -> str:
+    anchor_id = f'{"pending" if pending else "confirmed"}-work-note-{index}'
+    if withhold_content:
+        pairs: list[tuple[str, str | _TrustedHtml]] = [
+            ('Recorded (UTC)', _html_time(str(note.get('latest_at') or note.get('created_at') or ''))),
+            ('Content', _TAMPERED_ENTRY_WITHHELD_NOTICE),
+        ]
+        heading = f'Pending Work note ({note["note_date"]})' if pending else f'Work note ({note["note_date"]})'
+        return (
+            f'<li id="{_esc(anchor_id)}"><article class="entry-card">'
+            f'<h4>{_esc(heading)}</h4>'
+            f'{_html_dl(pairs)}'
+            '</article></li>'
+        )
+    cat_label = WORK_NOTE_CATEGORY_LABELS.get(note['note_category'], note['note_category'])
+    source_segs = (
+        _apply_note_field_segments(note, 'source', note['source'], entry_redactions)
+        if note.get('source')
+        else []
+    )
+    text_segs = _apply_note_field_segments(note, 'text', note['text'], entry_redactions)
+    pairs = [
+        ('Attribution', note['attribution']),
+        ('Category', cat_label),
+        ('Date', _html_time(note['note_date'])),
+    ]
+    if pending:
+        agent_name = note['dictated_by']['name'] if note.get('dictated_by') else 'Agent'
+        pairs.append(('Dictated by', f'Agent: {agent_name}'))
+    else:
+        origin = (
+            f'Initially dictated by Agent: {note["dictated_by"]["name"]}; confirmed by author'
+            if note.get('dictated_by')
+            else 'Entered directly by author'
+        )
+        if note.get('revision_count'):
+            origin += f' (revised {note["revision_count"]} {"time" if note["revision_count"] == 1 else "times"})'
+        pairs.append(('Origin', origin))
+    if source_segs:
+        pairs.append(('Source / surface', _html_segments(source_segs)))
+    pairs.append(('Note ID', _html_code(note['note_id'])))
+    pairs.append(
+        ('Dictated text (unconfirmed)' if pending else 'Note text', _html_value_from_segments(text_segs))
+    )
+    heading = (
+        f'Pending Work note ({cat_label} — {note["note_date"]})'
+        if pending
+        else f'Work note ({cat_label} — {note["note_date"]})'
+    )
+    return (
+        f'<li id="{_esc(anchor_id)}"><article class="entry-card">'
+        f'<h4>{_esc(heading)}</h4>'
+        f'{_html_dl(pairs)}'
+        '</article></li>'
+    )
+
+
+def _render_html_attachment(
+    att: LinkedAttachmentExport,
+    *,
+    index: int,
+    entry_redactions: dict[tuple[str, str], list[ActiveRedaction]],
+    att_redactions: dict[tuple[str, str], list[ActiveRedaction]],
+    withhold_content: bool,
+) -> str:
+    anchor_id = f'attachment-{att.kind}-{index}'
+    kind_label = ATTACHMENT_KIND_LABELS.get(att.kind, att.kind)
+    if withhold_content:
+        pairs: list[tuple[str, str | _TrustedHtml]] = [
+            ('Kind', kind_label),
+            ('Recorded (UTC)', _html_time(att.attached_at) if att.attached_at else 'Not recorded'),
+            ('Content', _TAMPERED_ATTACHMENT_WITHHELD_NOTICE),
+        ]
+        warn = (
+            f'<div class="alert-banner" role="alert"><strong>Attachment integrity warning:</strong> '
+            f'{_esc(_TAMPERED_ATTACHMENT_WITHHELD_NOTICE)}</div>'
+            if att.integrity_error
+            else ''
+        )
+        return (
+            f'<li id="{_esc(anchor_id)}"><article class="entry-card">'
+            f'<h4>{_esc(f"Evidence attachment ({kind_label})")}</h4>'
+            f'{_html_dl(pairs)}{warn}'
+            '</article></li>'
+        )
+
+    def _att_detail_segs(field: str, raw_val: str) -> list[RedactedSegment]:
+        if not att.attached_entry_id or not raw_val:
+            return [RedactedSegment(kind='text', text=raw_val)] if raw_val else []
+        segs, _ = apply_redactions_to_segments(
+            raw_val,
+            entry_redactions.get((att.attached_entry_id, f'details.{field}'), []),
+        )
+        return segs
+
+    src_segs = _att_detail_segs('source_label', att.source_label)
+    fn_segs = _att_detail_segs('raw_filename', att.raw_filename)
+    sha_segs = _att_detail_segs('content_sha256', att.content_sha256)
+    note_segs = _att_detail_segs('note', att.attach_note)
+    pairs = [
+        ('Attachment ID', _html_code(att.attachment_id)),
+        ('Kind', kind_label),
+        ('Source label', _html_segments(src_segs)),
+        ('Date', _html_time(att.event_date)),
+        ('Filename', _TrustedHtml(f'{_html_segments(fn_segs).html} ({_html_code(att.extension).html})')),
+        ('Byte size', f'{att.byte_size:,} bytes'),
+        ('Content SHA-256', _html_code_segments(sha_segs)),
+        ('Archived (UTC)', _html_time(att.archived_at) if att.archived_at else 'Not recorded'),
+        (
+            'Attached in entry',
+            _TrustedHtml(f'#{att.attached_seq} ({_html_time(att.attached_at).html}, {_esc(att.attached_by)})'),
+        ),
+    ]
+    if note_segs:
+        pairs.append(('Note', _html_value_from_segments(note_segs)))
+
+    body_html = ''
+    if att.integrity_error:
+        body_html = (
+            f'<div class="alert-banner" role="alert"><strong>Attachment integrity warning:</strong> '
+            f'{_esc(att.integrity_error)}</div>'
+        )
+    elif att.extension in INLINE_TEXT_ATTACHMENT_EXTENSIONS and att.inline_text is not None:
+        text_segs, _ = apply_redactions_to_segments(
+            att.inline_text,
+            att_redactions.get((att.attachment_id, 'content'), []),
+        )
+        enc_note = (
+            '<p class="scope-note">Non-UTF-8 bytes or control characters were escaped for UTF-8 export '
+            '(original bytes remain preserved in private archive).</p>'
+            if att.has_escaped_surrogates
+            else ''
+        )
+        body_html = (
+            f'{enc_note}'
+            f'<pre class="attachment-content">{_html_segments(text_segs).html}</pre>'
+        )
+    else:
+        pairs.append((
+            'Archived artifact',
+            _TrustedHtml(
+                f'Referenced by SHA-256 digest {_html_code_segments(sha_segs).html} '
+                '(binary/structured attachment is preserved byte-identically in private archive without inline rendering).'
+            ),
+        ))
+    heading = f'Evidence attachment: {_segments_to_text(src_segs)} — {_segments_to_text(fn_segs)} ({att.event_date})'
+    return (
+        f'<li id="{_esc(anchor_id)}"><article class="entry-card">'
+        f'<h4>{_esc(heading)}</h4>'
+        f'{_html_dl(pairs)}{body_html}'
+        '</article></li>'
+    )
+
+
 def render_html(
     entries: list[WorkRecordEntry],
     verification: VerificationResult,
     *,
     context: ExportContext | None = None,
     linked_conversations: list[LinkedConversationExport] | None = None,
+    linked_attachments: list[LinkedAttachmentExport] | None = None,
     export_scope: str | None = None,
 ) -> str:
     """Render a standalone, self-contained, screen-reader-friendly semantic HTML timeline."""
     ctx = context or ExportContext(project_id=verification.record_id)
     conversations = list(linked_conversations or [])
+    attachments = list(linked_attachments or [])
     withhold_content = is_entry_chain_tampered(verification)
     raw_scope = export_scope if export_scope is not None else ctx.export_scope
     rendered_conv_ids = (
         set()
         if withhold_content
         else {conv.conversation_id for conv in conversations if conv.parsed is not None}
+    )
+    rendered_att_ids = (
+        set()
+        if withhold_content
+        else {att.attachment_id for att in attachments if not att.integrity_error}
     )
     if withhold_content:
         resolved_scope = raw_scope.strip() if isinstance(raw_scope, str) and raw_scope.strip() else GLOBAL_EXPORT_SCOPE
@@ -3303,14 +3815,29 @@ def render_html(
             entries,
             export_scope=raw_scope,
             linked_conversation_ids=rendered_conv_ids,
+            linked_attachment_ids=rendered_att_ids,
         )
-    entry_redactions, turn_redactions, detail_redacted_ids = _build_redaction_indexes(matching_redactions)
+    entry_redactions, turn_redactions, detail_redacted_ids = _build_redaction_indexes(
+        matching_redactions
+    )
+    att_redactions = _build_attachment_redaction_index(matching_redactions)
     known_conv_ids = _collect_known_conversation_ids(entries, conversations) if withhold_content else set()
 
     title = ctx.project_title.strip() or ctx.project_id
     generated_at = ctx.generated_at or utc_now()
     stats = summarize_entries(entries)
-    author_entries = [e for e in entries if e.category == 'author_work']
+    notes_state = derive_work_notes(entries)
+    confirmed_work_notes = notes_state['confirmed']
+    pending_work_notes = notes_state['pending']
+    process_attachments = [att for att in attachments if att.kind == 'process_evidence']
+    external_chat_attachments = [att for att in attachments if att.kind == 'external_chat']
+
+    author_entries = [
+        e
+        for e in entries
+        if e.category == 'author_work'
+        and e.entry_type not in ('work_note', 'work_note_confirmed', 'work_note_edited', 'evidence_attached')
+    ]
     ai_entries = [e for e in entries if e.category == 'ai_assistance']
     manual_ai_entries = [e for e in ai_entries if e.entry_type == 'manual_ai_entry']
     conversation_events = [
@@ -3319,7 +3846,14 @@ def render_html(
     agent_entries = [
         e
         for e in ai_entries
-        if e.entry_type not in ('manual_ai_entry', 'conversation_linked', 'conversation_unlinked')
+        if e.entry_type
+        not in (
+            'manual_ai_entry',
+            'conversation_linked',
+            'conversation_unlinked',
+            'work_note',
+            'evidence_attached',
+        )
     ]
     redacted_manual_tools = (
         []
@@ -3408,7 +3942,14 @@ def render_html(
     # Section 1: Author's work summary (FIRST).
     author_meta: list[tuple[str, str | _TrustedHtml]] = [
         ('Author-attributed entries', str(stats['author_work_count'])),
+        ('Confirmed Work notes (attested by author)', str(stats['work_note_confirmed_count'])),
+        ('Process-evidence attachments', str(len(process_attachments))),
     ]
+    if stats['work_note_pending_count']:
+        author_meta.append((
+            'Unconfirmed agent-dictated Work notes',
+            f'{stats["work_note_pending_count"]} pending confirmation (listed under AI assistance; not counted as confirmed author work)',
+        ))
     if stats['author_first_date']:
         if stats['author_first_date'] == stats['author_last_date']:
             author_meta.append(('Recorded author activity date', _html_time(stats['author_first_date'])))
@@ -3421,20 +3962,66 @@ def render_html(
         breakdown = ', '.join(f'{entry_type_label(k)} ({v})' for k, v in stats['author_type_counts'].items())
         author_meta.append(('Activity breakdown', breakdown))
 
-    if author_entries:
-        author_items_html = '<ol class="entry-list">' + '\n'.join(
-            _render_html_entry(
-                e,
-                heading_level=3,
-                anchor_id=f'author-entry-{idx}',
+    author_body_parts: list[str] = []
+    if pending_work_notes and not withhold_content:
+        unit = 'note awaits' if len(pending_work_notes) == 1 else 'notes await'
+        author_body_parts.append(
+            '<div class="policy-box">'
+            f'<strong>Pending agent-dictated Work notes:</strong> {len(pending_work_notes)} agent-dictated Work {unit} '
+            'author confirmation and are kept separate under AI assistance rather than presented as confirmed author work.'
+            '</div>'
+        )
+    if confirmed_work_notes:
+        note_items = '\n'.join(
+            _render_html_work_note(
+                note,
+                index=idx,
+                pending=False,
                 entry_redactions=entry_redactions,
-                detail_redacted_ids=detail_redacted_ids,
                 withhold_content=withhold_content,
             )
-            for idx, e in enumerate(author_entries, start=1)
-        ) + '</ol>'
-    else:
-        author_items_html = '<p class="muted">No author-work entries have been recorded in this chain yet.</p>'
+            for idx, note in enumerate(confirmed_work_notes, start=1)
+        )
+        author_body_parts.append(
+            '<section aria-labelledby="confirmed-work-notes-heading">'
+            '<h3 id="confirmed-work-notes-heading">Work notes (attested by author)</h3>'
+            f'<ol class="entry-list">{note_items}</ol>'
+            '</section>'
+        )
+    if process_attachments:
+        proc_items = '\n'.join(
+            _render_html_attachment(
+                att,
+                index=idx,
+                entry_redactions=entry_redactions,
+                att_redactions=att_redactions,
+                withhold_content=withhold_content,
+            )
+            for idx, att in enumerate(process_attachments, start=1)
+        )
+        author_body_parts.append(
+            '<section aria-labelledby="process-attachments-heading">'
+            '<h3 id="process-attachments-heading">Process-evidence attachments (Author’s work)</h3>'
+            f'<ol class="entry-list">{proc_items}</ol>'
+            '</section>'
+        )
+    if author_entries:
+        author_body_parts.append(
+            '<ol class="entry-list">' + '\n'.join(
+                _render_html_entry(
+                    e,
+                    heading_level=3,
+                    anchor_id=f'author-entry-{idx}',
+                    entry_redactions=entry_redactions,
+                    detail_redacted_ids=detail_redacted_ids,
+                    withhold_content=withhold_content,
+                )
+                for idx, e in enumerate(author_entries, start=1)
+            ) + '</ol>'
+        )
+    if not confirmed_work_notes and not process_attachments and not author_entries:
+        author_body_parts.append('<p class="muted">No author-work entries have been recorded in this chain yet.</p>')
+    author_items_html = '\n'.join(author_body_parts)
 
     # Section 2: AI assistance (SECOND).
     ai_meta: list[tuple[str, str | _TrustedHtml]] = [
@@ -3442,7 +4029,10 @@ def render_html(
         ('Manual AI entries (attested by author)', str(stats['manual_ai_count'])),
         ('Recorded agent actions', str(stats['agent_action_count'])),
         ('Currently linked conversations', str(len(conversations))),
+        ('External-chat attachments', str(len(external_chat_attachments))),
     ]
+    if stats['work_note_pending_count']:
+        ai_meta.append(('Pending agent-dictated Work notes (unconfirmed)', str(stats['work_note_pending_count'])))
     if stats['conversation_link_event_count']:
         ai_meta.append(('Conversation link / unlink events', str(stats['conversation_link_event_count'])))
     if redacted_manual_tools:
@@ -3451,6 +4041,40 @@ def render_html(
         ai_meta.append(('Named agents recorded', ', '.join(stats['named_agents'])))
 
     ai_body_parts: list[str] = []
+    if pending_work_notes:
+        pending_items = '\n'.join(
+            _render_html_work_note(
+                note,
+                index=idx,
+                pending=True,
+                entry_redactions=entry_redactions,
+                withhold_content=withhold_content,
+            )
+            for idx, note in enumerate(pending_work_notes, start=1)
+        )
+        ai_body_parts.append(
+            '<section aria-labelledby="pending-work-notes-heading">'
+            '<h3 id="pending-work-notes-heading">Unconfirmed agent-dictated Work notes (pending author confirmation)</h3>'
+            f'<ol class="entry-list">{pending_items}</ol>'
+            '</section>'
+        )
+    if external_chat_attachments:
+        ext_items = '\n'.join(
+            _render_html_attachment(
+                att,
+                index=idx,
+                entry_redactions=entry_redactions,
+                att_redactions=att_redactions,
+                withhold_content=withhold_content,
+            )
+            for idx, att in enumerate(external_chat_attachments, start=1)
+        )
+        ai_body_parts.append(
+            '<section aria-labelledby="external-chat-attachments-heading">'
+            '<h3 id="external-chat-attachments-heading">External-chat evidence attachments (AI assistance)</h3>'
+            f'<ol class="entry-list">{ext_items}</ol>'
+            '</section>'
+        )
     if manual_ai_entries:
         manual_items = '\n'.join(
             _render_html_entry(

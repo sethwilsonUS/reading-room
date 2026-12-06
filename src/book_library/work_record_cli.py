@@ -12,7 +12,15 @@ from typing import Any
 
 from .agent_checkpoint import assert_author_only_cli, resolve_agent_cli_checkpoint
 from .ai_policy import read_strict_text, validate_json_depth
-from .work_record import ACTOR_KINDS, Actor, CATEGORIES, GLOBAL_EXPORT_SCOPE
+from .work_record import (
+    ACTOR_KINDS,
+    ATTACHMENT_KINDS,
+    Actor,
+    CATEGORIES,
+    GLOBAL_EXPORT_SCOPE,
+    WORK_NOTE_CATEGORIES,
+    validate_work_note_category,
+)
 from .work_records import CLI_PRODUCER, evaluate_work_record_retention
 
 MAX_TEXT_FILE_BYTES = 200_000
@@ -123,6 +131,13 @@ def add_parsers(subparsers):
             'default',
             'mark-read',
             'verify-quotation',
+            'add-note',
+            'confirm-note',
+            'edit-note',
+            'dismiss-note',
+            'attach-evidence',
+            'unlink-evidence',
+            'list-evidence',
             'add-manual',
             'add-entry',
             'import-conversation',
@@ -138,7 +153,8 @@ def add_parsers(subparsers):
         ],
         help='Work-record action to run',
     )
-    wr.add_argument('project_id', nargs='?', default=None, help='Project ID (optional for conversation archive commands)')
+    wr.add_argument('project_id', nargs='?', default=None, help='Project ID (optional for conversation archive commands or when LIBRARY_PROJECT is set)')
+    wr.add_argument('--agent-name', default=None, help='Agent identity name enabling Agent CLI attribution for add-note and enforcing author-only guards (overrides LIBRARY_AGENT_NAME)')
     wr.add_argument('--unit', dest='unit_id', default=None, help='Reading unit ID (mark-read / verify-quotation)')
     wr.add_argument('--passage', dest='passage_id', default=None, help='Passage ID (mark-read / verify-quotation)')
     wr.add_argument('--selection', dest='selection_id', default=None, help='Selection ID (verify-quotation)')
@@ -146,28 +162,34 @@ def add_parsers(subparsers):
     wr.add_argument('--evidence', default=None, help='Verification evidence (verify-quotation)')
     wr.add_argument('--locator', default=None, help='Optional JSON verified locator object (verify-quotation)')
     wr.add_argument('--project', dest='projects', action='append', default=[], help='Project ID to link/unlink (repeatable for multi-project linking)')
-    wr.add_argument('--file', dest='conversation_file', type=Path, default=None, help='Path to full Antigravity transcript_full.jsonl or Codex session JSONL file (import-conversation)')
+    wr.add_argument('--file', dest='conversation_file', type=Path, default=None, help='Path to transcript JSONL (import-conversation) or evidence file .md/.txt/.json/.html/.pdf (attach-evidence)')
     wr.add_argument('--conversation', dest='conversation_id', default=None, help='Archived conversation ID (link-conversation / unlink-conversation / redact)')
+    wr.add_argument('--attachment', dest='attachment_id', default=None, help='Archived evidence attachment ID (unlink-evidence / redact)')
     wr.add_argument('--entry', dest='entry_id', default=None, help='Target work-record entry ID (redact)')
     wr.add_argument('--turn', dest='turn_index', type=int, default=None, help='1-based conversation turn index (redact)')
-    wr.add_argument('--field', default=None, help='Target field to redact (summary, details.<key>, text, thinking, or tool_call.<n>.args)')
+    wr.add_argument('--field', default=None, help='Target field to redact (summary, details.<key>, text, thinking, tool_call.<n>.args, or content)')
     wr.add_argument('--start', type=int, default=None, help='Inclusive character start offset of redacted span (redact)')
     wr.add_argument('--end', type=int, default=None, help='Exclusive character end offset of redacted span (redact)')
     wr.add_argument('--redaction', dest='redaction_id', default=None, help='Active redaction ID to remove (unredact)')
     wr.add_argument('--export-scope', dest='export_scope', default=None, help="Export scope label ('all' or a named export profile for redact / export)")
     wr.add_argument('--title', default='', help='Optional conversation title (import-conversation)')
-    wr.add_argument('--note', default='', help='Optional note (mark-read / verify-quotation / conversation link / fingerprint entries)')
+    wr.add_argument('--note', default='', help='Optional note (mark-read / verify-quotation / confirm-note / edit-note / attach-evidence / conversation link / fingerprint entries)')
     wr.add_argument('--against', default=None, help='Record fingerprint string to verify against this Project work record (verify)')
-    wr.add_argument('--agent-name', default=None, help='Agent identity name enabling Agent CLI safeguards and attribution (overrides LIBRARY_AGENT_NAME)')
-    wr.add_argument('--reason', default='', help='Optional reason recorded on conversation unlink or redaction entries')
+    wr.add_argument('--reason', default='', help='Optional reason recorded on dismiss-note, unlink-evidence, conversation unlink, or redaction entries')
     wr.add_argument('--resume', action='store_true', help='Recover pending records and skip targets already linked/unlinked (link-conversation / unlink-conversation)')
-    wr.add_argument('--date', dest='event_date', default=None, help='Date of AI use in YYYY-MM-DD format (add-manual)')
+    wr.add_argument('--date', dest='event_date', default=None, help='Date in YYYY-MM-DD format (add-manual / add-note / edit-note / attach-evidence)')
     wr.add_argument('--tool', default=None, help='AI tool or platform name (add-manual)')
     wr.add_argument('--description', default=None, help='Description of AI assistance (add-manual)')
     wr.add_argument('--description-file', type=Path, default=None, help='UTF-8 text file describing AI assistance (add-manual)')
+    wr.add_argument('--note-id', dest='note_id', default=None, help='Work note identifier (confirm-note / edit-note / dismiss-note)')
+    wr.add_argument('--text', dest='note_text', default=None, help='Concise Work note text (add-note / edit-note)')
+    wr.add_argument('--text-file', dest='note_text_file', type=Path, default=None, help='UTF-8 text file containing Work note text (add-note / edit-note)')
+    wr.add_argument('--source', dest='source_label', default=None, help='Optional Work note surface (add-note / edit-note) or required Evidence source label (attach-evidence)')
+    wr.add_argument('--clear-source', action='store_true', help='Clear an existing Work note source/surface label (edit-note)')
+    wr.add_argument('--kind', dest='attachment_kind', choices=list(ATTACHMENT_KINDS), default=None, help='Evidence attachment kind: external_chat or process_evidence (attach-evidence)')
     wr.add_argument('--type', dest='entry_type', default=None, help='Entry type identifier (add-entry)')
     wr.add_argument('--summary', default=None, help='Concise entry summary (add-entry)')
-    wr.add_argument('--category', choices=list(CATEGORIES), default=None, help='Entry section category (add-entry)')
+    wr.add_argument('--category', default=None, help='Work note category (reading|drafting|research|discussion) or entry category (author_work|ai_assistance|record_event)')
     wr.add_argument('--actor-kind', choices=list(ACTOR_KINDS), default='user', help='Actor attribution kind (add-entry / conversation links / redactions)')
     wr.add_argument('--actor-name', default=None, help='Actor display name; required when --actor-kind agent')
     wr.add_argument('--actor-id', default=None, help='Optional stable actor identifier (add-entry / conversation links / redactions)')
@@ -202,9 +224,29 @@ def _collect_project_ids(args) -> list[str]:
     return ids
 
 
+def _resolve_single_project_id(args) -> str | None:
+    if args.project_id:
+        for extra in args.projects or []:
+            if extra != args.project_id:
+                raise ValueError('Conflicting project IDs provided via positional argument and --project.')
+        return args.project_id
+    unique_projects = list(dict.fromkeys(pid for pid in (args.projects or []) if pid))
+    if len(unique_projects) > 1:
+        raise ValueError('Provide a single project ID for this work-record command.')
+    if unique_projects:
+        return unique_projects[0]
+    env_project = os.environ.get('LIBRARY_PROJECT')
+    if env_project is not None and env_project != '':
+        if not env_project.strip():
+            raise ValueError('LIBRARY_PROJECT must be a valid project ID.')
+        return env_project
+    return None
+
+
 def run(lib, args) -> dict[str, Any]:
     action = args.action
     project_id = args.project_id
+    explicit_agent = getattr(args, 'agent_name', None)
 
     if getattr(args, 'against', None) is not None and action != 'verify':
         raise ValueError('--against is only supported on work-record verify.')
@@ -226,7 +268,7 @@ def run(lib, args) -> dict[str, Any]:
         assert_author_only_cli(
             'work-record import-conversation',
             action_label='importing or linking agent conversations',
-            agent_name=args.agent_name,
+            agent_name=explicit_agent,
         )
         if args.conversation_file is None:
             raise ValueError('Provide --file with the path to an Antigravity transcript or Codex session log.')
@@ -247,7 +289,7 @@ def run(lib, args) -> dict[str, Any]:
         assert_author_only_cli(
             'work-record link-conversation',
             action_label='linking archived conversations to projects',
-            agent_name=args.agent_name,
+            agent_name=explicit_agent,
         )
         if not args.conversation_id:
             raise ValueError('Provide --conversation with an archived conversation ID.')
@@ -267,7 +309,7 @@ def run(lib, args) -> dict[str, Any]:
         assert_author_only_cli(
             'work-record unlink-conversation',
             action_label='unlinking archived conversations from projects',
-            agent_name=args.agent_name,
+            agent_name=explicit_agent,
         )
         if not args.conversation_id:
             raise ValueError('Provide --conversation with an archived conversation ID.')
@@ -291,7 +333,7 @@ def run(lib, args) -> dict[str, Any]:
         checkpoint = resolve_agent_cli_checkpoint(
             lib,
             project_id=target_project,
-            agent_name=args.agent_name,
+            agent_name=explicit_agent,
             command_name='work-record list-conversations',
         )
         if checkpoint is not None:
@@ -304,21 +346,72 @@ def run(lib, args) -> dict[str, Any]:
         assert_author_only_cli(
             'work-record redact',
             action_label='redacting Project work-record spans',
-            agent_name=args.agent_name,
+            agent_name=explicit_agent,
         )
     elif action == 'unredact':
         assert_author_only_cli(
             'work-record unredact',
             action_label='removing Project work-record redactions',
-            agent_name=args.agent_name,
+            agent_name=explicit_agent,
         )
     elif action == 'delete':
         assert_author_only_cli(
             'work-record delete',
             action_label='permanently deleting a Project work record',
-            agent_name=args.agent_name,
+            agent_name=explicit_agent,
         )
 
+    if action == 'add-note':
+        resolved_project = _resolve_single_project_id(args)
+        if not resolved_project:
+            raise ValueError('Provide a project_id (or --project / LIBRARY_PROJECT) for work-record add-note.')
+        if args.note_text is not None and args.note_text_file is not None:
+            raise ValueError('Use either --text or --text-file, not both.')
+        if args.category is None:
+            raise ValueError(f"Provide --category ({', '.join(WORK_NOTE_CATEGORIES)}) for a Work note.")
+        note_cat = validate_work_note_category(args.category)
+        note_text = (
+            _read_text_file(args.note_text_file, label='Work note text file')
+            if args.note_text_file is not None
+            else args.note_text
+        )
+        if note_text is None:
+            raise ValueError('Provide --text or --text-file for a Work note.')
+        if args.actor_name is not None or args.actor_id is not None or args.actor_kind != 'user':
+            raise ValueError('Use --agent-name or LIBRARY_AGENT_NAME for agent-dictated Work notes; direct CLI notes are attributed to the author.')
+        checkpoint = resolve_agent_cli_checkpoint(
+            lib,
+            project_id=resolved_project,
+            agent_name=explicit_agent,
+            command_name='work-record add-note',
+        )
+        if checkpoint is not None:
+            checkpoint.enforce_project_policy('work-record add-note')
+            entry = lib.add_work_note(
+                resolved_project,
+                note_category=note_cat,
+                text=note_text,
+                note_date=args.event_date,
+                source=args.source_label or '',
+                actor=checkpoint.actor,
+                producer=args.producer,
+            )
+            proj_cap = checkpoint._project_excerpt_cap()
+            if proj_cap is not None:
+                checkpoint._bound_work_record_entry_dict(entry, proj_cap)
+            return entry
+        return lib.add_work_note(
+            resolved_project,
+            note_category=note_cat,
+            text=note_text,
+            note_date=args.event_date,
+            source=args.source_label or '',
+            actor=Actor.user(),
+            producer=args.producer,
+        )
+
+    if not project_id:
+        project_id = _resolve_single_project_id(args) if action in ('show', 'verify', 'list-evidence') else project_id
     if not project_id:
         raise ValueError(f'Provide a project_id for work-record {action}.')
 
@@ -326,32 +419,42 @@ def run(lib, args) -> dict[str, Any]:
         checkpoint = resolve_agent_cli_checkpoint(
             lib,
             project_id=project_id,
-            agent_name=args.agent_name,
+            agent_name=explicit_agent,
             command_name='work-record show',
         )
         if checkpoint is not None:
             checkpoint.enforce_project_policy('work-record show')
             return checkpoint.apply_work_record_bounds(lib.project_work_record(project_id))
         return lib.project_work_record(project_id)
+    if action == 'list-evidence':
+        checkpoint = resolve_agent_cli_checkpoint(
+            lib,
+            project_id=project_id,
+            agent_name=explicit_agent,
+            command_name='work-record list-evidence',
+        )
+        if checkpoint is not None:
+            checkpoint.enforce_project_policy('work-record list-evidence')
+        return lib.list_work_record_attachments(project_id)
     if action == 'enable':
         assert_author_only_cli(
             'work-record enable',
             action_label='changing Project work record recording state',
-            agent_name=args.agent_name,
+            agent_name=explicit_agent,
         )
         return lib.set_project_work_record(project_id, enabled=True, producer=args.producer)
     if action == 'disable':
         assert_author_only_cli(
             'work-record disable',
             action_label='changing Project work record recording state',
-            agent_name=args.agent_name,
+            agent_name=explicit_agent,
         )
         return lib.set_project_work_record(project_id, enabled=False, producer=args.producer)
     if action == 'default':
         assert_author_only_cli(
             'work-record default',
             action_label='changing Project work record recording state',
-            agent_name=args.agent_name,
+            agent_name=explicit_agent,
         )
         return lib.set_project_work_record(project_id, enabled=None, producer=args.producer)
     if action == 'fingerprint':
@@ -378,7 +481,7 @@ def run(lib, args) -> dict[str, Any]:
         checkpoint = resolve_agent_cli_checkpoint(
             lib,
             project_id=project_id,
-            agent_name=args.agent_name,
+            agent_name=explicit_agent,
             command_name='work-record verify',
             readonly=True,
         )
@@ -386,11 +489,111 @@ def run(lib, args) -> dict[str, Any]:
             checkpoint.enforce_project_policy('work-record verify')
         return lib.verify_work_record(project_id, against=args.against)
 
+    if action == 'confirm-note':
+        assert_author_only_cli(
+            'work-record confirm-note',
+            action_label='confirming a pending Work note as author work',
+            agent_name=explicit_agent,
+        )
+        if not args.note_id:
+            raise ValueError('Provide --note-id for work-record confirm-note.')
+        return lib.confirm_work_note(
+            project_id,
+            args.note_id,
+            note=args.note or '',
+            actor=_resolve_actor(args),
+            producer=args.producer,
+        )
+
+    if action == 'edit-note':
+        assert_author_only_cli(
+            'work-record edit-note',
+            action_label='revising a Work note as author work',
+            agent_name=explicit_agent,
+        )
+        if not args.note_id:
+            raise ValueError('Provide --note-id for work-record edit-note.')
+        if args.note_text is not None and args.note_text_file is not None:
+            raise ValueError('Use either --text or --text-file, not both.')
+        note_text = (
+            _read_text_file(args.note_text_file, label='Work note text file')
+            if args.note_text_file is not None
+            else args.note_text
+        )
+        note_cat = validate_work_note_category(args.category) if args.category is not None else None
+        return lib.edit_work_note(
+            project_id,
+            args.note_id,
+            note_date=args.event_date,
+            note_category=note_cat,
+            text=note_text,
+            source=args.source_label,
+            clear_source=bool(args.clear_source),
+            revision_note=args.note or '',
+            actor=_resolve_actor(args),
+            producer=args.producer,
+        )
+
+    if action == 'dismiss-note':
+        assert_author_only_cli(
+            'work-record dismiss-note',
+            action_label='dismissing a pending agent-dictated Work note',
+            agent_name=explicit_agent,
+        )
+        if not args.note_id:
+            raise ValueError('Provide --note-id for work-record dismiss-note.')
+        return lib.dismiss_work_note(
+            project_id,
+            args.note_id,
+            reason=args.reason or '',
+            actor=_resolve_actor(args),
+            producer=args.producer,
+        )
+
+    if action == 'attach-evidence':
+        assert_author_only_cli(
+            'work-record attach-evidence',
+            action_label='attaching archived evidence to a Project work record',
+            agent_name=explicit_agent,
+        )
+        if args.conversation_file is None:
+            raise ValueError('Provide --file with an evidence file (.md, .txt, .json, .html, or .pdf).')
+        if not args.attachment_kind:
+            raise ValueError('Provide --kind (external_chat or process_evidence) for attach-evidence.')
+        if not args.source_label:
+            raise ValueError('Provide --source with the source label for attach-evidence.')
+        return lib.attach_work_record_evidence(
+            project_id,
+            args.conversation_file,
+            kind=args.attachment_kind,
+            source_label=args.source_label,
+            event_date=args.event_date,
+            note=args.note or '',
+            actor=_resolve_actor(args),
+            producer=args.producer,
+        )
+
+    if action == 'unlink-evidence':
+        assert_author_only_cli(
+            'work-record unlink-evidence',
+            action_label='unlinking an archived evidence attachment from a Project work record',
+            agent_name=explicit_agent,
+        )
+        if not args.attachment_id:
+            raise ValueError('Provide --attachment with an evidence attachment ID.')
+        return lib.unlink_work_record_evidence(
+            project_id,
+            args.attachment_id,
+            reason=args.reason or '',
+            actor=_resolve_actor(args),
+            producer=args.producer,
+        )
+
     if action == 'mark-read':
         assert_author_only_cli(
             'work-record mark-read',
             action_label='marking a source as read by the author',
-            agent_name=args.agent_name,
+            agent_name=explicit_agent,
         )
         if args.selection_id is not None:
             raise ValueError('--selection is not supported for mark-read; specify --unit or --passage.')
@@ -410,7 +613,7 @@ def run(lib, args) -> dict[str, Any]:
         assert_author_only_cli(
             'work-record verify-quotation',
             action_label='recording author quotation or citation verification',
-            agent_name=args.agent_name,
+            agent_name=explicit_agent,
         )
         locator: dict[str, Any] | None = None
         if args.locator is not None:
@@ -438,7 +641,7 @@ def run(lib, args) -> dict[str, Any]:
         assert_author_only_cli(
             'work-record add-manual',
             action_label='recording an author-attested Manual AI entry',
-            agent_name=args.agent_name,
+            agent_name=explicit_agent,
         )
         if args.description is not None and args.description_file is not None:
             raise ValueError('Use either --description or --description-file, not both.')
@@ -465,8 +668,10 @@ def run(lib, args) -> dict[str, Any]:
         assert_author_only_cli(
             'work-record add-entry',
             action_label='writing manual work-record entries',
-            agent_name=args.agent_name,
+            agent_name=explicit_agent,
         )
+        if args.category is not None and args.category not in CATEGORIES:
+            raise ValueError(f"Category for add-entry must be one of: {', '.join(CATEGORIES)}.")
         if args.details is not None and args.details_file is not None:
             raise ValueError('Use either --details or --details-file, not both.')
         if not args.entry_type:
@@ -505,8 +710,9 @@ def run(lib, args) -> dict[str, Any]:
         )
 
     if action == 'redact':
-        if bool(args.entry_id) == bool(args.conversation_id):
-            raise ValueError('Provide either --entry or --conversation when recording a redaction, not both.')
+        target_flags = sum(1 for val in (args.entry_id, args.conversation_id, args.attachment_id) if val)
+        if target_flags != 1:
+            raise ValueError('Provide exactly one of --entry, --conversation, or --attachment when recording a redaction.')
         if args.start is None or args.end is None:
             raise ValueError('Provide both --start and --end character offsets when recording a redaction.')
         scope = args.export_scope if args.export_scope is not None else GLOBAL_EXPORT_SCOPE
@@ -522,6 +728,20 @@ def run(lib, args) -> dict[str, Any]:
                 field=args.field,
                 start=args.start,
                 end=args.end,
+                reason=args.reason or '',
+                export_scope=scope,
+                actor=actor,
+                producer=args.producer,
+            )
+        if args.attachment_id:
+            if args.turn_index is not None:
+                raise ValueError('--turn applies only when redacting a conversation, not an attachment.')
+            return lib.redact_work_record_attachment(
+                project_id,
+                attachment_id=args.attachment_id,
+                start=args.start,
+                end=args.end,
+                field=args.field or 'content',
                 reason=args.reason or '',
                 export_scope=scope,
                 actor=actor,
@@ -616,7 +836,7 @@ def run(lib, args) -> dict[str, Any]:
         assert_author_only_cli(
             'work-record export',
             action_label='exporting a Project work record',
-            agent_name=args.agent_name,
+            agent_name=explicit_agent,
         )
         export_fmt = args.format_arg or 'html'
         exported = lib.export_work_record(project_id, fmt=export_fmt, export_scope=args.export_scope)

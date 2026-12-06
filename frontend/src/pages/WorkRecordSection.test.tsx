@@ -105,6 +105,9 @@ function renderWithMockFetch(
         requests.push({ path: url, fields });
         return handler(url, fields);
       }
+      if (url.includes('/attachments/') && url.endsWith('/text')) {
+        return handler(url, {});
+      }
       return Response.json(initialPage);
     }),
   );
@@ -493,7 +496,7 @@ describe('Project work record UI controls', () => {
     );
     expect(screen.getByRole('alert')).toHaveTextContent('could not refresh research history');
     expect(screen.getByText('Refresh needed')).toBeInTheDocument();
-    expect(screen.getAllByText('Unavailable (refresh needed)')).toHaveLength(7);
+    expect(screen.getAllByText('Unavailable (refresh needed)')).toHaveLength(9);
     expect(
       screen.getByText(/Showing the most recently saved entry\. Reload the page/i),
     ).toBeInTheDocument();
@@ -2331,7 +2334,7 @@ describe('Project work record UI controls', () => {
     expect(screen.getByText('Refresh needed')).toBeInTheDocument();
     expect(screen.queryByText('Verified intact')).not.toBeInTheDocument();
     expect(screen.queryByText('Integrity warning — tampering detected')).not.toBeInTheDocument();
-    expect(screen.getAllByText('Unavailable (refresh needed)')).toHaveLength(7);
+    expect(screen.getAllByText('Unavailable (refresh needed)')).toHaveLength(9);
     expect(screen.queryByLabelText('Export redaction scope')).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Delete work record…' })).not.toBeInTheDocument();
 
@@ -2934,5 +2937,273 @@ describe('Project work record UI controls', () => {
       ).toBeInTheDocument(),
     );
     expect(screen.getByRole('alert')).toHaveTextContent('Hash mismatch at sequence #1');
+  });
+
+  it('handles hybrid Work notes (add, pending confirm, edit revision, dismiss), Evidence attachments (attach, unlink), and inline attachment redaction', async () => {
+    let attTextMode: 'ok' | 'error' = 'ok';
+    const pendingNote = {
+      note_id: 'wrn_pending01',
+      status: 'pending_confirmation',
+      attribution: 'recorded by agent, pending author confirmation',
+      note_date: '2026-12-02',
+      note_category: 'research',
+      note_category_label: 'Research',
+      text: 'Draft comparison from session.',
+      source: 'Logos',
+      dictated_by: { kind: 'agent', id: 'codex', name: 'codex' },
+      revision_count: 0,
+    };
+    const confirmedNote = {
+      note_id: 'wrn_conf01',
+      status: 'confirmed',
+      attribution: 'attested by author',
+      note_date: '2026-12-01',
+      note_category: 'reading',
+      note_category_label: 'Reading',
+      text: 'Compared Bookshare chapters 1 and 2.',
+      source: 'Bookshare Web Reader',
+      dictated_by: null,
+      revision_count: 0,
+    };
+    const linkedMdAttachment = {
+      attachment_id: 'wra_md001',
+      kind: 'process_evidence',
+      source_label: 'Outline draft',
+      event_date: '2026-12-01',
+      extension: '.md',
+      raw_filename: 'outline.md',
+      content_sha256: 'b'.repeat(64),
+      byte_size: 42,
+      source_path: '/tmp/outline.md',
+      note: 'Working outline',
+      integrity_valid: true,
+    };
+    const baseWr = makeProjectPage().data.work_record;
+    const baseEntries =
+      baseWr && typeof baseWr === 'object' && 'entries' in baseWr && Array.isArray(baseWr.entries)
+        ? baseWr.entries
+        : [];
+    const initialPage = makeProjectPage({
+      work_record: {
+        has_record_files: true,
+        work_notes: [pendingNote, confirmedNote],
+        pending_work_notes: [pendingNote],
+        evidence_attachments: [linkedMdAttachment],
+        unlinked_evidence_attachments: [],
+        entries: [
+          ...baseEntries,
+          {
+            seq: 2,
+            entry_id: 'wre_002',
+            timestamp: '2026-12-02T10:00:00+00:00',
+            actor: { kind: 'agent', id: 'codex', name: 'codex' },
+            producer: 'reading_room_cli',
+            category: 'ai_assistance',
+            entry_type: 'work_note',
+            attestation: 'system_recorded',
+            summary: 'Agent-dictated research work note (pending author confirmation).',
+            details: {
+              note_id: 'wrn_pending01',
+              note_date: '2026-12-02',
+              note_category: 'research',
+              text: 'Draft comparison from session.',
+              source: 'Logos',
+            },
+            prev_hash: 'a'.repeat(64),
+            content_hash: 'c'.repeat(64),
+          },
+        ],
+      },
+    });
+
+    const { requests } = renderWithMockFetch(
+      <ProjectDetailPage />,
+      initialPage,
+      '/projects/project_01',
+      (url) => {
+        if (url.endsWith('/work-record/attachments/wra_md001/text')) {
+          if (attTextMode === 'error') {
+            return Response.json({ error: 'Attachment file is missing.' }, { status: 409 });
+          }
+          return Response.json({
+            attachment_id: 'wra_md001',
+            text: 'PrivatePhone123 inside outline.',
+          });
+        }
+        if (url.endsWith('/work-record/notes')) {
+          return Response.json(
+            makeProjectPage({
+              message: 'Added Work note (attested by author).',
+              work_record: {
+                work_notes: [pendingNote, confirmedNote],
+                evidence_attachments: [linkedMdAttachment],
+              },
+            }),
+          );
+        }
+        if (url.endsWith('/work-record/notes/confirm')) {
+          return Response.json(
+            makeProjectPage({
+              message: 'Confirmed Work note wrn_pending01 as author-attested work.',
+              work_record: {
+                work_notes: [confirmedNote],
+                evidence_attachments: [linkedMdAttachment],
+              },
+            }),
+          );
+        }
+        if (url.endsWith('/work-record/notes/edit')) {
+          return Response.json(
+            makeProjectPage({
+              message: 'Recorded revision for Work note wrn_conf01 (attested by author).',
+              work_record: {
+                work_notes: [confirmedNote],
+                evidence_attachments: [linkedMdAttachment],
+              },
+            }),
+          );
+        }
+        if (url.endsWith('/work-record/notes/dismiss')) {
+          return Response.json(
+            makeProjectPage({
+              message: 'Dismissed pending agent Work note wrn_pending01.',
+              work_record: {
+                work_notes: [confirmedNote],
+                evidence_attachments: [linkedMdAttachment],
+              },
+            }),
+          );
+        }
+        if (url.endsWith('/work-record/attachments/attach')) {
+          return Response.json(
+            makeProjectPage({
+              message: 'Archived and attached draft.pdf (wra_pdf01).',
+              work_record: {
+                work_notes: [confirmedNote],
+                evidence_attachments: [linkedMdAttachment],
+              },
+            }),
+          );
+        }
+        if (url.endsWith('/work-record/attachments/unlink')) {
+          return Response.json(
+            makeProjectPage({
+              message: 'Unlinked evidence attachment wra_md001.',
+              work_record: { work_notes: [confirmedNote], evidence_attachments: [] },
+            }),
+          );
+        }
+        if (url.endsWith('/work-record/redactions')) {
+          return Response.json(
+            makeProjectPage({
+              message: 'Recorded visible export redaction (Entry #3) for all exports.',
+              work_record: {
+                work_notes: [confirmedNote],
+                evidence_attachments: [linkedMdAttachment],
+              },
+            }),
+          );
+        }
+        return Response.json(initialPage);
+      },
+    );
+
+    // 1. Verify pending agent-dictated note distinction in both Work notes and Timeline.
+    expect(await screen.findByText('Pending author confirmation (1)')).toBeInTheDocument();
+    expect(
+      screen.getAllByText('Recorded by agent, pending author confirmation').length,
+    ).toBeGreaterThanOrEqual(2);
+
+    // 2. Edit a confirmed Work note and submit revision.
+    fireEvent.click(screen.getByRole('button', { name: /Edit note/i }));
+    const editTextArea = document.getElementById('edit-note-text-wrn_conf01');
+    if (!(editTextArea instanceof HTMLTextAreaElement)) {
+      throw new Error('Expected edit-note textarea');
+    }
+    expect(editTextArea.value).toBe('Compared Bookshare chapters 1 and 2.');
+    fireEvent.change(editTextArea, { target: { value: 'Updated reading reflection.' } });
+    fireEvent.change(document.getElementById('edit-note-rev-wrn_conf01')!, {
+      target: { value: 'Tightened claim' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Save revision' }));
+    await waitFor(() =>
+      expect(screen.getByRole('status')).toHaveTextContent(
+        'Recorded revision for Work note wrn_conf01',
+      ),
+    );
+    expect(requests.some((r) => r.path.endsWith('/work-record/notes/edit'))).toBe(true);
+
+    // 3. Add a direct Work note.
+    fireEvent.change(screen.getByLabelText(/Category/i, { selector: '#work-note-category' }), {
+      target: { value: 'drafting' },
+    });
+    fireEvent.change(screen.getByLabelText(/Source or reading surface/i), {
+      target: { value: 'Google Docs' },
+    });
+    fireEvent.change(document.getElementById('work-note-text')!, {
+      target: { value: 'Finished section two outline.' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Add Work note' }));
+    await waitFor(() =>
+      expect(screen.getByRole('status')).toHaveTextContent('Added Work note (attested by author).'),
+    );
+    expect(requests.find((r) => r.path.endsWith('/work-record/notes'))?.fields).toMatchObject({
+      note_category: 'drafting',
+      source: 'Google Docs',
+      text: 'Finished section two outline.',
+    });
+
+    // 4. Attach evidence file & verify inline .md attachment redaction flow.
+    fireEvent.change(screen.getByLabelText('Local evidence file path'), {
+      target: { value: '/tmp/draft.pdf' },
+    });
+    fireEvent.change(screen.getByLabelText('Evidence kind'), {
+      target: { value: 'external_chat' },
+    });
+    fireEvent.change(screen.getByLabelText('Source label'), {
+      target: { value: 'External AI discussion' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Archive and attach evidence' }));
+    await waitFor(() =>
+      expect(screen.getByRole('status')).toHaveTextContent('Archived and attached draft.pdf'),
+    );
+
+    fireEvent.change(screen.getByLabelText('Redaction target type'), {
+      target: { value: 'attachment' },
+    });
+    await waitFor(() =>
+      expect(screen.getByText(/PrivatePhone123 inside outline\./)).toBeInTheDocument(),
+    );
+    fireEvent.change(screen.getByPlaceholderText(/Optional: paste exact phrase/i), {
+      target: { value: 'PrivatePhone123' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Locate span' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Record export redaction' }));
+    await waitFor(() =>
+      expect(screen.getByRole('status')).toHaveTextContent('Recorded visible export redaction'),
+    );
+    expect(requests.find((r) => r.path.endsWith('/work-record/redactions'))?.fields).toMatchObject({
+      target_kind: 'attachment',
+      attachment_id: 'wra_md001',
+      field: 'content',
+      start: '0',
+      end: '15',
+    });
+
+    // 5. Attachment text fetch error surfaces cleanly via alert + aria-invalid.
+    attTextMode = 'error';
+    fireEvent.change(screen.getByLabelText('Redaction target type'), {
+      target: { value: 'entry' },
+    });
+    fireEvent.change(screen.getByLabelText('Redaction target type'), {
+      target: { value: 'attachment' },
+    });
+    await waitFor(() =>
+      expect(screen.getByRole('alert')).toHaveTextContent('Attachment file is missing.'),
+    );
+    expect(screen.getByLabelText('Linked attachment (.md or .txt)')).toHaveAttribute(
+      'aria-invalid',
+      'true',
+    );
   });
 });

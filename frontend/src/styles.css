@@ -3245,12 +3245,50 @@
     width: 100%;
   }
   .work-record-section h2:focus-visible,
+  .work-record-notes h3:focus-visible,
+  .work-record-attachments h3:focus-visible,
   .work-record-redactions h3:focus-visible {
     outline: 3px solid var(--focus);
     outline-offset: 3px;
   }
+  .work-record-notes,
+  .work-record-attachments,
   .work-record-redactions {
     margin: 1.5rem 0;
+  }
+  .work-record-note .project-card-header h5,
+  .work-record-attachment .project-card-header h4 {
+    font-size: 1.15rem;
+    margin: 0;
+  }
+  .work-record-note-pending {
+    border-left: 4px solid var(--binding);
+  }
+  .work-record-note-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.65rem 0.9rem;
+    margin-top: 0.75rem;
+  }
+  .work-record-note-edit-form {
+    margin-top: 0.75rem;
+  }
+  .work-record-note-form input[type='date'],
+  .work-record-note-edit-form input[type='date'],
+  .work-record-attachment-form input[type='date'],
+  .work-record-note-form select,
+  .work-record-note-edit-form select,
+  .work-record-attachment-form select,
+  .work-record-note-form input,
+  .work-record-note-edit-form input,
+  .work-record-attachment-form input {
+    min-width: 0;
+    max-width: 100%;
+    width: 100%;
+  }
+  .work-record-dismissed-notes,
+  .work-record-unlinked-attachments {
+    margin: 0.75rem 0 1rem;
   }
   .work-record-redaction-card .project-card-header h4 {
     font-size: 1.15rem;
@@ -3650,6 +3688,8 @@
     :root[data-theme='high-contrast'] .reading-entry,
     :root[data-theme='high-contrast'] .work-record-panel,
     :root[data-theme='high-contrast'] .work-record-entry,
+    :root[data-theme='high-contrast'] .work-record-note,
+    :root[data-theme='high-contrast'] .work-record-attachment,
     :root[data-theme='high-contrast'] .work-record-conversation,
     :root[data-theme='high-contrast'] .project-activity-bar,
     :root[data-theme='high-contrast'] .work-record-redaction-card,
@@ -3677,6 +3717,8 @@
     .status-badge,
     .work-record-panel,
     .work-record-entry,
+    .work-record-note,
+    .work-record-attachment,
     .work-record-conversation,
     .project-activity-bar,
     .work-record-redaction-card,
@@ -3703,6 +3745,10 @@
     .inline-edit-form,
     .work-record-actions,
     .work-record-export-form,
+    .work-record-note-actions,
+    .work-record-note-edit-form,
+    .work-record-note-form,
+    .work-record-attachment-form,
     .work-record-manual-form,
     .work-record-conversation-forms,
     .work-record-unlink-form,
@@ -3736,6 +3782,8 @@
     .reading-entry,
     .work-record-panel,
     .work-record-entry,
+    .work-record-note,
+    .work-record-attachment,
     .work-record-conversation,
     .work-record-redaction-card,
     .eval-query-card,

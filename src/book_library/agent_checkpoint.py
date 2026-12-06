@@ -3993,6 +3993,37 @@ class AgentCheckpoint:
                 budget[bucket_key] = budget.get(bucket_key, 0) + used
 
         result['bounded'] = any_bounded
+        if proj_cap is not None:
+            for list_key in ('work_notes', 'pending_work_notes'):
+                note_list = result.get(list_key)
+                if not isinstance(note_list, list):
+                    continue
+                for note_item in note_list:
+                    if not isinstance(note_item, dict):
+                        continue
+                    clipped_note, _ = _clip_text_fields_in_budget(
+                        note_item,
+                        ('text', 'source', 'dismiss_reason'),
+                        proj_cap,
+                    )
+                    if clipped_note:
+                        any_bounded = True
+                    revs = note_item.get('revisions')
+                    if isinstance(revs, list):
+                        for rev in revs:
+                            if isinstance(rev, dict):
+                                clipped_rev, _ = _clip_text_fields_in_budget(
+                                    rev,
+                                    ('text', 'source', 'note'),
+                                    proj_cap,
+                                )
+                                if clipped_rev:
+                                    any_bounded = True
+            if any_bounded:
+                proj_reason = f'Bounded excerpt enforced by Project AI policy: at most {proj_cap} characters per agent call.'
+                if proj_reason not in bound_reasons:
+                    bound_reasons.append(proj_reason)
+        result['bounded'] = any_bounded
         result['bound_reason'] = (
             bound_reasons[0]
             if len(bound_reasons) == 1

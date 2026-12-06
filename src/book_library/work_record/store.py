@@ -18,6 +18,7 @@ import stat
 import sys
 import tempfile
 from typing import Any, Callable, Iterator, Literal, NoReturn, Sequence, TypeVar
+import uuid
 
 from .chain import (
     build_entry,
@@ -60,13 +61,36 @@ from .fingerprint import (
     format_utc_fingerprint_time,
     verify_fingerprint_against_chain,
 )
+from .hybrid import (
+    ATTACHMENTS_DIRNAME,
+    ATTACHMENT_META_FILENAME,
+    ATTACHMENT_RAW_FILENAME,
+    ArchivedAttachment,
+    AttachmentNotFoundError,
+    LinkedAttachmentExport,
+    decode_attachment_text,
+    default_attachment_date,
+    default_note_date,
+    derive_evidence_attachments,
+    derive_work_notes,
+    read_attachment_source_file,
+    utc_attachment_timestamp,
+    validate_attachment_note,
+)
 from .models import (
     Actor,
     ExportContext,
     GLOBAL_EXPORT_SCOPE,
+    INLINE_TEXT_ATTACHMENT_EXTENSIONS,
+    MAX_ATTACHMENT_BYTES,
+    MAX_ATTACHMENT_META_BYTES,
+    MAX_ATTACHMENT_SOURCE_LABEL,
     MAX_DESCRIPTION,
     MAX_SUMMARY,
     MAX_TOOL,
+    MAX_WORK_NOTE_COMMENT,
+    MAX_WORK_NOTE_SOURCE,
+    MAX_WORK_NOTE_TEXT,
     SCHEMA_VERSION,
     VerificationIssue,
     VerificationResult,
@@ -74,6 +98,10 @@ from .models import (
     WorkRecordIntegrityError,
     is_strict_int,
     utc_now,
+    validate_attachment_extension,
+    validate_attachment_field_name,
+    validate_attachment_id,
+    validate_attachment_kind,
     validate_entry_type,
     validate_hex64,
     validate_identifier,
@@ -82,6 +110,7 @@ from .models import (
     validate_multiline,
     validate_producer,
     validate_timestamp,
+    validate_work_note_category,
 )
 from .redactions import (
     ActiveRedaction,
@@ -89,6 +118,7 @@ from .redactions import (
     format_tool_call_args,
     normalize_redactable_text,
     redactions_for_export,
+    resolve_attachment_field_text,
     resolve_entry_field_text,
     resolve_turn_field_text,
     span_sha256,
@@ -1359,6 +1389,53 @@ class WorkRecordStore:
             self._sync_child_dir_ready(conv_root, 'Conversation archive directory')
         _fsync_dir(conv_root)
 
+    def _fsync_attachment_dirs(self, att_project_dir: Path) -> None:
+        """Flush attachment archive roots and project directory to stable storage."""
+        self._ensure_store_ready(allow_pre_upgrade=False)
+        att_root = att_project_dir.parent
+        root_fp = _dir_fingerprint((att_root, att_root.parent))
+        if _ready_marker_state(att_root, root_fp, 'Evidence attachment archive directory') != 'valid':
+            self._sync_child_dir_ready(att_root, 'Evidence attachment archive directory')
+        proj_fp = _dir_fingerprint((att_project_dir, att_root))
+        if _ready_marker_state(att_project_dir, proj_fp, 'Project evidence attachment directory') != 'valid':
+            self._sync_child_dir_ready(att_project_dir, 'Project evidence attachment directory')
+        _fsync_dir(att_project_dir)
+
+    def _attachments_root(self) -> Path:
+        _assert_ordinary_dir(self.base_dir, 'Work-record store directory')
+        att_root = self.base_dir / ATTACHMENTS_DIRNAME
+        _assert_ordinary_dir(att_root, 'Evidence attachment archive directory')
+        if self.base_dir.exists():
+            resolved_base = self.base_dir.resolve()
+            resolved_root = (resolved_base / ATTACHMENTS_DIRNAME).resolve()
+            if resolved_root.parent != resolved_base:
+                raise ValueError('Invalid evidence attachment archive directory path.')
+        return att_root
+
+    def _attachments_project_dir(self, record_id: str) -> Path:
+        cleaned = validate_identifier(record_id, 'record')
+        att_root = self._attachments_root()
+        proj_dir = att_root / cleaned
+        _assert_ordinary_dir(proj_dir, 'Project evidence attachment directory')
+        if att_root.exists():
+            resolved_root = att_root.resolve()
+            resolved_child = (resolved_root / cleaned).resolve()
+            if resolved_child.parent != resolved_root:
+                raise ValueError('Invalid project evidence attachment directory path.')
+        return proj_dir
+
+    def _attachment_dir(self, record_id: str, attachment_id: str) -> Path:
+        cleaned_aid = validate_attachment_id(attachment_id)
+        proj_dir = self._attachments_project_dir(record_id)
+        att_dir = proj_dir / cleaned_aid
+        _assert_ordinary_dir(att_dir, 'Archived evidence attachment directory')
+        if proj_dir.exists():
+            resolved_proj = proj_dir.resolve()
+            resolved_child = (resolved_proj / cleaned_aid).resolve()
+            if resolved_child.parent != resolved_proj:
+                raise ValueError('Invalid evidence attachment archive path.')
+        return att_dir
+
     def _conversations_root(self) -> Path:
         _assert_ordinary_dir(self.base_dir, 'Work-record store directory')
         conv_root = self.base_dir / CONVERSATIONS_DIRNAME
@@ -1422,12 +1499,22 @@ class WorkRecordStore:
         _assert_ordinary_dir(self.base_dir, 'Work-record store directory')
         _assert_ordinary_dir(target_dir, label)
         is_conv_root = target_dir.name == CONVERSATIONS_DIRNAME
-        self._ensure_store_ready(allow_pre_upgrade=not is_conv_root)
+        is_att_project = target_dir.parent.name == ATTACHMENTS_DIRNAME and target_dir.parent.parent == self.base_dir
+        is_archive_dir = is_conv_root or is_att_project
+        self._ensure_store_ready(allow_pre_upgrade=not is_archive_dir)
+        if is_att_project:
+            att_root = target_dir.parent
+            _assert_ordinary_dir(att_root, 'Evidence attachment archive directory')
+            att_root_fp = _dir_fingerprint((att_root, att_root.parent))
+            if _ready_marker_state(att_root, att_root_fp, 'Evidence attachment archive directory') != 'valid':
+                att_root.mkdir(parents=True, exist_ok=True)
+                _assert_ordinary_dir(att_root, 'Evidence attachment archive directory')
+                self._sync_child_dir_ready(att_root, 'Evidence attachment archive directory')
         target_fp = _dir_fingerprint((target_dir, target_dir.parent))
         target_state = _ready_marker_state(target_dir, target_fp, label)
         is_legacy_record = (
             target_state == 'missing'
-            and not is_conv_root
+            and not is_archive_dir
             and _has_record_commit_evidence(target_dir)
         )
         if target_state != 'valid' and not is_legacy_record:
@@ -1476,27 +1563,34 @@ class WorkRecordStore:
             finally:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
-    def _read_conversations_synchronized(self, reader: Callable[[Path], _T]) -> _T:
-        """Read ``_conversations/`` safely against concurrent first-import lock creation."""
-        conv_root = self._conversations_root()
-        lock_path = conv_root / LOCK_FILENAME
+    def _read_dir_synchronized(self, target_dir: Path, reader: Callable[[Path], _T]) -> _T:
+        """Read ``target_dir`` safely against concurrent first-write lock creation."""
+        lock_path = target_dir / LOCK_FILENAME
         for _ in range(5):
             lock_st = _lstat_optional(lock_path)
             if lock_st is not None:
                 if stat.S_ISLNK(lock_st.st_mode):
                     raise ValueError('Work-record lock file must be an ordinary file.')
-                with self._read_lock(conv_root):
-                    return reader(conv_root)
+                with self._read_lock(target_dir):
+                    return reader(target_dir)
             try:
-                snapshot = reader(conv_root)
+                snapshot = reader(target_dir)
             except FileNotFoundError:
                 continue
             if _lstat_optional(lock_path) is not None:
                 # A writer initialized the archive lock during our unlocked snapshot; retry under LOCK_SH.
                 continue
             return snapshot
-        with self._read_lock(conv_root):
-            return reader(conv_root)
+        with self._read_lock(target_dir):
+            return reader(target_dir)
+
+    def _read_conversations_synchronized(self, reader: Callable[[Path], _T]) -> _T:
+        """Read ``_conversations/`` safely against concurrent first-import lock creation."""
+        return self._read_dir_synchronized(self._conversations_root(), reader)
+
+    def _read_attachments_synchronized(self, record_id: str, reader: Callable[[Path], _T]) -> _T:
+        """Read ``_attachments/<record_id>/`` safely against concurrent first-attach lock creation."""
+        return self._read_dir_synchronized(self._attachments_project_dir(record_id), reader)
 
     def _read_chain_only_synchronized(self, record_id: str, record_dir: Path) -> tuple[VerificationResult, list[WorkRecordEntry]]:
         """Read a record's hash chain safely against concurrent first-append lock creation."""
@@ -1886,6 +1980,358 @@ class WorkRecordStore:
         issues, _ = self._verify_referenced_conversations_with_cache(entries)
         return issues
 
+    def _inspect_attachment_archive(
+        self,
+        record_id: str,
+        attachment_id: str,
+        *,
+        expected_sha256: str | None = None,
+        expected_byte_size: int | None = None,
+        expected_kind: str | None = None,
+        expected_extension: str | None = None,
+        expected_source_label: str | None = None,
+        expected_event_date: str | None = None,
+        expected_raw_filename: str | None = None,
+    ) -> tuple[ArchivedAttachment | None, bytes | None, str | None, str]:
+        """Verify an archived evidence attachment directory on disk without mutating anything."""
+        try:
+            cleaned_record_id = validate_identifier(record_id, 'record')
+            cleaned_aid = validate_attachment_id(attachment_id)
+            att_dir = self._attachment_dir(cleaned_record_id, cleaned_aid)
+            att_dir_st = _lstat_optional(att_dir)
+        except (OSError, ValueError) as exc:
+            detail = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
+            return None, None, 'attachment_archive_corrupt', detail
+
+        if att_dir_st is None:
+            return (
+                None,
+                None,
+                'missing_attachment_archive',
+                f'Archived evidence attachment {cleaned_aid!r} is missing.',
+            )
+
+        raw_path = att_dir / ATTACHMENT_RAW_FILENAME
+        meta_path = att_dir / ATTACHMENT_META_FILENAME
+        try:
+            _assert_ordinary_file(raw_path, 'Archived attachment file')
+            _assert_ordinary_file(meta_path, 'Archived attachment metadata')
+        except (OSError, ValueError) as exc:
+            detail = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
+            return None, None, 'attachment_archive_corrupt', detail
+
+        try:
+            raw_bytes = _read_ordinary_bytes(
+                raw_path,
+                'Archived attachment file',
+                max_bytes=MAX_ATTACHMENT_BYTES,
+            )
+        except FileNotFoundError:
+            return (
+                None,
+                None,
+                'missing_attachment_archive',
+                f'Archived evidence attachment file for {cleaned_aid!r} is missing.',
+            )
+        except _ArchiveSizeExceededError as exc:
+            return (
+                None,
+                None,
+                'attachment_size_mismatch',
+                f'Archived attachment {cleaned_aid!r} failed size check: {exc}',
+            )
+        except (OSError, ValueError) as exc:
+            detail = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
+            return (
+                None,
+                None,
+                'attachment_archive_corrupt',
+                f'Could not read archived attachment {cleaned_aid!r} ({detail}).',
+            )
+
+        actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+        actual_size = len(raw_bytes)
+
+        try:
+            meta_raw = _read_ordinary_bytes(
+                meta_path,
+                'Archived attachment metadata',
+                max_bytes=MAX_ATTACHMENT_META_BYTES,
+            )
+            meta_obj = parse_strict_json(meta_raw.decode('utf-8'))
+            meta = ArchivedAttachment.from_dict(meta_obj)
+        except FileNotFoundError:
+            return (
+                None,
+                raw_bytes,
+                'attachment_archive_corrupt',
+                f'Archived metadata file for evidence attachment {cleaned_aid!r} is missing.',
+            )
+        except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
+            detail = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
+            return (
+                None,
+                raw_bytes,
+                'attachment_archive_corrupt',
+                f'Archived metadata for evidence attachment {cleaned_aid!r} is invalid: {detail}',
+            )
+
+        if meta.attachment_id != cleaned_aid or meta.record_id != cleaned_record_id:
+            return (
+                meta,
+                raw_bytes,
+                'attachment_archive_corrupt',
+                f'Archived attachment metadata does not match {cleaned_record_id!r}/{cleaned_aid!r}.',
+            )
+        if actual_sha != meta.content_sha256:
+            return (
+                meta,
+                raw_bytes,
+                'attachment_hash_mismatch',
+                f'Archived attachment {cleaned_aid!r} does not match its recorded SHA-256 digest.',
+            )
+        if actual_size != meta.byte_size:
+            return (
+                meta,
+                raw_bytes,
+                'attachment_size_mismatch',
+                f'Archived attachment byte size for {cleaned_aid!r} does not match its recorded metadata.',
+            )
+        if expected_sha256 is not None and actual_sha != expected_sha256:
+            return (
+                meta,
+                raw_bytes,
+                'attachment_hash_mismatch',
+                f'Archived attachment {cleaned_aid!r} does not match its chained work-record SHA-256 digest.',
+            )
+        if expected_byte_size is not None and actual_size != expected_byte_size:
+            return (
+                meta,
+                raw_bytes,
+                'attachment_size_mismatch',
+                f'Archived attachment byte size for {cleaned_aid!r} does not match its chained work-record entry.',
+            )
+        if expected_kind and meta.kind != expected_kind:
+            return (
+                meta,
+                raw_bytes,
+                'attachment_meta_mismatch',
+                f'Archived attachment kind for {cleaned_aid!r} does not match its chained work-record entry.',
+            )
+        if expected_extension and meta.extension != expected_extension:
+            return (
+                meta,
+                raw_bytes,
+                'attachment_meta_mismatch',
+                f'Archived attachment extension for {cleaned_aid!r} does not match its chained work-record entry.',
+            )
+        if expected_source_label and meta.source_label != expected_source_label:
+            return (
+                meta,
+                raw_bytes,
+                'attachment_meta_mismatch',
+                f'Archived attachment source label for {cleaned_aid!r} does not match its chained work-record entry.',
+            )
+        if expected_event_date and meta.event_date != expected_event_date:
+            return (
+                meta,
+                raw_bytes,
+                'attachment_meta_mismatch',
+                f'Archived attachment date for {cleaned_aid!r} does not match its chained work-record entry.',
+            )
+        if expected_raw_filename and meta.raw_filename != expected_raw_filename:
+            return (
+                meta,
+                raw_bytes,
+                'attachment_meta_mismatch',
+                f'Archived attachment filename for {cleaned_aid!r} does not match its chained work-record entry.',
+            )
+        return meta, raw_bytes, None, ''
+
+    def _verify_referenced_attachments_with_cache(
+        self,
+        record_id: str,
+        entries: list[WorkRecordEntry],
+    ) -> tuple[
+        list[VerificationIssue],
+        dict[tuple[str, str, int, str, str, str, str, str], tuple[ArchivedAttachment | None, str | None, str]],
+    ]:
+        malformed_issues: list[VerificationIssue] = []
+        to_check: list[tuple[int, str, str, int, str, str, str, str, str]] = []
+        checked: set[tuple[str, str, int, str, str, str, str, str]] = set()
+        linked_ids: set[str] = set()
+
+        for entry in entries:
+            if entry.entry_type == 'evidence_attached':
+                details = entry.details
+                try:
+                    aid = validate_attachment_id(details.get('attachment_id'))
+                    expected_sha = validate_hex64(details.get('content_sha256'), 'Evidence attachment SHA-256')
+                    raw_size = details.get('byte_size')
+                    if not is_strict_int(raw_size) or raw_size < 1:
+                        raise ValueError('invalid byte_size')
+                    expected_kind = validate_attachment_kind(details.get('kind'))
+                    expected_ext = validate_attachment_extension(details.get('extension'))
+                    expected_src = validate_line(
+                        details.get('source_label'),
+                        'Evidence source label',
+                        maximum=MAX_ATTACHMENT_SOURCE_LABEL,
+                        required=True,
+                    )
+                    expected_date = validate_iso_date(details.get('event_date'), 'Evidence attachment date')
+                    expected_fn = validate_line(details.get('raw_filename'), 'Evidence filename', maximum=255, required=True)
+                except ValueError as exc:
+                    malformed_issues.append(
+                        VerificationIssue(
+                            code='invalid_attachment_link',
+                            message=f'Evidence attachment entry #{entry.seq} is malformed: {exc}',
+                            seq=entry.seq,
+                        )
+                    )
+                    continue
+                linked_ids.add(aid)
+                key = (
+                    aid,
+                    expected_sha,
+                    raw_size,
+                    expected_kind,
+                    expected_ext,
+                    expected_src,
+                    expected_date,
+                    expected_fn,
+                )
+                if key not in checked:
+                    checked.add(key)
+                    to_check.append((entry.seq, *key))
+            elif entry.entry_type == 'evidence_unlinked':
+                try:
+                    aid = validate_attachment_id(entry.details.get('attachment_id'))
+                except ValueError as exc:
+                    malformed_issues.append(
+                        VerificationIssue(
+                            code='invalid_attachment_link',
+                            message=f'Evidence unlink entry #{entry.seq} is malformed: {exc}',
+                            seq=entry.seq,
+                        )
+                    )
+                    continue
+                if aid not in linked_ids:
+                    malformed_issues.append(
+                        VerificationIssue(
+                            code='invalid_attachment_link',
+                            message=f'Evidence unlink entry #{entry.seq} targets attachment {aid!r}, which is not currently attached.',
+                            seq=entry.seq,
+                        )
+                    )
+                    continue
+                linked_ids.discard(aid)
+
+        if not to_check:
+            return malformed_issues, {}
+
+        def _check_all(
+            _att_root: Path,
+        ) -> tuple[
+            list[VerificationIssue],
+            dict[tuple[str, str, int, str, str, str, str, str], tuple[ArchivedAttachment | None, str | None, str]],
+        ]:
+            issues: list[VerificationIssue] = []
+            cache: dict[
+                tuple[str, str, int, str, str, str, str, str],
+                tuple[ArchivedAttachment | None, str | None, str],
+            ] = {}
+            for seq, aid, exp_sha, exp_size, exp_kind, exp_ext, exp_src, exp_date, exp_fn in to_check:
+                meta, _, code, message = self._inspect_attachment_archive(
+                    record_id,
+                    aid,
+                    expected_sha256=exp_sha,
+                    expected_byte_size=exp_size,
+                    expected_kind=exp_kind,
+                    expected_extension=exp_ext,
+                    expected_source_label=exp_src,
+                    expected_event_date=exp_date,
+                    expected_raw_filename=exp_fn,
+                )
+                cache[(aid, exp_sha, exp_size, exp_kind, exp_ext, exp_src, exp_date, exp_fn)] = (
+                    meta,
+                    code,
+                    message,
+                )
+                if code is not None:
+                    issues.append(VerificationIssue(code=code, message=message, seq=seq))
+            return issues, cache
+
+        archive_issues, archive_cache = self._read_attachments_synchronized(record_id, _check_all)
+        return malformed_issues + archive_issues, archive_cache
+
+    @staticmethod
+    def _verify_work_notes(entries: list[WorkRecordEntry]) -> list[VerificationIssue]:
+        """Verify append-only state transitions across Work note entries."""
+        issues: list[VerificationIssue] = []
+        note_states: dict[str, str] = {}
+        for entry in entries:
+            etype = entry.entry_type
+            details = entry.details
+            if etype == 'work_note':
+                raw_nid = details.get('note_id')
+                if not isinstance(raw_nid, str) or not raw_nid.strip():
+                    issues.append(
+                        VerificationIssue(
+                            code='invalid_work_note',
+                            message=f'Work note entry #{entry.seq} is missing note_id.',
+                            seq=entry.seq,
+                        )
+                    )
+                    continue
+                nid = raw_nid.strip()
+                if nid in note_states:
+                    issues.append(
+                        VerificationIssue(
+                            code='invalid_work_note',
+                            message=f'Work note entry #{entry.seq} reuses existing note_id {nid!r}.',
+                            seq=entry.seq,
+                        )
+                    )
+                    continue
+                note_states[nid] = 'pending_confirmation' if entry.actor.kind == 'agent' else 'confirmed'
+            elif etype == 'work_note_confirmed':
+                nid = str(details.get('note_id') or '').strip()
+                if nid not in note_states or note_states[nid] != 'pending_confirmation':
+                    issues.append(
+                        VerificationIssue(
+                            code='invalid_work_note',
+                            message=f'Work note confirmation #{entry.seq} targets invalid or non-pending note {nid!r}.',
+                            seq=entry.seq,
+                        )
+                    )
+                    continue
+                note_states[nid] = 'confirmed'
+            elif etype == 'work_note_edited':
+                nid = str(details.get('note_id') or '').strip()
+                if nid not in note_states or note_states[nid] == 'dismissed':
+                    issues.append(
+                        VerificationIssue(
+                            code='invalid_work_note',
+                            message=f'Work note revision #{entry.seq} targets missing or dismissed note {nid!r}.',
+                            seq=entry.seq,
+                        )
+                    )
+                    continue
+                note_states[nid] = 'confirmed'
+            elif etype == 'work_note_dismissed':
+                nid = str(details.get('note_id') or '').strip()
+                if nid not in note_states or note_states[nid] != 'pending_confirmation':
+                    issues.append(
+                        VerificationIssue(
+                            code='invalid_work_note',
+                            message=f'Work note dismissal #{entry.seq} targets invalid or non-pending note {nid!r}.',
+                            seq=entry.seq,
+                        )
+                    )
+                    continue
+                note_states[nid] = 'dismissed'
+        return issues
+
     def _read_chain_only_unlocked(self, record_id: str, record_dir: Path) -> tuple[VerificationResult, list[WorkRecordEntry]]:
         log_path = record_dir / LOG_FILENAME
         head_path = record_dir / HEAD_FILENAME
@@ -1905,10 +2351,15 @@ class WorkRecordStore:
 
     def _verify_active_redactions(
         self,
+        record_id: str,
         entries: list[WorkRecordEntry],
         conv_cache: dict[
             tuple[str, str, int | None, str, str, str],
             tuple[ArchivedConversation | None, str | None, str],
+        ],
+        att_cache: dict[
+            tuple[str, str, int, str, str, str, str, str],
+            tuple[ArchivedAttachment | None, str | None, str],
         ],
     ) -> list[VerificationIssue]:
         """Verify every active redaction's target existence, character bounds, and canonical span SHA-256."""
@@ -1920,13 +2371,19 @@ class WorkRecordStore:
         entries_by_id = {entry.entry_id: entry for entry in entries}
         active_by_seq: dict[int, ActiveRedaction] = {red.seq: red for red in active}
         currently_linked: set[str] = set()
+        currently_attached: set[str] = set()
         linked_when_recorded: dict[int, bool] = {}
+        attached_when_recorded: dict[int, bool] = {}
         for entry in entries:
             if entry.seq in active_by_seq:
                 red_at_seq = active_by_seq[entry.seq]
                 if red_at_seq.target_kind == 'conversation_turn':
                     linked_when_recorded[red_at_seq.seq] = bool(
                         red_at_seq.conversation_id and red_at_seq.conversation_id in currently_linked
+                    )
+                elif red_at_seq.target_kind == 'attachment':
+                    attached_when_recorded[red_at_seq.seq] = bool(
+                        red_at_seq.attachment_id and red_at_seq.attachment_id in currently_attached
                     )
             if entry.entry_type == 'conversation_linked':
                 cid = entry.details.get('conversation_id')
@@ -1936,12 +2393,26 @@ class WorkRecordStore:
                 cid = entry.details.get('conversation_id')
                 if isinstance(cid, str) and cid:
                     currently_linked.discard(cid)
+            elif entry.entry_type == 'evidence_attached':
+                aid = entry.details.get('attachment_id')
+                if isinstance(aid, str) and aid:
+                    currently_attached.add(aid)
+            elif entry.entry_type == 'evidence_unlinked':
+                aid = entry.details.get('attachment_id')
+                if isinstance(aid, str) and aid:
+                    currently_attached.discard(aid)
         failed_archive_cids = {
             key[0]
             for key, (_meta, code, _msg) in conv_cache.items()
             if code is not None
         }
+        failed_archive_aids = {
+            key[0]
+            for key, (_meta, code, _msg) in att_cache.items()
+            if code is not None
+        }
         turn_reds_by_cid: dict[str, list[ActiveRedaction]] = {}
+        att_reds_by_aid: dict[str, list[ActiveRedaction]] = {}
 
         for red in active:
             if red.target_kind == 'entry':
@@ -2006,7 +2477,7 @@ class WorkRecordStore:
                             seq=red.seq,
                         )
                     )
-            else:
+            elif red.target_kind == 'conversation_turn':
                 if not linked_when_recorded.get(red.seq, False):
                     issues.append(
                         VerificationIssue(
@@ -2023,6 +2494,22 @@ class WorkRecordStore:
                     # Archive corruption/missing is already recorded as an archive-level issue.
                     continue
                 turn_reds_by_cid.setdefault(red.conversation_id, []).append(red)
+            else:
+                if not attached_when_recorded.get(red.seq, False):
+                    issues.append(
+                        VerificationIssue(
+                            code='invalid_redaction_target',
+                            message=(
+                                f'Redaction entry #{red.seq} targets attachment {red.attachment_id!r}, '
+                                'which was not attached to this work record when the redaction was recorded.'
+                            ),
+                            seq=red.seq,
+                        )
+                    )
+                    continue
+                if red.attachment_id in failed_archive_aids:
+                    continue
+                att_reds_by_aid.setdefault(red.attachment_id, []).append(red)
 
         if turn_reds_by_cid:
             def _check_turn_redactions(_conv_root: Path) -> list[VerificationIssue]:
@@ -2094,6 +2581,50 @@ class WorkRecordStore:
 
             issues.extend(self._read_conversations_synchronized(_check_turn_redactions))
 
+        if att_reds_by_aid:
+            def _check_attachment_redactions(_att_root: Path) -> list[VerificationIssue]:
+                att_issues: list[VerificationIssue] = []
+                for aid, reds in att_reds_by_aid.items():
+                    meta, raw_bytes, code, err_msg = self._inspect_attachment_archive(record_id, aid)
+                    if code is not None or raw_bytes is None or meta is None:
+                        att_issues.append(
+                            VerificationIssue(
+                                code=code or 'attachment_archive_corrupt',
+                                message=err_msg or f'Archived attachment {aid!r} failed verification.',
+                                seq=reds[0].seq,
+                            )
+                        )
+                        continue
+                    for red in reds:
+                        try:
+                            target_text = resolve_attachment_field_text(raw_bytes, meta.extension, red.field)
+                            validate_char_range(red.start, red.end, target_text)
+                            expected_digest = validate_hex64(red.span_sha256, 'Redacted span SHA-256')
+                        except ValueError as exc:
+                            att_issues.append(
+                                VerificationIssue(
+                                    code='invalid_redaction_target',
+                                    message=f'Redaction entry #{red.seq} has an invalid attachment target or span: {exc}',
+                                    seq=red.seq,
+                                )
+                            )
+                            continue
+                        actual_digest = span_sha256(target_text[red.start:red.end])
+                        if actual_digest != expected_digest:
+                            att_issues.append(
+                                VerificationIssue(
+                                    code='invalid_redaction_target',
+                                    message=(
+                                        f'Redaction entry #{red.seq} span_sha256 does not match attachment '
+                                        f'{aid!r} ({red.field}[{red.start}:{red.end}]).'
+                                    ),
+                                    seq=red.seq,
+                                )
+                            )
+                return att_issues
+
+            issues.extend(self._read_attachments_synchronized(record_id, _check_attachment_redactions))
+
         return issues
 
     def _read_and_verify_with_cache_unlocked(
@@ -2105,12 +2636,15 @@ class WorkRecordStore:
         list[WorkRecordEntry],
         bool,
         dict[tuple[str, str, int | None, str, str, str], tuple[ArchivedConversation | None, str | None, str]],
+        dict[tuple[str, str, int, str, str, str, str, str], tuple[ArchivedAttachment | None, str | None, str]],
     ]:
         result, parsed = self._read_chain_only_unlocked(record_id, record_dir)
         chain_valid = result.valid
+        work_note_issues = self._verify_work_notes(parsed)
         conv_issues, conv_cache = self._verify_referenced_conversations_with_cache(parsed)
-        redaction_issues = self._verify_active_redactions(parsed, conv_cache)
-        extra_issues = conv_issues + redaction_issues
+        att_issues, att_cache = self._verify_referenced_attachments_with_cache(record_id, parsed)
+        redaction_issues = self._verify_active_redactions(record_id, parsed, conv_cache, att_cache)
+        extra_issues = work_note_issues + conv_issues + att_issues + redaction_issues
         if extra_issues:
             all_issues = result.issues + tuple(extra_issues)
             result = VerificationResult(
@@ -2122,10 +2656,10 @@ class WorkRecordStore:
                 head_hash=result.head_hash,
                 issues=all_issues,
             )
-        return result, parsed, chain_valid, conv_cache
+        return result, parsed, chain_valid, conv_cache, att_cache
 
     def _read_and_verify_unlocked(self, record_id: str, record_dir: Path) -> tuple[VerificationResult, list[WorkRecordEntry]]:
-        result, parsed, _, _ = self._read_and_verify_with_cache_unlocked(record_id, record_dir)
+        result, parsed, _, _, _ = self._read_and_verify_with_cache_unlocked(record_id, record_dir)
         return result, parsed
 
     def _read_and_verify_with_cache_synchronized(
@@ -2137,6 +2671,7 @@ class WorkRecordStore:
         list[WorkRecordEntry],
         bool,
         dict[tuple[str, str, int | None, str, str, str], tuple[ArchivedConversation | None, str | None, str]],
+        dict[tuple[str, str, int, str, str, str, str, str], tuple[ArchivedAttachment | None, str | None, str]],
     ]:
         """Read and verify a record (retaining request-local archive check results) safely against lock creation."""
         lock_path = record_dir / LOCK_FILENAME
@@ -2505,6 +3040,107 @@ class WorkRecordStore:
 
         return self._read_conversations_synchronized(_enrich_all)
 
+    def _enrich_linked_attachments(
+        self,
+        record_id: str,
+        items: list[dict[str, Any]],
+        *,
+        att_issues_by_seq: dict[int, str] | None = None,
+        verified_archive_cache: dict[
+            tuple[str, str, int, str, str, str, str, str],
+            tuple[ArchivedAttachment | None, str | None, str],
+        ] | None = None,
+    ) -> list[dict[str, Any]]:
+        if not items:
+            return []
+        issue_map = att_issues_by_seq or {}
+        cache = verified_archive_cache or {}
+
+        def _build_row(
+            item: dict[str, Any],
+            meta: ArchivedAttachment | None,
+            code: str | None,
+            err_msg: str,
+        ) -> dict[str, Any]:
+            aid = item['attachment_id']
+            attached_seq = item.get('attached_seq')
+            link_issue = issue_map.get(attached_seq) if is_strict_int(attached_seq) else None
+            integrity_error = err_msg or link_issue or ''
+            integrity_valid = code is None and not link_issue
+            ext = item.get('extension') or (meta.extension if meta is not None else '')
+            return {
+                'attachment_id': aid,
+                'kind': item.get('kind') or (meta.kind if meta is not None else ''),
+                'source_label': item.get('source_label') or (meta.source_label if meta is not None else ''),
+                'event_date': item.get('event_date') or (meta.event_date if meta is not None else ''),
+                'extension': ext,
+                'inline_text_supported': ext in INLINE_TEXT_ATTACHMENT_EXTENSIONS,
+                'content_sha256': item.get('content_sha256') or (meta.content_sha256 if meta is not None else ''),
+                'byte_size': (
+                    item['byte_size']
+                    if is_strict_int(item.get('byte_size')) and item['byte_size'] > 0
+                    else (meta.byte_size if meta is not None else 0)
+                ),
+                'raw_filename': item.get('raw_filename') or (meta.raw_filename if meta is not None else ''),
+                'source_path': item.get('source_path') or (meta.source_path if meta is not None else ''),
+                'archived_at': item.get('archived_at') or (meta.archived_at if meta is not None else ''),
+                'attached_seq': item.get('attached_seq'),
+                'attached_entry_id': item.get('attached_entry_id', ''),
+                'attached_at': item.get('attached_at', ''),
+                'attached_by': item.get('attached_by', ''),
+                'note': item.get('note', ''),
+                'unlinked_seq': item.get('unlinked_seq'),
+                'unlinked_at': item.get('unlinked_at', ''),
+                'unlinked_by': item.get('unlinked_by', ''),
+                'unlink_reason': item.get('unlink_reason', ''),
+                'integrity_valid': integrity_valid,
+                'integrity_error': integrity_error,
+            }
+
+        pending_keys: list[tuple[dict[str, Any], tuple[str, str, int, str, str, str, str, str]]] = []
+        all_cached = True
+        for item in items:
+            aid = item['attachment_id']
+            key = (
+                aid,
+                str(item.get('content_sha256') or ''),
+                int(item['byte_size']) if is_strict_int(item.get('byte_size')) and item['byte_size'] > 0 else 0,
+                str(item.get('kind') or ''),
+                str(item.get('extension') or ''),
+                str(item.get('source_label') or ''),
+                str(item.get('event_date') or ''),
+                str(item.get('raw_filename') or ''),
+            )
+            pending_keys.append((item, key))
+            if key not in cache:
+                all_cached = False
+
+        if all_cached:
+            return [_build_row(item, *cache[key]) for item, key in pending_keys]
+
+        def _enrich_all(_att_root: Path) -> list[dict[str, Any]]:
+            enriched: list[dict[str, Any]] = []
+            for item, key in pending_keys:
+                if key in cache:
+                    meta, code, err_msg = cache[key]
+                else:
+                    aid, exp_sha, exp_size, exp_kind, exp_ext, exp_src, exp_date, exp_fn = key
+                    meta, _, code, err_msg = self._inspect_attachment_archive(
+                        record_id,
+                        aid,
+                        expected_sha256=exp_sha or None,
+                        expected_byte_size=exp_size or None,
+                        expected_kind=exp_kind or None,
+                        expected_extension=exp_ext or None,
+                        expected_source_label=exp_src or None,
+                        expected_event_date=exp_date or None,
+                        expected_raw_filename=exp_fn or None,
+                    )
+                enriched.append(_build_row(item, meta, code, err_msg))
+            return enriched
+
+        return self._read_attachments_synchronized(record_id, _enrich_all)
+
     def _inspect_record_synchronized(
         self,
         record_id: str,
@@ -2514,9 +3150,10 @@ class WorkRecordStore:
         list[WorkRecordEntry],
         bool,
         dict[tuple[str, str, int | None, str, str, str], tuple[ArchivedConversation | None, str | None, str]],
+        dict[tuple[str, str, int, str, str, str, str, str], tuple[ArchivedAttachment | None, str | None, str]],
         bool,
     ]:
-        """Read verification, archive cache, entries, and file presence atomically with lock-creation retry."""
+        """Read verification, archive caches, entries, and file presence atomically with lock-creation retry."""
         lock_path = record_dir / LOCK_FILENAME
         for _ in range(5):
             lock_st = _lstat_optional(lock_path)
@@ -2524,12 +3161,12 @@ class WorkRecordStore:
                 if stat.S_ISLNK(lock_st.st_mode):
                     raise ValueError('Work-record lock file must be an ordinary file.')
                 with self._read_lock(record_dir):
-                    result, parsed, chain_valid, conv_cache = self._read_and_verify_with_cache_unlocked(
+                    result, parsed, chain_valid, conv_cache, att_cache = self._read_and_verify_with_cache_unlocked(
                         record_id, record_dir
                     )
-                    return result, parsed, chain_valid, conv_cache, _has_record_files(record_dir)
+                    return result, parsed, chain_valid, conv_cache, att_cache, _has_record_files(record_dir)
             try:
-                result, parsed, chain_valid, conv_cache = self._read_and_verify_with_cache_unlocked(
+                result, parsed, chain_valid, conv_cache, att_cache = self._read_and_verify_with_cache_unlocked(
                     record_id, record_dir
                 )
                 has_files = _has_record_files(record_dir)
@@ -2537,15 +3174,15 @@ class WorkRecordStore:
                 continue
             if _lstat_optional(lock_path) is not None:
                 continue
-            return result, parsed, chain_valid, conv_cache, has_files
+            return result, parsed, chain_valid, conv_cache, att_cache, has_files
         with self._read_lock(record_dir):
-            result, parsed, chain_valid, conv_cache = self._read_and_verify_with_cache_unlocked(
+            result, parsed, chain_valid, conv_cache, att_cache = self._read_and_verify_with_cache_unlocked(
                 record_id, record_dir
             )
-            return result, parsed, chain_valid, conv_cache, _has_record_files(record_dir)
+            return result, parsed, chain_valid, conv_cache, att_cache, _has_record_files(record_dir)
 
     def inspect(self, record_id: str) -> dict[str, Any]:
-        """Return verification status, summary counts, linked conversations, redactions, and readable entries."""
+        """Return verification status, summary counts, notes, conversations, attachments, redactions, and entries."""
         cleaned = validate_identifier(record_id, 'record')
         record_dir = self._record_dir(cleaned)
         _assert_ordinary_dir(record_dir, 'Work-record directory')
@@ -2562,8 +3199,12 @@ class WorkRecordStore:
                 tuple[str, str, int | None, str, str, str],
                 tuple[ArchivedConversation | None, str | None, str],
             ] = {}
+            att_cache: dict[
+                tuple[str, str, int, str, str, str, str, str],
+                tuple[ArchivedAttachment | None, str | None, str],
+            ] = {}
         else:
-            result, parsed, _, conv_cache, has_record_files = self._inspect_record_synchronized(
+            result, parsed, _, conv_cache, att_cache, has_record_files = self._inspect_record_synchronized(
                 cleaned,
                 record_dir,
             )
@@ -2573,17 +3214,40 @@ class WorkRecordStore:
             for issue in result.issues
             if issue.seq is not None and issue.code == 'invalid_conversation_link'
         }
+        attachments_state = derive_evidence_attachments(parsed)
+        att_issues_by_seq = {
+            issue.seq: issue.message
+            for issue in result.issues
+            if issue.seq is not None and issue.code == 'invalid_attachment_link'
+        }
+        notes_state = derive_work_notes(parsed)
         redaction_state = derive_redactions(parsed)
         return {
             'record_id': cleaned,
             'verification': result.to_dict(),
             'summary': summarize_entries(parsed),
+            'work_notes': notes_state['notes'],
+            'pending_work_notes': notes_state['pending'],
+            'work_note_counts': notes_state['counts'],
             'linked_conversations': self._enrich_linked_conversations(
                 links['linked'],
                 link_issues_by_seq=link_issues_by_seq,
                 verified_archive_cache=conv_cache,
             ),
             'conversation_link_history': links['history'],
+            'evidence_attachments': self._enrich_linked_attachments(
+                cleaned,
+                attachments_state['linked'],
+                att_issues_by_seq=att_issues_by_seq,
+                verified_archive_cache=att_cache,
+            ),
+            'unlinked_evidence_attachments': self._enrich_linked_attachments(
+                cleaned,
+                attachments_state['unlinked'],
+                att_issues_by_seq=att_issues_by_seq,
+                verified_archive_cache=att_cache,
+            ),
+            'evidence_history': attachments_state['history'],
             'redactions': redaction_state['active'],
             'redaction_history': redaction_state['history'],
             'export_scopes': redaction_state['export_scopes'],
@@ -2633,9 +3297,24 @@ class WorkRecordStore:
             hint = (
                 'use produce_fingerprint() instead.'
                 if cleaned_entry_type == 'record_fingerprint_shared'
-                else 'use redact_entry(), redact_conversation_turn(), or remove_redaction() instead.'
+                else 'use redact_entry(), redact_conversation_turn(), redact_attachment(), or remove_redaction() instead.'
             )
             raise ValueError(f'Entry type {cleaned_entry_type!r} cannot be recorded via append(); {hint}')
+        if cleaned_entry_type in (
+            'work_note',
+            'work_note_confirmed',
+            'work_note_edited',
+            'work_note_dismissed',
+        ):
+            raise ValueError(
+                f"Entry type {cleaned_entry_type!r} cannot be recorded via append(); "
+                'use add_work_note(), confirm_work_note(), edit_work_note(), or dismiss_work_note() instead.'
+            )
+        if cleaned_entry_type in ('evidence_attached', 'evidence_unlinked'):
+            raise ValueError(
+                f"Entry type {cleaned_entry_type!r} cannot be recorded via append(); "
+                'use attach_evidence() or unlink_evidence() instead.'
+            )
         record_dir = self._record_dir(cleaned)
         with self._write_lock(record_dir):
             verification, parsed = self._recover_pending_unlocked(cleaned, record_dir)
@@ -2805,6 +3484,737 @@ class WorkRecordStore:
             'delivery_claimed': False,
             'entry': entry.to_dict(),
         }
+
+    # ------------------------------------------------------------------
+    # Work notes (author-attested & agent-dictated pending confirmation)
+    # ------------------------------------------------------------------
+
+    def add_work_note(
+        self,
+        record_id: str,
+        *,
+        note_category: str,
+        text: str,
+        note_date: str | None = None,
+        source: str = '',
+        actor: Actor | dict[str, Any] | None = None,
+        producer: str = 'work_record',
+        timestamp: str | None = None,
+        note_id: str | None = None,
+        entry_id: str | None = None,
+    ) -> WorkRecordEntry:
+        """Append an author-attested or pending-confirmation agent-dictated Work note."""
+        cleaned_record_id = validate_identifier(record_id, 'record')
+        resolved_actor = Actor.from_dict(actor) if actor is not None else Actor.user()
+        cleaned_date = default_note_date(note_date)
+        cleaned_cat = validate_work_note_category(note_category)
+        cleaned_text = validate_multiline(text, 'Work note text', maximum=MAX_WORK_NOTE_TEXT, required=True)
+        cleaned_source = validate_line(source or '', 'Work note source', maximum=MAX_WORK_NOTE_SOURCE, required=False)
+        cleaned_nid = validate_identifier(note_id or f'wn_{uuid.uuid4().hex[:20]}', 'work note')
+        cleaned_producer = validate_producer(producer)
+        if timestamp is not None:
+            validate_timestamp(timestamp, 'Entry timestamp')
+
+        is_agent = resolved_actor.kind == 'agent'
+        first_line = ' '.join(next((line for line in cleaned_text.split('\n') if line.strip()), '').split())
+        source_part = f' ({cleaned_source})' if cleaned_source else ''
+        prefix = f'[pending {cleaned_cat}]' if is_agent else f'[{cleaned_cat}]'
+        summary_candidate = f'{prefix} {cleaned_date}{source_part}: {first_line}'
+        if len(summary_candidate) > MAX_SUMMARY:
+            summary_candidate = summary_candidate[: MAX_SUMMARY - 1].rstrip() + '…'
+
+        details: dict[str, Any] = {
+            'note_id': cleaned_nid,
+            'note_date': cleaned_date,
+            'note_category': cleaned_cat,
+            'text': cleaned_text,
+            'source': cleaned_source,
+            'confirmation_status': 'pending_confirmation' if is_agent else 'confirmed',
+            'attribution': (
+                'recorded by agent, pending author confirmation'
+                if is_agent
+                else 'attested by author'
+            ),
+        }
+        if is_agent:
+            details['dictated_by'] = resolved_actor.name
+        else:
+            details['attested_by'] = resolved_actor.name
+
+        record_dir = self._record_dir(cleaned_record_id)
+        with self._write_lock(record_dir):
+            verification, parsed = self._recover_pending_unlocked(cleaned_record_id, record_dir)
+            notes_state = derive_work_notes(parsed)
+            if cleaned_nid in notes_state['by_id']:
+                raise ValueError(f'Work note identifier {cleaned_nid!r} already exists in record {cleaned_record_id!r}.')
+            return self._append_entry_unlocked(
+                cleaned_record_id,
+                record_dir,
+                verification,
+                parsed,
+                actor=resolved_actor,
+                entry_type='work_note',
+                category='ai_assistance' if is_agent else 'author_work',
+                attestation='system_recorded' if is_agent else 'user_attested',
+                producer=cleaned_producer,
+                summary=summary_candidate,
+                details=details,
+                timestamp=timestamp,
+                entry_id=entry_id,
+            )
+
+    def confirm_work_note(
+        self,
+        record_id: str,
+        note_id: str,
+        *,
+        note: str = '',
+        actor: Actor | dict[str, Any] | None = None,
+        producer: str = 'work_record',
+        timestamp: str | None = None,
+    ) -> WorkRecordEntry:
+        """Append a confirmation entry promoting a pending agent-dictated Work note to author work."""
+        cleaned_record_id = validate_identifier(record_id, 'record')
+        cleaned_nid = validate_identifier(note_id, 'work note')
+        resolved_actor = Actor.from_dict(actor) if actor is not None else Actor.user()
+        if resolved_actor.kind != 'user':
+            raise ValueError('Only the author (user actor) may confirm a pending Work note.')
+        cleaned_comment = validate_multiline(note or '', 'Confirmation note', maximum=MAX_WORK_NOTE_COMMENT, required=False)
+        cleaned_producer = validate_producer(producer)
+        if timestamp is not None:
+            validate_timestamp(timestamp, 'Entry timestamp')
+
+        record_dir = self._record_dir(cleaned_record_id)
+        _assert_ordinary_dir(record_dir, 'Work-record directory')
+        if _lstat_optional(record_dir) is None or not _has_record_files(record_dir):
+            raise ValueError(f'Work note {cleaned_nid!r} was not found in work record {cleaned_record_id!r}.')
+
+        with self._write_lock(record_dir):
+            verification, parsed = self._recover_pending_unlocked(cleaned_record_id, record_dir)
+            if not verification.valid:
+                first_msg = verification.issues[0].message if verification.issues else 'Hash-chain verification failed.'
+                raise WorkRecordIntegrityError(
+                    f'Work record {cleaned_record_id!r} failed integrity verification: {first_msg}',
+                    verification=verification,
+                )
+            notes_state = derive_work_notes(parsed)
+            target = notes_state['by_id'].get(cleaned_nid)
+            if target is None:
+                raise ValueError(f'Work note {cleaned_nid!r} was not found in work record {cleaned_record_id!r}.')
+            if target['status'] == 'confirmed':
+                raise ValueError(f'Work note {cleaned_nid!r} is already confirmed.')
+            if target['status'] == 'dismissed':
+                raise ValueError(f'Work note {cleaned_nid!r} has been dismissed and cannot be confirmed.')
+
+            first_line = ' '.join(next((line for line in target['text'].split('\n') if line.strip()), '').split())
+            summary_candidate = f"Confirmed Work note [{target['note_category']}] {target['note_date']}: {first_line}"
+            if len(summary_candidate) > MAX_SUMMARY:
+                summary_candidate = summary_candidate[: MAX_SUMMARY - 1].rstrip() + '…'
+
+            details: dict[str, Any] = {
+                'note_id': cleaned_nid,
+                'target_entry_id': target['created_entry_id'],
+                'target_seq': target['created_seq'],
+                'note_date': target['note_date'],
+                'note_category': target['note_category'],
+                'text': target['text'],
+                'source': target['source'],
+                'confirmation_status': 'confirmed',
+                'attribution': 'attested by author',
+                'attested_by': resolved_actor.name,
+            }
+            if cleaned_comment:
+                details['note'] = cleaned_comment
+
+            return self._append_entry_unlocked(
+                cleaned_record_id,
+                record_dir,
+                verification,
+                parsed,
+                actor=resolved_actor,
+                entry_type='work_note_confirmed',
+                category='author_work',
+                attestation='user_attested',
+                producer=cleaned_producer,
+                summary=summary_candidate,
+                details=details,
+                timestamp=timestamp,
+            )
+
+    def edit_work_note(
+        self,
+        record_id: str,
+        note_id: str,
+        *,
+        note_date: str | None = None,
+        note_category: str | None = None,
+        text: str | None = None,
+        source: str | None = None,
+        clear_source: bool = False,
+        revision_note: str = '',
+        actor: Actor | dict[str, Any] | None = None,
+        producer: str = 'work_record',
+        timestamp: str | None = None,
+    ) -> WorkRecordEntry:
+        """Append a non-mutating revision entry for a Work note (confirming pending notes on edit)."""
+        cleaned_record_id = validate_identifier(record_id, 'record')
+        cleaned_nid = validate_identifier(note_id, 'work note')
+        resolved_actor = Actor.from_dict(actor) if actor is not None else Actor.user()
+        if resolved_actor.kind != 'user':
+            raise ValueError('Only the author (user actor) may edit a Work note.')
+        cleaned_rev_note = validate_multiline(
+            revision_note or '',
+            'Revision note',
+            maximum=MAX_WORK_NOTE_COMMENT,
+            required=False,
+        )
+        cleaned_producer = validate_producer(producer)
+        if timestamp is not None:
+            validate_timestamp(timestamp, 'Entry timestamp')
+        if clear_source and source is not None and source.strip():
+            raise ValueError('Cannot combine clear_source=True with a non-empty source.')
+
+        record_dir = self._record_dir(cleaned_record_id)
+        _assert_ordinary_dir(record_dir, 'Work-record directory')
+        if _lstat_optional(record_dir) is None or not _has_record_files(record_dir):
+            raise ValueError(f'Work note {cleaned_nid!r} was not found in work record {cleaned_record_id!r}.')
+
+        with self._write_lock(record_dir):
+            verification, parsed = self._recover_pending_unlocked(cleaned_record_id, record_dir)
+            if not verification.valid:
+                first_msg = verification.issues[0].message if verification.issues else 'Hash-chain verification failed.'
+                raise WorkRecordIntegrityError(
+                    f'Work record {cleaned_record_id!r} failed integrity verification: {first_msg}',
+                    verification=verification,
+                )
+            notes_state = derive_work_notes(parsed)
+            target = notes_state['by_id'].get(cleaned_nid)
+            if target is None:
+                raise ValueError(f'Work note {cleaned_nid!r} was not found in work record {cleaned_record_id!r}.')
+            if target['status'] == 'dismissed':
+                raise ValueError(f'Work note {cleaned_nid!r} has been dismissed and cannot be edited.')
+
+            resolved_date = (
+                validate_iso_date(note_date, 'Work note date')
+                if note_date is not None and note_date.strip()
+                else target['note_date']
+            )
+            resolved_cat = (
+                validate_work_note_category(note_category)
+                if note_category is not None and note_category.strip()
+                else target['note_category']
+            )
+            resolved_text = (
+                validate_multiline(text, 'Work note text', maximum=MAX_WORK_NOTE_TEXT, required=True)
+                if text is not None
+                else target['text']
+            )
+            if clear_source:
+                resolved_source = ''
+            elif source is not None:
+                resolved_source = validate_line(source, 'Work note source', maximum=MAX_WORK_NOTE_SOURCE, required=False)
+            else:
+                resolved_source = target['source']
+
+            changed = (
+                resolved_date != target['note_date']
+                or resolved_cat != target['note_category']
+                or resolved_text != target['text']
+                or resolved_source != target['source']
+            )
+            if target['status'] == 'confirmed' and not changed:
+                raise ValueError('No changes were provided to revise this Work note.')
+
+            first_line = ' '.join(next((line for line in resolved_text.split('\n') if line.strip()), '').split())
+            source_part = f' ({resolved_source})' if resolved_source else ''
+            summary_candidate = f'Revised Work note [{resolved_cat}] {resolved_date}{source_part}: {first_line}'
+            if len(summary_candidate) > MAX_SUMMARY:
+                summary_candidate = summary_candidate[: MAX_SUMMARY - 1].rstrip() + '…'
+
+            details: dict[str, Any] = {
+                'note_id': cleaned_nid,
+                'previous_entry_id': target['latest_entry_id'],
+                'previous_seq': target['latest_seq'],
+                'previous_status': target['status'],
+                'note_date': resolved_date,
+                'note_category': resolved_cat,
+                'text': resolved_text,
+                'source': resolved_source,
+                'confirmation_status': 'confirmed',
+                'attribution': 'attested by author',
+                'attested_by': resolved_actor.name,
+            }
+            if cleaned_rev_note:
+                details['revision_note'] = cleaned_rev_note
+
+            return self._append_entry_unlocked(
+                cleaned_record_id,
+                record_dir,
+                verification,
+                parsed,
+                actor=resolved_actor,
+                entry_type='work_note_edited',
+                category='author_work',
+                attestation='user_attested',
+                producer=cleaned_producer,
+                summary=summary_candidate,
+                details=details,
+                timestamp=timestamp,
+            )
+
+    def dismiss_work_note(
+        self,
+        record_id: str,
+        note_id: str,
+        *,
+        reason: str = '',
+        actor: Actor | dict[str, Any] | None = None,
+        producer: str = 'work_record',
+        timestamp: str | None = None,
+    ) -> WorkRecordEntry:
+        """Append a dismissal entry for a pending agent-dictated Work note without deleting history."""
+        cleaned_record_id = validate_identifier(record_id, 'record')
+        cleaned_nid = validate_identifier(note_id, 'work note')
+        resolved_actor = Actor.from_dict(actor) if actor is not None else Actor.user()
+        if resolved_actor.kind != 'user':
+            raise ValueError('Only the author (user actor) may dismiss a pending Work note.')
+        cleaned_reason = validate_multiline(reason or '', 'Dismissal reason', maximum=MAX_WORK_NOTE_COMMENT, required=False)
+        cleaned_producer = validate_producer(producer)
+        if timestamp is not None:
+            validate_timestamp(timestamp, 'Entry timestamp')
+
+        record_dir = self._record_dir(cleaned_record_id)
+        _assert_ordinary_dir(record_dir, 'Work-record directory')
+        if _lstat_optional(record_dir) is None or not _has_record_files(record_dir):
+            raise ValueError(f'Work note {cleaned_nid!r} was not found in work record {cleaned_record_id!r}.')
+
+        with self._write_lock(record_dir):
+            verification, parsed = self._recover_pending_unlocked(cleaned_record_id, record_dir)
+            if not verification.valid:
+                first_msg = verification.issues[0].message if verification.issues else 'Hash-chain verification failed.'
+                raise WorkRecordIntegrityError(
+                    f'Work record {cleaned_record_id!r} failed integrity verification: {first_msg}',
+                    verification=verification,
+                )
+            notes_state = derive_work_notes(parsed)
+            target = notes_state['by_id'].get(cleaned_nid)
+            if target is None:
+                raise ValueError(f'Work note {cleaned_nid!r} was not found in work record {cleaned_record_id!r}.')
+            if target['status'] != 'pending_confirmation':
+                raise ValueError('Only pending agent-dictated Work notes can be dismissed.')
+
+            summary_candidate = f'Dismissed pending agent Work note ({cleaned_nid}).'
+            if cleaned_reason:
+                summary_candidate = f'{summary_candidate} Reason: {cleaned_reason}'
+            if len(summary_candidate) > MAX_SUMMARY:
+                summary_candidate = summary_candidate[: MAX_SUMMARY - 1].rstrip() + '…'
+
+            details: dict[str, Any] = {
+                'note_id': cleaned_nid,
+                'target_entry_id': target['created_entry_id'],
+                'target_seq': target['created_seq'],
+                'confirmation_status': 'dismissed',
+                'attribution': 'dismissed by author',
+                'dismissed_by': resolved_actor.name,
+            }
+            if cleaned_reason:
+                details['reason'] = cleaned_reason
+
+            return self._append_entry_unlocked(
+                cleaned_record_id,
+                record_dir,
+                verification,
+                parsed,
+                actor=resolved_actor,
+                entry_type='work_note_dismissed',
+                category='record_event',
+                attestation='user_attested',
+                producer=cleaned_producer,
+                summary=summary_candidate,
+                details=details,
+                timestamp=timestamp,
+            )
+
+    # ------------------------------------------------------------------
+    # Byte-identical Evidence attachments (project-private archive)
+    # ------------------------------------------------------------------
+
+    def attach_evidence(
+        self,
+        record_id: str,
+        source_path: Path | str,
+        *,
+        kind: str,
+        source_label: str,
+        event_date: str | None = None,
+        note: str = '',
+        actor: Actor | dict[str, Any] | None = None,
+        producer: str = 'work_record',
+        archived_at: str | None = None,
+        timestamp: str | None = None,
+        max_bytes: int | None = None,
+    ) -> dict[str, Any]:
+        """Archive an external evidence file byte-identically and append a linked chain entry."""
+        cleaned_record_id = validate_identifier(record_id, 'record')
+        resolved_actor = Actor.from_dict(actor) if actor is not None else Actor.user()
+        if resolved_actor.kind != 'user':
+            raise ValueError('Attaching evidence requires a user actor, not an agent.')
+        cleaned_kind = validate_attachment_kind(kind)
+        cleaned_label = validate_line(
+            source_label,
+            'Evidence source label',
+            maximum=MAX_ATTACHMENT_SOURCE_LABEL,
+            required=True,
+        )
+        cleaned_date = default_attachment_date(event_date)
+        cleaned_note = validate_attachment_note(note)
+        cleaned_producer = validate_producer(producer)
+        cleaned_archived_at = utc_attachment_timestamp(archived_at)
+        if timestamp is not None:
+            validate_timestamp(timestamp, 'Entry timestamp')
+
+        raw_bytes, content_sha256, recorded_source_path, raw_filename, extension = read_attachment_source_file(
+            source_path,
+            max_bytes=max_bytes,
+        )
+        att_id = f'att_{uuid.uuid4().hex[:24]}'
+        archived = ArchivedAttachment.from_dict(
+            ArchivedAttachment(
+                schema_version=SCHEMA_VERSION,
+                attachment_id=att_id,
+                record_id=cleaned_record_id,
+                kind=cleaned_kind,
+                source_label=cleaned_label,
+                event_date=cleaned_date,
+                extension=extension,
+                content_sha256=content_sha256,
+                byte_size=len(raw_bytes),
+                raw_filename=raw_filename,
+                source_path=recorded_source_path,
+                archived_at=cleaned_archived_at,
+            ).to_dict()
+        )
+
+        record_dir = self._record_dir(cleaned_record_id)
+        _assert_ordinary_dir(record_dir, 'Work-record directory')
+        if _lstat_optional(record_dir) is not None:
+            pre_ver = self.verify(cleaned_record_id)
+            if not pre_ver.valid:
+                first_msg = pre_ver.issues[0].message if pre_ver.issues else 'Hash-chain verification failed.'
+                raise WorkRecordIntegrityError(
+                    f'Cannot attach evidence to tampered work record {cleaned_record_id!r}: {first_msg}',
+                    verification=pre_ver,
+                )
+
+        att_project_dir = self._attachments_project_dir(cleaned_record_id)
+        att_dir = self._attachment_dir(cleaned_record_id, att_id)
+        with self._write_lock(att_project_dir, label='Project evidence attachment directory'):
+            _cleanup_stale_staging_dirs(att_project_dir)
+            staging_dir = Path(tempfile.mkdtemp(prefix=f'{_STAGING_PREFIX}{att_id}-', dir=att_project_dir))
+            try:
+                staged_raw = staging_dir / ATTACHMENT_RAW_FILENAME
+                staged_meta = staging_dir / ATTACHMENT_META_FILENAME
+                raw_fd = _open_ordinary_file(
+                    staged_raw,
+                    os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                    'Staged evidence attachment file',
+                    mode=0o600,
+                )
+                with os.fdopen(raw_fd, 'wb') as raw_stream:
+                    os.fchmod(raw_stream.fileno(), 0o600)
+                    raw_stream.write(raw_bytes)
+                    raw_stream.flush()
+                    os.fsync(raw_stream.fileno())
+                meta_fd = _open_ordinary_file(
+                    staged_meta,
+                    os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                    'Staged evidence attachment metadata',
+                    mode=0o600,
+                )
+                with os.fdopen(meta_fd, 'w', encoding='utf-8') as meta_stream:
+                    os.fchmod(meta_stream.fileno(), 0o600)
+                    json.dump(archived.to_dict(), meta_stream, ensure_ascii=False, indent=2, sort_keys=True)
+                    meta_stream.write('\n')
+                    meta_stream.flush()
+                    os.fsync(meta_stream.fileno())
+                _fsync_dir(staging_dir)
+                os.rename(staging_dir, att_dir)
+                self._fsync_attachment_dirs(att_project_dir)
+            finally:
+                if _lstat_optional(staging_dir) is not None:
+                    shutil.rmtree(staging_dir, ignore_errors=True)
+
+        kind_label = 'External chat' if cleaned_kind == 'external_chat' else 'Process evidence'
+        entry_category = 'ai_assistance' if cleaned_kind == 'external_chat' else 'author_work'
+        summary_candidate = f'Attached {kind_label}: {cleaned_label} — {raw_filename} ({cleaned_date})'
+        if len(summary_candidate) > MAX_SUMMARY:
+            summary_candidate = summary_candidate[: MAX_SUMMARY - 1].rstrip() + '…'
+
+        details: dict[str, Any] = {
+            'attachment_id': att_id,
+            'kind': cleaned_kind,
+            'source_label': cleaned_label,
+            'event_date': cleaned_date,
+            'extension': extension,
+            'content_sha256': content_sha256,
+            'byte_size': len(raw_bytes),
+            'raw_filename': raw_filename,
+            'source_path': recorded_source_path,
+            'archived_at': cleaned_archived_at,
+        }
+        if cleaned_note:
+            details['note'] = cleaned_note
+
+        try:
+            with self._write_lock(record_dir):
+                verification, parsed = self._recover_pending_unlocked(cleaned_record_id, record_dir)
+                if not verification.valid:
+                    first_msg = verification.issues[0].message if verification.issues else 'Hash-chain verification failed.'
+                    raise WorkRecordIntegrityError(
+                        f'Cannot attach evidence to tampered work record {cleaned_record_id!r}: {first_msg}',
+                        verification=verification,
+                    )
+                entry = self._append_entry_unlocked(
+                    cleaned_record_id,
+                    record_dir,
+                    verification,
+                    parsed,
+                    actor=resolved_actor,
+                    entry_type='evidence_attached',
+                    category=entry_category,
+                    attestation='user_attested',
+                    producer=cleaned_producer,
+                    summary=summary_candidate,
+                    details=details,
+                    timestamp=timestamp,
+                )
+        except Exception:
+            if _lstat_optional(att_dir) is not None:
+                shutil.rmtree(att_dir, ignore_errors=True)
+            raise
+
+        return {
+            'attachment': archived.to_dict(),
+            'entry': entry.to_dict(),
+        }
+
+    def unlink_evidence(
+        self,
+        record_id: str,
+        attachment_id: str,
+        *,
+        reason: str = '',
+        actor: Actor | dict[str, Any] | None = None,
+        producer: str = 'work_record',
+        timestamp: str | None = None,
+    ) -> dict[str, Any]:
+        """Append a chained unlink entry for an evidence attachment while preserving its archive."""
+        cleaned_record_id = validate_identifier(record_id, 'record')
+        cleaned_aid = validate_attachment_id(attachment_id)
+        resolved_actor = Actor.from_dict(actor) if actor is not None else Actor.user()
+        if resolved_actor.kind != 'user':
+            raise ValueError('Unlinking evidence requires a user actor, not an agent.')
+        cleaned_reason = validate_attachment_note(reason)
+        cleaned_producer = validate_producer(producer)
+        if timestamp is not None:
+            validate_timestamp(timestamp, 'Entry timestamp')
+
+        record_dir = self._record_dir(cleaned_record_id)
+        _assert_ordinary_dir(record_dir, 'Work-record directory')
+        if _lstat_optional(record_dir) is None or not _has_record_files(record_dir):
+            raise AttachmentNotFoundError(
+                f'Evidence attachment {cleaned_aid!r} is not attached to work record {cleaned_record_id!r}.'
+            )
+
+        with self._write_lock(record_dir):
+            verification, parsed = self._recover_pending_unlocked(cleaned_record_id, record_dir)
+            if not verification.valid:
+                first_msg = verification.issues[0].message if verification.issues else 'Hash-chain verification failed.'
+                raise WorkRecordIntegrityError(
+                    f'Cannot unlink evidence on tampered work record {cleaned_record_id!r}: {first_msg}',
+                    verification=verification,
+                )
+            att_state = derive_evidence_attachments(parsed)
+            target = next((item for item in att_state['linked'] if item['attachment_id'] == cleaned_aid), None)
+            if target is None:
+                raise AttachmentNotFoundError(
+                    f'Evidence attachment {cleaned_aid!r} is not currently attached to work record {cleaned_record_id!r}.'
+                )
+
+            summary_candidate = f"Unlinked evidence attachment: {target['source_label']} — {target['raw_filename']} ({cleaned_aid})"
+            if len(summary_candidate) > MAX_SUMMARY:
+                summary_candidate = summary_candidate[: MAX_SUMMARY - 1].rstrip() + '…'
+
+            details: dict[str, Any] = {
+                'attachment_id': cleaned_aid,
+                'kind': target['kind'],
+                'source_label': target['source_label'],
+                'raw_filename': target['raw_filename'],
+                'content_sha256': target['content_sha256'],
+                'archived_copy_retained': True,
+            }
+            if cleaned_reason:
+                details['reason'] = cleaned_reason
+
+            entry = self._append_entry_unlocked(
+                cleaned_record_id,
+                record_dir,
+                verification,
+                parsed,
+                actor=resolved_actor,
+                entry_type='evidence_unlinked',
+                category='record_event',
+                attestation='user_attested',
+                producer=cleaned_producer,
+                summary=summary_candidate,
+                details=details,
+                timestamp=timestamp,
+            )
+            return {
+                'attachment_id': cleaned_aid,
+                'entry': entry.to_dict(),
+                'archived_copy_retained': True,
+            }
+
+    def read_attachment_bytes(self, record_id: str, attachment_id: str) -> tuple[ArchivedAttachment, bytes]:
+        """Return verified metadata and byte-identical archived bytes for an evidence attachment."""
+        cleaned_record_id = validate_identifier(record_id, 'record')
+        cleaned_aid = validate_attachment_id(attachment_id)
+        meta, raw_bytes, code, msg = self._read_attachments_synchronized(
+            cleaned_record_id,
+            lambda _root: self._inspect_attachment_archive(cleaned_record_id, cleaned_aid),
+        )
+        if code == 'missing_attachment_archive':
+            raise AttachmentNotFoundError(f'Archived evidence attachment {cleaned_aid!r} was not found.')
+        if code is not None or meta is None or raw_bytes is None:
+            raise WorkRecordIntegrityError(msg or f'Archived evidence attachment {cleaned_aid!r} failed verification.')
+        return meta, raw_bytes
+
+    def get_attachment_text(self, record_id: str, attachment_id: str) -> dict[str, Any]:
+        """Return verified normalized text for a linked ``.md`` or ``.txt`` evidence attachment."""
+        cleaned_record_id = validate_identifier(record_id, 'record')
+        cleaned_aid = validate_attachment_id(attachment_id)
+        record_dir = self._record_dir(cleaned_record_id)
+        _assert_ordinary_dir(record_dir, 'Work-record directory')
+        if _lstat_optional(record_dir) is None or not _has_record_files(record_dir):
+            raise AttachmentNotFoundError(
+                f'Evidence attachment {cleaned_aid!r} is not attached to work record {cleaned_record_id!r}.'
+            )
+        verification, parsed = self._read_and_verify_synchronized(cleaned_record_id, record_dir)
+        att_state = derive_evidence_attachments(parsed)
+        target = next((item for item in att_state['linked'] if item['attachment_id'] == cleaned_aid), None)
+        if target is None:
+            raise AttachmentNotFoundError(
+                f'Evidence attachment {cleaned_aid!r} is not currently attached to work record {cleaned_record_id!r}.'
+            )
+        if not verification.valid:
+            first_msg = verification.issues[0].message if verification.issues else 'Verification failed.'
+            raise WorkRecordIntegrityError(
+                f'Project work record {cleaned_record_id!r} failed integrity verification: {first_msg}',
+                verification=verification,
+            )
+        meta, raw_bytes = self.read_attachment_bytes(cleaned_record_id, cleaned_aid)
+        if meta.extension not in INLINE_TEXT_ATTACHMENT_EXTENSIONS:
+            raise ValueError('Only .md and .txt evidence attachments have inline text spans.')
+        decoded, has_escaped = decode_attachment_text(raw_bytes)
+        return {
+            'record_id': cleaned_record_id,
+            'attachment_id': cleaned_aid,
+            'raw_filename': meta.raw_filename,
+            'extension': meta.extension,
+            'source_label': meta.source_label,
+            'event_date': meta.event_date,
+            'content_sha256': meta.content_sha256,
+            'text': decoded,
+            'has_escaped_surrogates': has_escaped,
+        }
+
+    def list_attachments(self, record_id: str) -> dict[str, Any]:
+        """Return currently linked and unlinked evidence attachments and history for one record."""
+        inspected = self.inspect(record_id)
+        return {
+            'record_id': inspected['record_id'],
+            'linked_attachments': inspected['evidence_attachments'],
+            'unlinked_attachments': inspected['unlinked_evidence_attachments'],
+            'history': inspected['evidence_history'],
+            'verification': inspected['verification'],
+        }
+
+    def _load_linked_attachments_for_export(
+        self,
+        record_id: str,
+        entries: list[WorkRecordEntry],
+        *,
+        att_issues_by_seq: dict[int, str] | None = None,
+    ) -> list[LinkedAttachmentExport]:
+        att_state = derive_evidence_attachments(entries)
+        if not att_state['linked']:
+            return []
+        issue_map = att_issues_by_seq or {}
+
+        def _load_all(_att_root: Path) -> list[LinkedAttachmentExport]:
+            exports: list[LinkedAttachmentExport] = []
+            for item in att_state['linked']:
+                aid = item['attachment_id']
+                expected_sha = item.get('content_sha256') or None
+                expected_size = (
+                    item['byte_size']
+                    if is_strict_int(item.get('byte_size')) and item['byte_size'] > 0
+                    else None
+                )
+                expected_kind = item.get('kind') or None
+                expected_ext = item.get('extension') or None
+                expected_src = item.get('source_label') or None
+                expected_date = item.get('event_date') or None
+                expected_fn = item.get('raw_filename') or None
+                meta, raw_bytes, code, err_msg = self._inspect_attachment_archive(
+                    record_id,
+                    aid,
+                    expected_sha256=expected_sha,
+                    expected_byte_size=expected_size,
+                    expected_kind=expected_kind,
+                    expected_extension=expected_ext,
+                    expected_source_label=expected_src,
+                    expected_event_date=expected_date,
+                    expected_raw_filename=expected_fn,
+                )
+                attached_seq = item.get('attached_seq')
+                link_issue = issue_map.get(attached_seq) if is_strict_int(attached_seq) else None
+                integrity_error = err_msg or link_issue or ''
+                ext = (meta.extension if meta is not None else item.get('extension')) or ''
+                inline_text: str | None = None
+                has_escaped = False
+                if code is None and raw_bytes is not None and ext in INLINE_TEXT_ATTACHMENT_EXTENSIONS:
+                    inline_text, has_escaped = decode_attachment_text(raw_bytes)
+                exports.append(
+                    LinkedAttachmentExport(
+                        attachment_id=aid,
+                        kind=item['kind'],
+                        source_label=item.get('source_label') or (meta.source_label if meta is not None else ''),
+                        event_date=item.get('event_date') or (meta.event_date if meta is not None else ''),
+                        extension=ext,
+                        raw_filename=item.get('raw_filename') or (meta.raw_filename if meta is not None else ''),
+                        source_path=item.get('source_path') or (meta.source_path if meta is not None else ''),
+                        content_sha256=item.get('content_sha256') or (meta.content_sha256 if meta is not None else ''),
+                        byte_size=(
+                            item['byte_size']
+                            if is_strict_int(item.get('byte_size')) and item['byte_size'] > 0
+                            else (meta.byte_size if meta is not None else 0)
+                        ),
+                        archived_at=item.get('archived_at') or (meta.archived_at if meta is not None else ''),
+                        attached_seq=item.get('attached_seq') or 0,
+                        attached_at=item.get('attached_at') or '',
+                        attached_by=item.get('attached_by') or 'Author',
+                        attached_entry_id=item.get('attached_entry_id') or '',
+                        attach_note=item.get('note') or '',
+                        inline_text=inline_text,
+                        has_escaped_surrogates=has_escaped,
+                        integrity_error=integrity_error,
+                    )
+                )
+            return exports
+
+        return self._read_attachments_synchronized(record_id, _load_all)
 
     # ------------------------------------------------------------------
     # Whole, byte-identical conversation archival & multi-project linking
@@ -3972,6 +5382,109 @@ class WorkRecordStore:
                 timestamp=timestamp,
             )
 
+    def redact_attachment(
+        self,
+        record_id: str,
+        *,
+        attachment_id: str,
+        start: int,
+        end: int,
+        field: str = 'content',
+        reason: str = '',
+        export_scope: str = GLOBAL_EXPORT_SCOPE,
+        actor: Actor | dict[str, Any] | None = None,
+        producer: str = 'work_record',
+        timestamp: str | None = None,
+    ) -> WorkRecordEntry:
+        """Append a hash-chained visible redaction targeting an exact span on an inline text attachment."""
+        cleaned_record_id = validate_identifier(record_id, 'record')
+        cleaned_aid = validate_attachment_id(attachment_id)
+        cleaned_field = validate_attachment_field_name(field)
+        if not is_strict_int(start) or not is_strict_int(end) or start < 0 or end <= start:
+            raise ValueError('Redaction start and end offsets must be integers with 0 <= start < end.')
+        cleaned_reason = validate_redaction_reason(reason)
+        cleaned_scope = validate_export_scope(export_scope, allow_empty=True)
+        resolved_actor = Actor.from_dict(actor) if actor is not None else Actor.user()
+        cleaned_producer = validate_producer(producer)
+        if timestamp is not None:
+            validate_timestamp(timestamp, 'Entry timestamp')
+
+        record_dir = self._record_dir(cleaned_record_id)
+        _assert_ordinary_dir(record_dir, 'Work-record directory')
+        if _lstat_optional(record_dir) is None or not _has_record_files(record_dir):
+            raise ValueError(
+                f'Work record {cleaned_record_id!r} has no entries yet; attachment {cleaned_aid!r} is not attached.'
+            )
+
+        with self._write_lock(record_dir):
+            verification, parsed = self._recover_pending_unlocked(cleaned_record_id, record_dir)
+            att_state = derive_evidence_attachments(parsed)
+            att_item = next((item for item in att_state['linked'] if item['attachment_id'] == cleaned_aid), None)
+            if att_item is None:
+                raise ValueError(
+                    f'Evidence attachment {cleaned_aid!r} is not currently attached to work record {cleaned_record_id!r}.'
+                )
+            meta, raw_bytes, code, err_msg = self._read_attachments_synchronized(
+                cleaned_record_id,
+                lambda _root: self._inspect_attachment_archive(
+                    cleaned_record_id,
+                    cleaned_aid,
+                    expected_sha256=att_item.get('content_sha256') or None,
+                    expected_byte_size=att_item.get('byte_size'),
+                    expected_kind=att_item.get('kind') or None,
+                    expected_extension=att_item.get('extension') or None,
+                    expected_source_label=att_item.get('source_label') or None,
+                    expected_event_date=att_item.get('event_date') or None,
+                    expected_raw_filename=att_item.get('raw_filename') or None,
+                ),
+            )
+            if code is not None or raw_bytes is None or meta is None:
+                raise WorkRecordIntegrityError(
+                    err_msg or f'Archived attachment {cleaned_aid!r} failed integrity verification.',
+                    verification=verification,
+                )
+            target_text = resolve_attachment_field_text(raw_bytes, meta.extension, cleaned_field)
+            valid_start, valid_end = validate_char_range(start, end, target_text)
+            digest = span_sha256(target_text[valid_start:valid_end])
+
+            scope_phrase = 'all exports' if cleaned_scope == GLOBAL_EXPORT_SCOPE else f'export scope {cleaned_scope!r}'
+            summary_candidate = (
+                f'Redacted span [{valid_start}:{valid_end}] of evidence attachment {cleaned_aid} '
+                f'({cleaned_field}) for {scope_phrase}.'
+            )
+            if cleaned_reason:
+                summary_candidate = f'{summary_candidate} Reason: {cleaned_reason}'
+            if len(summary_candidate) > MAX_SUMMARY:
+                summary_candidate = summary_candidate[: MAX_SUMMARY - 1].rstrip() + '…'
+
+            details: dict[str, Any] = {
+                'target_kind': 'attachment',
+                'attachment_id': cleaned_aid,
+                'field': cleaned_field,
+                'start': valid_start,
+                'end': valid_end,
+                'span_length': valid_end - valid_start,
+                'span_sha256': digest,
+                'export_scope': cleaned_scope,
+            }
+            if cleaned_reason:
+                details['reason'] = cleaned_reason
+
+            return self._append_entry_unlocked(
+                cleaned_record_id,
+                record_dir,
+                verification,
+                parsed,
+                actor=resolved_actor,
+                entry_type='redaction',
+                category='record_event',
+                attestation='user_attested' if resolved_actor.kind == 'user' else 'system_recorded',
+                producer=cleaned_producer,
+                summary=summary_candidate,
+                details=details,
+                timestamp=timestamp,
+            )
+
     def remove_redaction(
         self,
         record_id: str,
@@ -4454,6 +5967,7 @@ class WorkRecordStore:
                 has_head_file=False,
             )
             linked_exports: list[LinkedConversationExport] = []
+            linked_attachments: list[LinkedAttachmentExport] = []
         else:
             verification, parsed = self._read_and_verify_synchronized(cleaned, record_dir)
             link_issues_by_seq = {
@@ -4464,6 +5978,16 @@ class WorkRecordStore:
             linked_exports = self._load_linked_conversations_for_export(
                 parsed,
                 link_issues_by_seq=link_issues_by_seq,
+            )
+            att_issues_by_seq = {
+                issue.seq: issue.message
+                for issue in verification.issues
+                if issue.seq is not None and issue.code == 'invalid_attachment_link'
+            }
+            linked_attachments = self._load_linked_attachments_for_export(
+                cleaned,
+                parsed,
+                att_issues_by_seq=att_issues_by_seq,
             )
             extra_issues: list[VerificationIssue] = []
             for conv in linked_exports:
@@ -4493,6 +6017,33 @@ class WorkRecordStore:
                             seq=conv.linked_seq or None,
                         )
                     )
+            for att in linked_attachments:
+                if not att.integrity_error:
+                    continue
+                already_flagged = any(
+                    att.attachment_id in issue.message
+                    or (
+                        att.attached_seq
+                        and issue.seq == att.attached_seq
+                        and issue.code.startswith(
+                            ('attachment_', 'missing_attachment_', 'invalid_attachment_')
+                        )
+                    )
+                    for issue in verification.issues
+                )
+                if not already_flagged:
+                    detail = (
+                        att.integrity_error
+                        if att.attachment_id in att.integrity_error
+                        else f'Attachment {att.attachment_id!r}: {att.integrity_error}'
+                    )
+                    extra_issues.append(
+                        VerificationIssue(
+                            code='attachment_archive_corrupt',
+                            message=detail,
+                            seq=att.attached_seq or None,
+                        )
+                    )
             if extra_issues:
                 verification = VerificationResult(
                     record_id=verification.record_id,
@@ -4518,10 +6069,12 @@ class WorkRecordStore:
             applicable_redactions: list[ActiveRedaction] = []
         else:
             rendered_conv_ids = {conv.conversation_id for conv in linked_exports if conv.parsed is not None}
+            rendered_att_ids = {att.attachment_id for att in linked_attachments if not att.integrity_error}
             _, applicable_redactions = redactions_for_export(
                 parsed,
                 export_scope=resolved_scope,
                 linked_conversation_ids=rendered_conv_ids,
+                linked_attachment_ids=rendered_att_ids,
             )
         content = (
             render_html(
@@ -4529,6 +6082,7 @@ class WorkRecordStore:
                 verification,
                 context=ctx,
                 linked_conversations=linked_exports,
+                linked_attachments=linked_attachments,
                 export_scope=resolved_scope,
             )
             if cleaned_fmt == 'html'
@@ -4537,6 +6091,7 @@ class WorkRecordStore:
                 verification,
                 context=ctx,
                 linked_conversations=linked_exports,
+                linked_attachments=linked_attachments,
                 export_scope=resolved_scope,
             )
         )

@@ -3121,6 +3121,99 @@ class Library:
             timestamp=timestamp,
         )
 
+    def add_work_note(self, project_id, *, note_category, text, note_date=None, source='', actor=None, producer='reading_room', timestamp=None, note_id=None):
+        from .work_records import add_work_note
+        return add_work_note(
+            self,
+            project_id,
+            note_category=note_category,
+            text=text,
+            note_date=note_date,
+            source=source,
+            actor=actor,
+            producer=producer,
+            timestamp=timestamp,
+            note_id=note_id,
+        )
+
+    def confirm_work_note(self, project_id, note_id, *, note='', actor=None, producer='reading_room', timestamp=None):
+        from .work_records import confirm_work_note
+        return confirm_work_note(
+            self,
+            project_id,
+            note_id,
+            note=note,
+            actor=actor,
+            producer=producer,
+            timestamp=timestamp,
+        )
+
+    def edit_work_note(self, project_id, note_id, *, note_date=None, note_category=None, text=None, source=None, clear_source=False, revision_note='', actor=None, producer='reading_room', timestamp=None):
+        from .work_records import edit_work_note
+        return edit_work_note(
+            self,
+            project_id,
+            note_id,
+            note_date=note_date,
+            note_category=note_category,
+            text=text,
+            source=source,
+            clear_source=clear_source,
+            revision_note=revision_note,
+            actor=actor,
+            producer=producer,
+            timestamp=timestamp,
+        )
+
+    def dismiss_work_note(self, project_id, note_id, *, reason='', actor=None, producer='reading_room', timestamp=None):
+        from .work_records import dismiss_work_note
+        return dismiss_work_note(
+            self,
+            project_id,
+            note_id,
+            reason=reason,
+            actor=actor,
+            producer=producer,
+            timestamp=timestamp,
+        )
+
+    def attach_work_record_evidence(self, project_id, source_path, *, kind, source_label, event_date=None, note='', actor=None, producer='reading_room', archived_at=None, timestamp=None, max_bytes=None):
+        from .work_records import attach_work_record_evidence
+        return attach_work_record_evidence(
+            self,
+            project_id,
+            source_path,
+            kind=kind,
+            source_label=source_label,
+            event_date=event_date,
+            note=note,
+            actor=actor,
+            producer=producer,
+            archived_at=archived_at,
+            timestamp=timestamp,
+            max_bytes=max_bytes,
+        )
+
+    def unlink_work_record_evidence(self, project_id, attachment_id, *, reason='', actor=None, producer='reading_room', timestamp=None):
+        from .work_records import unlink_work_record_evidence
+        return unlink_work_record_evidence(
+            self,
+            project_id,
+            attachment_id,
+            reason=reason,
+            actor=actor,
+            producer=producer,
+            timestamp=timestamp,
+        )
+
+    def list_work_record_attachments(self, project_id):
+        from .work_records import list_work_record_attachments
+        return list_work_record_attachments(self, project_id)
+
+    def work_record_attachment_text(self, project_id, attachment_id):
+        from .work_records import get_project_attachment_text
+        return get_project_attachment_text(self, project_id, attachment_id)
+
     def verify_work_record(self, project_id, *, against=None):
         from .work_records import verify_project_work_record
         return verify_project_work_record(self, project_id, against=against)
@@ -3183,6 +3276,35 @@ class Library:
             project_id,
             conversation_id=conversation_id,
             turn_index=turn_index,
+            start=start,
+            end=end,
+            field=field,
+            reason=reason,
+            export_scope=export_scope,
+            actor=actor,
+            producer=producer,
+            timestamp=timestamp,
+        )
+
+    def redact_work_record_attachment(
+        self,
+        project_id,
+        *,
+        attachment_id,
+        start,
+        end,
+        field='content',
+        reason='',
+        export_scope='all',
+        actor=None,
+        producer='reading_room',
+        timestamp=None,
+    ):
+        from .work_records import redact_project_attachment
+        return redact_project_attachment(
+            self,
+            project_id,
+            attachment_id=attachment_id,
             start=start,
             end=end,
             field=field,

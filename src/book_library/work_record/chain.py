@@ -255,15 +255,38 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
-def parse_strict_json(raw: str) -> Any:
+MAX_JSON_DEPTH = 64
+
+
+def _check_json_depth(value: Any, *, max_depth: int = MAX_JSON_DEPTH) -> None:
+    """Iteratively reject JSON payloads nested deeper than ``max_depth`` (Python 3.15 safe)."""
+    stack: list[tuple[Any, int]] = [(value, 0)]
+    while stack:
+        current, depth = stack.pop()
+        if depth > max_depth:
+            raise ValueError('JSON exceeds maximum supported nesting depth.')
+        if isinstance(current, dict):
+            next_depth = depth + 1
+            for item in current.values():
+                stack.append((item, next_depth))
+        elif isinstance(current, list):
+            next_depth = depth + 1
+            for item in current:
+                stack.append((item, next_depth))
+
+
+def parse_strict_json(raw: str, *, max_depth: int | None = MAX_JSON_DEPTH) -> Any:
     """Parse JSON strictly, rejecting NaN/Infinity constants, duplicate keys, and excessive nesting."""
     def reject_constant(token: str) -> Any:
         raise ValueError(f'Invalid JSON constant {token!r}.')
 
     try:
-        return json.loads(raw, parse_constant=reject_constant, object_pairs_hook=_reject_duplicate_keys)
+        parsed = json.loads(raw, parse_constant=reject_constant, object_pairs_hook=_reject_duplicate_keys)
     except RecursionError:
         raise ValueError('JSON exceeds maximum supported nesting depth.') from None
+    if max_depth is not None:
+        _check_json_depth(parsed, max_depth=max_depth)
+    return parsed
 
 
 def verify_chain(
