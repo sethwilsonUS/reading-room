@@ -1028,3 +1028,136 @@ def test_audit_hardening_manifest_and_zip_verifier_checks(tmp_path: Path, monkey
             verify_bundle_zip(zip_bytes)
     finally:
         monkeypatch.setattr(bundle_mod, 'MAX_MANIFEST_BYTES', orig_max)
+
+
+def test_bundle_verifies_seal_disclosure_fingerprint_renders_markdown_details_and_recovers_pending_batch_retry(
+    tmp_path: Path,
+    monkeypatch,
+):
+    from book_library.work_record import store as wr_store_mod
+    from book_library.work_record.bundle import verify_bundle_manifest
+
+    _root, lib, _cid, pid = _setup_course_project(tmp_path)
+    wr = lib.work_record_store()
+
+    # 1. Add unredacted entries with rich details (author note, manual AI entry with Markdown/HTML link attempt, editorial decision).
+    wr.append(
+        pid,
+        actor=Actor.user(),
+        entry_type='author_note',
+        category='author_work',
+        attestation='user_attested',
+        summary='Outlined section transitions.',
+        details={'note': 'Reviewed motif structure carefully.'},
+    )
+    wr.append(
+        pid,
+        actor=Actor.user(),
+        entry_type='manual_ai_entry',
+        category='ai_assistance',
+        attestation='user_attested',
+        summary='Logged external brainstorm.',
+        details={
+            'tool': 'Local Helper',
+            'description': 'Prompt check\nSee [Phish](https://evil.example) and <script>alert(1)</script>',
+        },
+    )
+    wr.append(
+        pid,
+        actor=Actor.user(),
+        entry_type='editorial_decision',
+        category='author_work',
+        attestation='user_attested',
+        summary='Kept passive voice in conclusion.',
+        details={'decision_kind': 'rejected_ai_edit', 'reason': 'Matches seminar style.'},
+    )
+
+    # 2. Simulate crash right after .pending-batch.json os.replace during seal_project_submission, then retry!
+    orig_fsync_dir = wr_store_mod._fsync_dir
+    failed_flag = {'done': False}
+
+    def _fail_after_batch_pending(path: Path) -> None:
+        if (path / wr_store_mod.BATCH_PENDING_FILENAME).exists() and not failed_flag['done']:
+            failed_flag['done'] = True
+            raise OSError('Simulated fsync crash on pending batch')
+        orig_fsync_dir(path)
+
+    sub_docx = tmp_path / 'pending-batch-retry.docx'
+    docx(sub_docx, ['Essay paragraph for pending-batch retry test.'])
+    monkeypatch.setattr(wr_store_mod, '_fsync_dir', _fail_after_batch_pending)
+    with pytest.raises(OSError, match='Simulated fsync crash'):
+        lib.seal_work_record_submission(
+            pid,
+            disclosure_text='All prose written independently.',
+            source_path=sub_docx,
+            note='Retry after pending batch write',
+        )
+    monkeypatch.undo()
+    assert failed_flag['done'] is True
+    assert (wr._record_dir(pid) / wr_store_mod.BATCH_PENDING_FILENAME).exists()
+
+    # Retrying identical seal_project_submission must recover .pending-batch.json BEFORE checking retry match (1 seal total, never 2)!
+    retried = lib.seal_work_record_submission(
+        pid,
+        disclosure_text='All prose written independently.',
+        source_path=sub_docx,
+        note='Retry after pending batch write',
+    )
+    inspected = wr.inspect(pid)
+    assert len(inspected['submissions']) == 1
+    assert inspected['submissions'][0]['submission_id'] == retried['submission_id']
+    assert lib.project(pid)['submitted'] is True
+
+    # 3. Export bundle and verify Markdown timeline (2.7) includes escaped details!
+    bundle = lib.export_submission_bundle(pid, fmt='dir')
+    md_timeline = bundle['markdown'].split('### 2.7 Complete Chronological Work-Record Timeline')[1]
+    assert 'Reviewed motif structure carefully.' in md_timeline
+    assert 'Local Helper' in md_timeline
+    assert 'Matches seminar style.' in md_timeline
+    assert 'rejected_ai_edit' in md_timeline
+    assert '[Phish](https://evil.example)' not in md_timeline
+    assert '\\[Phish\\]' in md_timeline
+    assert '<script>' not in md_timeline
+    assert '&lt;script&gt;' in md_timeline
+
+    # 4. Verify verify_bundle_manifest rejects tampered disclosure_text AND tampered post_seal_fingerprint!
+    base_files = dict(bundle['files'])
+    base_manifest = json.loads(base_files[BUNDLE_MANIFEST_FILENAME].decode('utf-8'))
+
+    swapped_disc = json.loads(json.dumps(base_manifest))
+    swapped_disc['submission_seals'][0]['disclosure_text'] = 'No AI tools were ever used.'
+    swapped_disc['submission_seal'] = swapped_disc['submission_seals'][-1]
+    res_disc = verify_bundle_manifest(
+        swapped_disc,
+        file_reader=lambda rel: base_files.get(rel),
+        present_paths=sorted(base_files),
+    )
+    assert res_disc['valid'] is False
+    assert any(i['code'] == 'submission_seal_chain_mismatch' for i in res_disc['issues'])
+
+    swapped_fp = json.loads(json.dumps(base_manifest))
+    swapped_fp['submission_seals'][0]['post_seal_fingerprint']['spoken_summary'] = 'Forged summary.'
+    swapped_fp['submission_seal'] = swapped_fp['submission_seals'][-1]
+    res_fp = verify_bundle_manifest(
+        swapped_fp,
+        file_reader=lambda rel: base_files.get(rel),
+        present_paths=sorted(base_files),
+    )
+    assert res_fp['valid'] is False
+    assert any(i['code'] == 'post_seal_fingerprint_mismatch' for i in res_fp['issues'])
+
+    forged_red_fp = json.loads(json.dumps(base_manifest))
+    forged_red_fp['submission_seals'][0]['post_seal_fingerprint'] = {
+        'entry_id': 'wre_forged',
+        'seq': 99,
+        'redacted': True,
+        'redaction_notice': REDACTED_BUNDLE_NOTICE,
+    }
+    forged_red_fp['submission_seal'] = forged_red_fp['submission_seals'][-1]
+    res_red_fp = verify_bundle_manifest(
+        forged_red_fp,
+        file_reader=lambda rel: base_files.get(rel),
+        present_paths=sorted(base_files),
+    )
+    assert res_red_fp['valid'] is False
+    assert any(i['code'] == 'post_seal_fingerprint_mismatch' for i in res_red_fp['issues'])

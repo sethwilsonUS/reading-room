@@ -45,10 +45,14 @@ from .conversations import LinkedConversationExport, conversation_format_label, 
 from .export import (
     _HTML_STYLES,
     _TrustedHtml,
+    _append_md_source_path,
     _apply_note_field_redactions,
     _author_work_entries,
     _build_attachment_redaction_index,
     _build_redaction_indexes,
+    _detail_pairs,
+    _entry_detail_segments,
+    _entry_summary_segments,
     _esc,
     _export_scope_label,
     _format_tool_call_args,
@@ -755,6 +759,7 @@ def _render_bundle_markdown(
     entry_redactions: dict[tuple[str, str], list[ActiveRedaction]],
     turn_redactions: dict[tuple[str, int, str], list[ActiveRedaction]],
     att_redactions: dict[tuple[str, str], list[ActiveRedaction]],
+    detail_redacted_ids: frozenset[str],
     notes_state: dict[str, Any],
     tallies: dict[str, Any],
     passes: Sequence[dict[str, Any]],
@@ -1269,13 +1274,31 @@ def _render_bundle_markdown(
                     '',
                 ])
                 continue
+            rendered_summary = _segments_to_text(
+                _entry_summary_segments(entry, entry_redactions, detail_redacted_ids)
+            )
             lines.extend([
-                f'#### Entry #{entry.seq}: {_md_inline(entry.summary)}',
+                f'#### Entry #{entry.seq}: {_md_inline(rendered_summary)}',
                 '',
                 f'- **Entry ID:** {_md_code_span(entry.entry_id)}',
                 f'- **Type:** {_md_code_span(entry.entry_type)} ({_md_inline(entry.category)}, {_md_inline(entry.attestation)})',
                 f'- **Actor:** {_md_inline(entry.actor.name)} ({_md_inline(entry.actor.kind)})',
                 f'- **Timestamp:** {_md_inline(entry.timestamp)}',
+            ])
+            is_conv_entry = entry.entry_type in ('conversation_linked', 'conversation_unlinked')
+            for key, label, val in _detail_pairs(entry):
+                rendered_val = _segments_to_text(_entry_detail_segments(entry, key, val, entry_redactions))
+                if key == 'source_path' and is_conv_entry:
+                    _append_md_source_path(lines, label, rendered_val)
+                elif '\n' in rendered_val:
+                    lines.extend([
+                        f'- **{label}:**',
+                        '',
+                        _md_verbatim_block(rendered_val) if is_conv_entry else _md_escaped_blockquote(rendered_val),
+                    ])
+                else:
+                    lines.append(f'- **{label}:** {_md_inline(rendered_val)}')
+            lines.extend([
                 f'- **Previous hash:** {_md_code_span(entry.prev_hash)}',
                 f'- **Entry hash:** {_md_code_span(entry.content_hash)}',
                 '',
@@ -2150,6 +2173,7 @@ def build_bundle_contents(
         entry_redactions=entry_redactions,
         turn_redactions=turn_redactions,
         att_redactions=att_redactions,
+        detail_redacted_ids=frozenset(detail_redacted_ids),
         notes_state=notes_state,
         tallies=tallies,
         passes=passes,
@@ -2400,6 +2424,7 @@ def verify_bundle_manifest(
     parsed_unredacted: list[WorkRecordEntry] = []
     redacted_chain_items: list[tuple[int, str, list[Any]]] = []
     redacted_chain_entry_ids: set[str] = set()
+    redacted_seq_by_entry_id: dict[str, int] = {}
     max_redacted_seq = 0
     unredacted_seals: list[WorkRecordEntry] = []
     latest_attach_in_chain: dict[str, WorkRecordEntry] = {}
@@ -2445,6 +2470,7 @@ def verify_bundle_manifest(
             redacted_chain_items.append((idx, red_eid, claimed_rids))
             if red_eid:
                 redacted_chain_entry_ids.add(red_eid)
+                redacted_seq_by_entry_id[red_eid] = idx
             max_redacted_seq = max(max_redacted_seq, idx)
             redacted_gaps.append({
                 'kind': 'entry',
@@ -2740,6 +2766,9 @@ def verify_bundle_manifest(
         elif seid not in unredacted_seal_entry_ids:
             issues.append({'code': 'unexpected_submission_seal', 'message': f'Submission seal {seid!r} is not present as an unredacted entry in the verified chain.'})
 
+    expected_seals_by_entry_id = {
+        item['entry_id']: item for item in derive_submission_seals(parsed_unredacted)['submissions']
+    }
     for seal_entry in unredacted_seals:
         m_seal = manifest_seals_by_entry_id.get(seal_entry.entry_id)
         if m_seal is None:
@@ -2757,15 +2786,27 @@ def verify_bundle_manifest(
             })
             continue
         sdet = seal_entry.details
-        expected_has_file = bool(sdet.get('has_submitted_file'))
+        expected_seal = expected_seals_by_entry_id.get(seal_entry.entry_id)
+        if expected_seal is None:
+            issues.append({
+                'code': 'invalid_submission_seal_chain_entry',
+                'message': f'Submission seal #{seal_entry.seq} chain entry failed structural derivation.',
+                'seq': seal_entry.seq,
+            })
+            continue
+        expected_has_file = bool(expected_seal.get('has_submitted_file'))
         if (
-            m_seal.get('submission_id') != sdet.get('submission_id')
-            or m_seal.get('seal_seq') != seal_entry.seq
-            or m_seal.get('seal_hash') != seal_entry.content_hash
-            or m_seal.get('sealed_head_seq') != sdet.get('sealed_head_seq')
-            or m_seal.get('sealed_head_hash') != sdet.get('sealed_head_hash')
+            m_seal.get('submission_id') != expected_seal.get('submission_id')
+            or m_seal.get('seal_seq') != expected_seal.get('seq')
+            or m_seal.get('seal_hash') != expected_seal.get('seal_hash')
+            or m_seal.get('timestamp') != expected_seal.get('timestamp')
+            or m_seal.get('sealed_head_seq') != expected_seal.get('sealed_head_seq')
+            or m_seal.get('sealed_head_hash') != expected_seal.get('sealed_head_hash')
             or bool(m_seal.get('has_submitted_file')) != expected_has_file
-            or m_seal.get('submission_mode') != sdet.get('submission_mode')
+            or m_seal.get('submission_mode') != expected_seal.get('submission_mode')
+            or m_seal.get('disclosure_text') != expected_seal.get('disclosure_text')
+            or m_seal.get('note') != expected_seal.get('note')
+            or m_seal.get('actor') != expected_seal.get('actor')
         ):
             issues.append({
                 'code': 'submission_seal_chain_mismatch',
@@ -2773,29 +2814,98 @@ def verify_bundle_manifest(
                 'seq': seal_entry.seq,
             })
             continue
+        sub_id = str(expected_seal['submission_id'])
         if expected_has_file:
-            if m_seal.get('file_sha256') != sdet.get('file_sha256') or m_seal.get('byte_size') != sdet.get('byte_size'):
+            if (
+                m_seal.get('extension') != expected_seal.get('extension')
+                or m_seal.get('raw_filename') != expected_seal.get('raw_filename')
+                or m_seal.get('file_sha256') != expected_seal.get('file_sha256')
+                or m_seal.get('byte_size') != expected_seal.get('byte_size')
+            ):
                 issues.append({
                     'code': 'submission_seal_chain_mismatch',
-                    'message': f'Submission seal #{seal_entry.seq} file SHA-256/byte_size disagrees with verified chain entry.',
+                    'message': f'Submission seal #{seal_entry.seq} file metadata disagrees with verified chain entry.',
                     'seq': seal_entry.seq,
                 })
-            elif m_seal.get('archive_verified') is not True:
+                continue
+            if m_seal.get('archive_verified') is not True:
                 issues.append({
                     'code': 'unverified_submission_archive',
                     'message': str(m_seal.get('integrity_error') or f'Submitted file for seal #{seal_entry.seq} failed archive verification.'),
                     'seq': seal_entry.seq,
                 })
+                continue
+            bpath = m_seal.get('bundle_path')
+            if (
+                not isinstance(bpath, str)
+                or not bpath.startswith(f'{SUBMITTED_BUNDLE_DIR}/{sub_id}/')
+                or bpath not in files_by_path
+            ):
+                issues.append({'code': 'missing_submitted_file_in_bundle', 'message': f'Sealed submitted file for seal #{seal_entry.seq} is missing from bundle files list.', 'seq': seal_entry.seq})
+                continue
+            fmeta = files_by_path[bpath]
+            if fmeta.get('sha256') != sdet.get('file_sha256') or fmeta.get('byte_size') != sdet.get('byte_size'):
+                issues.append({'code': 'submitted_file_manifest_mismatch', 'message': f'Sealed submitted file SHA-256/size mismatch in files table for seal #{seal_entry.seq}.', 'seq': seal_entry.seq})
+                continue
+        else:
+            if (
+                m_seal.get('extension') is not None
+                or m_seal.get('raw_filename') is not None
+                or m_seal.get('file_sha256') is not None
+                or m_seal.get('byte_size') is not None
+                or m_seal.get('bundle_path') is not None
+            ):
+                issues.append({'code': 'unexpected_submitted_file_path', 'message': f'No-file submission seal #{seal_entry.seq} must not carry file metadata or bundle_path.', 'seq': seal_entry.seq})
+                continue
+
+        expected_fp = expected_seal.get('post_seal_fingerprint')
+        m_fp = m_seal.get('post_seal_fingerprint')
+        if isinstance(expected_fp, dict):
+            fp_keys = (
+                'entry_id',
+                'seq',
+                'timestamp',
+                'fingerprint',
+                'spoken_summary',
+                'captured_at',
+                'record_tag',
+                'fingerprinted_seq',
+                'fingerprinted_hash',
+                'format_version',
+            )
+            if (
+                not isinstance(m_fp, dict)
+                or m_fp.get('redacted') is not False
+                or any(m_fp.get(k) != expected_fp.get(k) for k in fp_keys)
+            ):
+                issues.append({
+                    'code': 'post_seal_fingerprint_mismatch',
+                    'message': f'Submission seal #{seal_entry.seq} post_seal_fingerprint disagrees with verified chain entry.',
+                    'seq': seal_entry.seq,
+                })
+        elif m_fp is not None:
+            if not isinstance(m_fp, dict) or m_fp.get('redacted') is not True:
+                issues.append({
+                    'code': 'post_seal_fingerprint_mismatch',
+                    'message': f'Submission seal #{seal_entry.seq} post_seal_fingerprint has no matching unredacted chain entry.',
+                    'seq': seal_entry.seq,
+                })
             else:
-                bpath = m_seal.get('bundle_path')
-                if not isinstance(bpath, str) or bpath not in files_by_path:
-                    issues.append({'code': 'missing_submitted_file_in_bundle', 'message': f'Sealed submitted file for seal #{seal_entry.seq} is missing from bundle files list.', 'seq': seal_entry.seq})
-                else:
-                    fmeta = files_by_path[bpath]
-                    if fmeta.get('sha256') != sdet.get('file_sha256') or fmeta.get('byte_size') != sdet.get('byte_size'):
-                        issues.append({'code': 'submitted_file_manifest_mismatch', 'message': f'Sealed submitted file SHA-256/size mismatch in files table for seal #{seal_entry.seq}.', 'seq': seal_entry.seq})
-        elif m_seal.get('bundle_path') is not None:
-            issues.append({'code': 'unexpected_submitted_file_path', 'message': f'No-file submission seal #{seal_entry.seq} must not reference a bundle_path.', 'seq': seal_entry.seq})
+                fp_eid = m_fp.get('entry_id')
+                fp_seq = m_fp.get('seq')
+                if (
+                    m_fp.get('redaction_notice') != REDACTED_BUNDLE_NOTICE
+                    or not isinstance(fp_eid, str)
+                    or fp_eid not in redacted_chain_entry_ids
+                    or redacted_seq_by_entry_id.get(fp_eid) != fp_seq
+                    or (not content_withheld and fp_eid not in justified_entry_ids)
+                    or any(k in m_fp for k in ('fingerprint', 'spoken_summary', 'captured_at'))
+                ):
+                    issues.append({
+                        'code': 'post_seal_fingerprint_mismatch',
+                        'message': f'Redacted post_seal_fingerprint for seal #{seal_entry.seq} does not match a justified redacted chain entry.',
+                        'seq': seal_entry.seq,
+                    })
 
     top_seal = manifest.get('submission_seal')
     if seals_list:

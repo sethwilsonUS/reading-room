@@ -5057,6 +5057,7 @@ def seal_project_submission(
     wr_store = work_record_store(lib)
     with _work_records_writer(lib):
         project = _prepare_writable_work_record_locked(lib, project_id, wr_store)
+        wr_store.recover(project['id'])
         store = load_store(lib)
         raw_project = store['projects'].get(project['id'])
         reconciled_result: dict[str, Any] | None = None
