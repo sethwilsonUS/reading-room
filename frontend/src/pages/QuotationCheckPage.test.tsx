@@ -192,7 +192,7 @@ describe('QuotationCheckPage', () => {
       <QuotationCheckPage />,
       initialPage,
       '/projects/proj_1/quotation-check',
-      (path) => {
+      (path, fields) => {
         if (path.endsWith('/quotation-check')) {
           return Response.json({
             ...initialPage,
@@ -204,12 +204,22 @@ describe('QuotationCheckPage', () => {
           });
         }
         if (path.endsWith('/acknowledge')) {
+          const nextAck =
+            fields.quote_sha256 === 'c'.repeat(64)
+              ? {
+                  ...ackRecord,
+                  acknowledgment_id: 'qca_2',
+                  quote_sha256: 'c'.repeat(64),
+                  issue_status: 'wording_drift',
+                }
+              : ackRecord;
           return Response.json({
             ok: true,
             message:
               'Acknowledged quotation-check discrepancy with reason (closed without verifying).',
-            acknowledgment: ackRecord,
-            acknowledgments: [ackRecord],
+            acknowledgment: nextAck,
+            acknowledgments:
+              fields.quote_sha256 === 'c'.repeat(64) ? [ackRecord, nextAck] : [ackRecord],
             work_record_entry: null,
           });
         }
@@ -257,13 +267,92 @@ describe('QuotationCheckPage', () => {
     expect(reopenBtn).toHaveFocus();
     expect(requests.some((r) => r.path.endsWith('/acknowledge'))).toBe(true);
 
-    // Reopen discrepancy and verify focus returns to Acknowledge discrepancy button
+    // Re-acknowledging qc_2 clears its Prior acknowledgment expired banner cleanly (#24)
+    const remainingAckBtn = screen.getByRole('button', { name: 'Acknowledge discrepancy' });
+    fireEvent.click(remainingAckBtn);
+    fireEvent.change(screen.getByLabelText(/Reason for acknowledging without verifying/i), {
+      target: { value: 'Updated reason for qc_2.' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Save acknowledgment' }));
+    await waitFor(() => {
+      expect(screen.queryByText(/Prior acknowledgment expired/i)).not.toBeInTheDocument();
+    });
+
+    // Reopen discrepancy on qc_1 and verify focus returns to Acknowledge discrepancy button
     fireEvent.click(reopenBtn);
     await waitFor(() => {
       expect(screen.getByRole('status')).toHaveTextContent(
         'Reopened quotation-check discrepancy for re-checking.',
       );
     });
+  });
+
+  it('ignores stale out-of-order file reads and shows partial-coverage banner when truncated', async () => {
+    const pageWithTruncated: UiPage = {
+      page: 'quotation_check',
+      title: 'Quotation check — Paper',
+      nav: 'projects',
+      data: {
+        project: { id: 'proj_2', title: 'Paper', archived: false },
+        acknowledgments: [],
+        report: {
+          project_id: 'proj_2',
+          draft_name: 'long.md',
+          total_quotations: 500,
+          total_quotations_found: 520,
+          truncated: true,
+          max_draft_items: 500,
+          open_discrepancies_count: 0,
+          acknowledged_count: 0,
+          expired_acknowledgment_count: 0,
+          by_status: {
+            not_in_library: 0,
+            embedded_quotation: 0,
+            locator_mismatch: 0,
+            wording_drift: 0,
+            verified: 500,
+          },
+          items: [],
+        },
+        message: '',
+        error: '',
+      },
+    };
+    const { requests } = renderQuotationPage(
+      <QuotationCheckPage />,
+      pageWithTruncated,
+      '/projects/proj_2/quotation-check',
+    );
+    expect(
+      screen.getByText(/Partial coverage: this draft contains 520 quotations/i),
+    ).toBeInTheDocument();
+
+    let resolveSlow!: (buf: ArrayBuffer) => void;
+    const slowPromise = new Promise<ArrayBuffer>((resolve) => {
+      resolveSlow = resolve;
+    });
+    const slowFile = new File(['slow'], 'slow.md', { type: 'text/markdown' });
+    Object.defineProperty(slowFile, 'arrayBuffer', { value: () => slowPromise });
+
+    const fastFile = new File(['fast'], 'fast.md', { type: 'text/markdown' });
+    Object.defineProperty(fastFile, 'arrayBuffer', {
+      value: () => Promise.resolve(new TextEncoder().encode('fast').buffer),
+    });
+
+    const input = screen.getByLabelText(/Draft file/i);
+    fireEvent.change(input, { target: { files: [slowFile] } });
+    fireEvent.change(input, { target: { files: [fastFile] } });
+
+    await waitFor(() => {
+      expect(screen.getByText('fast.md')).toBeInTheDocument();
+    });
+
+    // Resolve the stale first file read AFTER the second file succeeded: must NOT overwrite fast.md
+    resolveSlow(new TextEncoder().encode('slow').buffer);
+    await Promise.resolve();
+    expect(screen.getByText('fast.md')).toBeInTheDocument();
+    expect(screen.queryByText('slow.md')).not.toBeInTheDocument();
+    expect(requests.length).toBe(0);
   });
 
   it('rejects malformed runtime responses in apiQuotationAck without unvalidated casts', async () => {

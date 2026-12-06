@@ -16,7 +16,7 @@ from zipfile import ZipFile, ZipInfo
 from fastapi.testclient import TestClient
 import pytest
 
-from book_library import cli, quotation_check
+from book_library import cli, quotation_check, quotation_check_cli
 from book_library.service import Library
 from book_library.web import create_app
 from test_service import docx as make_source_docx, seed
@@ -453,9 +453,9 @@ def test_locator_ladder_page_witness_and_forbidden_ordinals(tmp_path: Path):
 def test_standard_reference_rung_and_embedded_quotations_severity_order(tmp_path: Path):
     lib, work_id, _pid = _setup_paged_epub_library(tmp_path)
 
-    # Also seed a second unpaged source with a standard_reference annotation
+    # Also seed a second unpaged source in its own folder with a standard_reference annotation
     classic_docx = make_source_docx(
-        tmp_path / 'books' / 'Classic.docx',
+        tmp_path / 'books' / 'classic' / 'Classic.docx',
         [
             ('Heading1', 'Book One'),
             'Early morning stillness prepares the heart for study.',
@@ -901,3 +901,435 @@ def test_scholarly_suffix_bracket_pronoun_and_spaced_ellipsis(tmp_path: Path):
         'ellipses',
         'bracketed_insertions',
     }
+
+
+def test_agent_policy_bounds_diff_summary_blocks_acks_and_work_record_excerpt(tmp_path: Path, capsys, monkeypatch):
+    long_epub = _write_epub(
+        tmp_path / 'books' / 'LongPolicy.epub',
+        {
+            'nav.xhtml': (
+                '<nav epub:type="page-list"><ol>'
+                '<li><a href="ch1.xhtml#p42">42</a></li>'
+                '</ol></nav>'
+            ),
+            'ch1.xhtml': (
+                '<h1>Chapter One</h1>'
+                '<p><span id="p42"/>Copper birds gather beside the wide river at dawn while silver lanterns shimmer quietly across the mist and willow branches sway in the breeze.</p>'
+            ),
+        },
+        ['ch1.xhtml'],
+        title='Long River Study',
+        author='Jane Doe',
+    )
+    lib = seed(tmp_path, [{'title': 'Long River Study', 'author': 'Jane Doe', 'paths': [long_epub]}])
+    lib.sync(semantic=False)
+    hit = lib.search('Copper birds gather', engine='exact')['direct'][0]
+    work_id = hit['work_id']
+    passage_id = hit['id']
+
+    course = lib.create_course(term='Spring 2027', title='Policy Bounds')
+    proj = lib.create_project(
+        title='Bounded Paper',
+        course_id=course['id'],
+        ai_policy='Max 100 characters and 1 block per call.',
+        ai_policy_restrictions={'max_excerpt_chars': 100, 'max_excerpt_blocks': 1},
+    )
+    pid = proj['id']
+
+    # 1) Wording drift under 100-char cap: matched_source_text consumes 100 chars, so differences[*].source and diff_summary omit "birds"
+    draft_drift = (
+        'Quote: "Copper birds gather beside the wide river at dawn while silver lanterns shimmer '
+        'quietly across the mist and willow twigs sway in the breeze" (Jane Doe, 42).\n'
+    )
+    monkeypatch.setattr(
+        'sys.argv',
+        ['library', '--root', str(tmp_path), 'quotation-check', 'check', '--text', draft_drift, '--project', pid, '--agent-name', 'codex', '--json'],
+    )
+    assert cli.main() == 0
+    out_json = json.loads(capsys.readouterr().out)
+    wcheck = out_json['items'][0]['wording_check']
+    assert len(wcheck['matched_source_text']) <= 100
+    assert wcheck['differences'][0]['source'] == ''
+    assert 'branches' not in wcheck['diff_summary']
+
+    # Plain-text CLI agent output must also omit leaked source words
+    monkeypatch.setattr(
+        'sys.argv',
+        ['library', '--root', str(tmp_path), 'quotation-check', 'check', '--text', draft_drift, '--project', pid, '--agent-name', 'codex'],
+    )
+    assert cli.main() == 0
+    out_txt = capsys.readouterr().out
+    assert 'branches' not in out_txt
+
+    # 2) Block-only cap (max_excerpt_chars=None, max_excerpt_blocks=1) allows full chars (>100) on 1st item (1 block)
+    #    and exhausts block budget so the 2nd item from the same work withholds all source wording.
+    proj_blocks = lib.create_project(
+        title='Block Only Paper',
+        course_id=course['id'],
+        ai_policy='Allow at most 1 block per call.',
+        ai_policy_restrictions={'max_excerpt_blocks': 1},
+    )
+    two_item_draft = (
+        draft_drift
+        + '\n'
+        + 'Second quote: "Copper birds gather beside the wide river at dawn while silver lanterns shimmer quietly across the mist and willow twigs sway in the breeze" (Jane Doe, 42).\n'
+    )
+    monkeypatch.setattr(
+        'sys.argv',
+        ['library', '--root', str(tmp_path), 'quotation-check', 'check', '--text', two_item_draft, '--project', proj_blocks['id'], '--agent-name', 'codex', '--json'],
+    )
+    assert cli.main() == 0
+    block_out = json.loads(capsys.readouterr().out)
+    assert len(block_out['items'][0]['wording_check']['matched_source_text']) > 100
+    assert block_out['items'][1]['wording_check']['matched_source_text'] == ''
+    assert 'branches' not in block_out['items'][1]['wording_check']['diff_summary']
+
+    # 3) Acknowledgment list shares 100-char budget across items AND applies fallback when source_work_id is absent/unresolvable
+    lib.acknowledge_quotation_discrepancy(
+        pid,
+        quote_text='First acknowledged quotation exceeding seventy characters in length for shared budget test.',
+        cited_locator='42',
+        issue_status='wording_drift',
+        reason='First note.',
+        source_work_id=work_id,
+        source_passage_id=passage_id,
+    )
+    lib.acknowledge_quotation_discrepancy(
+        pid,
+        quote_text='Second acknowledged quotation from the exact same work exceeding seventy characters here.',
+        cited_locator='43',
+        issue_status='wording_drift',
+        reason='Second note.',
+        source_work_id=work_id,
+        source_passage_id=passage_id,
+    )
+    lib.acknowledge_quotation_discrepancy(
+        pid,
+        quote_text='Quote with missing work reference exceeding one hundred characters in total length so truncation is visibly verified.',
+        cited_locator='99',
+        issue_status='not_in_library',
+        reason='Third note.',
+        source_work_id=None,
+    )
+    monkeypatch.setattr(
+        'sys.argv',
+        ['library', '--root', str(tmp_path), 'quotation-check', 'acknowledgments', '--project', pid, '--agent-name', 'codex', '--json'],
+    )
+    assert cli.main() == 0
+    acks_out = json.loads(capsys.readouterr().out)
+    assert acks_out['bounded'] is True
+    assert all(a['bounded'] is True for a in acks_out['acknowledgments'])
+    same_work_acks = [a for a in acks_out['acknowledgments'] if a.get('source_work_id') == work_id]
+    no_work_acks = [a for a in acks_out['acknowledgments'] if not a.get('source_work_id')]
+    assert len(same_work_acks) == 2
+    assert sum(len(a['quote_excerpt']) for a in same_work_acks) <= 100
+    assert len(no_work_acks) == 1
+    assert len(no_work_acks[0]['quote_excerpt']) <= 100
+
+    # 4) Agent work-record show resolves details.source_work_id and bounds details.quote_excerpt
+    monkeypatch.setenv('LIBRARY_AGENT_NAME', 'codex')
+    monkeypatch.setenv('LIBRARY_PROJECT', pid)
+    monkeypatch.setattr(
+        'sys.argv',
+        ['library', '--root', str(tmp_path), 'work-record', 'show', pid, '--json'],
+    )
+    assert cli.main() == 0
+    wr_out = json.loads(capsys.readouterr().out)
+    assert wr_out['bounded'] is True
+    ack_entries = [e for e in wr_out['entries'] if e['entry_type'] == 'quotation_check_acknowledged']
+    assert ack_entries
+    assert all(len(str(e['details'].get('quote_excerpt') or '')) <= 100 for e in ack_entries)
+
+
+def test_draft_parsing_attribution_locator_precision_and_work_record_recovery(tmp_path: Path, monkeypatch):
+    lib, work_id, passage_id = _setup_paged_epub_library(tmp_path)
+
+    # #5 & #6 & #11: Body quote with immediate parenthetical citation is preserved, does NOT lose to a later footnote,
+    # and rejects an author mismatch even when that author is absent from the catalog!
+    draft_body = (
+        'In the essay, "Copper birds gather beside the wide river at dawn" (Jane Doe, 42). '
+        'Another sentence here mentions something unrelated.[^1]\n\n'
+        'And another quote: "Copper birds gather beside the wide river at dawn" (Fictitious Person, 42).\n\n'
+        '[^1]: Wrong Author, Unrelated Volume (Press, 2024), 99.\n'
+    )
+    rep = lib.check_quotations(text=draft_body, fmt='txt')
+    assert rep['total_quotations'] == 2
+    by_idx = {it['index']: it for it in rep['items']}
+    assert by_idx[1]['status'] == 'verified'
+    assert by_idx[2]['status'] == 'locator_mismatch'
+    assert 'Fictitious Person' in by_idx[2]['locator_check']['reason']
+
+    # #15 & #16: Internal punctuation drift caught; bracketed pronoun opcode never swallows unbracketed extra words
+    draft_punct_and_pron = (
+        'Punct: "Copper birds, gather beside the wide river at dawn" (Jane Doe, 42).\n\n'
+        'Extra: "Copper [eagles] soar beside the wide river at dawn" (Jane Doe, 42).\n'
+    )
+    rep_p = lib.check_quotations(text=draft_punct_and_pron, fmt='txt')
+    assert rep_p['items'][0]['wording_check']['exact'] is False
+    assert any(d['draft'] == 'birds,' for d in rep_p['items'][0]['wording_check']['differences'])
+    assert rep_p['items'][1]['status'] == 'wording_drift'
+    assert any('soar' in d.get('draft', '') for d in rep_p['items'][1]['wording_check']['differences'])
+
+    # #17: CLI --locator "42" canonicalizes to page:42 matching draft report's locator_sha256
+    assert quotation_check.normalize_locator_key('42') == 'page:42'
+    assert quotation_check.compute_locator_sha256('42') == by_idx[1]['locator_sha256']
+
+    # #8: Structured ref & chapter boundary comparisons (no substring false positives)
+    assert quotation_check._std_ref_matches('John 3:1', 'John 3:1') is True
+    assert quotation_check._std_ref_matches('John 3:1', 'John 3:16') is False
+    assert quotation_check._std_ref_matches('1.2.3', '1.2.30') is False
+    assert quotation_check._section_locator_matches('1', 'Chapter 1: Dawn') is True
+    assert quotation_check._section_locator_matches('1', 'Chapter 10: Dusk') is False
+
+    # #7 & #13: Pending-verification locator candidate never returns verified; single-page cite fails for 42-43 span
+    pending_resolved = {
+        'type': 'page',
+        'value': '42',
+        'display': '42',
+        'verified': False,
+        'status': 'pending_verification',
+        'origin': 'pdf_page_labels',
+        'origin_label': 'PDF page labels (pending verification)',
+        'rung': 'printed_page',
+        'ladder_reason': 'Locator rung 1 (printed page, pending verification): PDF page labels.',
+        'evidence': 'Unverified printed page evidence.',
+        'partial_coverage': True,
+        'has_conflict': True,
+    }
+    monkeypatch.setattr(quotation_check.citations, 'resolve_locator_ladder', lambda *a, **kw: pending_resolved)
+    rep_pending = lib.check_quotations(
+        text='"Copper birds gather beside the wide river at dawn" (Jane Doe, 42).\n',
+        fmt='txt',
+    )
+    assert rep_pending['items'][0]['status'] == 'locator_mismatch'
+    assert rep_pending['items'][0]['locator_check']['pending_verification'] is True
+    assert rep_pending['items'][0]['locator_check']['has_conflict'] is True
+
+    # Range coverage check (#13): source spans 42–43, citing 42 fails while citing 42–43 verifies
+    range_resolved = {
+        'type': 'page',
+        'value': '42–43',
+        'display': '42–43',
+        'verified': True,
+        'origin': 'source_page_markers',
+        'origin_label': 'Source page markers',
+        'rung': 'printed_page',
+        'ladder_reason': 'Source page markers 42–43.',
+        'evidence': 'Explicit EPUB page labels.',
+    }
+    monkeypatch.setattr(quotation_check.citations, 'resolve_locator_ladder', lambda *a, **kw: range_resolved)
+    rep_partial_cite = lib.check_quotations(
+        text='"Copper birds gather beside the wide river at dawn" (Jane Doe, 42).\n',
+        fmt='txt',
+    )
+    assert rep_partial_cite['items'][0]['status'] == 'locator_mismatch'
+    rep_full_cite = lib.check_quotations(
+        text='"Copper birds gather beside the wide river at dawn" (Jane Doe, pp. 42–43).\n',
+        fmt='txt',
+    )
+    assert rep_full_cite['items'][0]['status'] == 'verified'
+
+    # #18: Truncation / partial-coverage reporting when items > MAX_DRAFT_ITEMS
+    monkeypatch.setattr(quotation_check, 'MAX_DRAFT_ITEMS', 1)
+    rep_trunc = lib.check_quotations(
+        text='"Copper birds gather beside the wide river at dawn" (Jane Doe, 42–43).\n\n"Silver bells mark the quiet morning watch" (Jane Doe, 42–43).\n',
+        fmt='txt',
+    )
+    assert rep_trunc['truncated'] is True
+    assert rep_trunc['total_quotations'] == 1
+    assert rep_trunc['total_quotations_found'] == 2
+    assert 'partial coverage' in quotation_check_cli.format_report_text(rep_trunc).lower()
+
+
+def test_anthology_credit_note_collision_pagebreak_tiebreak_and_ack_durability(tmp_path: Path, monkeypatch):
+    # Anthology EPUB with:
+    # - pagebreak block between two spans of a quote (must NOT become wording drift, must keep page 42-43)
+    # - two chapters reusing note id "1" (must NOT collide across chapters!)
+    # - duplicate wording at p. 42 and p. 90 (tie-breaker picks cited p. 42)
+    epub_path = _write_epub(
+        tmp_path / 'books' / 'Anthology.epub',
+        {
+            'nav.xhtml': (
+                '<nav epub:type="page-list"><ol>'
+                '<li><a href="ch1.xhtml#p42">42</a></li>'
+                '<li><a href="ch1.xhtml#p43">43</a></li>'
+                '<li><a href="ch2.xhtml#p90">90</a></li>'
+                '</ol></nav>'
+            ),
+            'ch1.xhtml': (
+                '<h1>Chapter One</h1>'
+                '<p><span id="p42"/>Lanterns warm the winter cabin before dusk.</p>'
+                '<p><span id="p43"/>And chimneys lift blue smoke into frost.</p>'
+                '<p>Repeated line echoes across quiet valleys.</p>'
+                '<p><a id="n1ref" href="ch1.xhtml#fn1">1</a> "<span id="q1">Shadows lengthen across the courtyard stones.</span>"</p>'
+                '<aside epub:type="footnote" id="fn1"><p>Quoted from Chapter One Scholar.</p></aside>'
+            ),
+            'ch2.xhtml': (
+                '<h1>Chapter Two</h1>'
+                '<p><span id="p90"/>Repeated line echoes across quiet valleys.</p>'
+                '<aside epub:type="footnote" id="fn1"><p>Different Chapter Two Note.</p></aside>'
+            ),
+        },
+        ['ch1.xhtml', 'ch2.xhtml'],
+        title='Collected Essays',
+        author='Volume Editor',
+    )
+    lib = seed(tmp_path, [{'title': 'Collected Essays', 'author': 'Volume Editor', 'paths': [epub_path]}])
+    lib.sync(semantic=False)
+
+    # Curate ch1 passage as ordinary prose contributed by Chapter Author (NOT an embedded quotation!)
+    hits = lib.search('Lanterns warm the winter cabin', engine='exact')['direct']
+    assert hits
+    p_id = hits[0]['id']
+    lib.annotate(
+        p_id,
+        {
+            'field': 'text_type',
+            'value': 'prose',
+            'origin': 'user',
+            'status': 'confirmed',
+            'evidence': 'Anthology prose chapter.',
+        },
+    )
+    lib.annotate(
+        p_id,
+        {
+            'field': 'attribution',
+            'value': 'Chapter Author',
+            'origin': 'user',
+            'status': 'confirmed',
+            'evidence': 'Chapter byline.',
+        },
+    )
+
+    # #9 & #12: Anthology prose segment attributed to Chapter Author is NOT flagged as "quoted in",
+    # and pagebreak "43" between blocks is skipped in wording alignment while covering 42-43!
+    draft_anth = (
+        'Span: "Lanterns warm the winter cabin before dusk. And chimneys lift blue smoke into frost." (Volume Editor, pp. 42–43).\n\n'
+        'Tie: "Repeated line echoes across quiet valleys." (Volume Editor, 90).\n'
+    )
+    rep = lib.check_quotations(text=draft_anth, fmt='txt')
+    assert rep['items'][0]['status'] == 'verified'
+    assert rep['items'][0]['quoted_in'] is None
+    assert rep['items'][1]['status'] == 'verified'
+
+    # #10: Source note collision across ch1.xhtml vs ch2.xhtml resolves strictly by (file_id, member, anchor)
+    with lib._db() as db:
+        from book_library import block_records
+        all_blks = list(block_records.iter_blocks_for_work(db, hits[0]['work_id']))
+        blk_ch1 = {
+            'id': 'b_q1',
+            'file_id': all_blks[0]['file_id'],
+            'text': '“Shadows lengthen across the courtyard stones.”',
+            'locator': {'member': 'EPUB/ch1.xhtml'},
+            'note_refs': [{'id': '1', 'target': {'member': 'EPUB/ch1.xhtml', 'note_id': '1'}}],
+        }
+        note_ch1 = {
+            'id': 'b_fn1',
+            'file_id': all_blks[0]['file_id'],
+            'kind': 'note',
+            'text': 'Quoted from Chapter One Scholar.',
+            'locator': {'member': 'EPUB/ch1.xhtml', 'note_id': '1'},
+        }
+        note_ch2 = {
+            'id': 'b_fn2',
+            'file_id': all_blks[0]['file_id'],
+            'kind': 'note',
+            'text': 'Different Chapter Two Note.',
+            'locator': {'member': 'EPUB/ch2.xhtml', 'note_id': '1'},
+        }
+        monkeypatch.setattr(block_records, 'iter_blocks_for_work', lambda _db, _wid: [blk_ch1, note_ch1, note_ch2])
+        attr = quotation_check._extract_attribution_name_from_blocks(db, hits[0]['work_id'], [blk_ch1], blk_ch1)
+        assert 'Chapter One Scholar' in attr
+        assert 'Chapter Two' not in attr
+
+    # #20, #21, #22: Work-record eligibility persisted on ack/revoke + conflicting revoke request_id rejected
+    proj_disabled = lib.create_project(title='Disabled WR', work_record_enabled=False)
+    ack_off = lib.acknowledge_quotation_discrepancy(
+        proj_disabled['id'],
+        quote_text='Lanterns warm the winter cabin before dusk.',
+        cited_locator='42',
+        issue_status='wording_drift',
+        reason='Off at record time.',
+        request_id='req_wr_off',
+    )
+    assert ack_off['work_record_entry'] is None
+    lib.update_project(proj_disabled['id'], work_record_enabled=True)
+    replay_later = lib.acknowledge_quotation_discrepancy(
+        proj_disabled['id'],
+        quote_text='Lanterns warm the winter cabin before dusk.',
+        cited_locator='42',
+        issue_status='wording_drift',
+        reason='Off at record time.',
+        request_id='req_wr_off',
+    )
+    assert replay_later['work_record_entry'] is None
+
+    # Now create an enabled project, acknowledge, simulate interrupted revoke WR write -> recovery works,
+    # and conflicting revoke request_id is rejected!
+    proj_on = lib.create_project(title='Enabled WR', work_record_enabled=True)
+    ack_on = lib.acknowledge_quotation_discrepancy(
+        proj_on['id'],
+        quote_text='Lanterns warm the winter cabin before dusk.',
+        cited_locator='42',
+        issue_status='wording_drift',
+        reason='Needs follow-up.',
+        request_id='req_wr_on',
+    )
+    aid = ack_on['acknowledgment']['acknowledgment_id']
+
+    # First append succeeds, simulate failed revoke WR append by appending revoke event directly then calling revoke with same req_id
+    rev_id = quotation_check.stable('qcr', proj_on['id'], 'req_rev_1')
+    rev_fp = quotation_check._revoke_request_fingerprint(
+        actor=quotation_check.Actor.user(),
+        project_id=proj_on['id'],
+        acknowledgment_id=aid,
+        reason='Recover me',
+    )
+    quotation_check._append_acknowledgment_event_locked(
+        lib,
+        {
+            'event': 'revoke',
+            'acknowledgment_id': rev_id,
+            'target_acknowledgment_id': aid,
+            'project_id': proj_on['id'],
+            'reason': 'Recover me',
+            'actor': quotation_check.Actor.user().to_dict(),
+            'producer': 'reading_room',
+            'created_at': quotation_check.now(),
+            'request_id': 'req_rev_1',
+            'request_fingerprint': rev_fp,
+            'work_record_enabled_at_event': True,
+            'work_record_generation': 0,
+        },
+    )
+    recovered_rev = lib.revoke_quotation_acknowledgment(
+        proj_on['id'],
+        aid,
+        reason='Recover me',
+        request_id='req_rev_1',
+    )
+    assert recovered_rev['revoked'] is True
+    assert recovered_rev['work_record_entry'] is not None
+    assert recovered_rev['work_record_entry']['entry_type'] == 'quotation_check_acknowledgment_revoked'
+
+    # Conflicting reuse of req_rev_1 for a different acknowledgment/reason raises ValueError
+    with pytest.raises(ValueError, match='request_id'):
+        lib.revoke_quotation_acknowledgment(
+            proj_on['id'],
+            'qca_other_id',
+            reason='Different',
+            request_id='req_rev_1',
+        )
+
+    # #19: Post-append size limit enforcement refuses write that would push store > MAX_ACK_STORE_BYTES
+    cur_size = quotation_check.acknowledgments_path(lib).stat().st_size
+    monkeypatch.setattr(quotation_check, 'MAX_ACK_STORE_BYTES', cur_size + 50)
+    with pytest.raises(quotation_check.PolicyConfigurationError, match='maximum size'):
+        lib.acknowledge_quotation_discrepancy(
+            proj_on['id'],
+            quote_text='Oversize append rejected before mutating store.',
+            cited_locator='42',
+            issue_status='wording_drift',
+            reason='Too big for store.',
+        )

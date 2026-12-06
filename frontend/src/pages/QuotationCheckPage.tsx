@@ -123,6 +123,7 @@ function applyAckUpdateToReport(
         acknowledged: true,
         effective_status: 'acknowledged',
         acknowledgment: activeAck,
+        expired_acknowledgment: null,
       };
     }
     return {
@@ -134,11 +135,15 @@ function applyAckUpdateToReport(
   });
   let ackCount = 0;
   let openCount = 0;
+  let expiredCount = 0;
   for (const item of nextItems) {
     if (item.acknowledged === true) {
       ackCount += 1;
     } else if (text(item.status) !== 'verified') {
       openCount += 1;
+    }
+    if (item.expired_acknowledgment && typeof item.expired_acknowledgment === 'object') {
+      expiredCount += 1;
     }
   }
   return {
@@ -146,6 +151,7 @@ function applyAckUpdateToReport(
     items: nextItems,
     acknowledged_count: ackCount,
     open_discrepancies_count: openCount,
+    expired_acknowledgment_count: expiredCount,
   };
 }
 
@@ -482,6 +488,8 @@ function QuotationCheckContent({
   navIdentityRef.current = navIdentity;
   const requestIdRef = useRef(0);
   const busyRef = useRef(false);
+  const fileReadSeqRef = useRef(0);
+  const readingFileRef = useRef(false);
   const statusFrameRef = useRef<number | null>(null);
   const errorFrameRef = useRef<number | null>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -491,6 +499,7 @@ function QuotationCheckContent({
   const acksHeadingRef = useRef<HTMLHeadingElement | null>(null);
 
   const [busy, setBusy] = useState(false);
+  const [readingFile, setReadingFile] = useState(false);
   const [statusMessage, setStatusMessage] = useState('');
   const [errorMessage, setErrorMessage] = useState('');
 
@@ -592,37 +601,51 @@ function QuotationCheckContent({
   }
 
   async function handleFileChange(event: ChangeEvent<HTMLInputElement>) {
+    const seq = ++fileReadSeqRef.current;
+    readingFileRef.current = false;
+    setReadingFile(false);
+    setSelectedFileName('');
+    setSelectedFileBase64('');
     const file = event.target.files?.[0];
     if (!file) {
-      setSelectedFileName('');
-      setSelectedFileBase64('');
       return;
     }
     const lower = file.name.toLowerCase();
     const isDocx = lower.endsWith('.docx');
     const limit = isDocx ? MAX_DOCX_BYTES : MAX_TEXT_BYTES;
     if (file.size > limit) {
-      setSelectedFileName('');
-      setSelectedFileBase64('');
       announce('', `The selected file exceeds the ${limit.toLocaleString()}-byte safety limit.`);
       return;
     }
+    readingFileRef.current = true;
+    setReadingFile(true);
     try {
       const buffer = await file.arrayBuffer();
+      if (!mountedRef.current || fileReadSeqRef.current !== seq) return;
       const bytes = new Uint8Array(buffer);
       setSelectedFileName(file.name);
       setSelectedFileBase64(encodeBase64(bytes));
       announce(`Selected draft file “${file.name}”.`, '');
     } catch {
+      if (!mountedRef.current || fileReadSeqRef.current !== seq) return;
       setSelectedFileName('');
       setSelectedFileBase64('');
       announce('', 'The selected file could not be read in the browser.');
+    } finally {
+      if (mountedRef.current && fileReadSeqRef.current === seq) {
+        readingFileRef.current = false;
+        setReadingFile(false);
+      }
     }
   }
 
   async function handleSubmitCheck(event: FormEvent) {
     event.preventDefault();
     if (busyRef.current) return;
+    if (readingFileRef.current) {
+      announce('Waiting for the selected draft file to finish loading.', '');
+      return;
+    }
     if (!selectedFileBase64 && !draftText.trim()) {
       announce('', 'Choose a .docx, Markdown, or plain-text file, or paste draft text to check.');
       return;
@@ -868,6 +891,9 @@ function QuotationCheckContent({
                 type="button"
                 className="secondary"
                 onClick={() => {
+                  fileReadSeqRef.current += 1;
+                  readingFileRef.current = false;
+                  setReadingFile(false);
                   setSelectedFileName('');
                   setSelectedFileBase64('');
                 }}
@@ -902,8 +928,8 @@ function QuotationCheckContent({
           />
 
           <div className="form-actions">
-            <button type="submit" aria-disabled={busy}>
-              {busy ? 'Checking…' : 'Check quotations'}
+            <button type="submit" aria-disabled={busy || readingFile}>
+              {readingFile ? 'Loading file…' : busy ? 'Checking…' : 'Check quotations'}
             </button>
           </div>
         </form>
@@ -917,6 +943,15 @@ function QuotationCheckContent({
           <h2 id="qc-report-heading" ref={reportHeadingRef} tabIndex={-1}>
             Quotation check report — {text(report.draft_name, 'Draft')}
           </h2>
+
+          {report.truncated === true ? (
+            <p className="notice">
+              Partial coverage: this draft contains {number(report.total_quotations_found)}{' '}
+              quotations, exceeding the {number(report.max_draft_items)}-quotation per-check limit.
+              Only the first {number(report.max_draft_items)} were checked; split the draft to check
+              remaining quotations.
+            </p>
+          ) : null}
 
           <dl className="quotation-summary-grid">
             <div>

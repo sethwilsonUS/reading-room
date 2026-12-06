@@ -107,6 +107,12 @@ def format_report_text(report: dict[str, Any]) -> str:
             f"verified: {report.get('by_status', {}).get('verified', 0)})"
         ),
     ]
+    if report.get('truncated'):
+        lines.append(
+            f"Coverage warning: Draft contained {report.get('total_quotations_found', 0)} quotations; "
+            f"checked only the first {report.get('max_draft_items', 500)} (partial coverage). "
+            'Split the draft to check remaining quotations.'
+        )
     if report.get('bounded'):
         lines.append(f"Policy notice: {report.get('bound_reason') or 'Local-only excerpt bounds applied.'}")
     items = report.get('items') or []

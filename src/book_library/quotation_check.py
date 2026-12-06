@@ -62,6 +62,7 @@ from .work_records import (
     _flush_pending_governance_locked,
     _preflight_project_activity_locked,
     _work_records_writer,
+    project_work_record_generation_locked,
     record_project_activity,
     work_record_store,
 )
@@ -219,17 +220,61 @@ def normalize_quote_key(text: str) -> str:
     return re.sub(r'\s+', ' ', str(text or '').replace('\r\n', '\n').replace('\r', '\n')).strip()
 
 
+_CANONICAL_LOCATOR_TYPES = frozenset({
+    'page',
+    'standard_reference',
+    'verse',
+    'chapter',
+    'section',
+    'paragraph',
+    'forbidden_ordinal',
+})
+
+
+def _canonicalize_typed_locator(loc_type: str, loc_val: str) -> str:
+    cleaned_type = loc_type.strip().lower()
+    cleaned_val = _collapse_ws(loc_val)
+    if cleaned_type == 'page':
+        cleaned_val = re.sub(r'^(?:pp?|pages?)\.?\s*', '', cleaned_val, flags=re.I)
+        cleaned_val = re.sub(r'\s*[–-]\s*', '–', cleaned_val).strip()
+    elif cleaned_type == 'standard_reference':
+        cleaned_val = re.sub(r'\s*[–-]\s*', '-', cleaned_val)
+        cleaned_val = re.sub(r'\s*:\s*', ':', cleaned_val)
+    elif cleaned_type == 'chapter':
+        cleaned_val = re.sub(r'^chap(?:ter)?\.?\s*', '', cleaned_val, flags=re.I).strip('“”"\' ')
+    elif cleaned_type == 'section':
+        cleaned_val = re.sub(r'^sec(?:tion)?\.?\s*', '', cleaned_val, flags=re.I).strip('“”"\' ')
+    if not cleaned_type and not cleaned_val:
+        return ''
+    return f'{cleaned_type}:{cleaned_val}' if cleaned_type else cleaned_val
+
+
 def normalize_locator_key(cited_locator: str | dict[str, Any] | None) -> str:
     """Canonical representation of a cited locator for fingerprint binding."""
     if cited_locator is None:
         return ''
     if isinstance(cited_locator, dict):
         loc_type = str(cited_locator.get('type') or '').strip().lower()
-        loc_val = _collapse_ws(str(cited_locator.get('value') or cited_locator.get('raw') or ''))
-        if not loc_type and not loc_val:
-            return ''
-        return f'{loc_type}:{loc_val}' if loc_type else loc_val
-    return _collapse_ws(str(cited_locator))
+        loc_val = str(cited_locator.get('value') or cited_locator.get('raw') or '')
+        return _canonicalize_typed_locator(loc_type, loc_val)
+    raw_str = _collapse_ws(str(cited_locator))
+    if not raw_str:
+        return ''
+    if ':' in raw_str:
+        prefix, rest = raw_str.split(':', 1)
+        if prefix.strip().lower() in _CANONICAL_LOCATOR_TYPES:
+            return _canonicalize_typed_locator(prefix, rest)
+    parsed = parse_draft_locator(raw_str)
+    if parsed is not None:
+        return _canonicalize_typed_locator(str(parsed.get('type') or ''), str(parsed.get('value') or parsed.get('raw') or ''))
+    bare_page = re.fullmatch(
+        r'(?:pp?\.?\s*)?(\d+(?:\s*[–-]\s*\d+)?|[ivxlcdm]{1,8}(?:\s*[–-]\s*[ivxlcdm]{1,8})?)',
+        raw_str,
+        re.I,
+    )
+    if bare_page:
+        return _canonicalize_typed_locator('page', bare_page.group(1))
+    return raw_str
 
 
 def compute_quote_sha256(quote_text: str) -> str:
@@ -1088,9 +1133,10 @@ def _looks_like_rendered_citation(text: str) -> bool:
     if re.search(r'\(\s*(?:1[4-9]\d{2}|20\d{2})\s*\)\s*:\s*\d+', norm):
         return True
     # Short note: Author, "Title," 42. or Author, Title, p. 42.
-    if re.search(r'^[^"\n]{2,80},\s*(?:"[^"]{2,160}"|[^,\n]{2,120}),\s*(?:pp?\.?\s*)?\d+', norm):
+    if re.search(r'^[^"\n“”]{2,80},\s*(?:"[^"]{2,160}"|[^,\n]{2,120}),\s*(?:pp?\.?\s*)?\d+', norm):
         return True
-    if parse_draft_locator(norm) is not None and len(norm) < 260 and ',' in norm:
+    # Only treat as rendered citation if it does not begin with a quoted sentence followed by a parenthetical citation
+    if not norm.startswith(('"', '“', '«')) and parse_draft_locator(norm) is not None and len(norm) < 260 and ',' in norm:
         return True
     return False
 
@@ -1194,7 +1240,14 @@ def _find_quoted_spans(text: str) -> list[tuple[int, int, str]]:
     return spans
 
 
-def _is_citation_title_span(text: str, span_start: int, span_end: int, zotero_spans: Sequence[tuple[int, int, Any]]) -> bool:
+def _is_citation_title_span(
+    text: str,
+    span_start: int,
+    span_end: int,
+    zotero_spans: Sequence[tuple[int, int, Any]],
+    *,
+    in_citation_context: bool = False,
+) -> bool:
     """Return True when a quoted span is a cited work/article title inside a citation, not a quotation."""
     for zs, ze, _ in zotero_spans:
         if span_start >= zs and span_end <= ze:
@@ -1203,13 +1256,15 @@ def _is_citation_title_span(text: str, span_start: int, span_end: int, zotero_sp
     after = text[span_end:]
     if _QUOTE_INTRO_VERB_RE.search(before):
         return False
-    # Chicago/MLA/Zotero citation title: "Contribution Title," in *Container* / (Publisher, Year) / , 42.
-    if re.match(r'^\s*,?\s*(?:in\b|\([^()]*\d{4}\)|(?:pp?\.?\s*)?\d+\b)', after, re.I):
-        if re.search(r'[A-Za-z]', before):
-            return True
-    if _looks_like_rendered_citation(text):
-        # Inside a citation note, if the quote is before the publication parenthesis or locator and has no intro verb, it is a title
-        if '(' in after or re.match(r'^\s*,?\s*(?:pp?\.?\s*)?\d+\s*\.?\s*$', after, re.I):
+    # In Chicago/MLA/Zotero citations, a title is preceded by an author credit ("Author, ") and followed
+    # by "in <Container>", a publication year parenthesis "(Publisher, 2024)", or a comma/page (", 42").
+    has_author_lead = bool(re.search(r'(?:^|[.;:]\s*|[A-Za-z]\s+)[A-Z][^.!?\n]{1,80},\s*$', before))
+    if not has_author_lead:
+        return False
+    if re.match(r'^\s*,?\s*(?:in\b|\([^()]*\b(?:1[4-9]\d{2}|20\d{2})\b)', after, re.I):
+        return True
+    if in_citation_context and _looks_like_rendered_citation(text):
+        if re.match(r'^\s*,?\s*(?:\([^()]*\)|(?:pp?\.?\s*)?\d+\s*[.)]?\s*$)', after, re.I):
             return True
     return False
 
@@ -1230,9 +1285,10 @@ def _extract_parenthetical_citation_after(text: str, pos: int) -> tuple[str, int
 def _extract_quotations_from_parsed(
     body_items: list[_DraftParagraph],
     notes: dict[tuple[str, str], _DraftNote],
-) -> list[DraftQuotation]:
-    """Convert normalized body/blockquote/footnote items into DraftQuotation records."""
+) -> tuple[list[DraftQuotation], int]:
+    """Convert normalized body/blockquote/footnote items into `(items[:MAX_DRAFT_ITEMS], total_found)`."""
     items: list[DraftQuotation] = []
+    total_found = 0
     last_cited_author = ''
     last_cited_title = ''
 
@@ -1248,7 +1304,7 @@ def _extract_quotations_from_parsed(
         # Split citation portion from any trailing quoted sentence inside the footnote
         citation_part = ntext
         for qs, qe, _qtxt in _find_quoted_spans(ntext):
-            if not _is_citation_title_span(ntext, qs, qe, note.zotero_spans):
+            if not _is_citation_title_span(ntext, qs, qe, note.zotero_spans, in_citation_context=True):
                 citation_part = ntext[:qs].strip().rstrip(':').strip()
                 break
         author, title, loc, mentions_qi = _extract_citation_metadata(citation_part, csl_data)
@@ -1260,6 +1316,12 @@ def _extract_quotations_from_parsed(
         if title:
             last_cited_title = title
         return ntext, author, title, loc, mentions_qi, zot_flag
+
+    def add_item(factory) -> None:
+        nonlocal total_found
+        total_found += 1
+        if len(items) < MAX_DRAFT_ITEMS:
+            items.append(factory(len(items) + 1))
 
     # 1. Body & blockquote paragraphs
     for para in body_items:
@@ -1296,9 +1358,9 @@ def _extract_quotations_from_parsed(
                 outer_smart = raw_bq[0] == '“' or raw_bq[-1] == '”'
                 raw_bq = raw_bq[1:-1].strip()
             if raw_bq:
-                items.append(
-                    DraftQuotation(
-                        index=len(items) + 1,
+                add_item(
+                    lambda idx, raw_bq=raw_bq, para=para, note_label=note_label, nrefs=nrefs, citation_text=citation_text, cited_author=cited_author, cited_title=cited_title, cited_locator=cited_locator, mentions_qi=mentions_qi, zot_flag=zot_flag, outer_smart=outer_smart: DraftQuotation(
+                        index=idx,
                         area='blockquote',
                         paragraph_index=para.index,
                         note_id=nrefs[-1][2] if nrefs else None,
@@ -1320,12 +1382,20 @@ def _extract_quotations_from_parsed(
         # Regular body paragraph: find quoted spans
         spans = _find_quoted_spans(text)
         for idx, (qstart, qend, qtext) in enumerate(spans):
-            if _is_citation_title_span(text, qstart, qend, para.zotero_spans):
+            if _is_citation_title_span(text, qstart, qend, para.zotero_spans, in_citation_context=False):
                 continue
             next_qstart = spans[idx + 1][0] if idx + 1 < len(spans) else len(text)
-            # Check attached parenthetical citation or footnote ref between qend and next_qstart
+            # Check immediate parenthetical citation or adjacent footnote marker
             paren_cit = _extract_parenthetical_citation_after(text, qend)
-            attached_ref = next((ref for ref in nrefs if qend <= ref[0] <= next_qstart), None)
+            attached_ref = next(
+                (
+                    ref
+                    for ref in nrefs
+                    if qend <= ref[0] <= next_qstart
+                    and re.fullmatch(r'[\s"”\'’.,;:!?)]*', text[qend:ref[0]])
+                ),
+                None,
+            )
             word_count = len(qtext.split())
             if word_count < 3 and paren_cit is None and attached_ref is None:
                 continue
@@ -1339,7 +1409,7 @@ def _extract_quotations_from_parsed(
             note_id: str | None = None
             loc_suffix = ''
 
-            if attached_ref is not None:
+            if attached_ref is not None and (paren_cit is None or attached_ref[0] <= paren_cit[1]):
                 _off, ntype, nid = attached_ref
                 note_id = nid
                 loc_suffix = f' ({ntype} {nid})'
@@ -1356,9 +1426,9 @@ def _extract_quotations_from_parsed(
                 cited_author, cited_title, cited_locator, mentions_qi = _extract_citation_metadata(citation_text, zot_csl)
 
             outer_smart = text[qstart] == '“' or text[qend - 1] == '”'
-            items.append(
-                DraftQuotation(
-                    index=len(items) + 1,
+            add_item(
+                lambda d_idx, para=para, loc_suffix=loc_suffix, note_id=note_id, qtext=qtext, citation_text=citation_text, cited_author=cited_author, cited_title=cited_title, cited_locator=cited_locator, mentions_qi=mentions_qi, zot_flag=zot_flag, outer_smart=outer_smart: DraftQuotation(
+                    index=d_idx,
                     area='body',
                     paragraph_index=para.index,
                     note_id=note_id,
@@ -1386,7 +1456,7 @@ def _extract_quotations_from_parsed(
         csl_data = note.zotero_spans[0][2] if note.zotero_spans else None
         spans = _find_quoted_spans(ntext)
         for qstart, qend, qtext in spans:
-            if _is_citation_title_span(ntext, qstart, qend, note.zotero_spans):
+            if _is_citation_title_span(ntext, qstart, qend, note.zotero_spans, in_citation_context=True):
                 continue
             if len(qtext.split()) < 3:
                 continue
@@ -1401,9 +1471,9 @@ def _extract_quotations_from_parsed(
                 author = author or last_cited_author
                 title = title or last_cited_title
             outer_smart = ntext[qstart] == '“' or ntext[qend - 1] == '”'
-            items.append(
-                DraftQuotation(
-                    index=len(items) + 1,
+            add_item(
+                lambda d_idx, ntype=ntype, nid=nid, qtext=qtext, cit_part=cit_part, author=author, title=title, loc=loc, mentions_qi=mentions_qi, zot=(bool(note.zotero_spans) or _looks_like_rendered_citation(cit_part)), outer_smart=outer_smart: DraftQuotation(
+                    index=d_idx,
                     area=ntype,
                     paragraph_index=int(nid) if nid.isdigit() else 0,
                     note_id=nid,
@@ -1414,27 +1484,25 @@ def _extract_quotations_from_parsed(
                     cited_title=title,
                     cited_locator=loc,
                     draft_mentions_quoted_in=mentions_qi,
-                    zotero_detected=bool(note.zotero_spans) or _looks_like_rendered_citation(cit_part),
+                    zotero_detected=zot,
                     quote_sha256=compute_quote_sha256(qtext),
                     locator_sha256=compute_locator_sha256(loc),
                     had_outer_smart_quotes=outer_smart,
                 )
             )
-        if len(items) >= MAX_DRAFT_ITEMS:
-            break
 
-    return items[:MAX_DRAFT_ITEMS]
+    return items, total_found
 
 
-def parse_draft(
+def _parse_draft_with_counts(
     *,
     file_path: Path | None = None,
     raw_bytes: bytes | None = None,
     text: str | None = None,
     fmt: str | None = None,
     filename: str = '',
-) -> list[DraftQuotation]:
-    """Parse a .docx, Markdown, or plain-text draft into canonical DraftQuotation items."""
+) -> tuple[list[DraftQuotation], int]:
+    """Parse a .docx, Markdown, or plain-text draft into `(items[:MAX_DRAFT_ITEMS], total_found)`."""
     detected_fmt = (fmt or '').strip().lower()
     if detected_fmt in ('', 'auto'):
         suffix = (file_path.suffix if file_path is not None else Path(filename).suffix).lower()
@@ -1493,6 +1561,25 @@ def parse_draft(
     return _extract_quotations_from_parsed(body_items, notes)
 
 
+def parse_draft(
+    *,
+    file_path: Path | None = None,
+    raw_bytes: bytes | None = None,
+    text: str | None = None,
+    fmt: str | None = None,
+    filename: str = '',
+) -> list[DraftQuotation]:
+    """Parse a .docx, Markdown, or plain-text draft into canonical DraftQuotation items."""
+    items, _total = _parse_draft_with_counts(
+        file_path=file_path,
+        raw_bytes=raw_bytes,
+        text=text,
+        fmt=fmt,
+        filename=filename,
+    )
+    return items
+
+
 # ---------------------------------------------------------------------------
 # Scholarly alteration tokenizer, source matcher, and exact diff builder
 # ---------------------------------------------------------------------------
@@ -1520,8 +1607,40 @@ _ELLIPSIS_TOKEN_RE = re.compile(r'^(?:\[\s*(?:\.\s*\.\s*\.|…)\s*\]|\.\s*\.\s*\
 _BRACKET_CHUNK_RE = re.compile(r'\[[^\[\]\n]{1,300}\]|\[\s*(?:\.\s*\.\s*\.|…)\s*\]|\.\s*\.\s*\.|…|[^\s\[\]]+')
 
 
+def _token_trailing_punct(raw: str) -> str:
+    s = _normalize_smart(raw).strip().rstrip('"\'”’»)]')
+    if s.endswith(('...', '…')):
+        return ''
+    m = re.search(r'([.,;:!?]+)$', s)
+    return m.group(1) if m else ''
+
+
+def _token_leading_punct(raw: str) -> str:
+    s = _normalize_smart(raw).strip().lstrip('"\'“‘«[')
+    m = re.match(r'^([.,;:!?]+)', s)
+    return m.group(1) if m else ''
+
+
+def _interior_punct_matches(
+    dtok: _DraftToken,
+    stok: _SourceToken,
+    *,
+    is_first: bool,
+    is_last: bool,
+    before_ellipsis: bool,
+    after_ellipsis: bool,
+) -> bool:
+    if not after_ellipsis and not is_first:
+        if _token_leading_punct(dtok.raw) != _token_leading_punct(stok.raw):
+            return False
+    if not before_ellipsis and not is_last:
+        if _token_trailing_punct(dtok.raw) != _token_trailing_punct(stok.raw):
+            return False
+    return True
+
+
 def _tokenize_draft(quote_text: str) -> list[_DraftToken]:
-    """Tokenize a draft quotation while preserving ellipses and bracketed insertions."""
+    """Tokenize a draft quotation while preserving ellipses, brackets, and standalone punctuation."""
     cleaned = _normalize_smart(quote_text).strip()
     # Collapse ". . ." spaced ellipses into "..."
     cleaned = re.sub(r'\.\s+\.\s+\.', '...', cleaned)
@@ -1608,6 +1727,15 @@ def _tokenize_draft(quote_text: str) -> list[_DraftToken]:
         w = _strip_edge_punct(chunk)
         if w:
             tokens.append(_DraftToken(kind='word', raw=chunk, norm=w))
+        elif tokens and tokens[-1].kind != 'ellipsis' and re.search(r'[.,;:!?]', chunk):
+            prev = tokens[-1]
+            tokens[-1] = _DraftToken(
+                kind=prev.kind,
+                raw=prev.raw + chunk,
+                norm=prev.norm,
+                prefix_bracket=prev.prefix_bracket,
+                suffix_bracket=prev.suffix_bracket,
+            )
         i += 1
 
     return tokens
@@ -1622,18 +1750,30 @@ def _tokenize_source_blocks(blocks: Sequence[dict[str, Any]]) -> tuple[list[_Sou
     block_word_starts: list[int] = []
     for b_idx, block in enumerate(blocks):
         block_word_starts.append(len(tokens))
+        if block.get('is_boilerplate') or block.get('kind') in ('pagebreak', 'page_break', 'layout_marker'):
+            continue
         raw_text = _normalize_smart(str(block.get('text') or ''))
         for m in re.finditer(r'\S+', raw_text):
-            w = _strip_edge_punct(m.group(0))
+            chunk = m.group(0)
+            w = _strip_edge_punct(chunk)
             if w:
                 tokens.append(
                     _SourceToken(
-                        raw=m.group(0),
+                        raw=chunk,
                         norm=w,
                         block_idx=b_idx,
                         char_start=m.start(),
                         char_end=m.end(),
                     )
+                )
+            elif tokens and tokens[-1].block_idx == b_idx and re.search(r'[.,;:!?]', chunk):
+                prev = tokens[-1]
+                tokens[-1] = _SourceToken(
+                    raw=prev.raw + chunk,
+                    norm=prev.norm,
+                    block_idx=prev.block_idx,
+                    char_start=prev.char_start,
+                    char_end=m.end(),
                 )
     return tokens, block_word_starts
 
@@ -1658,11 +1798,17 @@ def _match_segment_at(
     seg: Sequence[_DraftToken],
     src_tokens: Sequence[_SourceToken],
     start_idx: int,
+    *,
+    is_first_segment: bool = True,
+    is_last_segment: bool = True,
 ) -> tuple[bool, int, list[str]]:
     """Try exact scholarly alignment of a non-ellipsis segment starting at `start_idx`."""
     alterations: list[str] = []
     si = start_idx
     di = 0
+    word_indices = [idx for idx, t in enumerate(seg) if t.kind in ('word', 'affix_bracket')]
+    first_word_pos = word_indices[0] if word_indices else 0
+    last_word_pos = word_indices[-1] if word_indices else len(seg) - 1
     while di < len(seg):
         dtok = seg[di]
         if dtok.kind == 'bracket':
@@ -1701,10 +1847,16 @@ def _match_segment_at(
             if not _affix_matches(dtok, src_tokens[si]):
                 return False, si, alterations
             alterations.append('bracketed_insertions')
-            si += 1
-            di += 1
-            continue
-        if dtok.norm != src_tokens[si].norm:
+        elif dtok.norm != src_tokens[si].norm:
+            return False, si, alterations
+        if not _interior_punct_matches(
+            dtok,
+            src_tokens[si],
+            is_first=(is_first_segment and di == first_word_pos),
+            is_last=(is_last_segment and di == last_word_pos),
+            before_ellipsis=(not is_last_segment and di == last_word_pos),
+            after_ellipsis=(not is_first_segment and di == first_word_pos),
+        ):
             return False, si, alterations
         si += 1
         di += 1
@@ -1768,13 +1920,19 @@ def _best_scholarly_alignment(
             candidate_starts = [0]
 
         for start_idx in candidate_starts:
-            ok, end_idx, seg_alts = _match_segment_at(first_seg, src_tokens, start_idx)
+            ok, end_idx, seg_alts = _match_segment_at(
+                first_seg,
+                src_tokens,
+                start_idx,
+                is_first_segment=True,
+                is_last_segment=(len(segments) == 1),
+            )
             if not ok:
                 continue
             pos = end_idx
             all_alts = list(seg_alts)
             all_ok = True
-            for seg in segments[1:]:
+            for seg_pos, seg in enumerate(segments[1:], start=1):
                 seg_fw = next((t for t in seg if t.kind in ('word', 'affix_bracket')), None)
                 found_next = False
                 limit = min(len(src_tokens), pos + MAX_ELLIPSIS_GAP_WORDS)
@@ -1788,7 +1946,13 @@ def _best_scholarly_alignment(
                             )
                             if not matched_fw:
                                 continue
-                    ok_s, next_end, next_alts = _match_segment_at(seg, src_tokens, cand)
+                    ok_s, next_end, next_alts = _match_segment_at(
+                        seg,
+                        src_tokens,
+                        cand,
+                        is_first_segment=False,
+                        is_last_segment=(seg_pos == len(segments) - 1),
+                    )
                     if ok_s:
                         pos = next_end
                         all_alts.extend(next_alts)
@@ -1983,14 +2147,19 @@ def _compute_precise_differences(
                 ed_trim = min(ed, st + mblocks[-1].b + mblocks[-1].size + max(0, len(seg_lower) - (mblocks[-1].a + mblocks[-1].size)))
             else:
                 st_trim, ed_trim = st, ed
-            sub_diffs, sub_tol = _diff_single_segment(seg, span_src[st_trim:ed_trim])
+            sub_diffs, sub_tol = _diff_single_segment(
+                seg,
+                span_src[st_trim:ed_trim],
+                is_first_segment=(seg_idx == 0),
+                is_last_segment=(seg_idx == len(segments) - 1),
+            )
             diffs.extend(sub_diffs)
             tolerated.extend(sub_tol)
             cursor = ed_trim
         return diffs, list(dict.fromkeys(tolerated))
 
     seg = segments[0] if segments else []
-    sub_diffs, sub_tol = _diff_single_segment(seg, span_src)
+    sub_diffs, sub_tol = _diff_single_segment(seg, span_src, is_first_segment=True, is_last_segment=True)
     tolerated.extend(sub_tol)
     return sub_diffs, list(dict.fromkeys(tolerated))
 
@@ -1998,6 +2167,9 @@ def _compute_precise_differences(
 def _diff_single_segment(
     seg: Sequence[_DraftToken],
     src_slice: Sequence[_SourceToken],
+    *,
+    is_first_segment: bool = True,
+    is_last_segment: bool = True,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     tolerated: list[str] = []
     # Keep track of bracket tokens at their draft positions so pure bracketed insertions are tolerated
@@ -2021,13 +2193,15 @@ def _diff_single_segment(
             d_norms.append(tok.norm)
     s_norms = [t.norm for t in src_slice]
 
-    # Case-insensitive alignment first, then check exact word & case match
+    # Case-insensitive alignment first, then check exact word, case, and interior punctuation match
     sm = difflib.SequenceMatcher(None, [w.casefold() for w in d_norms], [w.casefold() for w in s_norms], autojunk=False)
     differences: list[dict[str, Any]] = []
+    last_nb_idx = len(non_bracket_draft) - 1
     for tag, i1, i2, j1, j2 in sm.get_opcodes():
         if tag == 'equal':
             for k in range(i2 - i1):
-                orig_idx, dtok = non_bracket_draft[i1 + k]
+                nb_pos = i1 + k
+                _orig_idx, dtok = non_bracket_draft[nb_pos]
                 stok = src_slice[j1 + k]
                 if dtok.kind == 'affix_bracket':
                     if not _affix_matches(dtok, stok):
@@ -2035,20 +2209,45 @@ def _diff_single_segment(
                             'kind': 'replace',
                             'draft': dtok.raw,
                             'source': stok.norm,
-                            'position': i1 + k,
+                            'position': nb_pos,
                         })
                 elif dtok.norm != stok.norm:
                     differences.append({
                         'kind': 'replace',
                         'draft': dtok.norm,
                         'source': stok.norm,
-                        'position': i1 + k,
+                        'position': nb_pos,
+                    })
+                elif not _interior_punct_matches(
+                    dtok,
+                    stok,
+                    is_first=(is_first_segment and nb_pos == 0),
+                    is_last=(is_last_segment and nb_pos == last_nb_idx),
+                    before_ellipsis=(not is_last_segment and nb_pos == last_nb_idx),
+                    after_ellipsis=(not is_first_segment and nb_pos == 0),
+                ):
+                    differences.append({
+                        'kind': 'replace',
+                        'draft': _normalize_smart(dtok.raw).strip('"\'”’»“‘«'),
+                        'source': _normalize_smart(stok.raw).strip('"\'”’»“‘«'),
+                        'position': nb_pos,
                     })
         elif tag == 'replace':
-            # Check if a single source pronoun was replaced by an adjacent standalone bracket insertion
+            # Check if a single source pronoun was replaced by an adjacent standalone bracket insertion:
+            # account ONLY for that single pronoun and still report any unbracketed extra draft words.
             if (j2 - j1) == 1 and s_norms[j1].casefold() in _PRONOUN_SUBSTITUTES:
-                # Was there a bracket token right adjacent to i1?
-                if i1 < len(non_bracket_draft) and (non_bracket_draft[i1][0] - 1 in bracket_positions):
+                bracket_adjacent = (
+                    (i1 < len(non_bracket_draft) and (non_bracket_draft[i1][0] - 1 in bracket_positions))
+                    or (i2 > i1 and (non_bracket_draft[i2 - 1][0] + 1 in bracket_positions))
+                )
+                if bracket_adjacent:
+                    if i2 > i1:
+                        differences.append({
+                            'kind': 'insert',
+                            'draft': ' '.join(d_norms[i1:i2]),
+                            'source': '',
+                            'position': i1,
+                        })
                     continue
             draft_phrase = ' '.join(d_norms[i1:i2])
             source_phrase = ' '.join(s_norms[j1:j2])
@@ -2123,15 +2322,20 @@ def _detect_embedded_quotation(
     matched_ids = {b['id'] for b in matched_blocks}
     segments = segments_for_passage(passage_row['id'], edits, passage_blocks)
 
-    # 1. Explicit segment or passage curation evidence
+    # 1. Explicit segment or passage curation evidence (only when curated as a quotation or explicit secondary quote)
     for seg in segments:
-        seg_ids = {b['id'] for b in seg.get('blocks', [])}
-        if not (matched_ids & seg_ids):
+        seg_blocks = [b for b in seg.get('blocks', []) if b.get('id') in matched_ids]
+        if not seg_blocks:
             continue
         seg_type = str(seg.get('text_type') or '')
         seg_attr = str(seg.get('attribution') or '').strip()
-        if seg_type == 'quotation' or (
-            seg_attr
+        block_has_quote_mark = any(
+            str(b.get('text_type') or '') == 'quotation' or str(b.get('kind') or '') in ('quotation', 'blockquote')
+            for b in seg_blocks
+        )
+        if seg_type == 'quotation' or seg.get('is_quotation') or (
+            block_has_quote_mark
+            and seg_attr
             and seg_type != 'scripture'
             and seg_attr.casefold() != work_author.casefold()
             and 'unverified' not in seg_attr.casefold()
@@ -2232,6 +2436,16 @@ def _extract_attribution_phrase(text: str) -> str:
     return ''
 
 
+def _note_block_anchors(blk: dict[str, Any]) -> set[str]:
+    loc = blk.get('locator') or {}
+    anchors: list[Any] = []
+    for key in ('note_id', 'element_id', 'bookmark'):
+        val = loc.get(key)
+        anchors.extend(val if isinstance(val, list) else [val])
+    anchors.extend(blk.get('bookmarks') or [])
+    return {str(v) for v in anchors if v is not None and str(v)}
+
+
 def _extract_attribution_name_from_blocks(
     db: Any,
     work_id: str,
@@ -2251,21 +2465,53 @@ def _extract_attribution_name_from_blocks(
         attr = _extract_attribution_phrase(next_text)
         if attr:
             return attr
-    # Check linked note_refs in the source's note blocks
+    # Check linked note_refs using (file_id, member, anchor) matching native_notes
     note_refs = target_block.get('note_refs') or []
-    note_ids = [
-        str(ref.get('id') or (ref.get('target') or {}).get('note_id') or '').strip()
-        for ref in note_refs
-        if isinstance(ref, dict)
-    ]
-    note_ids = [nid for nid in note_ids if nid]
-    if note_ids:
+    src_file_id = target_block.get('file_id')
+    src_member = (target_block.get('locator') or {}).get('member')
+    ref_targets: list[tuple[str | None, str | None, str]] = []
+    for ref in note_refs:
+        if not isinstance(ref, dict):
+            continue
+        target = ref.get('target') or {}
+        if not isinstance(target, dict):
+            target = {}
+        if target.get('external_href'):
+            continue
+        anchor = target.get('note_id') or target.get('element_id') or target.get('bookmark')
+        if anchor is None or not isinstance(anchor, (str, int)):
+            anchor = ref.get('id')
+        if anchor is None or not str(anchor).strip():
+            continue
+        ref_member = target.get('member') or src_member
+        ref_targets.append((src_file_id, ref_member, str(anchor).strip()))
+    if ref_targets:
+        notes_by_key: dict[tuple[str | None, str | None, str], list[dict[str, Any]]] = {}
         for blk in block_records.iter_blocks_for_work(db, work_id):
             loc = blk.get('locator') or {}
-            if blk.get('kind') == 'note' and str(loc.get('note_id') or '') in note_ids:
-                note_txt = _collapse_ws(str(blk.get('text') or ''))
-                if note_txt:
-                    return note_txt[:160]
+            is_note = blk.get('kind') == 'note' or loc.get('note_id') is not None
+            if not is_note:
+                continue
+            b_file = blk.get('file_id')
+            b_member = loc.get('member')
+            for anc in _note_block_anchors(blk):
+                notes_by_key.setdefault((b_file, b_member, anc), []).append(blk)
+        matched_notes: list[dict[str, Any]] = []
+        seen_bids: set[str] = set()
+        for tkey in ref_targets:
+            cands = notes_by_key.get(tkey, [])
+            if len(cands) != 1:
+                # Ambiguous or unresolved within (file_id, member, anchor): do not guess across files/chapters
+                continue
+            cand = cands[0]
+            cid = str(cand.get('id') or f"{cand.get('file_id')}:{cand.get('ordinal')}")
+            if cid not in seen_bids:
+                seen_bids.add(cid)
+                matched_notes.append(cand)
+        if len(matched_notes) == 1:
+            note_txt = _collapse_ws(str(matched_notes[0].get('text') or ''))
+            if note_txt:
+                return note_txt[:160]
     return ''
 
 
@@ -2302,6 +2548,115 @@ def _norm_std_ref(val: str) -> str:
     cleaned = re.sub(r'\s*[–-]\s*', '-', cleaned)
     cleaned = re.sub(r'\s*:\s*', ':', cleaned)
     return cleaned
+
+
+def _roman_to_int(token: str) -> int | None:
+    vals = {'i': 1, 'v': 5, 'x': 10, 'l': 50, 'c': 100, 'd': 500, 'm': 1000}
+    s = token.casefold().strip()
+    if not s or not all(ch in vals for ch in s):
+        return None
+    total = 0
+    prev = 0
+    for ch in reversed(s):
+        v = vals[ch]
+        total = total - v if v < prev else total + v
+        prev = v
+    return total
+
+
+def _parse_ref_parts(part: str) -> tuple[str, tuple[tuple[int, int] | int | str, ...]]:
+    cleaned = _norm_std_ref(part)
+    m = re.match(r'^([a-z][a-z\s.]{0,40}?)\s+(\d.+)$', cleaned)
+    if m:
+        prefix = re.sub(r'\s+', ' ', m.group(1).strip().rstrip('.'))
+        rest = m.group(2).strip()
+    else:
+        prefix = ''
+        rest = cleaned
+    comps: list[tuple[int, int] | int | str] = []
+    for raw_c in re.split(r'[.:]+', rest):
+        c = raw_c.strip()
+        if not c:
+            continue
+        rm = re.fullmatch(r'(\d+)-(\d+)', c)
+        if rm:
+            a, b = int(rm.group(1)), int(rm.group(2))
+            comps.append((min(a, b), max(a, b)))
+        elif c.isdigit():
+            comps.append(int(c))
+        else:
+            rval = _roman_to_int(c)
+            comps.append(rval if rval is not None else c)
+    return prefix, tuple(comps)
+
+
+def _std_ref_single_matches(draft_val: str, source_val: str) -> bool:
+    d_norm = _norm_std_ref(draft_val)
+    s_norm = _norm_std_ref(source_val)
+    if not d_norm or not s_norm:
+        return False
+    if d_norm == s_norm:
+        return True
+    # Handle hyphenated full reference range on source, e.g. "1.2.1-1.2.5" vs "1.2.3"
+    if '-' in s_norm and re.fullmatch(r'[^-]+-[^-]+', s_norm):
+        s_lo_raw, s_hi_raw = s_norm.split('-', 1)
+        p_lo, c_lo = _parse_ref_parts(s_lo_raw)
+        p_hi, c_hi = _parse_ref_parts(s_hi_raw)
+        p_d, c_d = _parse_ref_parts(d_norm)
+        if c_lo and c_hi and len(c_lo) == len(c_hi) == len(c_d):
+            if (not p_d or not p_lo or p_d == p_lo) and all(isinstance(x, int) for x in (*c_lo, *c_hi, *c_d)):
+                if c_lo <= c_d <= c_hi:
+                    return True
+    d_prefix, d_comps = _parse_ref_parts(d_norm)
+    s_prefix, s_comps = _parse_ref_parts(s_norm)
+    if not d_comps or not s_comps:
+        return d_norm == s_norm
+    if d_prefix and s_prefix and d_prefix != s_prefix:
+        return False
+    if d_prefix != s_prefix and (d_prefix or s_prefix):
+        return False
+    if len(d_comps) != len(s_comps):
+        return False
+    for dc, sc in zip(d_comps, s_comps, strict=True):
+        if isinstance(sc, tuple):
+            if isinstance(dc, tuple):
+                if not (sc[0] <= dc[0] and dc[1] <= sc[1]):
+                    return False
+            elif isinstance(dc, int):
+                if not (sc[0] <= dc <= sc[1]):
+                    return False
+            else:
+                return False
+        elif isinstance(dc, tuple):
+            return False
+        elif dc != sc:
+            return False
+    return True
+
+
+def _std_ref_matches(draft_val: str, source_val: str) -> bool:
+    source_parts = [p.strip() for p in re.split(r'\s*[,;]\s*', source_val) if p.strip()]
+    return any(_std_ref_single_matches(draft_val, sp) for sp in (source_parts or [source_val]))
+
+
+def _section_locator_matches(draft_val: str, source_val: str) -> bool:
+    d_sec = _norm_heading_or_chapter(draft_val)
+    s_sec = _norm_heading_or_chapter(source_val)
+    if not d_sec or not s_sec:
+        return False
+    if d_sec == s_sec:
+        return True
+    # Pure numeric or Roman chapter/section numbers must match whole leading number boundaries, never 1 in 10
+    if re.fullmatch(r'(?:\d+(?:\.\d+)*|[ivxlcdm]+)', d_sec):
+        if d_sec.isdigit():
+            pattern = rf'^(?:chapter|section|part|book)?\s*0*{re.escape(d_sec)}(?!\d|\.\d)(?=$|[\s:.,;–-])'
+            return bool(re.match(pattern, s_sec, re.I))
+        pattern = rf'^(?:chapter|section|part|book)?\s*{re.escape(d_sec)}(?=$|[\s:.,;–-])'
+        return bool(re.match(pattern, s_sec, re.I))
+    # Phrase heading match on word boundaries (with numeric boundary safety for "part 1" vs "part 10")
+    if len(d_sec) >= 3:
+        return bool(re.search(rf'(?<![A-Za-z0-9]){re.escape(d_sec)}(?![A-Za-z0-9])', s_sec))
+    return False
 
 
 def _check_locator_against_ladder(
@@ -2351,6 +2706,12 @@ def _check_locator_against_ladder(
     uses_witness = origin == 'page_witness'
     expected_display = str(resolved.get('display') or resolved.get('value') or '').strip()
     source_value = str(resolved.get('value') or '').strip()
+    is_pending = (
+        resolved.get('status') == 'pending_verification'
+        or bool(resolved.get('partial_coverage'))
+        or bool(resolved.get('has_conflict'))
+    )
+    ladder_reason = str(resolved.get('ladder_reason') or resolved.get('evidence') or '').strip()
 
     def build_result(matched: bool, reason: str) -> dict[str, Any]:
         return {
@@ -2358,6 +2719,9 @@ def _check_locator_against_ladder(
             'reason': reason,
             'ladder_rung': rung,
             'uses_page_witness': uses_witness,
+            'pending_verification': is_pending or (rung == 'printed_page' and resolved.get('verified') is False),
+            'partial_coverage': bool(resolved.get('partial_coverage')),
+            'has_conflict': bool(resolved.get('has_conflict')),
             'locator_source': origin,
             'locator_source_label': str(resolved.get('origin_label') or rung.replace('_', ' ').capitalize()),
             'draft_locator': draft_locator,
@@ -2397,21 +2761,35 @@ def _check_locator_against_ladder(
             )
         d_norm = _norm_page_range(draft_val)
         s_norm = _norm_page_range(source_value)
-        if d_norm == s_norm:
-            reason = (
-                f'Matches same-edition page witness “{resolved["witness"]["witness_identity"]}” (printed page {source_value}).'
-                if uses_witness and isinstance(resolved.get('witness'), dict)
-                else f'Matches source printed page {source_value}.'
-            )
-            return build_result(True, reason)
         d_rng = _parse_int_range(d_norm)
         s_rng = _parse_int_range(s_norm)
-        if d_rng is not None and s_rng is not None and d_rng[0] <= s_rng[1] and s_rng[0] <= d_rng[1] and (d_rng == s_rng or s_rng[0] <= d_rng[0] <= d_rng[1] <= s_rng[1]):
-            reason = (
-                f'Matches same-edition page witness (printed page {source_value}).'
-                if uses_witness
-                else f'Matches source printed page range {source_value}.'
+        values_match = (d_norm == s_norm) or (
+            d_rng is not None and s_rng is not None and d_rng[0] <= s_rng[0] and s_rng[1] <= d_rng[1]
+        )
+        if is_pending or resolved.get('verified') is not True:
+            detail = ladder_reason or 'Printed page candidate on the source copy requires verification.'
+            if values_match:
+                return build_result(
+                    False,
+                    f'Draft cites page {draft_val}, matching candidate {source_value}, which is unverified or incomplete ({detail}).',
+                )
+            return build_result(
+                False,
+                f'Draft cites page {draft_val}, while the unverified source page candidate is {source_value} ({detail}).',
             )
+        if values_match:
+            if d_norm == s_norm:
+                reason = (
+                    f'Matches same-edition page witness “{resolved["witness"]["witness_identity"]}” (printed page {source_value}).'
+                    if uses_witness and isinstance(resolved.get('witness'), dict)
+                    else f'Matches source printed page {source_value}.'
+                )
+            else:
+                reason = (
+                    f'Covers same-edition page witness (printed page {source_value}).'
+                    if uses_witness
+                    else f'Covers source printed page range {source_value}.'
+                )
             return build_result(True, reason)
         label_prefix = 'same-edition page witness' if uses_witness else 'source printed page'
         return build_result(
@@ -2425,9 +2803,13 @@ def _check_locator_against_ladder(
                 False,
                 f'Source has no printed page and resolves to standard reference {expected_display} (ladder rung 2), but draft cited {draft_locator.get("raw", draft_val)}.',
             )
-        d_std = _norm_std_ref(draft_val)
-        s_std = _norm_std_ref(source_value)
-        if d_std == s_std or (s_std in d_std or d_std in s_std):
+        if is_pending:
+            detail = ladder_reason or 'Standard reference on the source copy requires verification.'
+            return build_result(
+                False,
+                f'Draft cites standard reference “{draft_val}”, which matches an unverified/pending standard reference ({detail}).',
+            )
+        if _std_ref_matches(draft_val, source_value):
             return build_result(True, f'Matches standard reference {expected_display}.')
         return build_result(
             False,
@@ -2441,12 +2823,7 @@ def _check_locator_against_ladder(
                 f'Draft cites printed page {draft_val}, but this source copy has no printed page markers or same-edition page witness; ladder falls back to {expected_display}.',
             )
         if draft_type in ('chapter', 'section', 'paragraph'):
-            d_sec = _norm_heading_or_chapter(draft_val)
-            s_sec = _norm_heading_or_chapter(source_value)
-            if d_sec == s_sec or (d_sec and d_sec in s_sec) or (s_sec and s_sec in d_sec):
-                return build_result(True, f'Matches {rung.replace("_", " ")} locator {expected_display}.')
-            # Also allow matching chapter number against "Chapter N..." heading
-            if d_sec.isdigit() and re.match(rf'^(?:chapter\s+)?0*{re.escape(d_sec)}\b', s_sec, re.I):
+            if _section_locator_matches(draft_val, source_value):
                 return build_result(True, f'Matches {rung.replace("_", " ")} locator {expected_display}.')
             return build_result(
                 False,
@@ -2468,22 +2845,73 @@ def _check_locator_against_ladder(
 # ---------------------------------------------------------------------------
 
 
+def _author_matches_text(cited_author: str, candidate_text: str) -> bool:
+    ca = _collapse_ws(cited_author).casefold()
+    cand = _collapse_ws(candidate_text).casefold()
+    if not ca or not cand:
+        return False
+    if ca in cand:
+        return True
+    parts = [re.sub(r'[^a-z0-9]', '', p) for p in ca.split()]
+    parts = [p for p in parts if len(p) >= 2]
+    if not parts:
+        return False
+    last_name = parts[-1]
+    return bool(re.search(rf'(?<![a-z0-9]){re.escape(last_name)}(?![a-z0-9])', cand))
+
+
+def _title_matches_text(cited_title: str, candidate_title: str) -> bool:
+    ct = _collapse_ws(cited_title).strip('“”"\'.,;: ').casefold()
+    wt = _collapse_ws(candidate_title).strip('“”"\'.,;: ').casefold()
+    if not ct or not wt:
+        return False
+    if ct == wt:
+        return True
+    if len(ct) >= 4 and re.search(rf'(?<![a-z0-9]){re.escape(ct)}(?![a-z0-9])', wt):
+        return True
+    if len(wt) >= 4 and re.search(rf'(?<![a-z0-9]){re.escape(wt)}(?![a-z0-9])', ct):
+        return True
+    return False
+
+
 def _work_matches_citation(work: dict[str, Any], cited_author: str, cited_title: str) -> int:
     """Return a match score (0 = no hint match, >0 = matching author/title)."""
     score = 0
     if cited_author:
-        ca = cited_author.casefold()
-        w_author = str(work.get('author') or '').casefold()
-        contrib_names = ' '.join(str(c.get('name') or '') for c in work.get('contributors', [])).casefold()
-        last_name = ca.split()[-1] if ca.split() else ca
-        if ca in w_author or last_name in w_author or last_name in contrib_names:
+        w_author = str(work.get('author') or '')
+        contrib_names = ' '.join(str(c.get('name') or '') for c in work.get('contributors', []))
+        if _author_matches_text(cited_author, w_author) or _author_matches_text(cited_author, contrib_names):
             score += 2
     if cited_title:
-        ct = cited_title.casefold()
-        w_title = str(work.get('title') or '').casefold()
-        if ct in w_title or w_title in ct:
+        w_title = str(work.get('title') or '')
+        if _title_matches_text(cited_title, w_title):
             score += 3
     return score
+
+
+def _citation_attribution_conflicts(
+    work: dict[str, Any],
+    section: dict[str, Any],
+    cited_author: str,
+    cited_title: str,
+) -> bool:
+    """Return True when the draft's cited author or title conflicts with the matched source."""
+    if cited_author:
+        w_author = str(work.get('author') or '')
+        contrib_names = ' '.join(str(c.get('name') or '') for c in work.get('contributors', []))
+        sec_attr = str(section.get('attribution') or '')
+        if not (
+            _author_matches_text(cited_author, w_author)
+            or _author_matches_text(cited_author, contrib_names)
+            or _author_matches_text(cited_author, sec_attr)
+        ):
+            return True
+    if cited_title:
+        w_title = str(work.get('title') or '')
+        sec_title = str(section.get('title') or '')
+        if not (_title_matches_text(cited_title, w_title) or _title_matches_text(cited_title, sec_title)):
+            return True
+    return False
 
 
 def _search_and_match_quotation(
@@ -2493,6 +2921,10 @@ def _search_and_match_quotation(
     works: dict[str, dict[str, Any]],
     catalog: dict[str, Any],
     edits: dict[tuple[str, str], dict[str, Any]],
+    db: Any,
+    db_works: dict[str, dict[str, Any]],
+    sections_cache: dict[str, dict[str, Any]],
+    blocks_cache: dict[str, list[dict[str, Any]]],
 ) -> dict[str, Any]:
     """Match one DraftQuotation against the library using local FTS5 + scholarly span alignment."""
     draft_tokens = _tokenize_draft(draft_q.quote_text)
@@ -2515,185 +2947,225 @@ def _search_and_match_quotation(
     }
     cited_work_ids = [wid for wid, sc in cited_work_scores.items() if sc > 0]
 
-    best: dict[str, Any] | None = None
-    best_key: tuple[int, float, int, float] = (-1, -1.0, -1, -1.0)
+    candidate_rows: list[Any] = []
+    seen_pids: set[str] = set()
+    is_sharded = getattr(db, 'is_sharded', False)
 
-    with lib._db() as db:
-        db_works = {r['id']: json.loads(r['data']) for r in db.execute('SELECT id, data FROM works')}
-        candidate_rows: list[Any] = []
-        seen_pids: set[str] = set()
-        is_sharded = getattr(db, 'is_sharded', False)
+    if query_terms:
+        fts_terms = ['"' + t.replace('"', '""') + '"' for t in query_terms[:16]]
+        if is_sharded:
+            rows = db.search_passages_fts(fts_terms, limit=150)
+        else:
+            cond = ' OR '.join(fts_terms)
+            rows = db.execute(
+                'SELECT p.*, bm25(passage_fts, 1, 2, 1) rank '
+                'FROM passage_fts JOIN passages p ON p.rowid = passage_fts.rowid '
+                'WHERE passage_fts MATCH ? AND p.boilerplate = 0 '
+                'ORDER BY rank LIMIT 150',
+                (cond,),
+            ).fetchall()
+        for r in rows:
+            if r['id'] not in seen_pids:
+                seen_pids.add(r['id'])
+                candidate_rows.append(r)
 
-        if query_terms:
-            fts_terms = ['"' + t.replace('"', '""') + '"' for t in query_terms[:16]]
-            if is_sharded:
-                rows = db.search_passages_fts(fts_terms, limit=150)
-            else:
-                cond = ' OR '.join(fts_terms)
-                rows = db.execute(
-                    'SELECT p.*, bm25(passage_fts, 1, 2, 1) rank '
-                    'FROM passage_fts JOIN passages p ON p.rowid = passage_fts.rowid '
-                    'WHERE passage_fts MATCH ? AND p.boilerplate = 0 '
-                    'ORDER BY rank LIMIT 150',
-                    (cond,),
+    # Also inspect passages from explicitly cited works in case FTS rank missed a short/drifted quote
+    if cited_work_ids:
+        target_wids = cited_work_ids[:5]
+        if is_sharded:
+            for _wid, sdb in db.iter_work_shards(target_wids):
+                wrows = sdb.execute(
+                    'SELECT * FROM passages WHERE work_id = ? AND boilerplate = 0 LIMIT 120',
+                    (_wid,),
                 ).fetchall()
-            for r in rows:
-                if r['id'] not in seen_pids:
-                    seen_pids.add(r['id'])
-                    candidate_rows.append(r)
+                for r in wrows:
+                    if r['id'] not in seen_pids:
+                        seen_pids.add(r['id'])
+                        candidate_rows.append(r)
+        else:
+            for wid in target_wids:
+                wrows = db.execute(
+                    'SELECT * FROM passages WHERE work_id = ? AND boilerplate = 0 LIMIT 120',
+                    (wid,),
+                ).fetchall()
+                for r in wrows:
+                    if r['id'] not in seen_pids:
+                        seen_pids.add(r['id'])
+                        candidate_rows.append(r)
 
-        # Also inspect passages from explicitly cited works in case FTS rank missed a short/drifted quote
-        if cited_work_ids:
-            target_wids = cited_work_ids[:5]
-            if is_sharded:
-                for _wid, sdb in db.iter_work_shards(target_wids):
-                    wrows = sdb.execute(
-                        'SELECT * FROM passages WHERE work_id = ? AND boilerplate = 0 LIMIT 120',
-                        (_wid,),
-                    ).fetchall()
-                    for r in wrows:
-                        if r['id'] not in seen_pids:
-                            seen_pids.add(r['id'])
-                            candidate_rows.append(r)
-            else:
-                for wid in target_wids:
-                    wrows = db.execute(
-                        'SELECT * FROM passages WHERE work_id = ? AND boilerplate = 0 LIMIT 120',
-                        (wid,),
-                    ).fetchall()
-                    for r in wrows:
-                        if r['id'] not in seen_pids:
-                            seen_pids.add(r['id'])
-                            candidate_rows.append(r)
+    scored_candidates: list[tuple[tuple[int, float, int, float], dict[str, Any]]] = []
+    best_wording_key: tuple[int, float, int, float] = (-1, -1.0, -1, -1.0)
 
-        for row in candidate_rows:
-            work = works.get(row['work_id'])
-            db_work = db_works.get(row['work_id'])
-            if work is None or db_work is None:
-                continue
-            try:
-                row_data = json.loads(row['data'])
-            except ValueError:
-                continue
-            if not lib._current_files(row_data, db_work):
-                continue
+    for row in candidate_rows:
+        work = works.get(row['work_id'])
+        db_work = db_works.get(row['work_id'])
+        if work is None or db_work is None:
+            continue
+        try:
+            row_data = json.loads(row['data'])
+        except ValueError:
+            continue
+        if not lib._current_files(row_data, db_work):
+            continue
 
+        pid = row['id']
+        passage_blocks = blocks_cache.get(pid)
+        if passage_blocks is None:
             passage_blocks = block_records.blocks_in_range(
                 db, row['work_id'], row['first_ordinal'], row['last_ordinal']
             )
-            if not passage_blocks:
-                continue
+            blocks_cache[pid] = passage_blocks
+        if not passage_blocks:
+            continue
 
-            alignment = _best_scholarly_alignment(
-                draft_q.quote_text,
-                passage_blocks,
-                has_outer_smart_quotes=draft_q.had_outer_smart_quotes,
-            )
-            if alignment is None:
-                continue
-
-            src_tokens, _ = _tokenize_source_blocks(passage_blocks)
-            s0 = alignment['start_token']
-            s1 = max(s0 + 1, alignment['end_token'])
-            matched_block_indices = sorted({
-                src_tokens[k].block_idx
-                for k in range(s0, min(s1, len(src_tokens)))
-            })
-            matched_blocks = [passage_blocks[idx] for idx in matched_block_indices if 0 <= idx < len(passage_blocks)]
-            if not matched_blocks:
-                matched_blocks = passage_blocks[:1]
-
-            work_hint_score = cited_work_scores.get(row['work_id'], 0)
-            cand_key = (
-                1 if alignment['exact'] else 0,
-                float(alignment['score']),
-                work_hint_score,
-                float(alignment['content_overlap']),
-            )
-            if cand_key > best_key:
-                best_key = cand_key
-                best = {
-                    'row': row,
-                    'work': work,
-                    'passage_blocks': passage_blocks,
-                    'matched_blocks': matched_blocks,
-                    'alignment': alignment,
-                    'work_hint_score': work_hint_score,
-                }
-
-        if best is None:
-            return {
-                'matched': False,
-                'status': 'not_in_library',
-                'issues': ['not_in_library'],
-                'wording_check': {
-                    'matched': False,
-                    'exact': False,
-                    'alterations_tolerated': [],
-                    'matched_source_text': '',
-                    'differences': [],
-                    'diff_summary': 'No matching source passage was found in the current library.',
-                },
-                'locator_check': {
-                    'matched': False,
-                    'reason': 'Source passage was not found in the current library.',
-                    'ladder_rung': 'unavailable',
-                    'uses_page_witness': False,
-                    'locator_source': 'unavailable',
-                    'locator_source_label': 'Unavailable',
-                    'draft_locator': draft_q.cited_locator,
-                    'source_locator': None,
-                    'warnings': [],
-                },
-                'quoted_in': None,
-                'source_match': None,
-            }
-
-        row = best['row']
-        work = best['work']
-        passage_blocks = best['passage_blocks']
-        matched_blocks = best['matched_blocks']
-        alignment = best['alignment']
-
-        section_row = db.execute('SELECT data FROM sections WHERE id = ?', (row['section_id'],)).fetchone()
-        section = json.loads(section_row['data']) if section_row else {'id': row['section_id'], 'title': row['section_title']}
-
-        # Detect embedded quotation ("quoted in")
-        embedded = _detect_embedded_quotation(
-            db=db,
-            work=work,
-            section=section,
-            passage_row=row,
-            passage_blocks=passage_blocks,
-            matched_blocks=matched_blocks,
-            matched_source_text=alignment['matched_source_text'],
-            edits=edits,
-            draft_mentions_quoted_in=draft_q.draft_mentions_quoted_in,
+        alignment = _best_scholarly_alignment(
+            draft_q.quote_text,
+            passage_blocks,
+            has_outer_smart_quotes=draft_q.had_outer_smart_quotes,
         )
+        if alignment is None:
+            continue
 
-    # Check locator against the work's resolved citation locator ladder
-    locator_check = _check_locator_against_ladder(
-        lib,
+        src_tokens, _ = _tokenize_source_blocks(passage_blocks)
+        s0 = alignment['start_token']
+        s1 = max(s0 + 1, alignment['end_token'])
+        matched_block_indices = [
+            src_tokens[k].block_idx
+            for k in range(s0, min(s1, len(src_tokens)))
+        ]
+        if matched_block_indices:
+            b_lo = max(0, min(matched_block_indices))
+            b_hi = min(len(passage_blocks) - 1, max(matched_block_indices))
+            matched_blocks = passage_blocks[b_lo : b_hi + 1]
+        else:
+            matched_blocks = passage_blocks[:1]
+
+        work_hint_score = cited_work_scores.get(row['work_id'], 0)
+        cand_key = (
+            1 if alignment['exact'] else 0,
+            float(alignment['score']),
+            work_hint_score,
+            float(alignment['content_overlap']),
+        )
+        cand_obj = {
+            'row': row,
+            'work': work,
+            'passage_blocks': passage_blocks,
+            'matched_blocks': matched_blocks,
+            'alignment': alignment,
+            'work_hint_score': work_hint_score,
+        }
+        scored_candidates.append((cand_key, cand_obj))
+        if cand_key > best_wording_key:
+            best_wording_key = cand_key
+
+    if not scored_candidates:
+        return {
+            'matched': False,
+            'status': 'not_in_library',
+            'issues': ['not_in_library'],
+            'wording_check': {
+                'matched': False,
+                'exact': False,
+                'alterations_tolerated': [],
+                'matched_source_text': '',
+                'differences': [],
+                'diff_summary': 'No matching source passage was found in the current library.',
+            },
+            'locator_check': {
+                'matched': False,
+                'reason': 'Source passage was not found in the current library.',
+                'ladder_rung': 'unavailable',
+                'uses_page_witness': False,
+                'locator_source': 'unavailable',
+                'locator_source_label': 'Unavailable',
+                'draft_locator': draft_q.cited_locator,
+                'source_locator': None,
+                'warnings': [],
+            },
+            'quoted_in': None,
+            'source_match': None,
+        }
+
+    top_candidates = [c for key, c in scored_candidates if key == best_wording_key]
+
+    def _section_for(cand_row: Any) -> dict[str, Any]:
+        sid = cand_row['section_id']
+        sec = sections_cache.get(sid)
+        if sec is None:
+            section_row = db.execute('SELECT data FROM sections WHERE id = ?', (sid,)).fetchone()
+            sec = json.loads(section_row['data']) if section_row else {'id': sid, 'title': cand_row['section_title']}
+            sections_cache[sid] = sec
+        return sec
+
+    # Disambiguate wording-tied candidates using locator agreement (and attribution consistency)
+    best = top_candidates[0]
+    section = _section_for(best['row'])
+    locator_check: dict[str, Any] | None = None
+    if len(top_candidates) > 1:
+        best_tie_rank = (-1, -1)
+        for cand in top_candidates[:12]:
+            c_sec = _section_for(cand['row'])
+            c_loc = _check_locator_against_ladder(
+                lib,
+                work=cand['work'],
+                section=c_sec,
+                passage_row=cand['row'],
+                matched_blocks=cand['matched_blocks'],
+                catalog=catalog,
+                edits=edits,
+                draft_locator=draft_q.cited_locator,
+            )
+            c_attr_ok = 0 if _citation_attribution_conflicts(
+                cand['work'], c_sec, draft_q.cited_author, draft_q.cited_title
+            ) else 1
+            c_rank = (c_attr_ok, 1 if c_loc['matched'] else 0)
+            if c_rank > best_tie_rank:
+                best_tie_rank = c_rank
+                best = cand
+                section = c_sec
+                locator_check = c_loc
+
+    row = best['row']
+    work = best['work']
+    passage_blocks = best['passage_blocks']
+    matched_blocks = best['matched_blocks']
+    alignment = best['alignment']
+
+    # Detect embedded quotation ("quoted in")
+    embedded = _detect_embedded_quotation(
+        db=db,
         work=work,
         section=section,
         passage_row=row,
+        passage_blocks=passage_blocks,
         matched_blocks=matched_blocks,
-        catalog=catalog,
+        matched_source_text=alignment['matched_source_text'],
         edits=edits,
-        draft_locator=draft_q.cited_locator,
+        draft_mentions_quoted_in=draft_q.draft_mentions_quoted_in,
     )
 
-    # Check if the draft explicitly cited a DIFFERENT book than the matched work
-    if (
-        (draft_q.cited_title or draft_q.cited_author)
-        and best['work_hint_score'] == 0
-        and cited_work_ids
-    ):
+    if locator_check is None:
+        locator_check = _check_locator_against_ladder(
+            lib,
+            work=work,
+            section=section,
+            passage_row=row,
+            matched_blocks=matched_blocks,
+            catalog=catalog,
+            edits=edits,
+            draft_locator=draft_q.cited_locator,
+        )
+
+    # Reject attribution mismatch whenever cited author or title conflicts with the matched work,
+    # even when the cited book is absent from the catalog (cited_work_ids empty).
+    if _citation_attribution_conflicts(work, section, draft_q.cited_author, draft_q.cited_title):
+        cited_desc = ', '.join(p for p in (draft_q.cited_author, draft_q.cited_title) if p)
         locator_check = {
             **locator_check,
             'matched': False,
             'reason': (
-                f'Draft citation names “{draft_q.cited_author or draft_q.cited_title}”, '
+                f'Draft citation names “{cited_desc}”, '
                 f'but this wording was matched in “{work["title"]}” ({work["author"]}).'
             ),
         }
@@ -2854,6 +3326,8 @@ def _append_acknowledgment_event_locked(lib: Any, event: dict[str, Any]) -> None
     path.parent.mkdir(parents=True, exist_ok=True)
     assert_ordinary_path(path.parent, 'Private library state directory', expect_dir=True)
     existed = assert_ordinary_path(path, 'Quotation-check acknowledgments store', expect_dir=False)
+    line_bytes = (json.dumps(event, ensure_ascii=False, sort_keys=True) + '\n').encode('utf-8')
+    current_size = 0
 
     # Repair any torn trailing line before appending
     if existed:
@@ -2870,6 +3344,7 @@ def _append_acknowledgment_event_locked(lib: Any, event: dict[str, Any]) -> None
                 raise PolicyConfigurationError('Quotation-check acknowledgments store must be an ordinary file.')
             if fst.st_size == 0:
                 _fsync_dir(path.parent)
+                current_size = 0
             else:
                 if fst.st_size > MAX_ACK_STORE_BYTES:
                     raise PolicyConfigurationError('Quotation-check acknowledgments store exceeds maximum size.')
@@ -2884,6 +3359,7 @@ def _append_acknowledgment_event_locked(lib: Any, event: dict[str, Any]) -> None
                         raise PolicyConfigurationError('Quotation-check acknowledgments store exceeds maximum size.')
                     chunks.append(c)
                 existing_bytes = b''.join(chunks)
+                current_size = len(existing_bytes)
                 if existing_bytes and not existing_bytes.endswith(b'\n'):
                     last_nl = existing_bytes.rfind(b'\n')
                     tail = existing_bytes[last_nl + 1:]
@@ -2896,15 +3372,21 @@ def _append_acknowledgment_event_locked(lib: Any, event: dict[str, Any]) -> None
                     except (UnicodeDecodeError, ValueError, PolicyConfigurationError, RecursionError):
                         valid_tail = False
                     if valid_tail:
+                        if current_size + 1 > MAX_ACK_STORE_BYTES:
+                            raise PolicyConfigurationError('Quotation-check acknowledgments store would exceed maximum size.')
                         os.lseek(fd, 0, os.SEEK_END)
                         os.write(fd, b'\n')
+                        current_size += 1
                     else:
-                        os.ftruncate(fd, last_nl + 1 if last_nl >= 0 else 0)
+                        new_len = last_nl + 1 if last_nl >= 0 else 0
+                        os.ftruncate(fd, new_len)
+                        current_size = new_len
                     os.fsync(fd)
         finally:
             os.close(fd)
 
-    line_bytes = (json.dumps(event, ensure_ascii=False, sort_keys=True) + '\n').encode('utf-8')
+    if current_size + len(line_bytes) > MAX_ACK_STORE_BYTES:
+        raise PolicyConfigurationError('Quotation-check acknowledgments store would exceed maximum size.')
     flags_w = os.O_WRONLY | os.O_CREAT | os.O_APPEND | _NOFOLLOW | _NONBLOCK
     fd = os.open(path, flags_w, 0o600)
     try:
@@ -3005,6 +3487,38 @@ def _ack_request_fingerprint(
     return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode('utf-8')).hexdigest()
 
 
+def _revoke_request_fingerprint(
+    *,
+    actor: Actor,
+    project_id: str,
+    acknowledgment_id: str,
+    reason: str,
+) -> str:
+    payload = {
+        'actor': actor.to_dict(),
+        'project_id': project_id,
+        'acknowledgment_id': acknowledgment_id,
+        'reason': reason,
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode('utf-8')).hexdigest()
+
+
+def _should_recover_ack_work_record_locked(
+    lib: Any,
+    preflight_project: dict[str, Any] | None,
+    project_id: str,
+    event: dict[str, Any],
+) -> bool:
+    if preflight_project is None:
+        return False
+    if event.get('work_record_enabled_at_event') is not True:
+        return False
+    event_gen = event.get('work_record_generation', 0)
+    if isinstance(event_gen, bool) or not isinstance(event_gen, int) or event_gen < 0:
+        return False
+    return project_work_record_generation_locked(lib, project_id) == event_gen
+
+
 def acknowledge_quotation_discrepancy(
     lib: Any,
     project_id: str,
@@ -3099,7 +3613,7 @@ def acknowledge_quotation_discrepancy(
         _flush_pending_activities_locked(lib, wr_store, project_id=cleaned_project_id)
 
         # Preflight project work record integrity BEFORE mutating acknowledgments store
-        _preflight_project_activity_locked(
+        preflight_proj = _preflight_project_activity_locked(
             lib,
             cleaned_project_id,
             wr_store,
@@ -3116,7 +3630,7 @@ def acknowledge_quotation_discrepancy(
                     existing_ack_id = ev['acknowledgment_id']
                     entry_id = stable('wre_qca', cleaned_project_id, existing_ack_id)
                     wr_entry = _find_committed_entry_locked(wr_store, cleaned_project_id, entry_id)
-                    if wr_entry is None:
+                    if wr_entry is None and _should_recover_ack_work_record_locked(lib, preflight_proj, cleaned_project_id, ev):
                         wr_entry = _record_ack_work_record_locked(
                             lib,
                             cleaned_project_id,
@@ -3141,6 +3655,8 @@ def acknowledge_quotation_discrepancy(
             else uid('qca')
         )
         timestamp = now()
+        wr_enabled_at_event = preflight_proj is not None
+        wr_generation = project_work_record_generation_locked(lib, cleaned_project_id)
         event: dict[str, Any] = {
             'event': 'acknowledge',
             'acknowledgment_id': ack_id,
@@ -3159,16 +3675,22 @@ def acknowledge_quotation_discrepancy(
             'created_at': timestamp,
             'request_id': cleaned_req_id,
             'request_fingerprint': fingerprint,
+            'work_record_enabled_at_event': wr_enabled_at_event,
+            'work_record_generation': wr_generation,
         }
         _append_acknowledgment_event_locked(lib, event)
         entry_id = stable('wre_qca', cleaned_project_id, ack_id)
-        wr_entry = _record_ack_work_record_locked(
-            lib,
-            cleaned_project_id,
-            actor=resolved_actor,
-            producer=cleaned_producer,
-            ack_event=event,
-            entry_id=entry_id,
+        wr_entry = (
+            _record_ack_work_record_locked(
+                lib,
+                cleaned_project_id,
+                actor=resolved_actor,
+                producer=cleaned_producer,
+                ack_event=event,
+                entry_id=entry_id,
+            )
+            if wr_enabled_at_event
+            else None
         )
         materialized = _materialize_acknowledgments([*existing_events, event], project_id=cleaned_project_id)
         return {
@@ -3228,6 +3750,37 @@ def _record_ack_work_record_locked(
     )
 
 
+def _record_revoke_work_record_locked(
+    lib: Any,
+    project_id: str,
+    *,
+    actor: Actor,
+    producer: str,
+    revoke_event: dict[str, Any],
+    entry_id: str,
+) -> dict[str, Any] | None:
+    target_ack_id = revoke_event['target_acknowledgment_id']
+    reason = str(revoke_event.get('reason') or '')
+    return record_project_activity(
+        lib,
+        project_id,
+        actor=actor,
+        entry_type='quotation_check_acknowledgment_revoked',
+        summary=f'Reopened quotation-check discrepancy ({target_ack_id}).',
+        details={
+            'acknowledgment_id': target_ack_id,
+            **({'reason': reason} if reason else {}),
+        },
+        producer=producer,
+        category='author_work',
+        attestation='system_recorded',
+        entry_id=entry_id,
+        _writer_held=True,
+        _idempotent=True,
+        _flush_pending=False,
+    )
+
+
 def revoke_quotation_acknowledgment(
     lib: Any,
     project_id: str,
@@ -3247,6 +3800,16 @@ def revoke_quotation_acknowledgment(
     cleaned_producer = validate_producer(producer)
     cleaned_reason = validate_multiline(reason or '', 'Revocation reason', maximum=MAX_REASON_CHARS, required=False)
     cleaned_req_id = validate_identifier(request_id, 'request') if request_id else None
+    revoke_fingerprint = (
+        _revoke_request_fingerprint(
+            actor=resolved_actor,
+            project_id=cleaned_project_id,
+            acknowledgment_id=cleaned_ack_id,
+            reason=cleaned_reason,
+        )
+        if cleaned_req_id is not None
+        else None
+    )
 
     with _work_records_writer(lib):
         store = load_store(lib)
@@ -3260,7 +3823,7 @@ def revoke_quotation_acknowledgment(
         elif raw_project.get('work_record_pending_event'):
             _flush_pending_governance_locked(lib, store, raw_project, wr_store)
         _flush_pending_activities_locked(lib, wr_store, project_id=cleaned_project_id)
-        _preflight_project_activity_locked(
+        preflight_proj = _preflight_project_activity_locked(
             lib,
             cleaned_project_id,
             wr_store,
@@ -3271,14 +3834,64 @@ def revoke_quotation_acknowledgment(
         existing_events = _load_acknowledgment_events_locked(lib)
         items = _materialize_acknowledgments(existing_events, project_id=cleaned_project_id)
         target = next((item for item in items if item['acknowledgment_id'] == cleaned_ack_id), None)
+
+        if cleaned_req_id is not None:
+            for ev in existing_events:
+                if ev.get('event') == 'revoke' and ev.get('project_id') == cleaned_project_id and ev.get('request_id') == cleaned_req_id:
+                    if ev.get('request_fingerprint') != revoke_fingerprint:
+                        raise ValueError('That request_id was already used for a different quotation-check revocation.')
+                    existing_rev_id = ev['acknowledgment_id']
+                    rev_entry_id = stable('wre_qcr', cleaned_project_id, existing_rev_id)
+                    wr_entry = _find_committed_entry_locked(wr_store, cleaned_project_id, rev_entry_id)
+                    if wr_entry is None and _should_recover_ack_work_record_locked(lib, preflight_proj, cleaned_project_id, ev):
+                        wr_entry = _record_revoke_work_record_locked(
+                            lib,
+                            cleaned_project_id,
+                            actor=resolved_actor,
+                            producer=cleaned_producer,
+                            revoke_event=ev,
+                            entry_id=rev_entry_id,
+                        )
+                    return {
+                        'revoked': True,
+                        'already_revoked': True,
+                        'idempotent_replay': True,
+                        'acknowledgment': target,
+                        'work_record_entry': wr_entry,
+                        'message': 'Quotation-check acknowledgment was already reopened.',
+                    }
+
         if target is None:
             raise ValueError('Unknown quotation-check acknowledgment for this Project.')
         if not target['active']:
+            prior_rev = next(
+                (
+                    ev
+                    for ev in reversed(existing_events)
+                    if ev.get('event') == 'revoke'
+                    and ev.get('project_id') == cleaned_project_id
+                    and ev.get('target_acknowledgment_id') == cleaned_ack_id
+                ),
+                None,
+            )
+            wr_entry = None
+            if prior_rev is not None:
+                rev_entry_id = stable('wre_qcr', cleaned_project_id, prior_rev['acknowledgment_id'])
+                wr_entry = _find_committed_entry_locked(wr_store, cleaned_project_id, rev_entry_id)
+                if wr_entry is None and _should_recover_ack_work_record_locked(lib, preflight_proj, cleaned_project_id, prior_rev):
+                    wr_entry = _record_revoke_work_record_locked(
+                        lib,
+                        cleaned_project_id,
+                        actor=resolved_actor,
+                        producer=cleaned_producer,
+                        revoke_event=prior_rev,
+                        entry_id=rev_entry_id,
+                    )
             return {
                 'revoked': True,
                 'already_revoked': True,
                 'acknowledgment': target,
-                'work_record_entry': None,
+                'work_record_entry': wr_entry,
                 'message': 'Quotation-check acknowledgment was already reopened.',
             }
 
@@ -3287,6 +3900,8 @@ def revoke_quotation_acknowledgment(
             if cleaned_req_id is not None
             else uid('qcr')
         )
+        wr_enabled_at_event = preflight_proj is not None
+        wr_generation = project_work_record_generation_locked(lib, cleaned_project_id)
         event: dict[str, Any] = {
             'event': 'revoke',
             'acknowledgment_id': revoke_id,
@@ -3297,25 +3912,23 @@ def revoke_quotation_acknowledgment(
             'producer': cleaned_producer,
             'created_at': now(),
             'request_id': cleaned_req_id,
+            'request_fingerprint': revoke_fingerprint,
+            'work_record_enabled_at_event': wr_enabled_at_event,
+            'work_record_generation': wr_generation,
         }
         _append_acknowledgment_event_locked(lib, event)
-        wr_entry = record_project_activity(
-            lib,
-            cleaned_project_id,
-            actor=resolved_actor,
-            entry_type='quotation_check_acknowledgment_revoked',
-            summary=f'Reopened quotation-check discrepancy ({cleaned_ack_id}).',
-            details={
-                'acknowledgment_id': cleaned_ack_id,
-                **({'reason': cleaned_reason} if cleaned_reason else {}),
-            },
-            producer=cleaned_producer,
-            category='author_work',
-            attestation='system_recorded',
-            entry_id=stable('wre_qcr', cleaned_project_id, revoke_id),
-            _writer_held=True,
-            _idempotent=True,
-            _flush_pending=False,
+        rev_entry_id = stable('wre_qcr', cleaned_project_id, revoke_id)
+        wr_entry = (
+            _record_revoke_work_record_locked(
+                lib,
+                cleaned_project_id,
+                actor=resolved_actor,
+                producer=cleaned_producer,
+                revoke_event=event,
+                entry_id=rev_entry_id,
+            )
+            if wr_enabled_at_event
+            else None
         )
         updated = _materialize_acknowledgments([*existing_events, event], project_id=cleaned_project_id)
         updated_item = next((item for item in updated if item['acknowledgment_id'] == cleaned_ack_id), target)
@@ -3428,7 +4041,7 @@ def check_quotations(
         _require_project(store, cleaned_project_id)
         active_acks = list_quotation_acknowledgments(lib, cleaned_project_id, include_revoked=False)
 
-    draft_items = parse_draft(
+    draft_items, total_found = _parse_draft_with_counts(
         file_path=file_path,
         raw_bytes=raw_bytes,
         text=text,
@@ -3440,54 +4053,63 @@ def check_quotations(
     works, edits = lib._effective(catalog)
 
     checked_items: list[dict[str, Any]] = []
-    for dq in draft_items:
-        match_info = _search_and_match_quotation(
-            lib,
-            dq,
-            works=works,
-            catalog=catalog,
-            edits=edits,
-        )
-        status = match_info['status']
-        item_id = stable(
-            'qc',
-            str(dq.index),
-            dq.quote_sha256[:16],
-            dq.locator_sha256[:16],
-        )
-        cited_locator_display = normalize_locator_key(dq.cited_locator)
-        entry: dict[str, Any] = {
-            'item_id': item_id,
-            'index': dq.index,
-            'draft_location': dq.draft_location,
-            'draft_area': dq.area,
-            'paragraph_index': dq.paragraph_index,
-            'note_id': dq.note_id,
-            'quote_text': dq.quote_text,
-            'citation_text': dq.citation_text,
-            'cited_author': dq.cited_author,
-            'cited_title': dq.cited_title,
-            'cited_locator': dq.cited_locator,
-            'cited_locator_display': cited_locator_display,
-            'zotero_detected': dq.zotero_detected,
-            'status': status,
-            'status_label': STATUS_LABELS[status],
-            'severity_rank': SEVERITY_RANK[status],
-            'issues': match_info['issues'],
-            'wording_check': match_info['wording_check'],
-            'locator_check': match_info['locator_check'],
-            'quoted_in': match_info['quoted_in'],
-            'source_match': match_info['source_match'],
-            'quote_sha256': dq.quote_sha256,
-            'locator_sha256': dq.locator_sha256,
-            'acknowledged': False,
-            'effective_status': status,
-            'acknowledgment': None,
-            'expired_acknowledgment': None,
-        }
-        if cleaned_project_id is not None:
-            _attach_acknowledgment_state(entry, active_acks)
-        checked_items.append(entry)
+    if draft_items:
+        sections_cache: dict[str, dict[str, Any]] = {}
+        blocks_cache: dict[str, list[dict[str, Any]]] = {}
+        with lib._db() as db:
+            db_works = {r['id']: json.loads(r['data']) for r in db.execute('SELECT id, data FROM works')}
+            for dq in draft_items:
+                match_info = _search_and_match_quotation(
+                    lib,
+                    dq,
+                    works=works,
+                    catalog=catalog,
+                    edits=edits,
+                    db=db,
+                    db_works=db_works,
+                    sections_cache=sections_cache,
+                    blocks_cache=blocks_cache,
+                )
+                status = match_info['status']
+                item_id = stable(
+                    'qc',
+                    str(dq.index),
+                    dq.quote_sha256[:16],
+                    dq.locator_sha256[:16],
+                )
+                cited_locator_display = normalize_locator_key(dq.cited_locator)
+                entry: dict[str, Any] = {
+                    'item_id': item_id,
+                    'index': dq.index,
+                    'draft_location': dq.draft_location,
+                    'draft_area': dq.area,
+                    'paragraph_index': dq.paragraph_index,
+                    'note_id': dq.note_id,
+                    'quote_text': dq.quote_text,
+                    'citation_text': dq.citation_text,
+                    'cited_author': dq.cited_author,
+                    'cited_title': dq.cited_title,
+                    'cited_locator': dq.cited_locator,
+                    'cited_locator_display': cited_locator_display,
+                    'zotero_detected': dq.zotero_detected,
+                    'status': status,
+                    'status_label': STATUS_LABELS[status],
+                    'severity_rank': SEVERITY_RANK[status],
+                    'issues': match_info['issues'],
+                    'wording_check': match_info['wording_check'],
+                    'locator_check': match_info['locator_check'],
+                    'quoted_in': match_info['quoted_in'],
+                    'source_match': match_info['source_match'],
+                    'quote_sha256': dq.quote_sha256,
+                    'locator_sha256': dq.locator_sha256,
+                    'acknowledged': False,
+                    'effective_status': status,
+                    'acknowledgment': None,
+                    'expired_acknowledgment': None,
+                }
+                if cleaned_project_id is not None:
+                    _attach_acknowledgment_state(entry, active_acks)
+                checked_items.append(entry)
 
     # Sort worst-first by severity_rank, preserving draft order within each severity
     checked_items.sort(key=lambda it: (int(it['severity_rank']), int(it['index'])))
@@ -3505,10 +4127,14 @@ def check_quotations(
         if it.get('expired_acknowledgment') is not None:
             expired_acknowledgment_count += 1
 
+    truncated = total_found > MAX_DRAFT_ITEMS
     return {
         'project_id': cleaned_project_id,
         'draft_name': filename or (file_path.name if file_path is not None else 'Draft text'),
         'total_quotations': len(checked_items),
+        'total_quotations_found': total_found,
+        'truncated': truncated,
+        'max_draft_items': MAX_DRAFT_ITEMS,
         'severity_order': list(SEVERITY_ORDER),
         'by_status': by_status,
         'acknowledged_count': acknowledged_count,

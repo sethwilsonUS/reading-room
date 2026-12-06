@@ -157,6 +157,9 @@ def register_quotation_check_routes(app, library, page, form, call, identifier) 
             f'Checked {total} {"quotation" if total == 1 else "quotations"}: '
             f'{open_disc} open {"discrepancy" if open_disc == 1 else "discrepancies"}.'
         )
+        if report.get('truncated'):
+            total_found = int(report.get('total_quotations_found', total))
+            summary_msg += f' Partial coverage: {total_found} quotations found; checked only the first {total}.'
         return await render_quotation_check(
             request,
             clean_pid,
