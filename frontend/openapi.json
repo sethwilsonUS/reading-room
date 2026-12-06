@@ -1451,6 +1451,272 @@
         }
       }
     },
+    "/api/zotero/status": {
+      "get": {
+        "summary": "Api Zotero Status",
+        "operationId": "api_zotero_status_api_zotero_status_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ZoteroStatusResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/zotero/export/{target_id}": {
+      "get": {
+        "summary": "Api Zotero Export",
+        "operationId": "api_zotero_export_api_zotero_export__target_id__get",
+        "parameters": [
+          {
+            "name": "target_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Target Id"
+            }
+          },
+          {
+            "name": "scope",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 20,
+              "default": "",
+              "title": "Scope"
+            }
+          },
+          {
+            "name": "segment",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 160,
+              "default": "",
+              "title": "Segment"
+            }
+          },
+          {
+            "name": "locator_type",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 20,
+              "default": "",
+              "title": "Locator Type"
+            }
+          },
+          {
+            "name": "locator_value",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 300,
+              "default": "",
+              "title": "Locator Value"
+            }
+          },
+          {
+            "name": "format",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 10,
+              "default": "json",
+              "title": "Format"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "title": "Response Api Zotero Export Api Zotero Export  Target Id  Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Api Zotero Export Download",
+        "operationId": "api_zotero_export_download_api_zotero_export__target_id__post",
+        "parameters": [
+          {
+            "name": "target_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Target Id"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-CSRF-Token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "fields": {
+                    "additionalProperties": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        }
+                      ]
+                    },
+                    "maxProperties": 200,
+                    "title": "Fields",
+                    "type": "object"
+                  }
+                },
+                "title": "UiAction",
+                "type": "object"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/zotero/send/{target_id}": {
+      "post": {
+        "summary": "Api Zotero Send",
+        "operationId": "api_zotero_send_api_zotero_send__target_id__post",
+        "parameters": [
+          {
+            "name": "target_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Target Id"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-CSRF-Token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ZoteroSendResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "fields": {
+                    "additionalProperties": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        }
+                      ]
+                    },
+                    "maxProperties": 200,
+                    "title": "Fields",
+                    "type": "object"
+                  }
+                },
+                "title": "UiAction",
+                "type": "object"
+              }
+            }
+          }
+        }
+      }
+    },
     "/review/{target_id}/recommendation": {
       "post": {
         "summary": "Decide Recommendation",
@@ -41426,6 +41692,158 @@
           "message"
         ],
         "title": "WorkRecordActivityResponse"
+      },
+      "ZoteroSendResponse": {
+        "properties": {
+          "sent": {
+            "type": "boolean",
+            "title": "Sent"
+          },
+          "zotero_running": {
+            "type": "boolean",
+            "title": "Zotero Running"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "endpoint": {
+            "type": "string",
+            "title": "Endpoint"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          },
+          "items_sent": {
+            "type": "integer",
+            "title": "Items Sent",
+            "default": 0
+          },
+          "session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session Id"
+          },
+          "target_id": {
+            "type": "string",
+            "title": "Target Id"
+          },
+          "target_scope": {
+            "type": "string",
+            "title": "Target Scope"
+          },
+          "verification_state": {
+            "type": "string",
+            "title": "Verification State"
+          },
+          "ready": {
+            "type": "boolean",
+            "title": "Ready"
+          },
+          "needs_review": {
+            "type": "boolean",
+            "title": "Needs Review"
+          },
+          "missing_fields": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Missing Fields"
+          },
+          "review_fields": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Review Fields"
+          },
+          "unverified_fields": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Unverified Fields"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Warnings"
+          },
+          "filename": {
+            "type": "string",
+            "title": "Filename"
+          },
+          "csl_item_count": {
+            "type": "integer",
+            "title": "Csl Item Count",
+            "default": 0
+          }
+        },
+        "type": "object",
+        "required": [
+          "sent",
+          "zotero_running",
+          "status",
+          "endpoint",
+          "message",
+          "target_id",
+          "target_scope",
+          "verification_state",
+          "ready",
+          "needs_review",
+          "filename"
+        ],
+        "title": "ZoteroSendResponse"
+      },
+      "ZoteroStatusResponse": {
+        "properties": {
+          "running": {
+            "type": "boolean",
+            "title": "Running"
+          },
+          "endpoint": {
+            "type": "string",
+            "title": "Endpoint"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Version"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          }
+        },
+        "type": "object",
+        "required": [
+          "running",
+          "endpoint",
+          "status",
+          "message"
+        ],
+        "title": "ZoteroStatusResponse"
       },
       "UiPage": {
         "discriminator": {

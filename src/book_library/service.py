@@ -2672,6 +2672,18 @@ class Library:
         from .unit_citations import selection_has_multiple_components
         return selection_has_multiple_components(self,selection_id)
 
+    def export_csl_json(self,target_id,*,scope=None,locator=None,segment_id=None):
+        from .zotero_export import export_csl_json
+        return export_csl_json(self,target_id,scope=scope,locator=locator,segment_id=segment_id)
+
+    def zotero_status(self,*,zotero_url=None):
+        from .zotero_export import check_zotero_local,zotero_base_url
+        return check_zotero_local(zotero_base_url(self,zotero_url))
+
+    def send_to_zotero(self,target_id,*,scope=None,locator=None,segment_id=None,zotero_url=None):
+        from .zotero_export import send_to_zotero
+        return send_to_zotero(self,target_id,scope=scope,locator=locator,segment_id=segment_id,zotero_url=zotero_url)
+
     def record_target_usage(self,scope,target_id,event,*,actor=None,producer='reading_room'):
         from .unit_citations import record_target_usage
         return record_target_usage(self,scope,target_id,event,actor=actor,producer=producer)

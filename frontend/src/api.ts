@@ -10,6 +10,7 @@ export interface JsonObject {
 export type UiPage = components['schemas']['UiPage'];
 export type Fields = NonNullable<components['schemas']['UiAction']['fields']>;
 export type ActionResponse = UiPage | components['schemas']['UiRedirect'];
+export type ZoteroSendResponse = components['schemas']['ZoteroSendResponse'];
 
 export const queryClient = new QueryClient({
   defaultOptions: {
@@ -215,6 +216,106 @@ export async function apiWorkRecordActivity(
     message: obj.message,
     entry,
   };
+}
+
+function stringArray(value: unknown): string[] | null {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.some((item) => typeof item !== 'string')) return null;
+  return value;
+}
+
+function unverifiedList(value: unknown): Record<string, unknown>[] | null {
+  if (value === undefined) return [];
+  if (
+    !Array.isArray(value) ||
+    value.some((item) => !item || typeof item !== 'object' || Array.isArray(item))
+  )
+    return null;
+  return value;
+}
+
+function isObjectRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+export function parseZoteroSendResponse(value: unknown): ZoteroSendResponse {
+  if (!isObjectRecord(value))
+    throw new ApiError(
+      'The Zotero response could not be read. Try downloading CSL-JSON instead.',
+      500,
+    );
+  const data = value;
+  const missing = stringArray(data.missing_fields);
+  const review = stringArray(data.review_fields);
+  const warnings = stringArray(data.warnings);
+  const unverified = unverifiedList(data.unverified_fields);
+  const sessionId =
+    data.session_id === undefined || data.session_id === null
+      ? null
+      : typeof data.session_id === 'string'
+        ? data.session_id
+        : undefined;
+  if (
+    typeof data.sent !== 'boolean' ||
+    typeof data.zotero_running !== 'boolean' ||
+    typeof data.status !== 'string' ||
+    typeof data.endpoint !== 'string' ||
+    typeof data.message !== 'string' ||
+    typeof data.items_sent !== 'number' ||
+    !Number.isFinite(data.items_sent) ||
+    typeof data.target_id !== 'string' ||
+    typeof data.target_scope !== 'string' ||
+    typeof data.verification_state !== 'string' ||
+    typeof data.ready !== 'boolean' ||
+    typeof data.needs_review !== 'boolean' ||
+    typeof data.filename !== 'string' ||
+    typeof data.csl_item_count !== 'number' ||
+    !Number.isFinite(data.csl_item_count) ||
+    sessionId === undefined ||
+    !missing ||
+    !review ||
+    !warnings ||
+    !unverified
+  )
+    throw new ApiError(
+      'The Zotero response could not be read. Try downloading CSL-JSON instead.',
+      500,
+    );
+  return {
+    sent: data.sent,
+    zotero_running: data.zotero_running,
+    status: data.status,
+    endpoint: data.endpoint,
+    message: data.message,
+    items_sent: data.items_sent,
+    session_id: sessionId,
+    target_id: data.target_id,
+    target_scope: data.target_scope,
+    verification_state: data.verification_state,
+    ready: data.ready,
+    needs_review: data.needs_review,
+    missing_fields: missing,
+    review_fields: review,
+    unverified_fields: unverified,
+    warnings,
+    filename: data.filename,
+    csl_item_count: data.csl_item_count,
+  };
+}
+
+export async function apiSendToZotero(
+  targetId: string,
+  fields: Fields = {},
+  signal?: AbortSignal,
+): Promise<ZoteroSendResponse> {
+  const response = await actionResponse(
+    `/api/zotero/send/${encodeURIComponent(targetId)}`,
+    fields,
+    signal,
+  );
+  const payload: unknown = await response.json().catch(() => null);
+  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+  return parseZoteroSendResponse(payload);
 }
 
 export async function apiDownload(

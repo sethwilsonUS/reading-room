@@ -549,6 +549,58 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/zotero/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Api Zotero Status */
+        get: operations["api_zotero_status_api_zotero_status_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/zotero/export/{target_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Api Zotero Export */
+        get: operations["api_zotero_export_api_zotero_export__target_id__get"];
+        put?: never;
+        /** Api Zotero Export Download */
+        post: operations["api_zotero_export_download_api_zotero_export__target_id__post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/zotero/send/{target_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Api Zotero Send */
+        post: operations["api_zotero_send_api_zotero_send__target_id__post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/review/{target_id}/recommendation": {
         parameters: {
             query?: never;
@@ -4431,6 +4483,66 @@ export interface components {
                 [key: string]: components["schemas"]["JsonValue"];
             } | null;
         };
+        /** ZoteroSendResponse */
+        ZoteroSendResponse: {
+            /** Sent */
+            sent: boolean;
+            /** Zotero Running */
+            zotero_running: boolean;
+            /** Status */
+            status: string;
+            /** Endpoint */
+            endpoint: string;
+            /** Message */
+            message: string;
+            /**
+             * Items Sent
+             * @default 0
+             */
+            items_sent: number;
+            /** Session Id */
+            session_id?: string | null;
+            /** Target Id */
+            target_id: string;
+            /** Target Scope */
+            target_scope: string;
+            /** Verification State */
+            verification_state: string;
+            /** Ready */
+            ready: boolean;
+            /** Needs Review */
+            needs_review: boolean;
+            /** Missing Fields */
+            missing_fields?: string[];
+            /** Review Fields */
+            review_fields?: string[];
+            /** Unverified Fields */
+            unverified_fields?: {
+                [key: string]: unknown;
+            }[];
+            /** Warnings */
+            warnings?: string[];
+            /** Filename */
+            filename: string;
+            /**
+             * Csl Item Count
+             * @default 0
+             */
+            csl_item_count: number;
+        };
+        /** ZoteroStatusResponse */
+        ZoteroStatusResponse: {
+            /** Running */
+            running: boolean;
+            /** Endpoint */
+            endpoint: string;
+            /** Status */
+            status: string;
+            /** Version */
+            version?: string | null;
+            /** Message */
+            message: string;
+        };
         UiPage: components["schemas"]["SearchPage"] | components["schemas"]["BooksPage"] | components["schemas"]["BookPage"] | components["schemas"]["ReadPage"] | components["schemas"]["UnitPage"] | components["schemas"]["SelectionPage"] | components["schemas"]["CitationPage"] | components["schemas"]["UnitCitationPage"] | components["schemas"]["BibliographyPage"] | components["schemas"]["ReviewPage"] | components["schemas"]["IntakeListPage"] | components["schemas"]["IntakeDetailPage"] | components["schemas"]["TaxonomyPage"] | components["schemas"]["TaxonomyBooksPage"] | components["schemas"]["TaxonomyTermPage"] | components["schemas"]["FocusesPage"] | components["schemas"]["FocusPage"] | components["schemas"]["FocusBooksPage"] | components["schemas"]["MetadataPage"] | components["schemas"]["HistoryPage"] | components["schemas"]["ProjectsPage"] | components["schemas"]["CoursePage"] | components["schemas"]["SeriesPage"] | components["schemas"]["ProjectPage"] | components["schemas"]["StatusPage"] | components["schemas"]["EvaluationPage"] | components["schemas"]["IllustrationPage"] | components["schemas"]["ErrorPage"];
         /** UiAction */
         UiAction: {
@@ -5400,6 +5512,147 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    api_zotero_status_api_zotero_status_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ZoteroStatusResponse"];
+                };
+            };
+        };
+    };
+    api_zotero_export_api_zotero_export__target_id__get: {
+        parameters: {
+            query?: {
+                scope?: string;
+                segment?: string;
+                locator_type?: string;
+                locator_value?: string;
+                format?: string;
+            };
+            header?: never;
+            path: {
+                target_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    api_zotero_export_download_api_zotero_export__target_id__post: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-CSRF-Token": string;
+            };
+            path: {
+                target_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** Fields */
+                    fields?: {
+                        [key: string]: string | string[];
+                    };
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    api_zotero_send_api_zotero_send__target_id__post: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-CSRF-Token": string;
+            };
+            path: {
+                target_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** Fields */
+                    fields?: {
+                        [key: string]: string | string[];
+                    };
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ZoteroSendResponse"];
                 };
             };
             /** @description Validation Error */

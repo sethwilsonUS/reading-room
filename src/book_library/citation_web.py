@@ -117,9 +117,12 @@ def register_citation_routes(app, library, page, form, call, identifier):
         return await call('cite',identifier(passage_id),segment_id=identifier(segment) if segment else None)
 
     async def citation_download(passage_id,format,locator=None,segment=None):
+        if format=='csl':
+            exported=await call('export_csl_json',identifier(passage_id),scope='passage',locator=locator,segment_id=identifier(segment) if segment else None)
+            return JSONResponse(exported['items'],media_type='application/vnd.citationstyles.csl+json',headers={'Content-Disposition':f'attachment; filename="{exported["filename"]}"'})
         result=await call('cite',identifier(passage_id),locator=locator,segment_id=identifier(segment) if segment else None)
         if format=='json':return JSONResponse(result,headers={'Content-Disposition':'attachment; filename="citation.json"'})
-        if format not in ('txt','md'):raise HTTPException(400,'Choose a text, Markdown, or JSON export.')
+        if format not in ('txt','md'):raise HTTPException(400,'Choose a text, Markdown, JSON, or CSL-JSON export.')
         values=result.get('markdown',result) if format=='md' else result
         content='\n\n'.join(label+'\n'+values.get(key,result[key]) for label,key in [('Full note','full_note'),('Shortened note','short_note'),('Bibliography','bibliography')])
         if result.get('component_citations'):

@@ -888,7 +888,7 @@ class AgentCheckpoint:
         elif command_name == 'contents':
             if eff['forbid_contents']:
                 self._refuse_project_rule(command_name, 'forbid_contents')
-        elif command_name in ('cite', 'cite-unit', 'cite-selection'):
+        elif command_name in ('cite', 'cite-unit', 'cite-selection', 'zotero'):
             if eff['forbid_citation_drafting']:
                 self._refuse_project_rule(command_name, 'forbid_citation_drafting')
         elif command_name == 'usage_record':
@@ -2663,6 +2663,141 @@ class AgentCheckpoint:
         result['bound_scope'] = source_policy.bound_scope
         result['source_permission'] = source_policy.source_permission
         result['max_excerpt_chars'] = max_chars
+        return result
+
+    def apply_zotero_bounds(
+        self,
+        raw: dict[str, Any],
+        source_policy: SourcePolicyDecision,
+    ) -> dict[str, Any]:
+        """Keep Zotero CSL-JSON bibliographic records intact while bounding evidence and segment notes."""
+        result = copy.deepcopy(raw)
+        target = result.get('export') if isinstance(result.get('export'), dict) else result
+        embedded_notes, has_embedded = self._extract_embedded_warning_notes(target, strip=True)
+        if target is not result:
+            top_notes, top_has = self._extract_embedded_warning_notes(result, strip=True)
+            embedded_notes.update(top_notes)
+            has_embedded = has_embedded or top_has
+
+        if not source_policy.excerpt_bounded:
+            result['bounded'] = False
+            result['bound_reason'] = None
+            result['bound_scope'] = 'none'
+            result['source_permission'] = source_policy.source_permission
+            if target is not result:
+                target['bounded'] = False
+                target['bound_reason'] = None
+                target['bound_scope'] = 'none'
+                target['source_permission'] = source_policy.source_permission
+            return result
+
+        if has_embedded:
+            seg_notes_set = embedded_notes
+            seg_notes_verified = True
+        else:
+            candidate_pids: set[str] = set()
+            if target.get('target_scope') in ('passage', 'segment') and isinstance(target.get('target_id'), str):
+                candidate_pids.add(target['target_id'].strip())
+            if isinstance(target.get('items'), list):
+                for item in target['items']:
+                    if isinstance(item, dict) and isinstance(item.get('note'), str):
+                        for line in item['note'].splitlines():
+                            if line.startswith('Reading Room passage ID:'):
+                                pid = line.partition(':')[2].strip()
+                                if pid:
+                                    candidate_pids.add(pid)
+            seg_notes_set = set(embedded_notes)
+            seg_notes_verified = True
+            for pid in candidate_pids:
+                pid_notes, pid_ok = self._passage_segment_notes(pid)
+                seg_notes_set.update(pid_notes)
+                if not pid_ok:
+                    seg_notes_verified = False
+
+        max_chars = source_policy.max_excerpt_chars
+        remaining = max_chars
+
+        def _clip_ev(obj: dict[str, Any]) -> None:
+            nonlocal remaining
+            val = obj.get('evidence')
+            if not isinstance(val, str) or remaining is None:
+                return
+            if remaining <= 0:
+                obj['evidence'] = ''
+                return
+            clipped, _ = truncate_excerpt(val, remaining)
+            obj['evidence'] = clipped
+            remaining = max(0, remaining - len(clipped))
+
+        unverified = target.get('unverified_fields')
+        if isinstance(unverified, list):
+            for item in unverified:
+                if isinstance(item, dict):
+                    _clip_ev(item)
+        provenance = target.get('provenance')
+        if isinstance(provenance, dict):
+            for val in provenance.values():
+                if isinstance(val, dict):
+                    if 'evidence' in val:
+                        _clip_ev(val)
+                    else:
+                        for nested in val.values():
+                            if isinstance(nested, dict):
+                                _clip_ev(nested)
+
+        def _is_seg_note(text_val: str) -> bool:
+            if not seg_notes_set and seg_notes_verified:
+                return False
+            if self._is_segment_note_warning(text_val, seg_notes_set, provenance_verified=seg_notes_verified):
+                return True
+            if seg_notes_set:
+                return any(
+                    text_val == note[:400] or (len(text_val) > 10 and note.startswith(text_val.rstrip('…')))
+                    for note in seg_notes_set
+                )
+            return False
+
+        if isinstance(target.get('warnings'), list):
+            kept_warnings: list[Any] = []
+            for w in target['warnings']:
+                if isinstance(w, str) and _is_seg_note(w):
+                    if remaining is None:
+                        kept_warnings.append(w)
+                    elif remaining > 0:
+                        clipped_w, _ = truncate_excerpt(w, remaining)
+                        remaining = max(0, remaining - len(clipped_w))
+                        if clipped_w:
+                            kept_warnings.append(clipped_w)
+                else:
+                    kept_warnings.append(w)
+            target['warnings'] = kept_warnings
+
+        def _strip_note_block(text_val: str) -> str:
+            kept_lines: list[str] = []
+            for line in text_val.splitlines():
+                if line.startswith('Reading Room warning: '):
+                    body = line[len('Reading Room warning: '):]
+                    if _is_seg_note(body):
+                        continue
+                kept_lines.append(line)
+            return '\n'.join(kept_lines)
+
+        if seg_notes_set or not seg_notes_verified:
+            if isinstance(target.get('items'), list):
+                for item in target['items']:
+                    if isinstance(item, dict) and isinstance(item.get('note'), str):
+                        item['note'] = _strip_note_block(item['note'])
+            if isinstance(target.get('zotero_items'), list):
+                for zitem in target['zotero_items']:
+                    if isinstance(zitem, dict) and isinstance(zitem.get('extra'), str):
+                        zitem['extra'] = _strip_note_block(zitem['extra'])
+
+        for container in (result, target) if target is not result else (result,):
+            container['bounded'] = True
+            container['bound_reason'] = source_policy.bound_reason
+            container['bound_scope'] = source_policy.bound_scope
+            container['source_permission'] = source_policy.source_permission
+            container['max_excerpt_chars'] = max_chars
         return result
 
     def _apply_snippet_bounds(

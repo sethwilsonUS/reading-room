@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { apiDownload, apiGet, queryClient } from '../src/api';
+import { apiDownload, apiGet, parseZoteroSendResponse, queryClient } from '../src/api';
 afterEach(() => vi.unstubAllGlobals());
 it('follows local read-only redirect envelopes without posting', async () => {
   const fetcher = vi
@@ -60,4 +60,69 @@ it('aborts apiDownload before triggering link.click when shouldProceed returns f
   expect(createObjectURL).not.toHaveBeenCalled();
   expect(clickSpy).not.toHaveBeenCalled();
   clickSpy.mockRestore();
+});
+
+it('validates Zotero send responses at the runtime boundary and rejects malformed fields', () => {
+  const valid = {
+    sent: false,
+    zotero_running: false,
+    status: 'zotero_unavailable',
+    endpoint: 'http://127.0.0.1:23119',
+    message: 'Zotero does not appear to be running.',
+    items_sent: 0,
+    session_id: null,
+    target_id: 'w1',
+    target_scope: 'work',
+    verification_state: 'verified',
+    ready: true,
+    needs_review: false,
+    missing_fields: [],
+    review_fields: [],
+    unverified_fields: [],
+    warnings: [],
+    filename: 'book.csl.json',
+    csl_item_count: 1,
+  };
+  expect(parseZoteroSendResponse(valid)).toEqual(valid);
+  expect(() => parseZoteroSendResponse({ ...valid, sent: 'yes' })).toThrow(
+    'Zotero response could not be read',
+  );
+  expect(() => parseZoteroSendResponse({ ...valid, warnings: [42] })).toThrow(
+    'Zotero response could not be read',
+  );
+  expect(() => parseZoteroSendResponse({ ...valid, items_sent: Number.NaN })).toThrow(
+    'Zotero response could not be read',
+  );
+  const { message: _omitted, ...missingMessage } = valid;
+  void _omitted;
+  expect(() => parseZoteroSendResponse(missingMessage)).toThrow(
+    'Zotero response could not be read',
+  );
+});
+
+it('cancels apiDownload cleanly when aborted before link activation', async () => {
+  const controller = new AbortController();
+  const fetcher = vi.fn((input: string | URL | Request) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (url === '/api/ui/bootstrap')
+      return Promise.resolve(new Response(JSON.stringify({ csrf: 'c'.repeat(64) })));
+    return Promise.resolve({
+      ok: true,
+      headers: new Headers({ 'content-disposition': 'attachment; filename="book.csl.json"' }),
+      blob: async () => {
+        controller.abort();
+        return new Blob(['[]'], { type: 'application/json' });
+      },
+    } as Response);
+  });
+  vi.stubGlobal('fetch', fetcher);
+  const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+  try {
+    await expect(
+      apiDownload('/api/zotero/export/w1', { scope: 'work' }, controller.signal),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    expect(clickSpy).not.toHaveBeenCalled();
+  } finally {
+    clickSpy.mockRestore();
+  }
 });
