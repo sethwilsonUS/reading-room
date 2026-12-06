@@ -36,6 +36,7 @@ const RESOLUTION_KIND_OPTIONS: ReadonlyArray<{ value: string; label: string }> =
 interface ScriptureFilterParams {
   ref: string;
   book: string;
+  workId: string;
   textType: string;
   resolutionKind: string;
   sourceKind: string;
@@ -47,6 +48,7 @@ function readParamsFromSearch(search: string): ScriptureFilterParams {
   return {
     ref: params.get('ref') ?? '',
     book: params.get('book') ?? '',
+    workId: params.get('work_id') ?? '',
     textType: params.get('text_type') ?? '',
     resolutionKind: rawRes || 'all',
     sourceKind: params.get('source_kind') ?? '',
@@ -57,6 +59,7 @@ function buildScriptureUrl(fields: ScriptureFilterParams): string {
   const params = new URLSearchParams();
   if (fields.ref.trim()) params.set('ref', fields.ref.trim());
   if (fields.book.trim()) params.set('book', fields.book.trim());
+  if (fields.workId.trim()) params.set('work_id', fields.workId.trim());
   if (fields.textType.trim()) params.set('text_type', fields.textType.trim());
   if (fields.resolutionKind && fields.resolutionKind !== 'all') {
     params.set('resolution_kind', fields.resolutionKind);
@@ -90,12 +93,12 @@ function formatVerificationBadge(locator: ScriptureLocatorData): {
     return { label: 'Locator unavailable', tone: 'unverified' };
   }
   if (locator.verified || locator.status === 'verified') {
-    return { label: 'Verified', tone: 'verified' };
+    return { label: 'Locator verified', tone: 'verified' };
   }
   if (locator.status === 'pending_verification') {
-    return { label: 'Pending verification', tone: 'pending' };
+    return { label: 'Locator pending verification', tone: 'pending' };
   }
-  return { label: 'Unverified', tone: 'unverified' };
+  return { label: 'Locator unverified', tone: 'unverified' };
 }
 
 function safeLocalSpotCheckPath(url: string): string | null {
@@ -218,6 +221,7 @@ export function ScripturePassagePage() {
   const [draft, setDraft] = useState<ScriptureFilterParams>(urlParams);
   const [clientError, setClientError] = useState('');
   const refInputRef = useRef<HTMLInputElement | null>(null);
+  const pendingPreserveDraftRef = useRef<string | null>(null);
   const refInputId = useId();
   const refHelpId = useId();
   const resolutionId = useId();
@@ -225,7 +229,18 @@ export function ScripturePassagePage() {
   const bookFilterId = useId();
 
   useEffect(() => {
-    setDraft(readParamsFromSearch(location.search));
+    const parsed = readParamsFromSearch(location.search);
+    const preserveDraft = pendingPreserveDraftRef.current === location.search;
+    pendingPreserveDraftRef.current = null;
+    setDraft((prev) =>
+      preserveDraft
+        ? {
+            ...parsed,
+            ref: prev.ref,
+            book: prev.book,
+          }
+        : parsed,
+    );
     setClientError('');
   }, [location.search]);
 
@@ -234,6 +249,7 @@ export function ScripturePassagePage() {
       'scripture-passage',
       submittedRef,
       urlParams.book.trim(),
+      urlParams.workId.trim(),
       urlParams.textType.trim(),
       urlParams.resolutionKind,
       urlParams.sourceKind.trim(),
@@ -244,6 +260,7 @@ export function ScripturePassagePage() {
         {
           ref: submittedRef,
           book: urlParams.book.trim() || undefined,
+          work_id: urlParams.workId.trim() || undefined,
           text_type: urlParams.textType.trim() || undefined,
           resolution_kind: urlParams.resolutionKind || 'all',
           source_kind: urlParams.sourceKind.trim() || undefined,
@@ -278,7 +295,7 @@ export function ScripturePassagePage() {
       void passageQuery.refetch();
       return;
     }
-    void navigate(nextUrl);
+    void navigate(nextUrl, { state: { readingRoomSearch: true }, preventScrollReset: true });
   }
 
   function applyFilterChange(patch: Partial<ScriptureFilterParams>) {
@@ -286,7 +303,13 @@ export function ScripturePassagePage() {
     setDraft(next);
     if (submittedRef) {
       setClientError('');
-      void navigate(buildScriptureUrl({ ...next, ref: submittedRef }));
+      const nextUrl = buildScriptureUrl({ ...urlParams, ...patch, ref: submittedRef });
+      if (nextUrl === location.pathname + location.search) {
+        return;
+      }
+      const queryIdx = nextUrl.indexOf('?');
+      pendingPreserveDraftRef.current = queryIdx >= 0 ? nextUrl.slice(queryIdx) : '';
+      void navigate(nextUrl, { state: { readingRoomSearch: true }, preventScrollReset: true });
     }
   }
 
@@ -294,13 +317,15 @@ export function ScripturePassagePage() {
     const emptyDraft: ScriptureFilterParams = {
       ref: '',
       book: '',
+      workId: '',
       textType: '',
       resolutionKind: 'all',
       sourceKind: '',
     };
+    pendingPreserveDraftRef.current = null;
     setDraft(emptyDraft);
     setClientError('');
-    void navigate('/scripture');
+    void navigate('/scripture', { state: { readingRoomSearch: true }, preventScrollReset: true });
     requestAnimationFrame(() => {
       refInputRef.current?.focus();
     });
@@ -446,8 +471,15 @@ export function ScripturePassagePage() {
                   </p>
                 )}
 
+                {draft.workId.trim() && (
+                  <p className="hint">
+                    Work ID URL filter active: <code>{draft.workId.trim()}</code>
+                  </p>
+                )}
+
                 {(submittedRef ||
                   draft.book ||
+                  draft.workId ||
                   draft.textType ||
                   draft.resolutionKind !== 'all' ||
                   draft.sourceKind) && (
@@ -503,7 +535,10 @@ export function ScripturePassagePage() {
                         <strong>{result.query.normalized_ref || submittedRef}</strong> with the
                         current filters.
                       </p>
-                      {(draft.textType || draft.resolutionKind !== 'all' || draft.book) && (
+                      {(draft.textType ||
+                        draft.resolutionKind !== 'all' ||
+                        draft.book ||
+                        draft.workId) && (
                         <button type="button" className="secondary" onClick={handleClear}>
                           Clear filters and try another reference
                         </button>

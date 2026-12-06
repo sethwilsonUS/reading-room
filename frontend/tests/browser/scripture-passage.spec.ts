@@ -50,6 +50,7 @@ test('Scripture passage view groups explicit and inferred matches by book and te
   await expect(
     resultsSection.getByText(/Inferred from Rom 8:1 under heading “Romans 8”/i).first(),
   ).toBeVisible();
+  await expect(resultsSection.getByText(/Locator (verified|unverified)/i).first()).toBeVisible();
 
   // Bookshare Reader deep link attributes on Romans Reflections, absent on Local Homilies
   const romDeepLink = page.getByRole('link', {
@@ -84,16 +85,22 @@ test('Scripture passage view groups explicit and inferred matches by book and te
   }
   await page.getByLabel('Appearance').selectOption('system');
 
-  // Filter toggles update URL and narrow results cleanly
-  await page.getByLabel('Reference type').selectOption('inferred');
+  // Filter toggles update URL, preserve focus on the select control inside Layout, and narrow results cleanly
+  const resolutionSelect = page.getByLabel('Reference type');
+  await resolutionSelect.focus();
+  await resolutionSelect.selectOption('inferred');
   await expect(page).toHaveURL(/resolution_kind=inferred/);
+  await expect(resolutionSelect).toBeFocused();
   await expect(page.getByRole('status')).toContainText(
     /Found 2 matching Scripture references across 1 book for Rom 8:25 \(0 explicit, 2 inferred\)/i,
   );
   await expect(page.getByRole('heading', { level: 2, name: 'Local Homilies' })).toHaveCount(0);
 
-  await page.getByLabel('Source / text type').selectOption('commentary');
+  const textTypeSelect = page.getByLabel('Source / text type');
+  await textTypeSelect.focus();
+  await textTypeSelect.selectOption('commentary');
   await expect(page).toHaveURL(/text_type=commentary/);
+  await expect(textTypeSelect).toBeFocused();
   await expect(page.getByRole('heading', { level: 3, name: /^Commentary/i })).toBeVisible();
 
   // Narrow viewport / 200% zoom reflow check

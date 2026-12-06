@@ -314,8 +314,8 @@ describe('ScripturePassagePage', () => {
     expect(screen.getByText('Explicit reference')).toBeInTheDocument();
     expect(screen.getByText('Inferred from context')).toBeInTheDocument();
     expect(screen.getByText(/Inferred from Rom 8:1 under heading “Romans 8”/i)).toBeInTheDocument();
-    expect(screen.getByText('Verified')).toBeInTheDocument();
-    expect(screen.getByText('Unverified')).toBeInTheDocument();
+    expect(screen.getByText('Locator verified')).toBeInTheDocument();
+    expect(screen.getByText('Locator unverified')).toBeInTheDocument();
 
     const spotLinks = screen.getAllByRole('link', { name: /Spot-check in Reading Room/i });
     expect(spotLinks).toHaveLength(2);
@@ -377,5 +377,38 @@ describe('ScripturePassagePage', () => {
         'Unrecognized or out-of-range Scripture reference.',
       );
     });
+  });
+
+  it('threads work_id URL parameter, shows active work_id badge, and preserves unsubmitted draft input across filter changes', async () => {
+    const user = userEvent.setup();
+    const { requests } = renderScriptureView('/scripture?ref=Rom+8%3A25&work_id=w_romans');
+
+    await screen.findByRole('heading', { level: 2, name: 'Synthetic Romans Commentary' });
+    expect(screen.getByText(/Work ID URL filter active:/i)).toBeInTheDocument();
+    expect(
+      requests.some((u) => u.includes('/api/scripture/passage?') && u.includes('work_id=w_romans')),
+    ).toBe(true);
+
+    // Edit reference & book draft fields WITHOUT submitting, then change Reference type filter:
+    // URL & query update using committed ref while unsubmitted draft values are preserved.
+    const refInput = screen.getByLabelText('Scripture reference');
+    const bookInput = screen.getByLabelText(/Book filter/i);
+    await user.clear(refInput);
+    await user.type(refInput, 'John 3:16');
+    await user.type(bookInput, 'Commentary');
+
+    const resSelect = screen.getByLabelText('Reference type');
+    await user.selectOptions(resSelect, 'inferred');
+
+    await waitFor(() => {
+      expect(
+        requests.some(
+          (u) => u.includes('ref=Rom+8%3A25') && u.includes('resolution_kind=inferred'),
+        ),
+      ).toBe(true);
+    });
+    expect(screen.getByLabelText('Scripture reference')).toHaveValue('John 3:16');
+    expect(screen.getByLabelText(/Book filter/i)).toHaveValue('Commentary');
+    expect(resSelect).toHaveFocus();
   });
 });

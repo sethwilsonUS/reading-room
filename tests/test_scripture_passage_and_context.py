@@ -96,7 +96,7 @@ def _build_context_library(root: Path) -> tuple[Library, dict[str, str]]:
             ),
         },
         ['ch01.xhtml', 'ch02.xhtml', 'ch03.xhtml'],
-        title='Synthetic Romans Commentary',
+        title='Synthetic Romans Study',
         author='Dr. A. Scholar',
     )
 
@@ -118,8 +118,9 @@ def _build_context_library(root: Path) -> tuple[Library, dict[str, str]]:
         json.dumps({
             'books': [
                 {
-                    'title': 'Synthetic Romans Commentary',
+                    'title': 'Synthetic Romans Study',
                     'author': 'Dr. A. Scholar',
+                    'contributors': [{'name': 'Dr. A. Scholar', 'role': 'author'}],
                     'bookshare_id': '987654',
                     'folder': str(romans_epub.parent),
                     'files': [{'path': str(romans_epub), 'name': romans_epub.name, 'format': 'epub'}],
@@ -202,10 +203,66 @@ def test_contextual_parser_unit_patterns_and_negative_guards():
         with pytest.raises(ValueError):
             scripture_refs.parse_scripture_query(bad_query)
 
+    # Compact explicit `Rom ch8` works while standalone contextual `ch8` is ignored
+    compact_explicit = scripture_refs.extract_scripture_references('See Rom ch8.')
+    assert [(r.normalized_ref, r.resolution_kind) for r in compact_explicit] == [('Rom 8', 'explicit')]
+    compact_ctx, _ = scripture_refs.extract_block_scripture_references(
+        'Check ch8 for context.',
+        source_kind='paragraph',
+        anchor=anchor,
+    )
+    assert compact_ctx == []
+
+    # Cross-chapter colon continuation after explicit/contextual v./vv. prefix
+    cross_explicit = scripture_refs.extract_scripture_references('See Rom 8, vv. 31–9:2.')
+    assert [(r.normalized_ref, r.resolution_kind) for r in cross_explicit] == [('Rom 8:31-9:2', 'explicit')]
+    cross_ctx, cross_anchor = scripture_refs.extract_block_scripture_references(
+        'Notice vv. 31–9:2.',
+        source_kind='paragraph',
+        anchor=anchor,
+    )
+    assert [(r.normalized_ref, r.resolution_kind) for r in cross_ctx] == [('Rom 8:31-9:2', 'inferred')]
+    assert cross_anchor is not None and cross_anchor.book_code == 'Rom'
+
+    # Contextual chapter list joined with "and" / ", and"
+    and_chaps, and_chaps_anchor = scripture_refs.extract_block_scripture_references(
+        'Compare chapters 5 and 6, and 7.',
+        source_kind='paragraph',
+        anchor=anchor,
+    )
+    assert [(r.normalized_ref, r.resolution_kind) for r in and_chaps] == [
+        ('Rom 5', 'inferred'),
+        ('Rom 6', 'inferred'),
+        ('Rom 7', 'inferred'),
+    ]
+    assert and_chaps_anchor is not None and and_chaps_anchor.chapter == 7
+
+    # Gentilic and competing book headings must not seed contextual anchors
+    for non_biblical_heading in (
+        'The Romans and their Empire',
+        'History of the Romans',
+        'Romans and Galatians',
+    ):
+        h_refs, h_anchor = scripture_refs.extract_block_scripture_references(
+            non_biblical_heading,
+            source_kind='heading',
+            anchor=None,
+        )
+        assert h_refs == []
+        assert h_anchor is None
+
+    # Trailing qualifiers (other book, nested non-biblical chapter, poem) reject contextual parse
+    qual_refs, _ = scripture_refs.extract_block_scripture_references(
+        'Read chapter 3 of John, verse 1 of chapter 9, v. 25 of the poem, and v. 25 of John 3:16.',
+        source_kind='paragraph',
+        anchor=anchor,
+    )
+    assert [(r.normalized_ref, r.resolution_kind) for r in qual_refs] == [('John 3:16', 'explicit')]
+
 
 def test_contextual_indexing_boundaries_provenance_and_text_type_groups(tmp_path):
     lib, by_title = _build_context_library(tmp_path / 'books')
-    romans_id = by_title['Synthetic Romans Commentary']
+    romans_id = by_title['Synthetic Romans Study']
 
     # Verify SCRIPTURE_INDEX_VERSION is '2' and unchanged sync reuses shards cleanly
     assert scripture_refs.SCRIPTURE_INDEX_VERSION == '2'
@@ -290,7 +347,7 @@ def test_contextual_indexing_boundaries_provenance_and_text_type_groups(tmp_path
 
 def test_legacy_v1_scripture_table_graceful_fallback(tmp_path):
     lib, by_title = _build_context_library(tmp_path / 'books_legacy')
-    romans_id = by_title['Synthetic Romans Commentary']
+    romans_id = by_title['Synthetic Romans Study']
     legacy_db_path = tmp_path / 'legacy_v1.sqlite3'
     with open_sqlite(legacy_db_path) as ldb:
         ldb.executescript(
@@ -320,7 +377,7 @@ def test_legacy_v1_scripture_table_graceful_fallback(tmp_path):
 
 def test_web_api_and_cli_json_parity_plus_agent_work_record_logging(tmp_path, monkeypatch):
     lib, by_title = _build_context_library(tmp_path / 'books_parity')
-    romans_id = by_title['Synthetic Romans Commentary']
+    romans_id = by_title['Synthetic Romans Study']
     p = cli.parser()
 
     # 1. Non-agent CLI parity vs HTTP GET /api/scripture/passage
@@ -447,3 +504,172 @@ def test_web_api_and_cli_json_parity_plus_agent_work_record_logging(tmp_path, mo
         and e['details'].get('cli_command') == 'scripture passage'
         for e in wr_after_human['entries']
     )
+
+
+def test_multi_unit_boundary_isolation_segment_text_types_and_stale_anchor_file(tmp_path):
+    root = tmp_path / 'books'
+    (root / '.catalog').mkdir(parents=True, exist_ok=True)
+
+    # 1. Multi-unit anthology where matching subheading text across distinct reading units
+    #    must never carry a context anchor across unit boundaries.
+    anthology_epub = _synthetic_epub(
+        root / 'AnthologyVolume' / 'anthology.epub',
+        {
+            'essay1.xhtml': (
+                '<h1>Essay One: Romans 8</h1>'
+                '<h2>Conclusion</h2>'
+                '<p>In v. 25 we wait in hope.</p>'
+            ),
+            'essay2.xhtml': (
+                '<h1>Essay Two: Civic Ethics</h1>'
+                '<h2>Conclusion</h2>'
+                '<p>In v. 25 of civic life, patience endures.</p>'
+            ),
+        },
+        ['essay1.xhtml', 'essay2.xhtml'],
+        title='Pauline Essays Collection',
+        author='Dr. Ed Itor',
+    )
+
+    # 2. Multi-block commentary monograph + multi-file TXT source for stale anchor test
+    seg_epub = _synthetic_epub(
+        root / 'SegmentStudy' / 'segment-study.epub',
+        {
+            'unit.xhtml': (
+                '<h1 id="sh1">Romans 8</h1>'
+                '<p id="sp1">Opening remarks on patience.</p>'
+                '<p id="sp2">As Paul writes in v. 25, we wait eagerly.</p>'
+                '<p id="sp3">Closing reflection on hope.</p>'
+            ),
+        },
+        ['unit.xhtml'],
+        title='Romans Exegesis',
+        author='Prof. C. Author',
+    )
+
+    anchor_epub = _synthetic_epub(
+        root / 'SplitNotes' / '01-intro.epub',
+        {'intro.xhtml': '<h1>Chapter 1: Romans 8</h1><p>Paul begins in Rom 8:1.</p>'},
+        ['intro.xhtml'],
+        title='Split Notes',
+        author='Prof. D. Split',
+    )
+    body_epub = _synthetic_epub(
+        root / 'SplitNotes' / '02-body.epub',
+        {'body.xhtml': '<p>And in v. 25 he emphasizes waiting.</p>'},
+        ['body.xhtml'],
+        title='Split Notes',
+        author='Prof. D. Split',
+    )
+
+    (root / '.catalog' / 'library.json').write_text(
+        json.dumps({
+            'books': [
+                {
+                    'title': 'Pauline Essays Collection',
+                    'author': 'Dr. Ed Itor',
+                    'contributors': [{'name': 'Dr. Ed Itor', 'role': 'editor'}],
+                    'folder': str(anthology_epub.parent),
+                    'files': [{'path': str(anthology_epub), 'name': anthology_epub.name, 'format': 'epub'}],
+                },
+                {
+                    'title': 'Romans Exegesis',
+                    'author': 'Prof. C. Author',
+                    'contributors': [{'name': 'Prof. C. Author', 'role': 'author'}],
+                    'folder': str(seg_epub.parent),
+                    'files': [{'path': str(seg_epub), 'name': seg_epub.name, 'format': 'epub'}],
+                },
+                {
+                    'title': 'Split Notes',
+                    'author': 'Prof. D. Split',
+                    'contributors': [{'name': 'Prof. D. Split', 'role': 'author'}],
+                    'folder': str(anchor_epub.parent),
+                    'files': [
+                        {'path': str(anchor_epub), 'name': anchor_epub.name, 'format': 'epub'},
+                        {'path': str(body_epub), 'name': body_epub.name, 'format': 'epub'},
+                    ],
+                },
+            ]
+        }),
+        encoding='utf-8',
+    )
+    lib = Library(root)
+    lib.sync(semantic=False)
+    by_title = {b['title']: b['id'] for b in lib.books()}
+
+    # Anthology boundary check: only Essay One resolves v. 25 -> Rom 8:25
+    anth_res = lib.scripture_passage('Rom 8:25', work_id=by_title['Pauline Essays Collection'])
+    assert anth_res['total_matches'] == 2  # heading "Romans 8" + Essay One p "v. 25"
+    assert not any('civic life' in m['raw_text'] for m in anth_res['books'][0]['matches'])
+
+    # Interior block in passage segment gets segment's text_type
+    seg_id = by_title['Romans Exegesis']
+    with lib._db() as db:
+        shard = db.shard_for_work(seg_id)
+        seg_passage = shard.execute(
+            'SELECT id, first_ordinal, last_ordinal FROM passages WHERE work_id=? LIMIT 1',
+            (seg_id,),
+        ).fetchone()
+        assert seg_passage is not None
+        p_id, p_first, p_last = seg_passage
+        blk_ids = [
+            r[0]
+            for r in shard.execute(
+                'SELECT id FROM blocks WHERE work_id=? AND ordinal BETWEEN ? AND ? ORDER BY ordinal',
+                (seg_id, p_first, p_last),
+            ).fetchall()
+        ]
+    assert len(blk_ids) >= 3
+    lib.annotate(
+        p_id,
+        {
+            'field': 'segments',
+            'origin': 'codex',
+            'status': 'provisional',
+            'evidence': 'Auto-segmented span',
+            'value': [
+                {
+                    'first_block_id': blk_ids[0],
+                    'last_block_id': blk_ids[-1],
+                    'text_type': 'commentary',
+                    'attribution': 'Prof. C. Author',
+                    'bibliography': {'type': 'chapter'},
+                }
+            ],
+        },
+    )
+    seg_res = lib.scripture_passage('Rom 8:25', work_id=seg_id, text_type='commentary')
+    assert seg_res['inferred_matches'] == 1
+    assert seg_res['books'][0]['matches'][0]['text_type'] == 'commentary'
+
+    # User override on text_type wins via segment_conflict over automatic segments
+    lib.annotate(
+        p_id,
+        {
+            'field': 'text_type',
+            'origin': 'user',
+            'status': 'confirmed',
+            'evidence': 'Reader confirmed quotation',
+            'value': 'quotation',
+        },
+    )
+    conflict_res = lib.scripture_passage('Rom 8:25', work_id=seg_id)
+    assert all(m['text_type'] == 'quotation' for m in conflict_res['books'][0]['matches'])
+
+    # Split-file stale anchor detection: when anchor file changes without sync, inferred match
+    # depending on it is skipped as stale and surfaces a warning.
+    split_id = by_title['Split Notes']
+    before_stale = lib.scripture_passage('Rom 8:25', work_id=split_id)
+    assert before_stale['total_matches'] >= 1
+    assert before_stale['warnings'] == []
+
+    _synthetic_epub(
+        anchor_epub,
+        {'intro.xhtml': '<h1>Chapter 1: Acts 2</h1><p>Luke begins in Acts 2:1.</p>'},
+        ['intro.xhtml'],
+        title='Split Notes',
+        author='Prof. D. Split',
+    )
+    after_stale = lib.scripture_passage('Rom 8:25', work_id=split_id)
+    assert after_stale['inferred_matches'] == 0
+    assert any('changed or disappeared since the last sync' in w for w in after_stale['warnings'])

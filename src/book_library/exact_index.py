@@ -554,6 +554,8 @@ def populate_work_scripture_refs(
         if kind == 'heading' or sec_id != prev_sec_id or unit_id != prev_unit_id:
             kept: list[tuple[tuple[str, ...], str, str | None, bool, ScriptureContextAnchor]] = []
             for a_hp, a_sec, a_unit, a_is_heading, a_val in anchor_stack:
+                if unit_id is not None and a_unit is not None and unit_id != a_unit:
+                    continue
                 same_unit = unit_id is not None and a_unit == unit_id
                 same_section = a_sec == sec_id
                 hp_prefix = bool(a_hp and hp and len(a_hp) <= len(hp) and hp[:len(a_hp)] == a_hp)
@@ -2938,23 +2940,44 @@ def _resolve_match_text_type(
     section_tt_cache: dict[str, tuple[str, str]],
     passage_tt_cache: dict[str, tuple[str, str]],
     block_tt_cache: dict[str, str],
+    passage_seg_cache: dict[str, dict[str, tuple[str, str]]],
 ) -> tuple[str, str]:
     """Return normalized ``(text_type, text_type_status)`` for a Scripture match block."""
-    from . import block_records
+    from . import block_records, passage_segments
     from .passage_segments import TEXT_TYPES
 
     valid_types = frozenset(TEXT_TYPES)
 
     if live_edits and passage_id:
-        seg_ev = live_edits.get((passage_id, 'segments'))
-        if isinstance(seg_ev, Mapping) and isinstance(seg_ev.get('value'), list):
-            for seg in seg_ev['value']:
-                if not isinstance(seg, Mapping):
-                    continue
-                if seg.get('first_block_id') == block_id or seg.get('last_block_id') == block_id:
-                    cand_tt = str(seg.get('text_type') or '').strip()
-                    if cand_tt in valid_types:
-                        return cand_tt, str(seg_ev.get('status') or 'provisional')
+        if passage_id not in passage_seg_cache:
+            seg_map: dict[str, tuple[str, str]] = {}
+            seg_ev = live_edits.get((passage_id, 'segments'))
+            if isinstance(seg_ev, Mapping) and isinstance(seg_ev.get('value'), list):
+                prow = conn.execute(
+                    'SELECT first_ordinal, last_ordinal FROM passages WHERE id=? AND work_id=? LIMIT 1',
+                    (passage_id, work_id),
+                ).fetchone()
+                if prow is not None:
+                    p_blocks = block_records.blocks_in_range(conn, work_id, prow[0], prow[1])
+                    try:
+                        segs = passage_segments.segments_for_passage(passage_id, live_edits, p_blocks)
+                    except (ValueError, KeyError, TypeError):
+                        segs = []
+                    for seg in segs:
+                        cand_tt = str(seg.get('text_type') or '').strip()
+                        ev = seg.get('event')
+                        ev_status = str((ev if isinstance(ev, Mapping) else seg_ev).get('status') or 'provisional')
+                        if cand_tt in valid_types:
+                            for sb in seg.get('blocks') or ():
+                                if isinstance(sb, Mapping):
+                                    sb_id = str(sb.get('id') or '').strip()
+                                    if sb_id:
+                                        seg_map[sb_id] = (cand_tt, ev_status)
+            passage_seg_cache[passage_id] = seg_map
+
+        seg_hit = passage_seg_cache[passage_id].get(block_id)
+        if seg_hit is not None:
+            return seg_hit
 
         p_tt_ev = live_edits.get((passage_id, 'text_type'))
         if isinstance(p_tt_ev, Mapping):
@@ -3233,13 +3256,25 @@ def _collect_work_scripture_matches(
         if has_inferred_cols
         else 'NULL AS inferred_from_ref, NULL AS inferred_from_block_id, NULL AS inferred_from_heading'
     )
+    anchor_join = (
+        'LEFT JOIN blocks ib ON ib.id = s.inferred_from_block_id '
+        if has_inferred_cols
+        else ''
+    )
+    anchor_select = (
+        'b.file_id, ib.id, ib.file_id'
+        if has_inferred_cols
+        else 'b.file_id, NULL AS anchor_block_id, NULL AS anchor_file_id'
+    )
     sql = (
         'SELECT s.id, s.work_id, s.section_id, s.block_id, s.ordinal, s.source_kind, '
         's.resolution_kind, s.raw_text, s.normalized_ref, s.book_code, '
         's.start_chapter, s.start_verse, s.end_chapter, s.end_verse, '
-        f's.start_key, s.end_key, s.open_ended, s.locator_json, {inferred_select}, b.file_id '
+        f's.start_key, s.end_key, s.open_ended, s.locator_json, {inferred_select}, '
+        f'{anchor_select} '
         'FROM scripture_refs s '
         'LEFT JOIN blocks b ON b.id = s.block_id '
+        f'{anchor_join}'
         'WHERE s.work_id = ? AND s.book_code = ? AND s.start_key <= ? AND s.end_key >= ?'
     )
     if source_kind is not None:
@@ -3269,7 +3304,16 @@ def _collect_work_scripture_matches(
                 continue
             seen_ids.add(row_id)
             file_id = row[21]
+            inferred_block_id = row[19]
+            anchor_block_row_id = row[22]
+            inferred_file_id = row[23]
             if not _is_source_file_current(file_id, file_lookup, file_currency_cache):
+                stale_skipped += 1
+                continue
+            if has_inferred_cols and inferred_block_id and (
+                anchor_block_row_id is None
+                or not _is_source_file_current(inferred_file_id, file_lookup, file_currency_cache)
+            ):
                 stale_skipped += 1
                 continue
             valid_rows.append(row)
@@ -3281,6 +3325,7 @@ def _collect_work_scripture_matches(
     section_tt_cache: dict[str, tuple[str, str]] = {}
     passage_tt_cache: dict[str, tuple[str, str]] = {}
     block_tt_cache: dict[str, str] = {}
+    passage_seg_cache: dict[str, dict[str, tuple[str, str]]] = {}
 
     def _passage_for_ordinal(ordinal_val: int) -> str | None:
         if ordinal_val not in passage_cache:
@@ -3305,6 +3350,7 @@ def _collect_work_scripture_matches(
                 section_tt_cache=section_tt_cache,
                 passage_tt_cache=passage_tt_cache,
                 block_tt_cache=block_tt_cache,
+                passage_seg_cache=passage_seg_cache,
             )
             if tt == text_type_filter:
                 filtered_rows.append(row)
@@ -3369,6 +3415,8 @@ def _collect_work_scripture_matches(
         inferred_from_block_id,
         inferred_from_heading,
         _file_id,
+        _anchor_block_row_id,
+        _inferred_file_id,
     ) in winners:
         passage_id = _passage_for_ordinal(ordinal)
         if block_id not in unit_cache:
@@ -3406,6 +3454,7 @@ def _collect_work_scripture_matches(
             section_tt_cache=section_tt_cache,
             passage_tt_cache=passage_tt_cache,
             block_tt_cache=block_tt_cache,
+            passage_seg_cache=passage_seg_cache,
         )
         sec_title = section_titles.get(section_id, '')
         if passage_id:
