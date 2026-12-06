@@ -364,6 +364,7 @@ export function WorkRecordSection({
   const [fingerprintNote, setFingerprintNote] = useState('');
   const [verifyFingerprintInput, setVerifyFingerprintInput] = useState('');
   const [lastVerifiedInput, setLastVerifiedInput] = useState<string | null>(null);
+  const [supersededFpVer, setSupersededFpVer] = useState<JsonObject | null>(null);
   const [copyingFingerprint, setCopyingFingerprint] = useState(false);
   const [fingerprintCopyMessage, setFingerprintCopyMessage] = useState('');
 
@@ -850,6 +851,7 @@ export function WorkRecordSection({
     : '';
   const fpVerMatchesInput =
     fpVerObj !== null &&
+    fpVerObj !== supersededFpVer &&
     activeConvAction?.kind !== 'verify_fingerprint' &&
     (fpVerHasSubmitted || lastVerifiedInput !== null
       ? verifyFingerprintInput.trim() === fpVerTargetInput.trim()
@@ -1293,12 +1295,16 @@ export function WorkRecordSection({
                 event.preventDefault();
                 if (busy) return;
                 const submittedAgainst = verifyFingerprintInput;
+                setSupersededFpVer(fpVerObj);
                 setLastVerifiedInput(submittedAgainst);
                 setPendingConvAction({ kind: 'verify_fingerprint' });
                 void runAction(
                   `/projects/${encodedId}/work-record/verify-fingerprint`,
                   { against: submittedAgainst },
                   {
+                    onSuccess: () => {
+                      if (mountedRef.current) setSupersededFpVer(null);
+                    },
                     focusFallback: () => verifyFpSubmitRef.current ?? workRecordHeadingRef.current,
                   },
                 ).finally(() => {
@@ -1320,7 +1326,13 @@ export function WorkRecordSection({
                   name="against"
                   maxLength={2000}
                   value={verifyFingerprintInput}
-                  onChange={(event) => setVerifyFingerprintInput(event.target.value)}
+                  onChange={(event) => {
+                    const nextVal = event.target.value;
+                    setVerifyFingerprintInput(nextVal);
+                    if (fpVerObj && nextVal.trim() !== fpVerTargetInput.trim()) {
+                      setSupersededFpVer(fpVerObj);
+                    }
+                  }}
                   placeholder="Paste RRFP1 rec=... seq=... sha256=... utc=..."
                 />
                 <button

@@ -2823,6 +2823,7 @@ describe('Project work record UI controls', () => {
       value: { writeText: writeTextMock },
     });
 
+    let failVerifyRetry = false;
     let produceCalls = 0;
     const { requests } = renderWithMockFetch(
       <ProjectDetailPage />,
@@ -2834,6 +2835,9 @@ describe('Project work record UI controls', () => {
           return Response.json(produceCalls === 1 ? afterProduce : afterConcurrentProduce);
         }
         if (url.endsWith('/work-record/verify-fingerprint')) {
+          if (failVerifyRetry) {
+            return Response.json({ error: 'Local server verification failure.' }, { status: 500 });
+          }
           if (fields.against === sampleFp) return Response.json(afterVerifyOk);
           return Response.json(afterVerifyMismatch, { status: 400 });
         }
@@ -2894,8 +2898,27 @@ describe('Project work record UI controls', () => {
     expect(screen.getByText('1 entry')).toBeInTheDocument();
     expect(document.querySelector('.work-record-fingerprint-result')).toHaveTextContent(sampleFp);
 
-    // Editing or clearing the input clears the verdict panel instead of leaving a stale match visible.
+    // A failed retry (e.g. HTTP 500 without a replacement page) never restores the stale verified verdict.
+    failVerifyRetry = true;
+    fireEvent.click(screen.getByRole('button', { name: 'Verify fingerprint' }));
+    await waitFor(() =>
+      expect(screen.getByRole('alert')).toHaveTextContent('Local server verification failure.'),
+    );
+    expect(document.querySelector('.work-record-fingerprint-result')).toBeNull();
+    failVerifyRetry = false;
+
+    // Re-verifying works cleanly, and editing/clearing the input clears the verdict panel permanently.
+    fireEvent.click(screen.getByRole('button', { name: 'Verify fingerprint' }));
+    await waitFor(() =>
+      expect(
+        screen.getByRole('heading', {
+          name: 'Fingerprint verified — matching prefix intact',
+        }),
+      ).toBeInTheDocument(),
+    );
     fireEvent.change(verifyInput, { target: { value: '' } });
+    expect(document.querySelector('.work-record-fingerprint-result')).toBeNull();
+    fireEvent.change(verifyInput, { target: { value: sampleFp } });
     expect(document.querySelector('.work-record-fingerprint-result')).toBeNull();
 
     // Verify mismatched fingerprint renders typed failure heading & alert.
