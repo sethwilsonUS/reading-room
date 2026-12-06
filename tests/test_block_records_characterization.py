@@ -23,8 +23,10 @@ from book_library.service import Library
 # Per-surface (utf8_byte_length, sha256) captured on the canonical synthetic library.
 # Updated for EXTRACT_VERSION='3' (`doc-pagelist`/NCX page-list support), citation locator
 # ladder fields (`rung`, `origin_label`, `ladder_reason`), `standard_reference` schema support,
-# structured quotation receipts on selection payloads, and explicit ladder warnings; all
-# underlying block records and spans remain byte-identical.
+# structured quotation receipts on selection payloads, explicit ladder warnings, and
+# navigation-only `bookshare_reader_url` links on Bookshare search/read/contents/unit surfaces;
+# all underlying block records, passages, citations, review payloads, and evidence spans
+# remain byte-identical.
 EXPECTED_SURFACE_DIGESTS: dict[str, tuple[int, str]] = {
     'cite_epub_passage': (6181, 'e7ae96e3cec578acf8af65000b7e6263955347e2507572dbe8a23caa078a702b'),
     'cite_psalm_commentary': (8052, '505f23bef218bda255486cf4fdc25611a8de494a880141d34120dab82cf441e6'),

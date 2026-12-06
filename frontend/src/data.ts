@@ -35,6 +35,83 @@ export function safeHref(value: unknown, fallback = '#'): string {
   return fallback;
 }
 
+const BOOKSHARE_ID_RE = /^[1-9][0-9]{0,19}$/;
+const DRIVE_PREFIX_RE = /^[A-Za-z]:/;
+
+function hasUnsafeControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 32 || code === 127) return true;
+  }
+  return false;
+}
+
+function isSafeRelativeEpubHref(rawHref: string): boolean {
+  if (!rawHref || rawHref.length > 2048 || hasUnsafeControlChars(rawHref)) return false;
+  if (rawHref !== rawHref.trim() || rawHref.startsWith('/') || rawHref.includes('\\')) return false;
+  if (DRIVE_PREFIX_RE.test(rawHref)) return false;
+  const hashIndex = rawHref.indexOf('#');
+  const pathPart = hashIndex >= 0 ? rawHref.slice(0, hashIndex) : rawHref;
+  const fragPart = hashIndex >= 0 ? rawHref.slice(hashIndex + 1) : null;
+  if (!pathPart || /[?#&=<>"'`;]/.test(pathPart)) return false;
+  if (fragPart !== null) {
+    if (
+      !fragPart ||
+      fragPart.length > 512 ||
+      /\s/.test(fragPart) ||
+      /[#?&=/\\<>"'`%]/.test(fragPart)
+    ) {
+      return false;
+    }
+  }
+  let decoded = pathPart;
+  for (let pass = 0; pass < 2; pass += 1) {
+    try {
+      const next = decodeURIComponent(decoded);
+      if (hasUnsafeControlChars(next) || next.startsWith('/') || next.includes('\\')) return false;
+      if (DRIVE_PREFIX_RE.test(next) || /^[A-Za-z][A-Za-z0-9+.-]*:/.test(next)) return false;
+      if (/[?#&=<>"'`;]/.test(next)) return false;
+      if (next.split('/').some((seg) => seg === '' || seg === '.' || seg === '..')) return false;
+      if (next === decoded) break;
+      decoded = next;
+    } catch {
+      return false;
+    }
+  }
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(pathPart)) return false;
+  return !pathPart.split('/').some((seg) => seg === '' || seg === '.' || seg === '..');
+}
+
+export function safeBookshareReaderHref(value: unknown): string | null {
+  if (typeof value !== 'string' || !value || value.length > 4096 || hasUnsafeControlChars(value)) {
+    return null;
+  }
+  try {
+    const parsed = new URL(value);
+    if (
+      parsed.protocol !== 'https:' ||
+      parsed.hostname !== 'read.bookshare.org' ||
+      parsed.port !== '' ||
+      parsed.username !== '' ||
+      parsed.password !== '' ||
+      parsed.pathname !== '/' ||
+      parsed.hash !== ''
+    ) {
+      return null;
+    }
+    const keys = Array.from(parsed.searchParams.keys());
+    if (keys.some((k) => k !== 'bookshareId' && k !== 'href')) return null;
+    const bookshareIds = parsed.searchParams.getAll('bookshareId');
+    if (bookshareIds.length !== 1 || !BOOKSHARE_ID_RE.test(bookshareIds[0] ?? '')) return null;
+    const hrefs = parsed.searchParams.getAll('href');
+    if (hrefs.length > 1) return null;
+    if (hrefs.length === 1 && !isSafeRelativeEpubHref(hrefs[0] ?? '')) return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
 let fallbackRequestCounter = 0;
 
 export function newRequestId(prefix = 'req'): string {

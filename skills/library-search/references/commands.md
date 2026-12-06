@@ -197,7 +197,9 @@ unknown metadata, so omit them when merely expressing a preference.
 warnings as the interface's search. Each hit also gets a `context` object:
 `before`, `passage` (the matched text), and `after` are plain source text.
 `section`, `location`, and `previous_passage`/`next_passage` are included for
-navigation. On unbounded (`external_allowed`) sources, context follows the
+navigation (along with `bookshare_reader_url` for Bookshare books carrying a
+valid numeric `bookshare_id`: OPF-relative EPUB deep link or DOCX book-level
+fallback; omitted for non-Bookshare works and never placed inside `citation`). On unbounded (`external_allowed`) sources, context follows the
 matching excerpt within a long passage, and `offset`, `previous_offset`, and
 `next_offset` identify source-character positions for continuing with
 `library read PASSAGE_ID --offset OFFSET --json`. On bounded (`bounded: true`)
@@ -418,7 +420,11 @@ receipt, or `/selections/resolve` in the UI). Source changes or receipt
 mismatches leave the receipt explicitly **unresolved** (`resolved: false`,
 `status: "unresolved"`) with diagnostics instead of silently moving it to
 different text. Mixed credits return component citations or
-warnings; exact anchoring does not verify a printed page. Whole-unit citations
+warnings; exact anchoring does not verify a printed page. For Bookshare books
+with a valid numeric `bookshare_id`, `read-unit` and `read` outputs include
+`bookshare_reader_url` in navigation metadata (strictly excluded from `cite`,
+`cite-unit`, and `cite-selection`). Whole-unit citations
+
 resolve their own scope. In agent mode on bounded (`local_only` or
 policy-capped) sources, `--cursor` / `--anchor` stepping and oversized
 `create-selection` ranges are refused with `code: "policy_refused"`, and

@@ -56,6 +56,9 @@ def contents(lib, work_id, offset=0, limit=100):
             projected[node['parent_id']]['children'].append(node)
         else:
             roots.append(node)
+    from .bookshare_links import work_bookshare_reader_url
+    if reader_url := work_bookshare_reader_url(work):
+        work['bookshare_reader_url'] = reader_url
     return {'work': work, 'nodes': roots, 'report': work.get('structure', {}),
             'offset': offset, 'total_nodes': len(ordered), 'next_offset': end if end < len(ordered) else None,
             'previous_offset': max(0, offset-limit) if offset else None}
@@ -143,6 +146,7 @@ def read_unit(lib, unit_id, anchor=None, cursor=0, max_chars=200000, match=None,
         work = json.loads(db.execute('SELECT data FROM works WHERE id=?', (unit['work_id'],)).fetchone()[0])
         members = block_records.blocks_for_unit(db, unit_id)
         raw = [b for b in members if not b.get('is_boilerplate') and b.get('kind') != 'pagebreak' and (b['text'].strip() or b.get('image_refs'))]
+        requested_anchor = anchor
         # Outline links can start at a genuine source page marker. Markers are
         # members of the unit but intentionally have no rendered text block.
         # Resolve only this navigation case to the next readable member in the
@@ -196,6 +200,9 @@ def read_unit(lib, unit_id, anchor=None, cursor=0, max_chars=200000, match=None,
                 raise ValueError('The matching excerpt crosses reading-unit boundaries.')
             anchor = source_ranges[0]['block_id']
             anchor_offset = source_ranges[0]['start']
+        from .bookshare_links import load_work_epub_spine_hrefs, work_bookshare_reader_url
+        book_reader_url = work_bookshare_reader_url(work)
+        epub_spine_hrefs = load_work_epub_spine_hrefs(db, getattr(lib, 'state', None), work) if book_reader_url else {}
     root_depth = nodes.get(unit['node_id'], {}).get('depth', 1)
     if callable(getattr(lib, '_reading_ai_permission', None)):
         perm = lib._reading_ai_permission(unit['work_id'], work, include_default=False)
@@ -248,6 +255,28 @@ def read_unit(lib, unit_id, anchor=None, cursor=0, max_chars=200000, match=None,
         limitations.append('This is a continuation within the same reading unit; use the continuation links for the remaining text.')
     from .pdf_ocr import summarize_blocks_ocr
     ocr_summary = summarize_blocks_ocr(output)
+    unit_reader_url = None
+    if book_reader_url:
+        from .bookshare_links import derive_block_bookshare_reader_url
+        work['bookshare_reader_url'] = book_reader_url
+        if marker is not None and requested_anchor == marker.get('id') and not match and anchor_offset == 0:
+            target_block = marker
+        elif anchor:
+            target_block = next((b for b in raw if b['id'] == anchor), None)
+        elif output:
+            target_block = output[0]
+        elif raw:
+            target_block = raw[0]
+        else:
+            target_block = None
+        unit_reader_url = derive_block_bookshare_reader_url(
+            work,
+            target_block,
+            epub_spine_hrefs,
+            fallback_blocks=members,
+        )
+        if unit_reader_url:
+            unit['bookshare_reader_url'] = unit_reader_url
     if ocr_summary and ocr_summary['low_confidence']:
         if ocr_summary.get('low_confidence_text', bool(ocr_summary.get('low_confidence_block_count'))):
             min_tc = ocr_summary.get('min_text_confidence', ocr_summary.get('min_confidence'))
@@ -266,17 +295,25 @@ def read_unit(lib, unit_id, anchor=None, cursor=0, max_chars=200000, match=None,
             'next_cursor': next_cursor, 'previous_cursor': max(0, cursor-max_chars) if cursor else None,
             'anchor': anchor, 'source_ranges': source_ranges, 'limitations': limitations, 'total_chars': total,
             'source_paths': list(dict.fromkeys(b.get('path') for b in raw if b.get('path'))),
+            **({'bookshare_reader_url': unit_reader_url} if unit_reader_url else {}),
             **({'ocr': ocr_summary} if ocr_summary else {})}
 
 
 def attach_search_targets(lib, result):
     """Attach source coordinates, not a client-side quotation text search."""
+    from .bookshare_links import (
+        load_work_epub_spine_hrefs,
+        resolve_block_bookshare_reader_url,
+        work_bookshare_id,
+    )
     from .exact_index import resolve_work_db
     with lib._db() as db:
-        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='reading_units'").fetchone():
-            return result
+        has_units = bool(db.execute("SELECT 1 FROM sqlite_master WHERE name='reading_units'").fetchone())
+        work_cache = {}
+        spine_cache = {}
         for hit in result.get('direct', []) + result.get('connections', []):
-            target_db = resolve_work_db(db, hit['work_id']) if hit.get('work_id') else db
+            wid = hit.get('work_id')
+            target_db = resolve_work_db(db, wid) if wid else db
             if target_db is None:
                 continue
             p = target_db.execute('SELECT * FROM passages WHERE id=?', (hit['id'],)).fetchone()
@@ -285,13 +322,53 @@ def attach_search_targets(lib, result):
             start = max(0, int(hit.get('excerpt_start', hit.get('read_offset', 0))))
             end = min(len(p['text']), int(hit.get('excerpt_end', start+700)))
             ranges = _passage_ranges(target_db, p, start, end) if start < end else []
-            if not ranges:
-                continue
-            owner = target_db.execute('SELECT ru.id,ru.data FROM unit_blocks ub JOIN reading_units ru ON ru.id=ub.unit_id WHERE ub.block_id=? ORDER BY ru.ordinal LIMIT 1', (ranges[0]['block_id'],)).fetchone()
-            if owner and json.loads(owner['data']).get('structure_status') != 'needs_review':
-                hit['unit_id'] = owner['id']; hit['source_ranges'] = ranges
-                hit['read_url'] = '/units/'+owner['id']+'?'+urlencode({'anchor': ranges[0]['block_id'], 'match': p['id'], 'start': start, 'end': end})+'#'+ranges[0]['block_id']
-            else:
+            if ranges and has_units:
+                owner = target_db.execute('SELECT ru.id,ru.data FROM unit_blocks ub JOIN reading_units ru ON ru.id=ub.unit_id WHERE ub.block_id=? ORDER BY ru.ordinal LIMIT 1', (ranges[0]['block_id'],)).fetchone()
+                if owner and json.loads(owner['data']).get('structure_status') != 'needs_review':
+                    hit['unit_id'] = owner['id']; hit['source_ranges'] = ranges
+                    hit['read_url'] = '/units/'+owner['id']+'?'+urlencode({'anchor': ranges[0]['block_id'], 'match': p['id'], 'start': start, 'end': end})+'#'+ranges[0]['block_id']
+                else:
+                    hit['read_url'] = '/read/'+hit['id']
+                    hit.setdefault('limitations', []).append('Reading-unit boundaries require review; open this source excerpt for bounded context.')
+            elif ranges:
                 hit['read_url'] = '/read/'+hit['id']
-                hit.setdefault('limitations', []).append('Reading-unit boundaries require review; open this source excerpt for bounded context.')
+            if wid and wid not in work_cache:
+                w_row = target_db.execute('SELECT data FROM works WHERE id=?', (wid,)).fetchone()
+                w_data = json.loads(w_row[0]) if w_row else None
+                work_cache[wid] = w_data
+                if work_bookshare_id(w_data) is not None:
+                    spine_cache[wid] = load_work_epub_spine_hrefs(
+                        target_db, getattr(lib, 'state', None), w_data
+                    )
+                else:
+                    spine_cache[wid] = {}
+            w_data = work_cache.get(wid)
+            if work_bookshare_id(w_data) is not None:
+                passage_blocks = block_records.blocks_in_range(
+                    target_db, p['work_id'], p['first_ordinal'], p['last_ordinal']
+                )
+                target_block = None
+                if ranges:
+                    target_block = next(
+                        (b for b in passage_blocks if b['id'] == ranges[0]['block_id']),
+                        None,
+                    )
+                if target_block is None:
+                    target_block = next(
+                        (
+                            b for b in passage_blocks
+                            if not b.get('is_boilerplate') and b.get('kind') != 'pagebreak'
+                        ),
+                        passage_blocks[0] if passage_blocks else None,
+                    )
+                reader_url = resolve_block_bookshare_reader_url(
+                    target_db,
+                    getattr(lib, 'state', None),
+                    w_data,
+                    target_block,
+                    passage_blocks,
+                    epub_spine_hrefs=spine_cache.get(wid, {}),
+                )
+                if reader_url:
+                    hit['bookshare_reader_url'] = reader_url
     return result

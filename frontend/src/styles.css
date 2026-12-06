@@ -493,6 +493,21 @@
     font-size: 0.88rem;
     font-weight: 600;
   }
+  .result-actions,
+  .passage-actions,
+  .bookshare-reader-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.75rem 1.25rem;
+    align-items: center;
+  }
+  .passage-actions,
+  .bookshare-reader-actions {
+    margin-bottom: 1rem;
+  }
+  .bookshare-reader-link {
+    gap: 0.35rem;
+  }
   .section-heading {
     border-bottom: 3px double var(--binding);
     padding-bottom: 1rem;
@@ -2570,7 +2585,9 @@
     .block-read-trigger,
     .research-record,
     .page-nav,
-    .skip-link {
+    .skip-link,
+    .bookshare-reader-actions,
+    .bookshare-reader-link {
       display: none !important;
     }
     .read-aloud-sentence,

@@ -146,7 +146,12 @@ local agent host:
    [commands](references/commands.md#search-with-context-in-one-call)).
    Share a search result’s `read_url` as a local browser link for the
    author/user—never fetch or open `read_url` directly as an agent to bypass
-   CLI bounds. In agent sessions, always read through the policy-checked CLI
+   CLI bounds. When a Bookshare title carries a valid numeric `bookshare_id`,
+   `search`, `read`, `read-unit`, and `book` outputs also include
+   `bookshare_reader_url` (an OPF-relative spine/anchor deep link for EPUBs,
+   or book-level fallback for Bookshare DOCX; omitted for non-Bookshare works).
+   You may surface `bookshare_reader_url` for the user's convenience reading,
+   never as a scholarly citation URL. In agent sessions, always read through the policy-checked CLI
    using `library read-unit UNIT_ID --project PROJECT_ID --agent-name HOST_NAME --json`
    for a unit and `library contents WORK_ID --project PROJECT_ID --agent-name HOST_NAME --json`
    for the hierarchy. Follow explicit continuation cursors on unbounded
