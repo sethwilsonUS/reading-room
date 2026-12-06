@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import errno
 import fcntl
 import json
 import logging
 import os
 import re
+import stat
 from pathlib import Path
 
 from .storage import atomic_json, digest, now, read_json, stable, uid, writer
@@ -350,9 +352,10 @@ def intake_status(lib, intake_id=None):
             semantic_cfg=sem_cfg,
         )
     )
+    worker_active = _worker_active(lib)
     if intake_id:
         job = _load(lib, intake_id)
-        return _with_blocker(_summary(job, detail=True, permission=_status_perm(job)), blocker)
+        return {**_with_blocker(_summary(job, detail=True, permission=_status_perm(job)), blocker), 'worker_active': worker_active}
     return {
         'intakes': [
             _with_blocker(
@@ -361,6 +364,7 @@ def intake_status(lib, intake_id=None):
             )
             for job in jobs
         ],
+        'worker_active': worker_active,
         **({'paid_blocked_by': {'id': blocker['id'], 'url': '/intake/' + blocker['id'], 'reason': blocker['reason']}} if blocker else {}),
     }
 
@@ -602,21 +606,42 @@ def enqueue_intake(
                 )
                 commit_intake_registration(lib, pending_registration)
                 identity = acquisition.get('identity') or acquisition['id']
+                known_acq_ids = {acquisition['id']}
+                for cand_aid in acquisition.get('replaces_acquisition_ids') or ():
+                    if isinstance(cand_aid, str) and cand_aid:
+                        known_acq_ids.add(cand_aid)
+                from .ai_permissions import _iter_json_dir, _read_json_nofollow
+                for acq_path in _iter_json_dir(Path(lib.state) / 'acquisitions'):
+                    try:
+                        acq_rec = _read_json_nofollow(acq_path, None, label='Acquisition record')
+                    except (OSError, ValueError):
+                        continue
+                    if isinstance(acq_rec, dict) and acq_rec.get('identity') == identity:
+                        aid = acq_rec.get('id')
+                        if isinstance(aid, str) and (acq_rec.get('superseded_by') in known_acq_ids or aid in known_acq_ids):
+                            known_acq_ids.add(aid)
                 legacy_intake_id = stable('intake', identity, POLICY_VERSION)
                 legacy_existing = read_json(_path(lib, legacy_intake_id))
-                if isinstance(legacy_existing, dict) and legacy_existing.get('acquisition_id') == acquisition['id']:
+                if isinstance(legacy_existing, dict) and legacy_existing.get('acquisition_id') in known_acq_ids:
                     intake_id = legacy_intake_id
                     existing = legacy_existing
                 else:
+                    existing = None
                     intake_id = stable('intake', identity, acquisition['id'], POLICY_VERSION)
-                    candidate_existing = read_json(_path(lib, intake_id))
-                    existing = (
-                        candidate_existing
-                        if isinstance(candidate_existing, dict) and candidate_existing.get('acquisition_id') == acquisition['id']
-                        else None
-                    )
+                    for candidate_aid in [acquisition['id'], *sorted(known_acq_ids - {acquisition['id']})]:
+                        cand_id = stable('intake', identity, candidate_aid, POLICY_VERSION)
+                        candidate_existing = read_json(_path(lib, cand_id))
+                        if isinstance(candidate_existing, dict) and candidate_existing.get('acquisition_id') in known_acq_ids:
+                            intake_id = cand_id
+                            existing = candidate_existing
+                            break
                 if isinstance(existing, dict):
                     changed = False
+                    if existing.get('acquisition_id') != acquisition['id']:
+                        existing['acquisition_id'] = acquisition['id']
+                        if acquisition.get('provider'):
+                            existing['provider'] = acquisition['provider']
+                        changed = True
                     if not _sources_current(existing, lib):
                         _pause(existing, 'source_changed', 'The source changed since this intake. Resume explicitly to review the updated book.')
                         changed = True
@@ -631,7 +656,6 @@ def enqueue_intake(
                     catalog_files = [file for file in lib._catalog()['files'].values() if file['work_id'] in existing_work_ids]
                     requested_hashes = {(file['path'], digest(file['path']) if Path(file['path']).is_file() else None) for file in catalog_files}
                     monitored_files = [{'path': file['path'], 'sha256': digest(file['path']), 'sequence': file.get('sequence', 0)} for file in catalog_files]
-                    from .ai_permissions import _iter_json_dir, _read_json_nofollow
                     for prior_path in _iter_json_dir(Path(lib.state) / 'intakes'):
                         try:
                             prior = _read_json_nofollow(prior_path, None, label='Intake record')
@@ -639,10 +663,18 @@ def enqueue_intake(
                             continue
                         if not isinstance(prior, dict):
                             continue
-                        if (prior.get('acquisition_id') == acquisition['id'] and
+                        if (prior.get('acquisition_id') in known_acq_ids and
                                 set(prior.get('work_ids') or []) == existing_work_ids and
                                 {(file['path'], file.get('sha256')) for file in (prior.get('files') or []) if isinstance(file, dict) and 'path' in file} == requested_hashes):
+                            changed = False
+                            if prior.get('acquisition_id') != acquisition['id']:
+                                prior['acquisition_id'] = acquisition['id']
+                                if acquisition.get('provider'):
+                                    prior['provider'] = acquisition['provider']
+                                changed = True
                             if _reconcile_job_permission(prior, resolved_perm['is_local_only'], semantic_settings.get('engine')):
+                                changed = True
+                            if changed:
                                 _save(lib, prior)
                             return _summary(prior, detail=True, permission=resolved_perm)
                 semantic_readiness = (
@@ -663,6 +695,7 @@ def enqueue_intake(
                                          'automatic_changes': 'supported_provisional' if review_requested else None, 'created_at': now()},
                        'status': 'queued', 'stage': 'registered', 'reason': '', 'reason_code': None,
                        'created_at': now(), 'updated_at': now(), 'acquisition_id': acquisition['id'],
+                       'provider': acquisition.get('provider', 'local'),
                        'source_label': acquisition.get('source_label', acquisition.get('provider', 'Local copy')),
                        'duplicate_candidates': copy.deepcopy(acquisition.get('duplicate_candidates', [])),
                        'discrepancies': copy.deepcopy(acquisition.get('discrepancies', [])),
@@ -993,10 +1026,58 @@ def undo_intake(lib, intake_id, event_id=None, expected_version=None):
     return undo_automatic(lib, intake_id, event_id, expected_version=expected_version)
 
 
+_NOFOLLOW = getattr(os, 'O_NOFOLLOW', 0)
+_NONBLOCK = getattr(os, 'O_NONBLOCK', 0)
+
+
+def _open_worker_lock(lock_path: Path):
+    """Open an intake worker lock file without following symlinks, creating at 0o600."""
+    from .ai_permissions import _assert_not_symlink
+    state_dir = lock_path.parent
+    _assert_not_symlink(state_dir, 'Library state directory', require_dir=True)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    _assert_not_symlink(lock_path, 'Intake worker lock', require_regular=True)
+    try:
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_APPEND | _NOFOLLOW, 0o600)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, getattr(errno, 'EMLINK', errno.ELOOP)):
+            raise ValueError('Intake worker lock cannot be a symbolic link.') from None
+        raise
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError('Intake worker lock must be a regular file.')
+    except Exception:
+        os.close(fd)
+        raise
+    return os.fdopen(fd, 'a+')
+
+
+def _probe_lock_held(lock_path: Path) -> bool:
+    """Return True if an existing lock file is currently flock-held, without creating files."""
+    try:
+        fd = os.open(lock_path, os.O_RDONLY | _NOFOLLOW | _NONBLOCK)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENXIO):
+            raise ValueError('Intake worker lock must be an ordinary regular file.') from None
+        raise
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError('Intake worker lock must be an ordinary regular file.')
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
 @contextlib.contextmanager
 def _worker_claim(lib):
-    lib.state.mkdir(parents=True, exist_ok=True)
-    with (lib.state / 'intake-worker.lock').open('a+') as lock:
+    with _open_worker_lock(lib.state / 'intake-worker.lock') as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -1009,8 +1090,11 @@ def _worker_claim(lib):
 
 
 def _worker_busy(lib):
-    with _worker_claim(lib) as claimed:
-        return not claimed
+    return _probe_lock_held(lib.state / 'intake-worker.lock')
+
+
+def _worker_active(lib):
+    return _probe_lock_held(lib.state / 'intake-worker-alive.lock') or _worker_busy(lib)
 
 
 def _result_path(lib, job, target):
@@ -1399,7 +1483,7 @@ def _refresh(lib, intake_id):
         _save(lib, job)
 
 
-def _index(lib, intake_id):
+def _index(lib, intake_id, *, scoped=False):
     with writer(lib.state):
         job = _load(lib, intake_id)
         if job['status'] == 'paused':
@@ -1413,7 +1497,15 @@ def _index(lib, intake_id):
     from .disk_guard import InsufficientDiskSpace
     failure_stage = 'exact_sync'
     try:
-        lib.sync(job['path'], semantic=False)
+        if scoped:
+            scoped_paths = [
+                source['path']
+                for source in (job.get('files') or [])
+                if isinstance(source, dict) and isinstance(source.get('path'), str) and source['path']
+            ]
+            lib._sync_exact(job['path'], rebuild=False, scope_paths=scoped_paths or None)
+        else:
+            lib.sync(job['path'], semantic=False)
         failure_stage = 'review_targets'
         locked_wids: list[str] = []
         unlockable_wids: dict[str, Exception] = {}
@@ -2079,6 +2171,135 @@ def _review(lib, intake_id, target_id):
         _save(lib, job)
 
 
+def _finalize_complete_job(lib, job, perm):
+    """Mark an intake job complete or partial_ocr once no authorized paid stages remain."""
+    if job.get('needs_ocr') and job.get('readiness', {}).get('text') == 'partial':
+        ocr_cov = job.get('ocr_coverage') or {}
+        ocr_reports = job.get('ocr_report') or []
+        hits = ocr_cov.get('limits_hit') or []
+        has_native = (
+            int(ocr_cov.get('pages_with_native_text') or 0) > 0
+            or any(
+                int(r.get('pages_with_native_text') or 0) > 0
+                for r in ocr_reports
+                if isinstance(r, dict)
+            )
+        )
+        has_ocr = int(ocr_cov.get('pages_recognized') or 0) > 0
+        if 'platform_unavailable' in hits:
+            partial_reason = (
+                'Readable text-layer pages were indexed, but one or more image-only PDF pages '
+                'require OCR and macOS Vision OCR is unavailable on this platform.'
+                if has_native
+                else (
+                    'Readable pages were indexed, but one or more image-only PDF pages '
+                    'require OCR and macOS Vision OCR is unavailable on this platform.'
+                )
+            )
+        elif 'max_pages' in hits or 'timeout' in hits:
+            partial_reason = (
+                'Readable pages were indexed, but on-device OCR reached its page or timeout limit '
+                'before covering every image-only page.'
+            )
+        elif has_ocr and not has_native:
+            partial_reason = (
+                'Recognized scanned pages were indexed, but one or more image-only PDF pages '
+                'yielded no readable text from on-device OCR and still require attention.'
+            )
+        elif has_ocr and has_native:
+            partial_reason = (
+                'Readable text-layer and OCR-recognized pages were indexed, but one or more PDF pages '
+                'still lack recognized text and require OCR.'
+            )
+        else:
+            partial_reason = (
+                'Readable text-layer pages were indexed, but one or more PDF pages '
+                'appear to be image-only scans and require OCR.'
+            )
+        job.update(
+            status='needs_attention',
+            stage='complete',
+            reason_code='partial_ocr',
+            reason=partial_reason,
+            active_operation=None,
+            finished_at=now(),
+        )
+    else:
+        job.update(status='complete', stage='complete', active_operation=None, finished_at=now())
+    if perm['is_local_only']:
+        job['readiness']['metadata_review'] = 'skipped_local_only'
+        if is_external_semantic_engine(_semantic_engine_from_config(lib.state)):
+            job['readiness']['semantic'] = 'skipped_local_only'
+    else:
+        review_disarmed = bool(
+            job.get('review_disarmed_by_permission_change')
+            or job.get('readiness', {}).get('metadata_review') == 'not_requested'
+        )
+        job['readiness']['metadata_review'] = (
+            'complete' if (_review_authorized(job) and not review_disarmed) else 'not_requested'
+        )
+
+
+def run_exact(lib, intake_id):
+    """Synchronously execute incremental exact indexing for one intake without paid stages."""
+    _identifier(intake_id)
+    with _worker_claim(lib) as claimed:
+        if not claimed:
+            raise ValueError('Another intake worker operation is currently running; try again after it finishes.')
+        with writer(lib.state):
+            job = _load(lib, intake_id)
+            _recover(lib, job)
+            if job['status'] == 'paused':
+                raise ValueError('This intake is paused; resume it before running exact indexing.')
+            needs_exact = job.get('stage') in ('registered', 'indexing')
+            if needs_exact:
+                if not scope_current(lib, job):
+                    _pause(job, 'scope_changed', 'Unselected book files appeared in this book’s folder. Move them out or submit an explicit complete selection before running exact indexing.')
+                    _save(lib, job)
+                    return _summary(job, detail=True, permission=_safe_job_permission(lib, job))
+                if not _sources_current(job, lib):
+                    _pause(job, 'source_changed', 'The source changed since this intake. Resume explicitly to review the updated book.')
+                    _save(lib, job)
+                    return _summary(job, detail=True, permission=_safe_job_permission(lib, job))
+        if needs_exact:
+            _index(lib, intake_id, scoped=True)
+            with writer(lib.state):
+                job = _load(lib, intake_id)
+                if job['status'] == 'running' and job['stage'] == 'semantic':
+                    readiness = job.get('readiness') or {}
+                    perm = _safe_job_permission(lib, job)
+                    sem_cfg = _semantic_config(lib.state)
+                    sem_ext = is_external_semantic_engine(sem_cfg.get('engine'))
+                    if perm['is_local_only'] and sem_ext:
+                        readiness['semantic'] = 'skipped_local_only'
+                    elif (
+                        not _semantic_authorized(job)
+                        or job.get('semantic_disarmed_by_permission_change')
+                        or readiness.get('semantic') == 'not_requested'
+                        or sem_cfg.get('enabled') is not True
+                        or sem_cfg.get('full_build_approved') is not True
+                    ):
+                        if readiness.get('semantic') == 'pending':
+                            readiness['semantic'] = (
+                                'not_requested'
+                                if (not _semantic_authorized(job) or job.get('semantic_disarmed_by_permission_change'))
+                                else 'disabled'
+                            )
+                    has_pending_semantic = readiness.get('semantic') == 'pending'
+                    has_pending_review = any(
+                        isinstance(t, dict) and t.get('status') in ('queued', 'generated')
+                        for t in job.get('targets', [])
+                    )
+                    if has_pending_semantic or has_pending_review or job.get('refresh_pending'):
+                        job['status'] = 'queued'
+                        job['stage'] = 'semantic' if has_pending_semantic else 'reviewing'
+                        job['active_operation'] = None
+                    else:
+                        _finalize_complete_job(lib, job, perm)
+                    _save(lib, job)
+    return intake_status(lib, intake_id)
+
+
 def run_next(lib):
     """Perform one stage/target from an authorized queue; return whether busy."""
     with _worker_claim(lib) as claimed:
@@ -2161,71 +2382,7 @@ def run_next(lib):
             with writer(lib.state):
                 job = _load(lib, job['id'])
                 perm = _safe_job_permission(lib, job)
-                if job.get('needs_ocr') and job.get('readiness', {}).get('text') == 'partial':
-                    ocr_cov = job.get('ocr_coverage') or {}
-                    ocr_reports = job.get('ocr_report') or []
-                    hits = ocr_cov.get('limits_hit') or []
-                    has_native = (
-                        int(ocr_cov.get('pages_with_native_text') or 0) > 0
-                        or any(
-                            int(r.get('pages_with_native_text') or 0) > 0
-                            for r in ocr_reports
-                            if isinstance(r, dict)
-                        )
-                    )
-                    has_ocr = int(ocr_cov.get('pages_recognized') or 0) > 0
-                    if 'platform_unavailable' in hits:
-                        partial_reason = (
-                            'Readable text-layer pages were indexed, but one or more image-only PDF pages '
-                            'require OCR and macOS Vision OCR is unavailable on this platform.'
-                            if has_native
-                            else (
-                                'Readable pages were indexed, but one or more image-only PDF pages '
-                                'require OCR and macOS Vision OCR is unavailable on this platform.'
-                            )
-                        )
-                    elif 'max_pages' in hits or 'timeout' in hits:
-                        partial_reason = (
-                            'Readable pages were indexed, but on-device OCR reached its page or timeout limit '
-                            'before covering every image-only page.'
-                        )
-                    elif has_ocr and not has_native:
-                        partial_reason = (
-                            'Recognized scanned pages were indexed, but one or more image-only PDF pages '
-                            'yielded no readable text from on-device OCR and still require attention.'
-                        )
-                    elif has_ocr and has_native:
-                        partial_reason = (
-                            'Readable text-layer and OCR-recognized pages were indexed, but one or more PDF pages '
-                            'still lack recognized text and require OCR.'
-                        )
-                    else:
-                        partial_reason = (
-                            'Readable text-layer pages were indexed, but one or more PDF pages '
-                            'appear to be image-only scans and require OCR.'
-                        )
-                    job.update(
-                        status='needs_attention',
-                        stage='complete',
-                        reason_code='partial_ocr',
-                        reason=partial_reason,
-                        active_operation=None,
-                        finished_at=now(),
-                    )
-                else:
-                    job.update(status='complete', stage='complete', active_operation=None, finished_at=now())
-                if perm['is_local_only']:
-                    job['readiness']['metadata_review'] = 'skipped_local_only'
-                    if is_external_semantic_engine(_semantic_engine_from_config(lib.state)):
-                        job['readiness']['semantic'] = 'skipped_local_only'
-                else:
-                    review_disarmed = bool(
-                        job.get('review_disarmed_by_permission_change')
-                        or job.get('readiness', {}).get('metadata_review') == 'not_requested'
-                    )
-                    job['readiness']['metadata_review'] = (
-                        'complete' if (_review_authorized(job) and not review_disarmed) else 'not_requested'
-                    )
+                _finalize_complete_job(lib, job, perm)
                 _save(lib, job)
             return True
         return False

@@ -30,6 +30,7 @@ import re
 from pathlib import Path
 from urllib.parse import urlparse
 from . import block_records
+from .intake_registration import is_bookshare_url
 from .local_server import local_base_url
 
 STYLE = 'chicago-18-notes-bibliography'
@@ -95,7 +96,7 @@ def validate_locator(value):
         raise ValueError('Extraction ordinals and PDF page indices cannot be used as standard references.')
 
 
-def validate_bibliography(value):
+def validate_bibliography(value, *, allow_legacy_bookshare_url: bool = False):
     """Reject malformed/oversized curation before it reaches the durable log."""
     if not isinstance(value, dict) or set(value) - _FIELDS:
         raise ValueError('Bibliography must be an object using the supported citation fields.')
@@ -130,8 +131,11 @@ def validate_bibliography(value):
                 raise ValueError('Publication year must be a short string or integer.')
         elif not isinstance(item, str) or len(item) > 2000:
             raise ValueError(key + ' must be text of at most 2000 characters.')
-        if key == 'url' and item and not _url(item):
-            raise ValueError('Citation URL must be an HTTP or HTTPS URL without embedded credentials.')
+        if key == 'url' and item:
+            if not _url(item):
+                raise ValueError('Citation URL must be an HTTP or HTTPS URL without embedded credentials.')
+            if not allow_legacy_bookshare_url and is_bookshare_url(item):
+                raise ValueError('Bookshare catalog and Web Reader URLs are personal access links and cannot be saved as scholarly bibliography URLs.')
         if key == 'doi' and item and not re.fullmatch(r'(?:https://doi\.org/)?10\.\d{4,9}/\S+', item):
             raise ValueError('Use a DOI beginning with 10. or https://doi.org/.')
         if key == 'standard_reference' and item and _FORBIDDEN_ORDINAL_RE.search(item):
@@ -1137,7 +1141,8 @@ def _cite_passage(lib, passage_id, locator=None, _segment=None):
             'Bible translation requires verification;'))]
         warnings = credit_limitations(warnings, {'attribution':_segment['attribution'], 'event':section_event})
         contribution_target_id = passage_id
-    validate_bibliography(wb); validate_bibliography(sb)
+    validate_bibliography(wb, allow_legacy_bookshare_url=True)
+    validate_bibliography(sb, allow_legacy_bookshare_url=True)
     if sb.get('type') == 'scripture':
         if not credit and not _segment:
             from .passage_curation import scripture_credit
@@ -1238,7 +1243,14 @@ def _cite_passage(lib, passage_id, locator=None, _segment=None):
     volume = _text(field('volume', meta.get('volume')))
     volume_title = _text(field('volume_title', meta.get('volume_title')))
     short_title = _text(field('short_title')) or book_title
-    canonical_url = _url(field('url'))
+    raw_url = _url(field('url'))
+    if raw_url and is_bookshare_url(raw_url):
+        canonical_url = None
+        if 'url' in review:
+            review.remove('url')
+        warnings.append('Ignored a personal Bookshare URL in citation metadata; Bookshare links are convenience navigation rather than scholarly citation URLs.')
+    else:
+        canonical_url = raw_url
     doi = field('doi')
     if doi:
         canonical_url = doi if doi.startswith('https://doi.org/') else 'https://doi.org/' + doi

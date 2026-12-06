@@ -11,6 +11,7 @@ import json
 import re
 import stat
 from pathlib import Path, PurePosixPath
+from urllib.parse import parse_qs, urlparse, urlsplit
 from zipfile import BadZipFile, ZipFile
 
 from .storage import atomic_json, digest, now, read_json, stable, writer
@@ -19,6 +20,122 @@ FORMATS = {'.epub', '.docx', '.pdf'}
 METADATA = {'title', 'author', 'authors', 'editors', 'translators', 'publisher', 'publication_year',
             'edition', 'volume', 'volume_title', 'isbn', 'source_url', 'catalog_title', 'catalog_isbn',
             'catalog_discrepancy', 'format', 'edition_verification', 'coverage'}
+_NUMERIC_ID_RE = re.compile(r'^[0-9]+$')
+
+
+def is_bookshare_url(value) -> bool:
+    """Return True when value is a URL hosted on bookshare.org or a subdomain."""
+    if not isinstance(value, str) or not value.strip():
+        return False
+    try:
+        parsed = urlsplit(value.strip())
+    except ValueError:
+        return False
+    host = (parsed.hostname or '').lower()
+    return host == 'bookshare.org' or host.endswith('.bookshare.org')
+
+
+def extract_bookshare_id_from_url(value: str) -> str | None:
+    """Extract the book identifier token from a Bookshare catalog or Web Reader URL.
+
+    Returns None when the input is not a Bookshare URL or contains conflicting
+    book identifiers across path segments and query parameters.
+    """
+    if not is_bookshare_url(value):
+        return None
+    parsed = urlsplit(value.strip())
+    query = parse_qs(parsed.query, keep_blank_values=True)
+    candidates: list[str] = []
+    lower_query: dict[str, list[str]] = {}
+    for k, vals in query.items():
+        lower_query.setdefault(k.lower(), []).extend(vals)
+    for key in ('bookshareid', 'bookshare_id', 'bookid', 'id'):
+        for raw_val in lower_query.get(key, ()):
+            cleaned_val = raw_val.strip()
+            if cleaned_val:
+                candidates.append(cleaned_val)
+    segments = [seg for seg in parsed.path.split('/') if seg]
+    for idx, seg in enumerate(segments):
+        if seg.lower() in {'book', 'books'} and idx + 1 < len(segments):
+            cleaned_seg = segments[idx + 1].strip()
+            if cleaned_seg:
+                candidates.append(cleaned_seg)
+    unique = list(dict.fromkeys(candidates))
+    if len(unique) > 1:
+        return None
+    return unique[0] if unique else ''
+
+
+def _looks_like_valid_isbn(token: str) -> bool:
+    """Return True when an all-digit token passes ISBN-13 (978/979) or ISBN-10 check-digit rules."""
+    if len(token) == 13 and token.startswith(('978', '979')) and token.isdigit():
+        total = sum(int(ch) * (1 if idx % 2 == 0 else 3) for idx, ch in enumerate(token))
+        return total % 10 == 0
+    if len(token) == 10 and token.isdigit():
+        total = sum(int(ch) * (10 - idx) for idx, ch in enumerate(token))
+        return total % 11 == 0
+    return False
+
+
+def validate_source_url(value) -> str:
+    """Validate an HTTP/HTTPS acquisition source URL without embedded credentials."""
+    if not isinstance(value, str) or len(value) > 2000:
+        raise ValueError('Source URL must be text of at most 2000 characters.')
+    cleaned = re.sub(r'\s+', ' ', value).strip()
+    parsed = urlparse(cleaned)
+    if parsed.scheme not in ('http', 'https') or not parsed.netloc or parsed.username or parsed.password:
+        raise ValueError('Source URL must be an HTTP or HTTPS URL without embedded credentials.')
+    return cleaned
+
+
+def validate_bookshare_provider_id(provider_id, *, source_urls=()) -> str:
+    """Require clean numeric Bookshare IDs matching any supplied Bookshare source_url."""
+    if provider_id is None or isinstance(provider_id, bool) or not isinstance(provider_id, (str, int)):
+        raise ValueError('Bookshare acquisitions require a numeric provider_id (digits only).')
+    cleaned = str(provider_id).strip()
+    if not cleaned or len(cleaned) > 256 or not _NUMERIC_ID_RE.fullmatch(cleaned):
+        raise ValueError('Bookshare provider_id must be digits only (^[0-9]+$), not a URL, ISBN, or text.')
+    corroborated_by_url = False
+    for url in source_urls:
+        if url and is_bookshare_url(url):
+            extracted = extract_bookshare_id_from_url(url)
+            if not extracted or not _NUMERIC_ID_RE.fullmatch(extracted) or extracted != cleaned:
+                raise ValueError('Bookshare source_url does not match provider_id.')
+            corroborated_by_url = True
+    if _looks_like_valid_isbn(cleaned) and not corroborated_by_url:
+        raise ValueError(
+            'Bookshare provider_id appears to be an ISBN rather than a numeric Bookshare catalog ID; '
+            'supply the Bookshare book ID (or include its matching Bookshare source_url).'
+        )
+    return cleaned
+
+
+def acquisition_priority(record: dict) -> tuple:
+    """Deterministic priority key so explicit provider records with provider_id beat bare local."""
+    if not isinstance(record, dict):
+        return (0, 0, 0, '', '', '', '', '')
+    provider = record.get('_provider') or record.get('provider') or (
+        'bookshare' if record.get('bookshare_id') is not None else 'local'
+    )
+    if not isinstance(provider, str) or not provider.strip():
+        provider = 'local'
+    else:
+        provider = provider.strip()
+    provider_id = record.get('_provider_id')
+    if provider_id is None:
+        provider_id = record.get('provider_id')
+    if provider_id is None:
+        provider_id = record.get('bookshare_id')
+    pid_str = str(provider_id).strip() if provider_id is not None and not isinstance(provider_id, bool) else ''
+    has_provider_id = bool(pid_str)
+    is_explicit_provider = provider != 'local'
+    tier = (2 if is_explicit_provider else 0) + (1 if has_provider_id else 0)
+    is_canonical = 1 if (record.get('_intake_acquisition_id') or record.get('schema_version') == 1) else 0
+    is_bookshare = 1 if provider == 'bookshare' else 0
+    created_at = str(record.get('_created_at') or record.get('created_at') or '')
+    folder = str(record.get('folder') or '')
+    title = str(record.get('title') or (record.get('metadata') or {}).get('title') or '')
+    return (tier, is_canonical, is_bookshare, created_at, provider, pid_str, folder, title)
 
 
 def _inside(path, root):
@@ -40,8 +157,11 @@ def _context(value):
         book = books[0]
         files = book.get('files')
         if files is None:
-            identity = book.get('bookshare_id')
-            files = [f for f in raw.get('files', []) if identity is not None and str(f.get('bookshare_id')) == str(identity)]
+            identity = book.get('provider_id') if book.get('provider_id') is not None else book.get('bookshare_id')
+            files = [
+                f for f in raw.get('files', [])
+                if identity is not None and str(f.get('provider_id', f.get('bookshare_id'))).strip() == str(identity).strip()
+            ]
         outer_perm = raw.get('ai_processing_permission')
         inner_perm = book.get('ai_processing_permission')
         if outer_perm is not None and inner_perm is not None:
@@ -62,17 +182,33 @@ def _context(value):
             'provenance': merged_provenance,
             **({'ai_processing_permission': outer_perm} if outer_perm is not None and inner_perm is None else {}),
         }
-    provider = raw.get('provider') or ('bookshare' if raw.get('bookshare_id') else 'local')
-    if not isinstance(provider, str) or not re.fullmatch(r'[a-z][a-z0-9_-]{0,79}', provider):
-        raise ValueError('Use a short provider name such as local, bookshare, or publisher.')
-    provider_id = raw.get('provider_id', raw.get('bookshare_id'))
-    if provider_id is not None:
-        provider_id = str(provider_id)
-        if not provider_id or len(provider_id) > 256 or any(ord(c) < 32 for c in provider_id):
-            raise ValueError('The provider record identifier is not valid.')
     supplied = raw.get('metadata', raw)
     if not isinstance(supplied, dict):
         raise ValueError('Supplied metadata must be an object.')
+    has_bookshare_id = raw.get('bookshare_id') is not None or (
+        raw.get('metadata') is not None and supplied.get('bookshare_id') is not None
+    )
+    provider = raw.get('provider') or ('bookshare' if has_bookshare_id else 'local')
+    if not isinstance(provider, str) or not re.fullmatch(r'[a-z][a-z0-9_-]{0,79}', provider):
+        raise ValueError('Use a short provider name such as local, bookshare, or publisher.')
+    raw_pid = raw.get('provider_id')
+    raw_bid = raw.get('bookshare_id') if raw.get('bookshare_id') is not None else (
+        supplied.get('bookshare_id') if isinstance(raw.get('metadata'), dict) else None
+    )
+    if raw_bid is not None and provider != 'bookshare':
+        raise ValueError('bookshare_id applies only when provider is "bookshare".')
+    if raw_pid is not None and raw_bid is not None:
+        if isinstance(raw_pid, bool) or not isinstance(raw_pid, (str, int)) or isinstance(raw_bid, bool) or not isinstance(raw_bid, (str, int)):
+            raise ValueError('The provider record identifier is not valid.')
+        if str(raw_pid).strip() != str(raw_bid).strip():
+            raise ValueError('Conflicting provider_id and bookshare_id values in intake context.')
+    provider_id = raw_pid if raw_pid is not None else raw_bid
+    if provider_id is not None:
+        if isinstance(provider_id, bool) or not isinstance(provider_id, (str, int)):
+            raise ValueError('The provider record identifier is not valid.')
+        provider_id = str(provider_id).strip()
+        if not provider_id or len(provider_id) > 256 or any(ord(c) < 32 or ord(c) == 127 for c in provider_id):
+            raise ValueError('The provider record identifier is not valid.')
     metadata = {key: copy.deepcopy(value) for key, value in supplied.items() if key in METADATA}
     from .citations import validate_bibliography
     for key, value in metadata.items():
@@ -87,7 +223,7 @@ def _context(value):
         elif not isinstance(value, str) or len(value) > 4000:
             raise ValueError('Supplied metadata values must be bounded text, except structured contributor lists and publication year.')
         if key == 'source_url' and value:
-            validate_bibliography({'url': value})
+            metadata[key] = validate_source_url(value)
     if any(len(json.dumps(value)) > 20_000 for value in metadata.values()):
         raise ValueError('Keep supplied metadata concise; book text belongs in the source file.')
     provenance = copy.deepcopy(raw.get('provenance', {}))
@@ -96,6 +232,13 @@ def _context(value):
     for key in ('source_file', 'source_sha256', 'source_bytes', 'archive_path', 'archive_sha256', 'archive_bytes', 'downloaded_at', 'format_reason', 'license', 'license_type', 'source_type', 'institution', 'licensed_library', 'institutional_license'):
         if key in raw:
             provenance[key] = raw[key]
+    if provenance.get('source_url'):
+        provenance['source_url'] = validate_source_url(provenance['source_url'])
+    if provider == 'bookshare':
+        provider_id = validate_bookshare_provider_id(
+            provider_id,
+            source_urls=(metadata.get('source_url'), provenance.get('source_url')),
+        )
     from .ai_permissions import parse_context_permission
     ai_permission = parse_context_permission(raw.get('ai_processing_permission'))
     evidence = raw.get('inspection_evidence', [])
@@ -245,7 +388,7 @@ def resolve_intake_registration(lib, prepared):
         known_work = catalog['works'][next(iter(work_ids))]
         prior_sources = [a for a in catalog['acquisitions'].values() if a['work_id'] == known_work['id']]
         if prior_sources:
-            prior_source = prior_sources[0]
+            prior_source = max(prior_sources, key=acquisition_priority)
             supplied['provider'] = prior_source.get('provider') or 'local'
             supplied['provider_id'] = prior_source.get('provider_id')
             supplied['source_label'] = known_work.get('metadata', {}).get('acquisition_source_label') or ('Bookshare accessible export' if supplied['provider'] == 'bookshare' else 'Local copy')
@@ -277,6 +420,7 @@ def resolve_intake_registration(lib, prepared):
     from .ai_permissions import _is_safe_id, _iter_json_dir, _read_json_nofollow
     if not context:
         prior_acquisitions = []
+        identity_matches = []
         for prior_path in _iter_json_dir(lib.state / 'acquisitions'):
             try:
                 prior = _read_json_nofollow(prior_path, None, label='Acquisition record')
@@ -284,9 +428,13 @@ def resolve_intake_registration(lib, prepared):
                 continue
             if not isinstance(prior, dict) or not _is_safe_id(prior.get('id')):
                 continue
+            if prior.get('superseded_by'):
+                continue
             if prior.get('identity') == identity:
-                return prior, pending
+                identity_matches.append(prior)
             prior_acquisitions.append(prior)
+        if identity_matches:
+            return max(identity_matches, key=acquisition_priority), pending
         if work_ids:
             sorted_work_ids = sorted(work_ids)
             cat_acqs = catalog.get('acquisitions') if isinstance(catalog.get('acquisitions'), dict) else {}
@@ -387,6 +535,8 @@ def acquisition_books(lib):
             continue
         if not is_valid_acquisition_record(record):
             continue
+        if record.get('superseded_by'):
+            continue
         metadata = copy.deepcopy(record['metadata'])
         provider = record.get('provider') if isinstance(record.get('provider'), str) and record['provider'] else 'local'
         source_label = record.get('source_label') if isinstance(record.get('source_label'), str) else provider
@@ -410,6 +560,7 @@ def acquisition_books(lib):
                 'discrepancies': record.get('discrepancies', []) if isinstance(record.get('discrepancies'), list) else [],
             },
             _intake_acquisition_id=record['id'],
+            _created_at=record.get('created_at', ''),
             _provider=provider,
             _provider_id=record.get('provider_id'),
         )

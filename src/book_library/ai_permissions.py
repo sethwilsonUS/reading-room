@@ -833,49 +833,67 @@ def is_licensed_library_context(context) -> bool:
         if container.get('licensed_library') is True or container.get('institutional_license') is True:
             return True
 
-    for key in ('provider', 'acquisition_provider', '_provider'):
-        provider = context.get(key) or record.get(key)
-        if isinstance(provider, str) and provider.strip():
-            lowered = provider.strip().lower()
-            if lowered in LICENSED_LIBRARY_PROVIDERS:
-                return True
-            tokens = {token for token in re.split(r'[\s_-]+', lowered) if token}
-            if tokens & _LICENSED_PROVIDER_TOKENS:
-                return True
+    providers: list[str] = []
+    for container in (context, metadata, record):
+        for key in ('provider', 'acquisition_provider', '_provider'):
+            provider = container.get(key)
+            if isinstance(provider, str) and provider.strip():
+                lowered = provider.strip().lower()
+                providers.append(lowered)
+                if lowered in LICENSED_LIBRARY_PROVIDERS:
+                    return True
+                tokens = {token for token in re.split(r'[\s_-]+', lowered) if token}
+                if tokens & _LICENSED_PROVIDER_TOKENS:
+                    return True
+
+    is_bookshare = 'bookshare' in providers or (
+        not providers
+        and any(
+            isinstance(container.get('bookshare_id'), (str, int))
+            and not isinstance(container.get('bookshare_id'), bool)
+            and bool(str(container.get('bookshare_id')).strip())
+            for container in (context, metadata, record)
+        )
+    )
 
     text_candidates = [
-        context.get('source_label'),
         context.get('license'),
         context.get('license_type'),
+        context.get('source_type'),
         context.get('institution'),
         provenance.get('license'),
         provenance.get('license_type'),
         provenance.get('source_type'),
-        provenance.get('format_reason'),
         provenance.get('institution'),
-        metadata.get('acquisition_source_label'),
         metadata.get('institution'),
-        record.get('source_label'),
-        record.get('acquisition_source_label'),
         record.get('license'),
         record.get('license_type'),
+        record.get('source_type'),
         record.get('institution'),
         record_provenance.get('license'),
         record_provenance.get('license_type'),
         record_provenance.get('source_type'),
-        record_provenance.get('format_reason'),
         record_provenance.get('institution'),
         record_private_provenance.get('license'),
         record_private_provenance.get('license_type'),
         record_private_provenance.get('source_type'),
-        record_private_provenance.get('format_reason'),
         record_private_provenance.get('institution'),
         metadata_provenance.get('license'),
         metadata_provenance.get('license_type'),
         metadata_provenance.get('source_type'),
-        metadata_provenance.get('format_reason'),
         metadata_provenance.get('institution'),
     ]
+    if not is_bookshare:
+        text_candidates.extend([
+            context.get('source_label'),
+            provenance.get('format_reason'),
+            metadata.get('acquisition_source_label'),
+            record.get('source_label'),
+            record.get('acquisition_source_label'),
+            record_provenance.get('format_reason'),
+            record_private_provenance.get('format_reason'),
+            metadata_provenance.get('format_reason'),
+        ])
     for candidate in text_candidates:
         if isinstance(candidate, str) and candidate.strip():
             normalized = re.sub(r'[_-]+', ' ', candidate)
@@ -1498,7 +1516,7 @@ def _acquisition_permission_from_store(
             and (
                 is_licensed_library_context(acq_record)
                 or is_licensed_library_context(cat_acq_record)
-                or is_licensed_library_context(fallback_context)
+                or (acq_record is None and cat_acq_record is None and is_licensed_library_context(fallback_context))
             )
         ):
             return {**_decorate(None, inferred_licensed=True), 'version': effective_rev}
@@ -1525,7 +1543,7 @@ def _acquisition_permission_from_store(
     if (
         is_licensed_library_context(acq_record)
         or is_licensed_library_context(cat_acq_record)
-        or is_licensed_library_context(fallback_context)
+        or (acq_record is None and cat_acq_record is None and is_licensed_library_context(fallback_context))
     ):
         return {**_decorate(None, inferred_licensed=True), 'version': max(rev_candidates)}
     if (
@@ -3014,6 +3032,126 @@ def bind_acquisition_to_work(
                 )
                 return _decorate(active_store['works'][work_id])
             return None
+
+
+def carry_provenance_work_permission(
+    lib,
+    acquisition_id: str,
+    work_id: str,
+    *,
+    acquisition_record: dict | None,
+    catalog: dict,
+    acquisitions_by_work: dict[str, list[dict]],
+    store: dict,
+    replaced_acquisition_ids: tuple[str, ...] | list[str] = (),
+) -> dict | None:
+    """Bind provenance acquisition_id while carrying unchanged PDF external_allowed coverage.
+
+    Callers must already hold `permission_write_guard(lib.state, [work_id])` and `writer(lib.state)`.
+    """
+    result = bind_acquisition_to_work(
+        lib,
+        acquisition_id,
+        work_id,
+        acquisition_record=acquisition_record,
+        catalog=catalog,
+        acquisitions_by_work=acquisitions_by_work,
+        store=store,
+        locked=True,
+        require_write_lock=True,
+    )
+    if acquisition_record is None or is_licensed_library_context(acquisition_record):
+        return result
+    active_store = _read_store(lib.state)
+    work_perm = active_store['works'].get(work_id)
+    acq_perm = active_store['acquisitions'].get(acquisition_id)
+    work_files = _files_by_work(catalog).get(work_id, [])
+    acq_files = (
+        acquisition_record.get('files')
+        if isinstance(acquisition_record.get('files'), list)
+        else (
+            acquisition_record['record'].get('files')
+            if isinstance(acquisition_record.get('record'), dict)
+            and isinstance(acquisition_record['record'].get('files'), list)
+            else []
+        )
+    )
+    prior_ext_acq = None
+    for old_aid in replaced_acquisition_ids:
+        cand = active_store['acquisitions'].get(old_aid)
+        if isinstance(cand, dict) and cand.get('permission') == EXTERNAL_ALLOWED:
+            prior_ext_acq = cand
+            break
+    if isinstance(work_perm, dict) and work_perm.get('permission') == LOCAL_ONLY:
+        return {**_decorate(work_perm), 'version': _work_revision(active_store, work_id, acquisitions_by_work.get(work_id, []), work_files)}
+    if isinstance(work_perm, dict) and work_perm.get('permission') == EXTERNAL_ALLOWED:
+        # Only extend covered_acquisition_ids when every PDF in the work and new acquisition
+        # already has matching verified coverage (same file ID or verified SHA-256).
+        all_pdfs_covered = all(
+            _pdf_file_covered_by_work(work_perm, rec)
+            or (
+                isinstance(rec.get('sha256'), str)
+                and rec['sha256']
+                and rec['sha256'] in set(_str_list(work_perm.get('covered_pdf_hashes')))
+            )
+            for rec in [*work_files, *acq_files]
+            if isinstance(rec, dict) and _file_is_pdf(rec)
+        )
+        if all_pdfs_covered:
+            covered = sorted(set(_str_list(work_perm.get('covered_acquisition_ids'))) | {acquisition_id})
+            pdf_cov = _pdf_coverage_fields(
+                work_files,
+                work_perm,
+                allowed_acquisition_ids=set(covered),
+                acquisition_files=acq_files,
+            )
+            work_perm['covered_acquisition_ids'] = covered
+            for key, val in pdf_cov.items():
+                work_perm[key] = val
+            if acq_perm is None and prior_ext_acq is not None:
+                active_store['acquisitions'][acquisition_id] = {
+                    **copy.deepcopy(prior_ext_acq),
+                    'acquisition_id': acquisition_id,
+                    'work_id': work_id,
+                    'covered_acquisition_ids': covered,
+                    'updated_at': now(),
+                }
+            _commit_store_and_history(lib.state, active_store)
+            return _decorate(active_store['works'][work_id])
+    elif work_perm is None and acq_perm is None and prior_ext_acq is not None:
+        # Carry prior explicit acquisition approval when backfilling metadata on unchanged files.
+        prior_hashes = set(_str_list(prior_ext_acq.get('covered_pdf_hashes')))
+        all_pdfs_match = (
+            not any(isinstance(rec, dict) and _file_is_pdf(rec) for rec in [*work_files, *acq_files])
+            or all(
+                isinstance(rec.get('sha256'), str) and rec['sha256'] in prior_hashes
+                for rec in [*work_files, *acq_files]
+                if isinstance(rec, dict) and _file_is_pdf(rec)
+            )
+        )
+        if all_pdfs_match:
+            covered = sorted(set(_str_list(prior_ext_acq.get('covered_acquisition_ids'))) | {acquisition_id})
+            pdf_cov = _pdf_coverage_fields(
+                work_files,
+                prior_ext_acq,
+                allowed_acquisition_ids=set(covered),
+                acquisition_files=acq_files,
+            )
+            work_rev = _work_revision(active_store, work_id, acquisitions_by_work.get(work_id, []), work_files)
+            carried = {
+                **copy.deepcopy(prior_ext_acq),
+                'acquisition_id': acquisition_id,
+                'work_id': work_id,
+                'version': max(int(prior_ext_acq.get('version', 1)), work_rev),
+                'covered_acquisition_ids': covered,
+                'updated_at': now(),
+                **pdf_cov,
+            }
+            active_store['acquisitions'][acquisition_id] = copy.deepcopy(carried)
+            active_store['works'][work_id] = copy.deepcopy(carried)
+            _commit_store_and_history(lib.state, active_store)
+            return _decorate(active_store['works'][work_id])
+    return result
 
 
 def permission_summary(lib, *, catalog: dict | None = None, store: dict | None = None) -> dict:

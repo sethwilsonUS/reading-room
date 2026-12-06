@@ -14,6 +14,7 @@ from urllib.parse import quote
 
 from . import block_records
 from .citations import _annotation, _display, _name_candidates, validate_bibliography
+from .intake_registration import is_bookshare_url
 from .passage_segments import TEXT_TYPES, validate_text_type
 from .review_education import TEXT_TYPE_GUIDE, field_education
 from .storage import atomic_json, append_jsonl_batch, now, read_json, stable, uid, writer
@@ -303,6 +304,8 @@ def review_context(lib, target_id):
     book_event, book_bib = _annotation(edits, work_id)
     work_meta = work.get('metadata', {})
     candidates = {k: work_meta.get(v) for k, v in {'publisher': 'publisher', 'year': 'publication_year', 'edition': 'edition', 'url': 'source_url'}.items()}
+    if is_bookshare_url(candidates.get('url')):
+        candidates.pop('url', None)
     candidates['title'] = work.get('title')
     for key, (label, help_text) in BIB_TEXT.items():
         is_book_field = key not in ('title', 'short_title', 'bible_translation', 'bible_translation_short')

@@ -23,6 +23,15 @@ With the Reading Room open (Reading Room.app, `./bin/library app`, or `./bin/lib
 
 Replace this path with the book folder under the root you selected during setup. `--path` selects one book file or folder, not the entire library. The result includes the intake ID and status URL.
 
+When the local server is closed (or you want text searchable immediately in milliseconds without running paid stages), pass `--run-exact` on `intake` or run exact indexing synchronously on an existing queued intake:
+
+```sh
+./bin/library intake --path "$HOME/Documents/Reading Room/Example Book" --local-only --run-exact --json
+./bin/library intake run INTAKE_ID --exact-only --json
+```
+
+Both options acquire the worker lock safely, run per-book incremental exact indexing synchronously (`readiness.text: "ready"` when readable), and leave any authorized paid semantic or metadata-review stages queued without spending unless/until the worker runs them.
+
 The worker prepares text first, then runs any authorized paid stages. A stopped server leaves work queued; closing the Reading Room window stops the server it started. Open **Intake** in the window or browser, or use:
 
 ```sh
@@ -30,7 +39,7 @@ The worker prepares text first, then runs any authorized paid stages. A stopped 
 ./bin/library intake status INTAKE_ID --json
 ```
 
-Replace `INTAKE_ID` with the actual returned identifier. Refresh explicitly for updated progress; this preview does not poll automatically.
+Replace `INTAKE_ID` with the actual returned identifier. `intake status` includes `worker_active` (`true` when the background worker or an active intake step holds the worker lock; `false` otherwise). Refresh explicitly for updated progress; this preview does not poll automatically.
 
 ## Choose processing for an import
 
@@ -45,7 +54,7 @@ Replace `INTAKE_ID` with the actual returned identifier. Refresh explicitly for 
 
 `--local-only` is an operation choice (**local-only intake**), not a permanent prohibition on indexing that book. A later explicitly requested full-library semantic sync can include it. Another book's intake does not silently pull an earlier local-only import into paid processing: its semantic stage covers the selected book plus unchanged files already represented in the published authorized index.
 
-By contrast, `--ai-permission local-only` sets the source's durable **AI processing permission**. Licensed library e-resources (including institutional library, SMU Libraries, interlibrary-loan, HathiTrust, and course-reserve/reading acquisitions) default safely to `local-only` on intake. Local-only sources are skipped by external semantic indexing and AI metadata review regardless of library defaults, and changing a source from `local-only` to `external-allowed` requires explicit confirmation. See [AI setup](ai-and-privacy.md#per-source-ai-processing-permission) before opting in.
+By contrast, `--ai-permission local-only` sets the source's durable **AI processing permission**. Licensed library e-resources (including institutional library, SMU Libraries, Bridwell, interlibrary-loan, ProQuest, EBSCO, HathiTrust, and course-reserve/reading acquisitions) default safely to `local-only` (`institutional_license`) on intake. Personal Bookshare acquisitions (`provider: "bookshare"`) are distinguished from institutional library licenses: mentioning a course or institution in Bookshare `format_reason` or `source_label` does not force `institutional_license`, while explicit `--ai-permission local-only`, `context.ai_processing_permission`, or `licensed_library: true` always takes precedence. Local-only sources are skipped by external semantic indexing and AI metadata review regardless of library defaults, and changing a source from `local-only` to `external-allowed` requires explicit confirmation. See [AI setup](ai-and-privacy.md#per-source-ai-processing-permission) before opting in.
 
 ## PDF intake and on-device OCR
 
@@ -93,11 +102,22 @@ For a split DOCX export, keep all parts of the selected copy together and supply
 
 The [inspection helper](../skills/bookshare-download/scripts/inspect_book.py) can examine DOCX, EPUB, and download ZIP packages without modifying them. A ZIP download is a container: place its supported book members before intake, preserving their relationship to the retained archive. The helper alone does not place files or establish that every page is complete.
 
-## Bookshare-assisted intake
+## Bookshare-assisted intake and provenance
 
 Use the [Bookshare skills](codex.md#bookshare-workflow) to find a copy, authorize a download, inspect the actual export, and prepare intake context. A catalog title or ISBN may describe a related print format rather than the accessible copy; preserve discrepancies instead of silently replacing the book's own evidence.
 
+When `provider` is `"bookshare"`, acquisition registration requires a clean numeric `provider_id` (`^[0-9]+$` after stripping surrounding whitespace), rejects URLs, ISBNs, and non-numeric identifiers, and rejects mismatches against any Bookshare `metadata.source_url` (`bookshare.org` or `read.bookshare.org`). Bookshare catalog and Web Reader URLs are kept strictly in acquisition provenance and are never promoted into scholarly `bibliography.url` fields during metadata review or citation drafting. When multiple acquisition records describe the same work, catalog bootstrap resolves them deterministically so explicit provider records carrying `provider_id` take precedence over bare `local` records regardless of filename order.
+
 Contributor checking has its own [guide](../skills/library-search/references/contributors.md). Look at bylines, contents, contributor keys, and scoped credits. A volume editor is not automatically the author of a chapter, poem, or commentary. Missing credits do not block healthy text indexing.
+
+To inspect existing holdings for missing `bookshare_id` or printed-page markers and backfill verified Bookshare provenance without duplicating intake jobs, mutating original files, or starting paid processing:
+
+```sh
+./bin/library intake provenance audit --json
+./bin/library intake provenance set WORK_ID --provider bookshare --provider-id 123456 --json
+```
+
+`intake provenance audit` is read-only (also available at `GET /api/intake/provenance`); `intake provenance set` is author-only (also available via CSRF-protected `POST /api/intake/provenance/{work_id}`) and preserves existing AI processing permissions.
 
 ## Pause, recover, and undo
 

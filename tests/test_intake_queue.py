@@ -91,7 +91,7 @@ def test_sync_alone_never_creates_review_authorization(tmp_path, monkeypatch):
     lib = Library(tmp_path / 'books')
     lib.sync(source.parent, semantic=False)
     assert not intake.run_next(lib)
-    assert intake.intake_status(lib) == {'intakes': []}
+    assert intake.intake_status(lib) == {'intakes': [], 'worker_active': False}
     assert not calls
 
 

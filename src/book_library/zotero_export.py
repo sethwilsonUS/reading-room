@@ -235,8 +235,7 @@ def _normalize_doi(raw: Any) -> str:
 
 
 def _is_personal_bookshare_url(url: str) -> bool:
-    host = (urlsplit(url).hostname or '').lower()
-    return host == 'read.bookshare.org' or host.endswith('.read.bookshare.org')
+    return citations.is_bookshare_url(url)
 
 
 def _safe_external_url(raw: Any) -> str | None:
@@ -834,8 +833,8 @@ def _build_record_entry(
     extra_warnings: list[str] | None = None,
     extra_review_fields: list[str] | None = None,
 ) -> dict[str, Any]:
-    citations.validate_bibliography(wb)
-    citations.validate_bibliography(sb)
+    citations.validate_bibliography(wb, allow_legacy_bookshare_url=True)
+    citations.validate_bibliography(sb, allow_legacy_bookshare_url=True)
 
     effective_suffix = id_suffix or segment_id or ''
     if sb.get('type') == 'scripture':

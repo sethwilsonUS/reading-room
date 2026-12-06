@@ -15,6 +15,7 @@ from decimal import Decimal
 from urllib.parse import urlsplit
 
 from .budget import Budget, BudgetExceeded, REVIEW_MODEL, REVIEW_RATE_VERSION, REVIEW_RESERVE
+from .intake_registration import is_bookshare_url
 from .semantic import api_key
 
 MODEL = REVIEW_MODEL
@@ -543,6 +544,8 @@ def validate_proposals(result, context, evidence, *, external=False):
                 raise ValueError('The external evidence does not establish a matching edition.')
             if external and context.get('edition_relationship') == 'related_format' and context['target'].get('scope') != 'work' and (credit or field_key.endswith(('.page', '.pages', '.locator'))):
                 raise ValueError('Related formats cannot transfer contribution credits or page locations; inspect this copy.')
+            if field_key == 'bibliography.url' and is_bookshare_url(value):
+                raise ValueError('Bookshare catalog and Web Reader URLs cannot be promoted into scholarly bibliography URLs.')
             if external and field_key == 'bibliography.url' and value not in {source['url'] for source in evidence}:
                 raise ValueError('The proposed source URL was not returned by the trusted lookup.')
             fingerprint = json.dumps([field_key, value, cited], sort_keys=True, ensure_ascii=False)
