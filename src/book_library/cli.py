@@ -1041,6 +1041,9 @@ def main():
         print(f"Exported submission bundle ({result.get('file_count', 0)} files) to {', '.join(targets)}")
         if result.get('active_redaction_count'):
             print(f"Visible redactions applied: {result['active_redaction_count']} (hashes only)")
+    elif args.command=='work-record' and args.action=='verify-bundle':
+        from .work_record import format_bundle_verification_text
+        print(format_bundle_verification_text(result))
     elif args.command=='cite':
         keys={'note':'full_note','short':'short_note','bibliography':'bibliography'}
         if args.format in keys:print(result[keys[args.format]])
@@ -1084,7 +1087,7 @@ def main():
             print(summary)
         print('\n'.join(result['warnings']))
     else: print(json.dumps(result,ensure_ascii=False,indent=2))
-    if args.command=='work-record' and args.action=='verify' and not result.get('valid',False):
+    if args.command=='work-record' and args.action in ('verify', 'verify-bundle') and not result.get('valid',False):
         return 1
     if args.command=='zotero' and args.action=='send' and not result.get('sent'):
         return 1

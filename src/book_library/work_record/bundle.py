@@ -96,6 +96,7 @@ from .models import (
     validate_hex64,
     validate_identifier,
     validate_submission_id,
+    validate_timestamp,
 )
 from .pre_submission import compute_ai_activity_tallies
 from .proofreading import derive_proofreading_passes
@@ -109,6 +110,120 @@ ATTACHMENTS_BUNDLE_DIR = 'attachments'
 SUBMITTED_BUNDLE_DIR = 'submitted'
 MAX_BUNDLE_FILE_BYTES = 100 * 1024 * 1024
 MAX_MANIFEST_BYTES = 32 * 1024 * 1024
+FIXED_BUNDLE_LIMITATIONS_STATEMENT = (
+    'A valid bundle shows that its unredacted entries and bundled files match their recorded SHA-256 hashes '
+    'and chain links—and, when matched against a previously shared Record fingerprint, that the fingerprinted '
+    'prefix existed in that state by the time it was shared and still anchors this chain. It does not prove '
+    'that no AI was used outside the record, where ideas originated, that the record is complete, that entries '
+    'appended after a shared Record fingerprint were never replaced, or (without an externally timestamped '
+    'Record fingerprint) when the record was created or that the entire chain was not rebuilt from scratch.'
+)
+BUNDLE_FAILURE_CAUSES: tuple[str, ...] = ('altered', 'missing', 'rebuilt', 'not in this bundle')
+
+_ISSUE_CAUSE_MAP: dict[str, str] = {
+    'invalid_manifest': 'altered',
+    'invalid_manifest_number': 'altered',
+    'unsupported_bundle_version': 'altered',
+    'unsupported_schema_version': 'altered',
+    'invalid_record_id': 'altered',
+    'missing_chain': 'missing',
+    'invalid_chain_entries': 'altered',
+    'invalid_genesis_hash': 'altered',
+    'invalid_entry_item': 'altered',
+    'sequence_gap': 'altered',
+    'invalid_hash': 'altered',
+    'chain_link_broken': 'altered',
+    'redacted_content_leaked': 'altered',
+    'missing_redaction_notice': 'altered',
+    'invalid_redacted_flag': 'altered',
+    'invalid_entry_payload': 'altered',
+    'record_id_mismatch': 'altered',
+    'entry_metadata_mismatch': 'altered',
+    'entry_hash_mismatch': 'altered',
+    'head_count_mismatch': 'missing',
+    'head_hash_mismatch': 'altered',
+    'missing_head': 'missing',
+    'checkpoint_hash_mismatch': 'altered',
+    'head_timestamp_mismatch': 'altered',
+    'invalid_head': 'altered',
+    'invalid_files_list': 'altered',
+    'invalid_file_entry': 'altered',
+    'invalid_file_size': 'altered',
+    'duplicate_file_entry': 'altered',
+    'missing_bundled_file': 'missing',
+    'bundled_file_size_mismatch': 'altered',
+    'bundled_file_hash_mismatch': 'altered',
+    'unsafe_bundle_html': 'altered',
+    'missing_bundle_html': 'missing',
+    'missing_bundle_markdown': 'missing',
+    'unexpected_bundle_files': 'altered',
+    'invalid_export_scope': 'altered',
+    'unjustified_redaction_gap': 'altered',
+    'redaction_ids_mismatch': 'altered',
+    'invalid_attachments_list': 'altered',
+    'invalid_attachment_entry': 'altered',
+    'duplicate_attachment_metadata': 'altered',
+    'invalid_redacted_attachment': 'altered',
+    'attachment_chain_mismatch': 'altered',
+    'unapplied_attachment_redaction': 'altered',
+    'unexpected_attachment_metadata': 'altered',
+    'missing_attachment_in_files': 'missing',
+    'attachment_manifest_mismatch': 'altered',
+    'missing_attachment_metadata': 'missing',
+    'invalid_submission_seals_list': 'altered',
+    'invalid_submission_seal': 'altered',
+    'duplicate_submission_seal': 'altered',
+    'invalid_redacted_seal': 'altered',
+    'unexpected_submission_seal': 'altered',
+    'missing_submission_seal_metadata': 'missing',
+    'seal_redacted_mismatch': 'altered',
+    'invalid_submission_seal_chain_entry': 'altered',
+    'submission_seal_chain_mismatch': 'altered',
+    'unverified_submission_archive': 'missing',
+    'missing_submitted_file_in_bundle': 'missing',
+    'submitted_file_manifest_mismatch': 'altered',
+    'unexpected_submitted_file_path': 'altered',
+    'post_seal_fingerprint_mismatch': 'altered',
+    'submission_seal_head_mismatch': 'altered',
+    'record_tag_mismatch': 'not in this bundle',
+    'fingerprint_seq_missing': 'missing',
+    'fingerprint_hash_mismatch': 'rebuilt',
+    'fingerprint_chain_tampered': 'altered',
+    'invalid_fingerprint': 'altered',
+    'source_record_tampered': 'altered',
+    'missing_manifest': 'missing',
+}
+
+_CHAIN_ISSUE_CODES: frozenset[str] = frozenset({
+    'invalid_manifest',
+    'invalid_manifest_number',
+    'unsupported_bundle_version',
+    'unsupported_schema_version',
+    'invalid_record_id',
+    'missing_chain',
+    'invalid_chain_entries',
+    'invalid_genesis_hash',
+    'invalid_entry_item',
+    'sequence_gap',
+    'invalid_hash',
+    'chain_link_broken',
+    'redacted_content_leaked',
+    'missing_redaction_notice',
+    'invalid_redacted_flag',
+    'invalid_entry_payload',
+    'record_id_mismatch',
+    'entry_metadata_mismatch',
+    'entry_hash_mismatch',
+    'head_count_mismatch',
+    'head_hash_mismatch',
+    'missing_head',
+    'checkpoint_hash_mismatch',
+    'head_timestamp_mismatch',
+    'invalid_head',
+    'invalid_export_scope',
+    'unjustified_redaction_gap',
+    'redaction_ids_mismatch',
+})
 
 _FILENAME_SLUG_RE = re.compile(r'[^a-z0-9]+')
 _SAFE_LEAF_RE = re.compile(r'[^A-Za-z0-9._-]+')
@@ -2353,6 +2468,133 @@ def build_bundle_zip_bytes(
     return buf.getvalue()
 
 
+def _issue_cause(code: str) -> str:
+    return _ISSUE_CAUSE_MAP.get(code, 'altered')
+
+
+def _attach_issue_causes(issues: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for item in issues:
+        copy = dict(item)
+        copy.setdefault('cause', _issue_cause(str(copy.get('code') or '')))
+        out.append(copy)
+    return out
+
+
+def _build_missing_manifest_result(message: str) -> dict[str, Any]:
+    issues = [{'code': 'missing_manifest', 'cause': 'missing', 'message': message}]
+    report = {
+        'overall': {
+            'verdict': 'FAIL',
+            'headline': f'FAIL — Verification failed (missing): {message}',
+            'causes': ['missing'],
+            'has_redactions': False,
+        },
+        'chain': {
+            'valid': False,
+            'entry_count': 0,
+            'verified_unredacted_count': 0,
+            'redacted_entry_count': 0,
+            'head_seq': 0,
+            'head_hash': GENESIS_HASH,
+            'summary': 'FAIL (missing) — manifest.json is missing; chain could not be checked.',
+            'issues': list(issues),
+        },
+        'seals': [],
+        'attachments': [],
+        'fingerprint': {
+            'provided': False,
+            'valid': None,
+            'append_only': None,
+            'entries_added_since': None,
+            'cause': None,
+            'summary': 'No Record fingerprint was provided.',
+        },
+        'not_checked': [
+            {
+                'kind': 'missing_file',
+                'path': BUNDLE_MANIFEST_FILENAME,
+                'cause': 'missing',
+                'reason': message,
+            }
+        ],
+        'cannot_prove': FIXED_BUNDLE_LIMITATIONS_STATEMENT,
+    }
+    return {
+        'valid': False,
+        'status': 'invalid',
+        'bundle_integrity_valid': False,
+        'source_record_valid': False,
+        'record_id': '',
+        'entry_count': 0,
+        'verified_file_count': 0,
+        'redacted_gaps': [],
+        'fingerprint_verification': None,
+        'issues': issues,
+        'limitations_statement': FIXED_BUNDLE_LIMITATIONS_STATEMENT,
+        'report': report,
+    }
+
+
+def format_bundle_verification_text(result: Mapping[str, Any]) -> str:
+    """Format a bundle verification result in the exact 7-section plain-language order."""
+    report = result.get('report') if isinstance(result.get('report'), Mapping) else None
+    if report is None:
+        verdict = 'PASS' if result.get('valid') else 'FAIL'
+        lines = [
+            f'1. Overall result: {verdict}',
+            '2. Chain: ' + ('Verified intact' if result.get('valid') else 'Verification failed'),
+            '3. Seal and submitted file: Not available',
+            '4. Each attachment: Not available',
+            '5. Optional pasted Record fingerprint: Not checked',
+            '6. What could not be checked: None',
+            f'7. What this bundle cannot prove: {FIXED_BUNDLE_LIMITATIONS_STATEMENT}',
+        ]
+        return '\n'.join(lines)
+
+    overall = report.get('overall') or {}
+    chain = report.get('chain') or {}
+    seals = report.get('seals') or []
+    attachments = report.get('attachments') or []
+    fp = report.get('fingerprint') or {}
+    not_checked = report.get('not_checked') or []
+    cannot_prove = str(report.get('cannot_prove') or FIXED_BUNDLE_LIMITATIONS_STATEMENT)
+
+    lines: list[str] = [
+        '1. Overall result',
+        f'   {overall.get("headline", "Unknown")}',
+        '2. Chain',
+        f'   {chain.get("summary", "")}',
+        '3. Seal and submitted file',
+    ]
+    if not seals:
+        lines.append('   No Submission seal is recorded in this bundle (not in this bundle).')
+    else:
+        for seal in seals:
+            lines.append(f'   - {seal.get("summary", "")}')
+    lines.append('4. Each attachment')
+    if not attachments:
+        lines.append('   No linked Evidence attachments are listed in this bundle.')
+    else:
+        for att in attachments:
+            lines.append(f'   - {att.get("summary", "")}')
+    lines.extend([
+        '5. Optional pasted Record fingerprint',
+        f'   {fp.get("summary", "")}',
+        '6. What could not be checked',
+    ])
+    if not not_checked:
+        lines.append('   Nothing was withheld or missing inside this bundle.')
+    else:
+        for item in not_checked:
+            lines.append(f'   - {item.get("reason", "")}')
+    lines.extend([
+        '7. What this bundle cannot prove',
+        f'   {cannot_prove}',
+    ])
+    return '\n'.join(lines)
+
+
 def verify_bundle_manifest(
     manifest: Any,
     *,
@@ -2423,6 +2665,7 @@ def verify_bundle_manifest(
     latest_attach_in_chain: dict[str, WorkRecordEntry] = {}
     unlinked_in_chain: set[str] = set()
     last_timestamp = ''
+    last_entry_was_redacted = False
     for idx, item in enumerate(entries_list, start=1):
         if not isinstance(item, dict):
             issues.append({'code': 'invalid_entry_item', 'message': f'Chain item #{idx} must be an object.'})
@@ -2476,11 +2719,13 @@ def verify_bundle_manifest(
             })
             verified_by_seq[idx] = content_hash
             expected_prev = content_hash
+            last_entry_was_redacted = True
             continue
 
         if is_redacted is not False:
             issues.append({'code': 'invalid_redacted_flag', 'message': f'Entry #{idx} has invalid redacted flag.', 'seq': idx})
             expected_prev = content_hash
+            last_entry_was_redacted = False
             continue
 
         raw_entry = item.get('entry')
@@ -2515,6 +2760,7 @@ def verify_bundle_manifest(
             if isinstance(att_id, str) and att_id:
                 unlinked_in_chain.add(att_id)
         last_timestamp = parsed_entry.timestamp
+        last_entry_was_redacted = False
         verified_by_seq[idx] = content_hash
         expected_prev = content_hash
 
@@ -2531,6 +2777,9 @@ def verify_bundle_manifest(
             issues.append({'code': 'missing_head', 'message': 'Manifest chain.head is missing for non-empty bundle.'})
         else:
             try:
+                if not is_strict_int(head_obj.get('schema_version')) or head_obj.get('schema_version') != SCHEMA_VERSION:
+                    issues.append({'code': 'invalid_head', 'message': 'Manifest chain head has unsupported schema_version.'})
+                validate_timestamp(head_obj.get('updated_at'), 'Manifest head updated_at')
                 expected_cp = compute_checkpoint_hash(
                     {k: v for k, v in head_obj.items() if k != 'checkpoint_hash'}
                 )
@@ -2542,7 +2791,7 @@ def verify_bundle_manifest(
                     or head_obj.get('checkpoint_hash') != expected_cp
                 ):
                     issues.append({'code': 'checkpoint_hash_mismatch', 'message': 'Manifest chain head checkpoint_hash mismatch.'})
-                if last_timestamp and head_obj.get('updated_at') != last_timestamp:
+                if last_timestamp and not last_entry_was_redacted and head_obj.get('updated_at') != last_timestamp:
                     issues.append({'code': 'head_timestamp_mismatch', 'message': 'Manifest chain head updated_at mismatch.'})
             except Exception as exc:
                 issues.append({'code': 'invalid_head', 'message': f'Invalid manifest head: {exc}'})
@@ -2554,6 +2803,7 @@ def verify_bundle_manifest(
         files_list = []
 
     files_by_path: dict[str, dict[str, Any]] = {}
+    file_statuses: dict[str, str] = {}
     verified_file_count = 0
     for fitem in files_list:
         if not isinstance(fitem, dict):
@@ -2576,22 +2826,29 @@ def verify_bundle_manifest(
         if file_reader is not None:
             raw_bytes = file_reader(rel)
             if raw_bytes is None:
+                file_statuses[rel] = 'missing'
                 issues.append({'code': 'missing_bundled_file', 'message': f'Bundled file missing: {rel!r}.'})
                 continue
             if len(raw_bytes) != bsize:
+                file_statuses[rel] = 'altered'
                 issues.append({'code': 'bundled_file_size_mismatch', 'message': f'Size mismatch for {rel!r}.'})
                 continue
             actual_sha = hashlib.sha256(raw_bytes).hexdigest()
             if actual_sha != expected_sha:
+                file_statuses[rel] = 'altered'
                 issues.append({'code': 'bundled_file_hash_mismatch', 'message': f'SHA-256 mismatch for {rel!r}.'})
                 continue
             if rel == BUNDLE_HTML_FILENAME:
                 html_str = raw_bytes.decode('utf-8', errors='replace')
                 html_err = _validate_bundle_html(html_str)
                 if html_err is not None:
+                    file_statuses[rel] = 'altered'
                     issues.append({'code': 'unsafe_bundle_html', 'message': html_err})
                     continue
+            file_statuses[rel] = 'verified'
             verified_file_count += 1
+        else:
+            file_statuses[rel] = 'unchecked'
 
     if BUNDLE_HTML_FILENAME not in files_by_path:
         issues.append({'code': 'missing_bundle_html', 'message': f'Bundle manifest is missing required {BUNDLE_HTML_FILENAME!r}.'})
@@ -2908,6 +3165,7 @@ def verify_bundle_manifest(
         issues.append({'code': 'unexpected_submission_seal', 'message': 'Manifest submission_seal is present without submission_seals.'})
 
     # Optional Record fingerprint verification against bundled chain
+    chain_failed = any(iss.get('code') in _CHAIN_ISSUE_CODES for iss in issues)
     fp_result: dict[str, Any] | None = None
     if fingerprint is not None:
         try:
@@ -2915,31 +3173,97 @@ def verify_bundle_manifest(
             expected_tag = compute_record_tag(record_id) if record_id else ''
             recorded_hash = verified_by_seq.get(parsed_fp.head_seq)
             if expected_tag and parsed_fp.record_tag != expected_tag:
-                fp_result = {'valid': False, 'message': 'Record fingerprint belongs to a different work record.'}
-                issues.append({'code': 'record_tag_mismatch', 'message': fp_result['message']})
-            elif recorded_hash is None:
-                fp_result = {'valid': False, 'message': f'Fingerprinted sequence #{parsed_fp.head_seq} is not present in bundle.'}
-                issues.append({'code': 'fingerprint_seq_missing', 'message': fp_result['message']})
-            elif recorded_hash != parsed_fp.head_hash:
-                fp_result = {'valid': False, 'message': f'Fingerprint hash mismatch at sequence #{parsed_fp.head_seq}.'}
-                issues.append({'code': 'fingerprint_hash_mismatch', 'message': fp_result['message']})
-            else:
                 fp_result = {
-                    'valid': True,
+                    'valid': False,
+                    'append_only': False,
+                    'cause': 'not in this bundle',
                     'seq': parsed_fp.head_seq,
                     'record_tag': parsed_fp.record_tag,
                     'head_hash': parsed_fp.head_hash,
+                    'utc_time': parsed_fp.utc_time,
+                    'spoken_summary': parsed_fp.spoken_summary,
+                    'entries_added_since': None,
+                    'message': 'Record fingerprint belongs to a different work record (not in this bundle).',
+                }
+                issues.append({'code': 'record_tag_mismatch', 'cause': 'not in this bundle', 'message': fp_result['message']})
+            elif chain_failed or source_tampered:
+                fp_result = {
+                    'valid': False,
+                    'append_only': False,
+                    'cause': 'altered',
+                    'seq': parsed_fp.head_seq,
+                    'record_tag': parsed_fp.record_tag,
+                    'head_hash': parsed_fp.head_hash,
+                    'utc_time': parsed_fp.utc_time,
+                    'spoken_summary': parsed_fp.spoken_summary,
+                    'entries_added_since': None,
+                    'message': 'Bundle hash chain failed verification, so append-only continuity since this Record fingerprint cannot be verified (altered).',
+                }
+                issues.append({'code': 'fingerprint_chain_tampered', 'cause': 'altered', 'message': fp_result['message']})
+            elif recorded_hash is None:
+                fp_result = {
+                    'valid': False,
+                    'append_only': False,
+                    'cause': 'missing',
+                    'seq': parsed_fp.head_seq,
+                    'record_tag': parsed_fp.record_tag,
+                    'head_hash': parsed_fp.head_hash,
+                    'utc_time': parsed_fp.utc_time,
+                    'spoken_summary': parsed_fp.spoken_summary,
+                    'entries_added_since': None,
+                    'message': f'Fingerprinted sequence #{parsed_fp.head_seq} is missing from this bundle (truncated or rebuilt).',
+                }
+                issues.append({'code': 'fingerprint_seq_missing', 'cause': 'missing', 'message': fp_result['message']})
+            elif recorded_hash != parsed_fp.head_hash:
+                fp_result = {
+                    'valid': False,
+                    'append_only': False,
+                    'cause': 'rebuilt',
+                    'seq': parsed_fp.head_seq,
+                    'record_tag': parsed_fp.record_tag,
+                    'head_hash': parsed_fp.head_hash,
+                    'utc_time': parsed_fp.utc_time,
+                    'spoken_summary': parsed_fp.spoken_summary,
+                    'entries_added_since': None,
+                    'message': f'Fingerprint hash mismatch at sequence #{parsed_fp.head_seq}: the record was rebuilt or altered.',
+                }
+                issues.append({'code': 'fingerprint_hash_mismatch', 'cause': 'rebuilt', 'message': fp_result['message']})
+            else:
+                added_since = expected_count - parsed_fp.head_seq
+                unit = 'entry' if added_since == 1 else 'entries'
+                fp_result = {
+                    'valid': True,
+                    'append_only': True,
+                    'cause': None,
+                    'seq': parsed_fp.head_seq,
+                    'record_tag': parsed_fp.record_tag,
+                    'head_hash': parsed_fp.head_hash,
+                    'utc_time': parsed_fp.utc_time,
+                    'spoken_summary': parsed_fp.spoken_summary,
+                    'entries_added_since': added_since,
+                    'message': (
+                        f'Append-only since sequence #{parsed_fp.head_seq} ({parsed_fp.utc_time}); '
+                        f'{added_since} {unit} added since then.'
+                    ),
                 }
         except ValueError as exc:
-            fp_result = {'valid': False, 'message': str(exc)}
-            issues.append({'code': 'invalid_fingerprint', 'message': str(exc)})
+            fp_result = {
+                'valid': False,
+                'append_only': False,
+                'cause': 'altered',
+                'entries_added_since': None,
+                'message': str(exc),
+            }
+            issues.append({'code': 'invalid_fingerprint', 'cause': 'altered', 'message': str(exc)})
 
-    bundle_issues = list(issues)
+    bundle_issues = _attach_issue_causes(issues)
     if source_tampered:
         issues.append({
             'code': 'source_record_tampered',
+            'cause': 'altered',
             'message': 'Source work record failed integrity verification at export; bundle content was withheld.',
         })
+    issues = _attach_issue_causes(issues)
 
     if source_tampered and not bundle_issues:
         overall_status = 'source_record_tampered'
@@ -2947,6 +3271,274 @@ def verify_bundle_manifest(
         overall_status = 'valid'
     else:
         overall_status = 'invalid'
+
+    all_causes: list[str] = []
+    for iss in issues:
+        cause = str(iss.get('cause') or 'altered')
+        if cause not in all_causes:
+            all_causes.append(cause)
+
+    # Build 7-section report aligned with the HTML verifier page
+    chain_issues = [iss for iss in issues if iss.get('code') in _CHAIN_ISSUE_CODES or iss.get('code') == 'source_record_tampered']
+    chain_valid = len(chain_issues) == 0
+    if chain_valid:
+        if expected_count == 0:
+            chain_summary = 'PASS — Chain verified intact (0 entries).'
+        elif redacted_chain_items:
+            chain_summary = (
+                f'PASS (with redacted gaps) — Verified {len(parsed_unredacted)} unredacted '
+                f'{"entry" if len(parsed_unredacted) == 1 else "entries"} and hash links across '
+                f'{len(redacted_chain_items)} redacted {"entry" if len(redacted_chain_items) == 1 else "entries"} '
+                f'(total {expected_count}, head #{expected_count}).'
+            )
+        else:
+            chain_summary = f'PASS — Verified all {expected_count} {"entry" if expected_count == 1 else "entries"} from genesis to head #{expected_count}.'
+    else:
+        chain_causes = ', '.join(sorted({str(i.get('cause') or 'altered') for i in chain_issues}))
+        chain_summary = f'FAIL ({chain_causes}) — {chain_issues[0]["message"]}'
+
+    seal_reports: list[dict[str, Any]] = []
+    for m_seal in seals_list:
+        if not isinstance(m_seal, dict):
+            continue
+        sub_id = str(m_seal.get('submission_id') or '')
+        seal_seq = m_seal.get('seal_seq')
+        seid = str(m_seal.get('seal_entry_id') or '')
+        if m_seal.get('redacted') is True:
+            seal_reports.append({
+                'submission_id': sub_id,
+                'seal_seq': seal_seq,
+                'redacted': True,
+                'status': 'withheld',
+                'cause': 'not in this bundle',
+                'has_submitted_file': bool(m_seal.get('has_submitted_file')),
+                'submission_mode': m_seal.get('submission_mode'),
+                'raw_filename': None,
+                'file_sha256': m_seal.get('file_sha256'),
+                'byte_size': m_seal.get('byte_size'),
+                'bundle_path': None,
+                'disclosure_text': '',
+                'post_seal_fingerprint': m_seal.get('post_seal_fingerprint'),
+                'summary': f'WITHHELD (not in this bundle) — Submission seal {sub_id or seid} (#{seal_seq}): {REDACTED_BUNDLE_NOTICE}.',
+            })
+            continue
+        has_file = bool(m_seal.get('has_submitted_file'))
+        bpath = m_seal.get('bundle_path')
+        seal_issues_for_item = [
+            iss for iss in issues
+            if iss.get('seq') == seal_seq and iss.get('code') not in _CHAIN_ISSUE_CODES
+        ]
+        file_state = file_statuses.get(bpath) if isinstance(bpath, str) else None
+        if isinstance(bpath, str) and file_state in ('missing', 'altered'):
+            item_cause = file_state
+            item_status = 'fail'
+            item_msg = (
+                f'FAIL ({item_cause}) — Submission seal {sub_id} (#{seal_seq}) submitted file '
+                f'{m_seal.get("raw_filename") or bpath} is {item_cause}.'
+            )
+        elif seal_issues_for_item:
+            item_cause = str(seal_issues_for_item[0].get('cause') or 'altered')
+            item_status = 'fail'
+            item_msg = f'FAIL ({item_cause}) — {seal_issues_for_item[0]["message"]}'
+        elif not has_file:
+            item_cause = None
+            item_status = 'pass'
+            item_msg = f'PASS — Submission seal {sub_id} (#{seal_seq}): submitted without an attached file (no_file_attached).'
+        elif file_state == 'verified':
+            item_cause = None
+            item_status = 'pass'
+            item_msg = (
+                f'PASS — Submission seal {sub_id} (#{seal_seq}): submitted file '
+                f'{m_seal.get("raw_filename")} ({m_seal.get("byte_size")} bytes, SHA-256 {m_seal.get("file_sha256")}) verified.'
+            )
+        else:
+            item_cause = None
+            item_status = 'pass'
+            item_msg = (
+                f'PASS (metadata only) — Submission seal {sub_id} (#{seal_seq}): '
+                f'{m_seal.get("raw_filename")} SHA-256 {m_seal.get("file_sha256")}.'
+            )
+        seal_reports.append({
+            'submission_id': sub_id,
+            'seal_seq': seal_seq,
+            'redacted': False,
+            'status': item_status,
+            'cause': item_cause,
+            'has_submitted_file': has_file,
+            'submission_mode': m_seal.get('submission_mode'),
+            'raw_filename': m_seal.get('raw_filename'),
+            'file_sha256': m_seal.get('file_sha256'),
+            'byte_size': m_seal.get('byte_size'),
+            'bundle_path': bpath,
+            'disclosure_text': str(m_seal.get('disclosure_text') or ''),
+            'post_seal_fingerprint': m_seal.get('post_seal_fingerprint'),
+            'summary': item_msg,
+        })
+
+    att_reports: list[dict[str, Any]] = []
+    for att in atts_list:
+        if not isinstance(att, dict):
+            continue
+        aid = str(att.get('attachment_id') or '')
+        if att.get('redacted') is True:
+            att_reports.append({
+                'attachment_id': aid,
+                'kind': att.get('kind'),
+                'raw_filename': None,
+                'source_label': None,
+                'content_sha256': str(att.get('content_sha256') or ''),
+                'byte_size': att.get('byte_size'),
+                'bundle_path': None,
+                'redacted': True,
+                'status': 'withheld',
+                'cause': 'not in this bundle',
+                'summary': f'WITHHELD (not in this bundle) — Attachment {aid} (SHA-256 {att.get("content_sha256")}): {REDACTED_BUNDLE_NOTICE}.',
+            })
+            continue
+        bpath = att.get('bundle_path')
+        file_state = file_statuses.get(bpath) if isinstance(bpath, str) else None
+        att_related_issues = [
+            iss for iss in issues
+            if aid and aid in str(iss.get('message') or '')
+            or (isinstance(bpath, str) and bpath and bpath in str(iss.get('message') or ''))
+        ]
+        if file_state in ('missing', 'altered'):
+            att_cause = file_state
+            att_status = 'fail'
+            att_msg = f'FAIL ({att_cause}) — Attachment {aid} ({att.get("raw_filename") or bpath}) is {att_cause}.'
+        elif att_related_issues:
+            att_cause = str(att_related_issues[0].get('cause') or 'altered')
+            att_status = 'fail'
+            att_msg = f'FAIL ({att_cause}) — {att_related_issues[0]["message"]}'
+        elif file_state == 'verified':
+            att_cause = None
+            att_status = 'pass'
+            att_msg = f'PASS — Attachment {aid} ({att.get("raw_filename")}, {att.get("byte_size")} bytes, SHA-256 {att.get("content_sha256")}) verified.'
+        else:
+            att_cause = None
+            att_status = 'pass'
+            att_msg = f'PASS (metadata only) — Attachment {aid} ({att.get("raw_filename")}, SHA-256 {att.get("content_sha256")}).'
+        att_reports.append({
+            'attachment_id': aid,
+            'kind': att.get('kind'),
+            'raw_filename': att.get('raw_filename'),
+            'source_label': att.get('source_label'),
+            'content_sha256': str(att.get('content_sha256') or ''),
+            'byte_size': att.get('byte_size'),
+            'bundle_path': bpath,
+            'redacted': False,
+            'status': att_status,
+            'cause': att_cause,
+            'summary': att_msg,
+        })
+
+    if fp_result is None:
+        fp_report = {
+            'provided': False,
+            'valid': None,
+            'append_only': None,
+            'entries_added_since': None,
+            'cause': None,
+            'summary': 'No Record fingerprint was provided. Paste an RRFP1 fingerprint to verify append-only continuity.',
+        }
+    elif fp_result['valid']:
+        fp_report = {
+            'provided': True,
+            'valid': True,
+            'append_only': True,
+            'entries_added_since': fp_result['entries_added_since'],
+            'seq': fp_result['seq'],
+            'utc_time': fp_result.get('utc_time'),
+            'spoken_summary': fp_result.get('spoken_summary'),
+            'cause': None,
+            'summary': f'PASS — {fp_result["message"]}',
+        }
+    else:
+        fp_cause = str(fp_result.get('cause') or 'altered')
+        fp_report = {
+            'provided': True,
+            'valid': False,
+            'append_only': False,
+            'entries_added_since': None,
+            'cause': fp_cause,
+            'summary': f'FAIL ({fp_cause}) — {fp_result["message"]}',
+        }
+
+    not_checked: list[dict[str, Any]] = []
+    for gap in redacted_gaps:
+        if gap.get('kind') == 'entry':
+            not_checked.append({
+                'kind': 'redacted_entry',
+                'seq': gap.get('seq'),
+                'entry_id': gap.get('entry_id'),
+                'content_hash': gap.get('content_hash'),
+                'cause': 'not in this bundle',
+                'reason': f'Entry #{gap.get("seq")} ({gap.get("entry_id")}) — {REDACTED_BUNDLE_NOTICE} (SHA-256 {gap.get("content_hash")}).',
+            })
+        elif gap.get('kind') == 'attachment':
+            not_checked.append({
+                'kind': 'redacted_attachment',
+                'attachment_id': gap.get('attachment_id'),
+                'content_sha256': gap.get('content_sha256'),
+                'cause': 'not in this bundle',
+                'reason': f'Attachment {gap.get("attachment_id")} — {REDACTED_BUNDLE_NOTICE} (SHA-256 {gap.get("content_sha256")}).',
+            })
+    for rel, state in sorted(file_statuses.items()):
+        if state == 'missing':
+            not_checked.append({
+                'kind': 'missing_file',
+                'path': rel,
+                'cause': 'missing',
+                'reason': f'Bundled file {rel} is missing from this bundle and could not be hashed.',
+            })
+        elif state == 'unchecked':
+            not_checked.append({
+                'kind': 'unchecked_file',
+                'path': rel,
+                'cause': 'not in this bundle',
+                'reason': f'Bundled file {rel} bytes were not supplied to manifest-only verification.',
+            })
+    if fp_result is None:
+        not_checked.append({
+            'kind': 'no_external_fingerprint',
+            'cause': 'not in this bundle',
+            'reason': 'No pasted Record fingerprint was supplied, so append-only continuity against an externally shared timestamp was not checked.',
+        })
+
+    if not issues:
+        if redacted_gaps:
+            headline = (
+                f'PASS — Bundle verified intact ({expected_count} {"entry" if expected_count == 1 else "entries"}, '
+                f'{len(redacted_gaps)} redacted {"item" if len(redacted_gaps) == 1 else "items"} withheld and not checkable here).'
+            )
+        else:
+            headline = f'PASS — Bundle verified intact ({expected_count} {"entry" if expected_count == 1 else "entries"}).'
+    else:
+        headline = f'FAIL — Verification failed ({", ".join(all_causes)}): {issues[0]["message"]}'
+
+    report = {
+        'overall': {
+            'verdict': 'PASS' if not issues else 'FAIL',
+            'headline': headline,
+            'causes': all_causes,
+            'has_redactions': bool(redacted_gaps),
+        },
+        'chain': {
+            'valid': chain_valid,
+            'entry_count': expected_count,
+            'verified_unredacted_count': len(parsed_unredacted),
+            'redacted_entry_count': len(redacted_chain_items),
+            'head_seq': expected_count,
+            'head_hash': expected_head_hash,
+            'summary': chain_summary,
+            'issues': chain_issues,
+        },
+        'seals': seal_reports,
+        'attachments': att_reports,
+        'fingerprint': fp_report,
+        'not_checked': not_checked,
+        'cannot_prove': FIXED_BUNDLE_LIMITATIONS_STATEMENT,
+    }
 
     return {
         'valid': len(issues) == 0,
@@ -2959,6 +3551,8 @@ def verify_bundle_manifest(
         'redacted_gaps': redacted_gaps,
         'fingerprint_verification': fp_result,
         'issues': issues,
+        'limitations_statement': FIXED_BUNDLE_LIMITATIONS_STATEMENT,
+        'report': report,
     }
 
 
@@ -2967,10 +3561,16 @@ def _read_regular_file_under(root: Path, relpath: str) -> bytes | None:
     cur_fd = os.open(root, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
     try:
         for segment in parts[:-1]:
-            st = os.lstat(segment, dir_fd=cur_fd)
+            try:
+                st = os.lstat(segment, dir_fd=cur_fd)
+            except FileNotFoundError:
+                return None
             if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
                 raise ValueError(f'Bundle directory segment {segment!r} cannot be a symlink or non-directory.')
-            next_fd = os.open(segment, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0), dir_fd=cur_fd)
+            try:
+                next_fd = os.open(segment, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0), dir_fd=cur_fd)
+            except FileNotFoundError:
+                return None
             os.close(cur_fd)
             cur_fd = next_fd
         leaf = parts[-1]
@@ -3039,13 +3639,7 @@ def verify_bundle_directory(
     present_paths = _walk_bundle_files(root)
     raw_manifest = _read_regular_file_under(root, BUNDLE_MANIFEST_FILENAME)
     if raw_manifest is None:
-        return {
-            'valid': False,
-            'status': 'invalid',
-            'issues': [{'code': 'missing_manifest', 'message': 'Bundle directory is missing manifest.json.'}],
-            'redacted_gaps': [],
-            'verified_file_count': 0,
-        }
+        return _build_missing_manifest_result('Bundle directory is missing manifest.json.')
     if len(raw_manifest) > MAX_MANIFEST_BYTES:
         raise ValueError(f'Bundle manifest exceeds maximum supported size of {MAX_MANIFEST_BYTES:,} bytes.')
     manifest_obj = parse_strict_json(raw_manifest.decode('utf-8'))
@@ -3093,13 +3687,7 @@ def _verify_open_zipfile(zf: zipfile.ZipFile, *, fingerprint: str | None = None)
         names.append(clean_name)
         info_by_name[clean_name] = info
     if BUNDLE_MANIFEST_FILENAME not in info_by_name:
-        return {
-            'valid': False,
-            'status': 'invalid',
-            'issues': [{'code': 'missing_manifest', 'message': 'Bundle zip is missing manifest.json.'}],
-            'redacted_gaps': [],
-            'verified_file_count': 0,
-        }
+        return _build_missing_manifest_result('Bundle zip is missing manifest.json.')
     manifest_info = info_by_name[BUNDLE_MANIFEST_FILENAME]
     if manifest_info.file_size > MAX_MANIFEST_BYTES:
         raise ValueError(f'Bundle manifest exceeds maximum supported size of {MAX_MANIFEST_BYTES:,} bytes.')

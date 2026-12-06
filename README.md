@@ -50,6 +50,7 @@ Optional OpenAI features add **semantic search** and **metadata review**. They h
 | Use Antigravity, Codex, or Claude Code with my library or Bookshare | [Agent CLI and skills](docs/codex.md) |
 | Add a local book or accessible export | [Acquisition and intake](docs/intake.md) |
 | Search, read, cite, and correct information | [Everyday use](docs/using-the-library.md) |
+| Verify a work-record bundle format or inspect the offline verifier | [Work-record bundle format](docs/work-record-bundle-format.md) and [offline verifier](examples/work-record-verifier.html) |
 | Set paths, keys, limits, or ports | [Configuration reference](docs/configuration.md) |
 | Understand optional paid processing | [AI, privacy, and costs](docs/ai-and-privacy.md) |
 | Start at login, update, back up, or troubleshoot | [Operations](docs/operations.md) |

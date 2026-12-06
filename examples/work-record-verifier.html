@@ -1,0 +1,3410 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'none'; font-src 'none'; connect-src 'none'; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'">
+<title>Verify a Work-Record Submission Bundle</title>
+<style>
+:root {
+  --bg: #fbfaf7;
+  --surface: #ffffff;
+  --ink: #1b1a18;
+  --muted: #4b4740;
+  --line: #cfc8bc;
+  --accent: #0e5a63;
+  --accent-ink: #ffffff;
+  --pass-bg: #eef7f0;
+  --pass-border: #1e6b3a;
+  --pass-ink: #124524;
+  --warn-bg: #fff3f1;
+  --warn-border: #9f2d20;
+  --warn-ink: #6e1a11;
+  --withheld-bg: #f6e7c8;
+  --withheld-border: #8a4b08;
+  --withheld-ink: #4a2400;
+  --badge-bg: #eef3f3;
+  --focus: #0a58ca;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #151618;
+    --surface: #1e2024;
+    --ink: #f3f1eb;
+    --muted: #c2bdb2;
+    --line: #444850;
+    --accent: #7fd4dd;
+    --accent-ink: #101618;
+    --pass-bg: #152b1d;
+    --pass-border: #76d497;
+    --pass-ink: #d4f7df;
+    --warn-bg: #351816;
+    --warn-border: #f08a7e;
+    --warn-ink: #ffd8d4;
+    --withheld-bg: #3b2a0e;
+    --withheld-border: #f0b860;
+    --withheld-ink: #ffe7bf;
+    --badge-bg: #263135;
+    --focus: #8ac4ff;
+  }
+}
+* { box-sizing: border-box; }
+html { font-size: 100%; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.skip-link {
+  position: absolute;
+  left: -9999px;
+  top: 0.5rem;
+  background: var(--surface);
+  color: var(--ink);
+  border: 2px solid var(--focus);
+  padding: 0.5rem 0.9rem;
+  text-decoration: none;
+  font-weight: 600;
+}
+.skip-link:focus {
+  left: 0.5rem;
+  z-index: 100;
+}
+a { color: var(--accent); text-underline-offset: 0.18em; }
+a:focus-visible,
+button:focus-visible,
+input:focus-visible,
+main:focus-visible,
+h2:focus-visible,
+.dropzone:focus-visible {
+  outline: 3px solid var(--focus);
+  outline-offset: 3px;
+}
+header, main, footer {
+  max-width: 54rem;
+  margin: 0 auto;
+  padding: 1.25rem;
+}
+header { border-bottom: 2px solid var(--line); }
+h1 { font-size: 1.85rem; line-height: 1.25; margin: 0 0 0.5rem; }
+h2 { font-size: 1.35rem; line-height: 1.3; margin: 1.5rem 0 0.5rem; }
+h3 { font-size: 1.08rem; line-height: 1.35; margin: 0.85rem 0 0.35rem; }
+.muted { color: var(--muted); }
+.panel {
+  margin: 1rem 0;
+  padding: 1rem 1.1rem;
+  background: var(--surface);
+  border: 1px solid var(--line);
+}
+.field-group {
+  margin: 0.9rem 0;
+}
+.field-group label {
+  display: block;
+  font-weight: 600;
+  margin-bottom: 0.3rem;
+}
+.field-hint {
+  margin: 0.25rem 0 0;
+  font-size: 0.9rem;
+  color: var(--muted);
+}
+input[type="text"],
+input[type="file"] {
+  width: 100%;
+  max-width: 100%;
+  padding: 0.55rem 0.7rem;
+  font: inherit;
+  color: var(--ink);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+}
+.dropzone {
+  margin: 0.9rem 0;
+  padding: 1rem;
+  border: 2px dashed var(--line);
+  background: var(--bg);
+  border-radius: 4px;
+}
+.dropzone.is-dragover {
+  border-color: var(--accent);
+  background: var(--badge-bg);
+}
+.button-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  margin-top: 1rem;
+}
+button {
+  font: inherit;
+  font-weight: 600;
+  padding: 0.55rem 1rem;
+  border-radius: 4px;
+  cursor: pointer;
+  border: 1px solid var(--accent);
+}
+button.primary {
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+button.secondary {
+  background: var(--surface);
+  color: var(--ink);
+  border-color: var(--line);
+}
+.status-banner {
+  margin: 1rem 0;
+  padding: 0.85rem 1rem;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-left: 5px solid var(--accent);
+  font-weight: 600;
+}
+.status-banner.is-pass {
+  background: var(--pass-bg);
+  color: var(--pass-ink);
+  border-color: var(--pass-border);
+}
+.status-banner.is-fail {
+  background: var(--warn-bg);
+  color: var(--warn-ink);
+  border-color: var(--warn-border);
+}
+.status-banner.is-withheld {
+  background: var(--withheld-bg);
+  color: var(--withheld-ink);
+  border-color: var(--withheld-border);
+}
+.result-card {
+  margin: 0.75rem 0;
+  padding: 0.9rem 1rem;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-left: 4px solid var(--accent);
+}
+.result-card.is-pass {
+  background: var(--pass-bg);
+  color: var(--pass-ink);
+  border-color: var(--pass-border);
+}
+.result-card.is-fail {
+  background: var(--warn-bg);
+  color: var(--warn-ink);
+  border-color: var(--warn-border);
+}
+.result-card.is-withheld {
+  background: var(--withheld-bg);
+  color: var(--withheld-ink);
+  border-color: var(--withheld-border);
+}
+.verdict-badge {
+  display: inline-block;
+  padding: 0.1rem 0.5rem;
+  border-radius: 3px;
+  border: 1px solid currentColor;
+  font-size: 0.85rem;
+  font-weight: 700;
+  margin-right: 0.45rem;
+}
+.meta-list {
+  display: grid;
+  grid-template-columns: minmax(9rem, 14rem) minmax(0, 1fr);
+  gap: 0.3rem 1rem;
+  margin: 0.65rem 0 0;
+}
+.meta-list dt { font-weight: 600; }
+.meta-list dd { margin: 0; min-width: 0; }
+.plain-list {
+  margin: 0.5rem 0;
+  padding-left: 1.25rem;
+}
+.plain-list li + li {
+  margin-top: 0.45rem;
+}
+.multiline {
+  white-space: pre-wrap;
+  margin: 0.35rem 0 0;
+}
+code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.9em;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+footer {
+  border-top: 2px solid var(--line);
+  color: var(--muted);
+  font-size: 0.9rem;
+  margin-top: 2rem;
+}
+@media (max-width: 40rem) {
+  .meta-list { display: block; }
+  .meta-list dt { margin-top: 0.45rem; }
+}
+@media (prefers-reduced-motion: reduce) {
+  * { scroll-behavior: auto !important; transition: none !important; animation: none !important; }
+}
+@media (forced-colors: active) {
+  .panel,
+  .status-banner,
+  .result-card,
+  .verdict-badge,
+  .dropzone,
+  button,
+  input {
+    border: 1px solid CanvasText;
+  }
+}
+@media print {
+  .controls-section, .skip-link { display: none; }
+  .result-card { break-inside: avoid; }
+}
+</style>
+</head>
+<body>
+<a class="skip-link" href="#main-content">Skip to main content</a>
+<header>
+  <h1>Verify a Work-Record Submission Bundle</h1>
+  <p class="muted">Offline local verifier. Choose an unzipped submission bundle folder to check its hash chain, Submission seal, submitted file, and Evidence attachments in your browser. Nothing is uploaded or sent over a network.</p>
+</header>
+<main id="main-content" tabindex="-1">
+  <section class="controls-section panel" aria-labelledby="controls-heading">
+    <h2 id="controls-heading">Select a bundle and optional Record fingerprint</h2>
+    <form id="verifier-form" novalidate>
+      <div class="field-group">
+        <label for="bundle-folder-input">Unzipped bundle folder</label>
+        <input id="bundle-folder-input" type="file" webkitdirectory multiple aria-describedby="folder-hint">
+        <p id="folder-hint" class="field-hint">Unzip the <code>.zip</code> bundle first, then select the unzipped folder containing <code>manifest.json</code>.</p>
+      </div>
+      <div class="field-group">
+        <label for="bundle-files-input">Or select all files from the bundle folder</label>
+        <input id="bundle-files-input" type="file" multiple aria-describedby="files-hint">
+        <p id="files-hint" class="field-hint">Fallback if your browser or assistive tool prefers selecting individual files instead of a folder.</p>
+      </div>
+      <div id="bundle-dropzone" class="dropzone" aria-label="Drop an unzipped bundle folder here">
+        <p><strong>Drag and drop option:</strong> drop an unzipped bundle folder (or its files) here.</p>
+      </div>
+      <div class="field-group">
+        <label for="fingerprint-input">Optional pasted Record fingerprint (<code>RRFP1</code>)</label>
+        <input id="fingerprint-input" type="text" autocomplete="off" spellcheck="false" placeholder="RRFP1 rec=... seq=... sha256=... utc=..." aria-describedby="fp-hint">
+        <p id="fp-hint" class="field-hint">Paste the single-line Record fingerprint from an earlier LMS comment or email to check append-only continuity since that moment.</p>
+      </div>
+      <div class="button-row">
+        <button id="verify-button" type="submit" class="primary">Verify bundle</button>
+        <button id="clear-button" type="button" class="secondary">Clear</button>
+      </div>
+    </form>
+  </section>
+
+  <div id="status-banner" class="status-banner" role="status" aria-live="polite" aria-atomic="true">
+    No bundle loaded yet. Choose an unzipped bundle folder to verify it offline.
+  </div>
+
+  <div id="results-root">
+    <section aria-labelledby="sec-7-heading-initial">
+      <h2 id="sec-7-heading-initial">What this bundle cannot prove</h2>
+      <div class="result-card">
+        <p id="initial-cannot-prove">A valid bundle shows that its unredacted entries and bundled files match their recorded SHA-256 hashes and chain links—and, when matched against a previously shared Record fingerprint, that the fingerprinted prefix existed in that state by the time it was shared and still anchors this chain. It does not prove that no AI was used outside the record, where ideas originated, that the record is complete, that entries appended after a shared Record fingerprint were never replaced, or (without an externally timestamped Record fingerprint) when the record was created or that the entire chain was not rebuilt from scratch.</p>
+      </div>
+    </section>
+  </div>
+</main>
+<footer>
+  <p>Self-contained offline Reading Room work-record bundle verifier. Runs locally under a strict no-network Content Security Policy.</p>
+</footer>
+<script>
+const WorkRecordVerifier = (() => {
+  'use strict';
+
+  const SCHEMA_VERSION = 1n;
+  const BUNDLE_FORMAT_VERSION = 1n;
+  const GENESIS_HASH = '0'.repeat(64);
+  const GLOBAL_EXPORT_SCOPE = 'all';
+  const REDACTED_BUNDLE_NOTICE = 'present in the record; content withheld in this bundle; not checkable here';
+  const FIXED_CANNOT_PROVE_STATEMENT =
+    'A valid bundle shows that its unredacted entries and bundled files match their recorded SHA-256 hashes ' +
+    'and chain links—and, when matched against a previously shared Record fingerprint, that the fingerprinted ' +
+    'prefix existed in that state by the time it was shared and still anchors this chain. It does not prove ' +
+    'that no AI was used outside the record, where ideas originated, that the record is complete, that entries ' +
+    'appended after a shared Record fingerprint were never replaced, or (without an externally timestamped ' +
+    'Record fingerprint) when the record was created or that the entire chain was not rebuilt from scratch.';
+
+  const MAX_JSON_DEPTH = 64;
+  const MAX_DETAIL_DEPTH = 8;
+  const MAX_DETAILS_BYTES = 64000;
+  const MAX_DETAIL_KEY = 120;
+  const MAX_SUMMARY = 1000;
+  const MAX_ACTOR_NAME = 160;
+  const MAX_REDACTION_REASON = 1000;
+  const MAX_EXPORT_SCOPE = 80;
+  const MAX_FINGERPRINT_LENGTH = 512;
+  const MAX_MANIFEST_BYTES = 32 * 1024 * 1024;
+  const MAX_BUNDLE_FILE_BYTES = 100 * 1024 * 1024;
+  const MAX_BUNDLE_FILE_COUNT = 5000;
+  const MAX_NUMBER_TOKEN_LEN = 4300;
+
+  const BUNDLE_MANIFEST_FILENAME = 'manifest.json';
+  const BUNDLE_HTML_FILENAME = 'index.html';
+  const BUNDLE_MARKDOWN_FILENAME = 'index.md';
+  const SUBMITTED_BUNDLE_DIR = 'submitted';
+
+  const ACTOR_KINDS = new Set(['user', 'agent']);
+  const CATEGORIES = new Set(['author_work', 'ai_assistance', 'record_event']);
+  const ATTESTATIONS = new Set(['system_recorded', 'user_attested']);
+  const REDACTION_TARGET_KINDS = new Set(['entry', 'conversation_turn', 'attachment']);
+  const EXPECTED_ENTRY_KEYS = [
+    'schema_version', 'record_id', 'seq', 'entry_id', 'timestamp', 'actor',
+    'producer', 'category', 'entry_type', 'attestation', 'summary', 'details',
+    'prev_hash', 'content_hash',
+  ];
+  const EXPECTED_ENTRY_KEY_SET = new Set(EXPECTED_ENTRY_KEYS);
+  const STRUCTURED_REDACTION_KEYS = [
+    'target_kind', 'entry_id', 'conversation_id', 'attachment_id',
+    'turn_index', 'field', 'start', 'end', 'span_length', 'span_sha256', 'export_scope',
+  ];
+
+  const ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$/;
+  const PRODUCER_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,119}$/;
+  const ENTRY_TYPE_RE = /^[a-z][a-z0-9_.-]{1,80}$/;
+  const HEX64_RE = /^[a-f0-9]{64}$/;
+  const EXPORT_SCOPE_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$/;
+  const TOOL_CALL_ARGS_FIELD_RE = /^tool_call\.(0|[1-9][0-9]*)\.args$/;
+  const CONV_ID_RE = /^conv_[a-f0-9]{24}$/;
+  const ATT_ID_RE = /^att_[a-f0-9]{24}$/;
+  const SUB_ID_RE = /^sub_[a-f0-9]{24}$/;
+  const RECORD_TAG_RE = /^[a-f0-9]{16}$/;
+  const SEQ_RE = /^[1-9][0-9]{0,11}$/;
+  const UTC_FP_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})Z$/;
+  const ISO_TS_RE = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2}(?::\d{2})?)$/i;
+
+  const ALLOWED_BUNDLE_HTML_TAGS = new Set([
+    'html', 'head', 'meta', 'title', 'style', 'body', 'header', 'nav', 'main',
+    'footer', 'section', 'article', 'aside', 'div', 'h1', 'h2', 'h3', 'h4',
+    'h5', 'h6', 'p', 'a', 'ul', 'ol', 'li', 'dl', 'dt', 'dd', 'table', 'thead',
+    'tbody', 'tr', 'th', 'td', 'blockquote', 'pre', 'code', 'strong', 'em',
+    'span', 'del', 'ins', 'time',
+  ]);
+  const ALLOWED_BUNDLE_HTML_ATTRS = new Set([
+    'lang', 'charset', 'name', 'content', 'http-equiv', 'class', 'id', 'href',
+    'role', 'aria-label', 'aria-labelledby', 'tabindex', 'scope', 'datetime',
+    'data-redaction-ids', 'data-speaker-role',
+  ]);
+  const UNSAFE_CSS_RE = /(?<![a-z0-9-])(?:url\s*\(|@import\b|expression\s*\(|-moz-binding\s*:|behavior\s*:)/i;
+  const SCRIPT_TAG_RE = /<\s*script\b/i;
+  const EXTERNAL_TAG_URL_RE = /(?:href|src|action)\s*=\s*["']\s*(?:https?:|\/\/)/i;
+
+  const ISSUE_CAUSE_MAP = new Map([
+    ['invalid_manifest', 'altered'],
+    ['invalid_manifest_number', 'altered'],
+    ['unsupported_bundle_version', 'altered'],
+    ['unsupported_schema_version', 'altered'],
+    ['invalid_record_id', 'altered'],
+    ['missing_chain', 'missing'],
+    ['invalid_chain_entries', 'altered'],
+    ['invalid_genesis_hash', 'altered'],
+    ['invalid_entry_item', 'altered'],
+    ['sequence_gap', 'altered'],
+    ['invalid_hash', 'altered'],
+    ['chain_link_broken', 'altered'],
+    ['redacted_content_leaked', 'altered'],
+    ['missing_redaction_notice', 'altered'],
+    ['invalid_redacted_flag', 'altered'],
+    ['invalid_entry_payload', 'altered'],
+    ['record_id_mismatch', 'altered'],
+    ['entry_metadata_mismatch', 'altered'],
+    ['entry_hash_mismatch', 'altered'],
+    ['head_count_mismatch', 'missing'],
+    ['head_hash_mismatch', 'altered'],
+    ['missing_head', 'missing'],
+    ['checkpoint_hash_mismatch', 'altered'],
+    ['head_timestamp_mismatch', 'altered'],
+    ['invalid_head', 'altered'],
+    ['invalid_files_list', 'altered'],
+    ['invalid_file_entry', 'altered'],
+    ['invalid_file_size', 'altered'],
+    ['duplicate_file_entry', 'altered'],
+    ['missing_bundled_file', 'missing'],
+    ['bundled_file_size_mismatch', 'altered'],
+    ['bundled_file_hash_mismatch', 'altered'],
+    ['unsafe_bundle_html', 'altered'],
+    ['missing_bundle_html', 'missing'],
+    ['missing_bundle_markdown', 'missing'],
+    ['unexpected_bundle_files', 'altered'],
+    ['invalid_export_scope', 'altered'],
+    ['unjustified_redaction_gap', 'altered'],
+    ['redaction_ids_mismatch', 'altered'],
+    ['invalid_attachments_list', 'altered'],
+    ['invalid_attachment_entry', 'altered'],
+    ['duplicate_attachment_metadata', 'altered'],
+    ['invalid_redacted_attachment', 'altered'],
+    ['attachment_chain_mismatch', 'altered'],
+    ['unapplied_attachment_redaction', 'altered'],
+    ['unexpected_attachment_metadata', 'altered'],
+    ['missing_attachment_in_files', 'missing'],
+    ['attachment_manifest_mismatch', 'altered'],
+    ['missing_attachment_metadata', 'missing'],
+    ['invalid_submission_seals_list', 'altered'],
+    ['invalid_submission_seal', 'altered'],
+    ['duplicate_submission_seal', 'altered'],
+    ['invalid_redacted_seal', 'altered'],
+    ['unexpected_submission_seal', 'altered'],
+    ['missing_submission_seal_metadata', 'missing'],
+    ['seal_redacted_mismatch', 'altered'],
+    ['invalid_submission_seal_chain_entry', 'altered'],
+    ['submission_seal_chain_mismatch', 'altered'],
+    ['unverified_submission_archive', 'missing'],
+    ['missing_submitted_file_in_bundle', 'missing'],
+    ['submitted_file_manifest_mismatch', 'altered'],
+    ['unexpected_submitted_file_path', 'altered'],
+    ['post_seal_fingerprint_mismatch', 'altered'],
+    ['submission_seal_head_mismatch', 'altered'],
+    ['record_tag_mismatch', 'not in this bundle'],
+    ['fingerprint_seq_missing', 'missing'],
+    ['fingerprint_hash_mismatch', 'rebuilt'],
+    ['fingerprint_chain_tampered', 'altered'],
+    ['invalid_fingerprint', 'altered'],
+    ['source_record_tampered', 'altered'],
+    ['missing_manifest', 'missing'],
+  ]);
+
+  const CHAIN_ISSUE_CODES = new Set([
+    'invalid_manifest', 'invalid_manifest_number', 'unsupported_bundle_version',
+    'unsupported_schema_version', 'invalid_record_id', 'missing_chain',
+    'invalid_chain_entries', 'invalid_genesis_hash', 'invalid_entry_item',
+    'sequence_gap', 'invalid_hash', 'chain_link_broken', 'redacted_content_leaked',
+    'missing_redaction_notice', 'invalid_redacted_flag', 'invalid_entry_payload',
+    'record_id_mismatch', 'entry_metadata_mismatch', 'entry_hash_mismatch',
+    'head_count_mismatch', 'head_hash_mismatch', 'missing_head',
+    'checkpoint_hash_mismatch', 'head_timestamp_mismatch', 'invalid_head',
+    'invalid_export_scope', 'unjustified_redaction_gap', 'redaction_ids_mismatch',
+  ]);
+
+  const MONTH_NAMES = [
+    'January', 'February', 'March', 'April', 'May', 'June',
+    'July', 'August', 'September', 'October', 'November', 'December',
+  ];
+
+  // --- Pure-JS FIPS 180-4 SHA-256 ---
+  const SHA256_K = new Uint32Array([
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+  ]);
+
+  function rotr(x, n) {
+    return (x >>> n) | (x << (32 - n));
+  }
+
+  function sha256PureJs(bytes) {
+    const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    const len = data.length;
+    const bitLenHi = Math.floor((len * 8) / 0x100000000);
+    const bitLenLo = (len * 8) >>> 0;
+    const paddedLen = Math.ceil((len + 9) / 64) * 64;
+    const padded = new Uint8Array(paddedLen);
+    padded.set(data);
+    padded[len] = 0x80;
+    const view = new DataView(padded.buffer);
+    view.setUint32(paddedLen - 8, bitLenHi, false);
+    view.setUint32(paddedLen - 4, bitLenLo, false);
+
+    let h0 = 0x6a09e667;
+    let h1 = 0xbb67ae85;
+    let h2 = 0x3c6ef372;
+    let h3 = 0xa54ff53a;
+    let h4 = 0x510e527f;
+    let h5 = 0x9b05688c;
+    let h6 = 0x1f83d9ab;
+    let h7 = 0x5be0cd19;
+    const w = new Uint32Array(64);
+
+    for (let offset = 0; offset < paddedLen; offset += 64) {
+      for (let i = 0; i < 16; i += 1) {
+        w[i] = view.getUint32(offset + i * 4, false);
+      }
+      for (let i = 16; i < 64; i += 1) {
+        const s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3);
+        const s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+        w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+      }
+      let a = h0;
+      let b = h1;
+      let c = h2;
+      let d = h3;
+      let e = h4;
+      let f = h5;
+      let g = h6;
+      let h = h7;
+      for (let i = 0; i < 64; i += 1) {
+        const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+        const ch = (e & f) ^ ((~e) & g);
+        const temp1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+        const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+        const maj = (a & b) ^ (a & c) ^ (b & c);
+        const temp2 = (S0 + maj) >>> 0;
+        h = g;
+        g = f;
+        f = e;
+        e = (d + temp1) >>> 0;
+        d = c;
+        c = b;
+        b = a;
+        a = (temp1 + temp2) >>> 0;
+      }
+      h0 = (h0 + a) >>> 0;
+      h1 = (h1 + b) >>> 0;
+      h2 = (h2 + c) >>> 0;
+      h3 = (h3 + d) >>> 0;
+      h4 = (h4 + e) >>> 0;
+      h5 = (h5 + f) >>> 0;
+      h6 = (h6 + g) >>> 0;
+      h7 = (h7 + h) >>> 0;
+    }
+
+    const out = [h0, h1, h2, h3, h4, h5, h6, h7];
+    return out.map((val) => val.toString(16).padStart(8, '0')).join('');
+  }
+
+  function bytesToHex(bytes) {
+    let hex = '';
+    for (let i = 0; i < bytes.length; i += 1) {
+      hex += bytes[i].toString(16).padStart(2, '0');
+    }
+    return hex;
+  }
+
+  async function sha256Hex(bytes, options) {
+    const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    const forceFallback = Boolean(options && options.forceFallback);
+    if (
+      !forceFallback &&
+      typeof globalThis.crypto !== 'undefined' &&
+      globalThis.crypto &&
+      globalThis.crypto.subtle &&
+      typeof globalThis.crypto.subtle.digest === 'function'
+    ) {
+      try {
+        const digestBuf = await globalThis.crypto.subtle.digest('SHA-256', data);
+        return bytesToHex(new Uint8Array(digestBuf));
+      } catch (_err) {
+        // Browser withheld WebCrypto on file:// or restricted context; use bundled pure-JS fallback.
+      }
+    }
+    return sha256PureJs(data);
+  }
+
+  function utf8EncodeStrict(text) {
+    assertNoUnpairedSurrogates(text, 'Text');
+    const encoder = new TextEncoder();
+    return encoder.encode(text);
+  }
+
+  function decodeUtf8Strict(bytes, label) {
+    const decoder = new TextDecoder('utf-8', { fatal: true });
+    try {
+      return decoder.decode(bytes);
+    } catch (_err) {
+      throw new Error(`${label || 'Input'} is not valid UTF-8 text.`);
+    }
+  }
+
+  function assertNoUnpairedSurrogates(str, label) {
+    for (let i = 0; i < str.length; i += 1) {
+      const code = str.charCodeAt(i);
+      if (code >= 0xd800 && code <= 0xdbff) {
+        if (i + 1 >= str.length) {
+          throw new Error(`${label || 'Payload'} contains invalid unpaired Unicode surrogate characters.`);
+        }
+        const next = str.charCodeAt(i + 1);
+        if (next < 0xdc00 || next > 0xdfff) {
+          throw new Error(`${label || 'Payload'} contains invalid unpaired Unicode surrogate characters.`);
+        }
+        i += 1;
+      } else if (code >= 0xdc00 && code <= 0xdfff) {
+        throw new Error(`${label || 'Payload'} contains invalid unpaired Unicode surrogate characters.`);
+      }
+    }
+  }
+
+  function compareCodePoints(a, b) {
+    if (a === b) return 0;
+    let ia = 0;
+    let ib = 0;
+    while (ia < a.length && ib < b.length) {
+      const ca = a.codePointAt(ia);
+      const cb = b.codePointAt(ib);
+      if (ca !== cb) return ca < cb ? -1 : 1;
+      ia += ca > 0xffff ? 2 : 1;
+      ib += cb > 0xffff ? 2 : 1;
+    }
+    return ia < a.length ? 1 : -1;
+  }
+
+  // Matches CPython json.dumps(..., allow_nan=False) float representation byte-for-byte.
+  function formatPyFloat(x) {
+    if (typeof x !== 'number' || !Number.isFinite(x)) {
+      throw new Error('Cannot serialize NaN or infinite number to canonical JSON.');
+    }
+    if (Object.is(x, -0)) return '-0.0';
+    if (x === 0) return '0.0';
+    const neg = x < 0;
+    const ax = Math.abs(x);
+    const s = ax.toString();
+    let digits;
+    let exp;
+    if (s.includes('e')) {
+      const parts = s.split('e');
+      exp = parseInt(parts[1], 10);
+      digits = parts[0].replace('.', '');
+    } else if (s.includes('.')) {
+      const parts = s.split('.');
+      const intPart = parts[0];
+      const fracPart = parts[1];
+      if (intPart !== '0') {
+        exp = intPart.length - 1;
+        digits = (intPart + fracPart).replace(/0+$/, '');
+      } else {
+        const m = fracPart.match(/^(0*)(.*)$/);
+        exp = -(m[1].length + 1);
+        digits = m[2].replace(/0+$/, '');
+      }
+    } else {
+      exp = s.length - 1;
+      digits = s.replace(/0+$/, '');
+    }
+    let body;
+    if (exp >= -4 && exp < 16) {
+      if (exp < 0) {
+        body = '0.' + '0'.repeat(-exp - 1) + digits;
+      } else if (digits.length <= exp + 1) {
+        body = digits + '0'.repeat(exp + 1 - digits.length) + '.0';
+      } else {
+        body = digits.slice(0, exp + 1) + '.' + digits.slice(exp + 1);
+      }
+    } else {
+      const mant = digits.length === 1 ? digits : digits[0] + '.' + digits.slice(1);
+      const sign = exp >= 0 ? '+' : '-';
+      const absExp = String(Math.abs(exp)).padStart(2, '0');
+      body = mant + 'e' + sign + absExp;
+    }
+    return (neg ? '-' : '') + body;
+  }
+
+  function isPlainObject(val) {
+    return val !== null && typeof val === 'object' && !Array.isArray(val);
+  }
+
+  function canonicalJson(value) {
+    if (value === null) return 'null';
+    if (typeof value === 'boolean') return value ? 'true' : 'false';
+    if (typeof value === 'bigint') return value.toString();
+    if (typeof value === 'number') return formatPyFloat(value);
+    if (typeof value === 'string') {
+      assertNoUnpairedSurrogates(value, 'JSON string');
+      return JSON.stringify(value);
+    }
+    if (Array.isArray(value)) {
+      return '[' + value.map((item) => canonicalJson(item)).join(',') + ']';
+    }
+    if (isPlainObject(value)) {
+      const keys = Object.keys(value).sort(compareCodePoints);
+      const parts = [];
+      for (const k of keys) {
+        assertNoUnpairedSurrogates(k, 'JSON key');
+        parts.push(JSON.stringify(k) + ':' + canonicalJson(value[k]));
+      }
+      return '{' + parts.join(',') + '}';
+    }
+    throw new Error(`Unsupported value type in canonical JSON: ${typeof value}`);
+  }
+
+  // Strict RFC 8259 JSON parser preserving exact integer (BigInt) vs float (Number) distinction,
+  // rejecting duplicate keys, NaN/Infinity, trailing content, and excessive nesting.
+  function parseStrictJson(raw, options) {
+    if (typeof raw !== 'string') {
+      throw new Error('JSON input must be text.');
+    }
+    const maxDepth = options && typeof options.maxDepth === 'number' ? options.maxDepth : MAX_JSON_DEPTH;
+    const len = raw.length;
+    let pos = 0;
+
+    function skipWs() {
+      while (pos < len) {
+        const ch = raw.charCodeAt(pos);
+        if (ch === 0x20 || ch === 0x09 || ch === 0x0a || ch === 0x0d) {
+          pos += 1;
+        } else {
+          break;
+        }
+      }
+    }
+
+    function parseString() {
+      if (raw.charCodeAt(pos) !== 0x22) {
+        throw new Error(`Expected string at offset ${pos}.`);
+      }
+      pos += 1;
+      let out = '';
+      let chunkStart = pos;
+      while (pos < len) {
+        const code = raw.charCodeAt(pos);
+        if (code === 0x22) {
+          out += raw.slice(chunkStart, pos);
+          pos += 1;
+          return out;
+        }
+        if (code < 0x20) {
+          throw new Error(`Unescaped control character in JSON string at offset ${pos}.`);
+        }
+        if (code === 0x5c) {
+          out += raw.slice(chunkStart, pos);
+          pos += 1;
+          if (pos >= len) throw new Error('Unterminated JSON string escape.');
+          const esc = raw[pos];
+          pos += 1;
+          if (esc === '"') out += '"';
+          else if (esc === '\\') out += '\\';
+          else if (esc === '/') out += '/';
+          else if (esc === 'b') out += '\b';
+          else if (esc === 'f') out += '\f';
+          else if (esc === 'n') out += '\n';
+          else if (esc === 'r') out += '\r';
+          else if (esc === 't') out += '\t';
+          else if (esc === 'u') {
+            if (pos + 4 > len) throw new Error('Incomplete Unicode escape in JSON string.');
+            const hex = raw.slice(pos, pos + 4);
+            if (!/^[0-9a-fA-F]{4}$/.test(hex)) {
+              throw new Error(`Invalid Unicode escape \\u${hex} in JSON string.`);
+            }
+            out += String.fromCharCode(parseInt(hex, 16));
+            pos += 4;
+          } else {
+            throw new Error(`Invalid JSON escape \\${esc}.`);
+          }
+          chunkStart = pos;
+        } else {
+          pos += 1;
+        }
+      }
+      throw new Error('Unterminated JSON string.');
+    }
+
+    function parseNumber() {
+      const start = pos;
+      if (raw[pos] === '-') pos += 1;
+      if (pos >= len) throw new Error('Invalid JSON number.');
+      if (raw[pos] === '0') {
+        pos += 1;
+        if (pos < len && raw[pos] >= '0' && raw[pos] <= '9') {
+          throw new Error('Leading zeros are not allowed in JSON numbers.');
+        }
+      } else if (raw[pos] >= '1' && raw[pos] <= '9') {
+        while (pos < len && raw[pos] >= '0' && raw[pos] <= '9') pos += 1;
+      } else {
+        throw new Error('Invalid JSON number.');
+      }
+      let isFloat = false;
+      if (pos < len && raw[pos] === '.') {
+        isFloat = true;
+        pos += 1;
+        if (pos >= len || raw[pos] < '0' || raw[pos] > '9') {
+          throw new Error('JSON decimal point must be followed by digits.');
+        }
+        while (pos < len && raw[pos] >= '0' && raw[pos] <= '9') pos += 1;
+      }
+      if (pos < len && (raw[pos] === 'e' || raw[pos] === 'E')) {
+        isFloat = true;
+        pos += 1;
+        if (pos < len && (raw[pos] === '+' || raw[pos] === '-')) pos += 1;
+        if (pos >= len || raw[pos] < '0' || raw[pos] > '9') {
+          throw new Error('JSON exponent must contain digits.');
+        }
+        while (pos < len && raw[pos] >= '0' && raw[pos] <= '9') pos += 1;
+      }
+      const token = raw.slice(start, pos);
+      if (token.length > MAX_NUMBER_TOKEN_LEN) {
+        throw new Error('JSON number exceeds maximum digit limit.');
+      }
+      if (isFloat) {
+        const num = Number(token);
+        if (!Number.isFinite(num)) {
+          throw new Error(`Invalid or non-finite JSON float ${token}.`);
+        }
+        return num;
+      }
+      return BigInt(token);
+    }
+
+    function parseValue(depth) {
+      skipWs();
+      if (pos >= len) throw new Error('Unexpected end of JSON input.');
+      const ch = raw[pos];
+      if (ch === '{') {
+        if (depth >= maxDepth) throw new Error('JSON exceeds maximum supported nesting depth.');
+        pos += 1;
+        const obj = {};
+        skipWs();
+        if (pos < len && raw[pos] === '}') {
+          pos += 1;
+          return obj;
+        }
+        while (true) {
+          skipWs();
+          if (pos >= len || raw[pos] !== '"') {
+            throw new Error(`Expected object key string at offset ${pos}.`);
+          }
+          const key = parseString();
+          if (Object.prototype.hasOwnProperty.call(obj, key)) {
+            throw new Error(`Duplicate JSON key ${JSON.stringify(key)}.`);
+          }
+          skipWs();
+          if (pos >= len || raw[pos] !== ':') {
+            throw new Error(`Expected ':' after key at offset ${pos}.`);
+          }
+          pos += 1;
+          const val = parseValue(depth + 1);
+          Object.defineProperty(obj, key, {
+            value: val,
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
+          skipWs();
+          if (pos >= len) throw new Error('Unterminated JSON object.');
+          if (raw[pos] === '}') {
+            pos += 1;
+            return obj;
+          }
+          if (raw[pos] !== ',') {
+            throw new Error(`Expected ',' or '}' at offset ${pos}.`);
+          }
+          pos += 1;
+        }
+      }
+      if (ch === '[') {
+        if (depth >= maxDepth) throw new Error('JSON exceeds maximum supported nesting depth.');
+        pos += 1;
+        const arr = [];
+        skipWs();
+        if (pos < len && raw[pos] === ']') {
+          pos += 1;
+          return arr;
+        }
+        while (true) {
+          arr.push(parseValue(depth + 1));
+          skipWs();
+          if (pos >= len) throw new Error('Unterminated JSON array.');
+          if (raw[pos] === ']') {
+            pos += 1;
+            return arr;
+          }
+          if (raw[pos] !== ',') {
+            throw new Error(`Expected ',' or ']' at offset ${pos}.`);
+          }
+          pos += 1;
+        }
+      }
+      if (ch === '"') return parseString();
+      if (ch === 't' && raw.startsWith('true', pos)) {
+        pos += 4;
+        return true;
+      }
+      if (ch === 'f' && raw.startsWith('false', pos)) {
+        pos += 5;
+        return false;
+      }
+      if (ch === 'n' && raw.startsWith('null', pos)) {
+        pos += 4;
+        return null;
+      }
+      if (ch === '-' || (ch >= '0' && ch <= '9')) {
+        return parseNumber();
+      }
+      throw new Error(`Unexpected token in JSON at offset ${pos}.`);
+    }
+
+    const result = parseValue(0);
+    skipWs();
+    if (pos !== len) {
+      throw new Error(`Unexpected trailing content in JSON at offset ${pos}.`);
+    }
+    return result;
+  }
+
+  function isStrictIntValue(val) {
+    return typeof val === 'bigint';
+  }
+
+  function toSafeNumberInt(val) {
+    if (!isStrictIntValue(val)) return null;
+    if (val > BigInt(Number.MAX_SAFE_INTEGER) || val < BigInt(Number.MIN_SAFE_INTEGER)) {
+      return null;
+    }
+    return Number(val);
+  }
+
+  function assertManifestNumbers(value, path, allowEntryDetailsFloats) {
+    if (typeof value === 'number') {
+      throw new Error(`Bundle manifest contains a disallowed float at ${path}.`);
+    }
+    if (isPlainObject(value)) {
+      for (const key of Object.keys(value)) {
+        const childPath = `${path}.${key}`;
+        if (
+          allowEntryDetailsFloats &&
+          key === 'details' &&
+          path.startsWith('manifest.chain.entries[') &&
+          path.endsWith('].entry')
+        ) {
+          assertFiniteNumbers(value[key], childPath);
+        } else {
+          assertManifestNumbers(value[key], childPath, allowEntryDetailsFloats);
+        }
+      }
+    } else if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i += 1) {
+        assertManifestNumbers(value[i], `${path}[${i}]`, allowEntryDetailsFloats);
+      }
+    }
+  }
+
+  function assertFiniteNumbers(value, path) {
+    if (typeof value === 'number') {
+      if (!Number.isFinite(value)) {
+        throw new Error(`Bundle manifest contains a non-finite float at ${path}.`);
+      }
+      return;
+    }
+    if (isPlainObject(value)) {
+      for (const key of Object.keys(value)) {
+        assertFiniteNumbers(value[key], `${path}.${key}`);
+      }
+    } else if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i += 1) {
+        assertFiniteNumbers(value[i], `${path}[${i}]`);
+      }
+    }
+  }
+
+  // --- Validators mirroring models.py ---
+  function validateIdentifier(value, label) {
+    if (typeof value !== 'string' || !ID_RE.test(value)) {
+      throw new Error(`Invalid ${label} identifier.`);
+    }
+    return value;
+  }
+
+  function validateProducer(value) {
+    if (typeof value !== 'string' || !PRODUCER_RE.test(value)) {
+      throw new Error('Producer must be a non-empty identifier.');
+    }
+    return value;
+  }
+
+  function validateEntryType(value) {
+    if (typeof value !== 'string' || !ENTRY_TYPE_RE.test(value)) {
+      throw new Error('Entry type must be a lowercase identifier.');
+    }
+    return value;
+  }
+
+  function validateCategory(value) {
+    if (typeof value !== 'string' || !CATEGORIES.has(value)) {
+      throw new Error('Invalid entry category.');
+    }
+    return value;
+  }
+
+  function validateAttestation(value) {
+    if (typeof value !== 'string' || !ATTESTATIONS.has(value)) {
+      throw new Error('Invalid entry attestation.');
+    }
+    return value;
+  }
+
+  function validateHex64(value, label) {
+    if (typeof value !== 'string' || !HEX64_RE.test(value)) {
+      throw new Error(`${label} must be a 64-character lowercase hexadecimal SHA-256 digest.`);
+    }
+    return value;
+  }
+
+  function validateLine(value, label, maximum, required) {
+    if (typeof value !== 'string') throw new Error(`${label} must be text.`);
+    assertNoUnpairedSurrogates(value, label);
+    for (let i = 0; i < value.length; i += 1) {
+      const ch = value.charCodeAt(i);
+      if (ch < 32 || ch === 127) {
+        throw new Error(`${label} cannot contain control characters or line breaks.`);
+      }
+    }
+    const cleaned = value.trim();
+    if (required && !cleaned) throw new Error(`${label} is required.`);
+    if (cleaned.length > maximum) throw new Error(`${label} exceeds maximum length.`);
+    return cleaned;
+  }
+
+  function isValidCalendarDate(year, month, day) {
+    if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+    const d = new Date(Date.UTC(year, month - 1, day));
+    return d.getUTCFullYear() === year && d.getUTCMonth() === month - 1 && d.getUTCDate() === day;
+  }
+
+  function validateTimestamp(value, label) {
+    if (typeof value !== 'string') throw new Error(`${label} must be an ISO-8601 timestamp string.`);
+    assertNoUnpairedSurrogates(value, label);
+    const cleaned = value.trim();
+    if (!cleaned) throw new Error(`${label} is required.`);
+    const m = ISO_TS_RE.exec(cleaned);
+    if (!m) throw new Error(`${label} must be a valid ISO-8601 timestamp with timezone offset.`);
+    const year = Number(m[1]);
+    const month = Number(m[2]);
+    const day = Number(m[3]);
+    const hour = Number(m[4]);
+    const minute = Number(m[5]);
+    const second = Number(m[6]);
+    if (!isValidCalendarDate(year, month, day) || hour > 23 || minute > 59 || second > 59) {
+      throw new Error(`${label} must be a valid ISO-8601 timestamp.`);
+    }
+    const tz = m[8];
+    if (tz.toUpperCase() !== 'Z') {
+      const tzClean = tz.slice(1).replace(/:/g, '');
+      const tzH = Number(tzClean.slice(0, 2));
+      const tzM = Number(tzClean.slice(2, 4));
+      if (tzH > 23 || tzM > 59) {
+        throw new Error(`${label} has an invalid timezone offset.`);
+      }
+    }
+    return cleaned;
+  }
+
+  function validateExportScope(value, allowEmpty) {
+    if (value === null || value === undefined) {
+      if (allowEmpty) return GLOBAL_EXPORT_SCOPE;
+      throw new Error('Export scope is required.');
+    }
+    if (typeof value !== 'string') throw new Error('Export scope must be text.');
+    assertNoUnpairedSurrogates(value, 'Export scope');
+    for (let i = 0; i < value.length; i += 1) {
+      const ch = value.charCodeAt(i);
+      if (ch < 32 || ch === 127) {
+        throw new Error('Export scope cannot contain control characters or line breaks.');
+      }
+    }
+    const cleaned = value.trim();
+    if (!cleaned) {
+      if (allowEmpty) return GLOBAL_EXPORT_SCOPE;
+      throw new Error('Export scope is required.');
+    }
+    if (cleaned.toLowerCase() === GLOBAL_EXPORT_SCOPE) return GLOBAL_EXPORT_SCOPE;
+    if (cleaned.length > MAX_EXPORT_SCOPE || !EXPORT_SCOPE_RE.test(cleaned)) {
+      throw new Error('Invalid export scope.');
+    }
+    return cleaned;
+  }
+
+  function validateAttachmentFieldName(field) {
+    if (typeof field !== 'string') throw new Error("Evidence attachment redaction field must be 'content'.");
+    assertNoUnpairedSurrogates(field, 'Evidence attachment redaction field');
+    for (let i = 0; i < field.length; i += 1) {
+      const ch = field.charCodeAt(i);
+      if (ch < 32 || ch === 127) throw new Error('Invalid redaction field.');
+    }
+    if (field.trim() === 'content') return 'content';
+    throw new Error("Evidence attachment redaction field must be 'content'.");
+  }
+
+  function validateEntryFieldName(field) {
+    if (typeof field !== 'string') throw new Error('Invalid entry redaction field.');
+    assertNoUnpairedSurrogates(field, 'Entry redaction field');
+    for (let i = 0; i < field.length; i += 1) {
+      const ch = field.charCodeAt(i);
+      if (ch < 32 || ch === 127) throw new Error('Invalid entry redaction field.');
+    }
+    if (field.startsWith('details.')) {
+      const key = field.slice('details.'.length);
+      if (!key || !key.trim() || key.length > MAX_DETAIL_KEY) {
+        throw new Error('Invalid entry redaction field.');
+      }
+      return field;
+    }
+    if (field.trim() === 'summary') return 'summary';
+    throw new Error('Invalid entry redaction field.');
+  }
+
+  function validateTurnFieldName(field) {
+    if (typeof field !== 'string') throw new Error('Invalid turn redaction field.');
+    assertNoUnpairedSurrogates(field, 'Conversation turn field');
+    for (let i = 0; i < field.length; i += 1) {
+      const ch = field.charCodeAt(i);
+      if (ch < 32 || ch === 127) throw new Error('Invalid turn redaction field.');
+    }
+    const cleaned = field.trim();
+    if (cleaned === 'text' || cleaned === 'thinking' || TOOL_CALL_ARGS_FIELD_RE.test(cleaned)) {
+      return cleaned;
+    }
+    throw new Error('Invalid turn redaction field.');
+  }
+
+  function validateJsonDetailValue(value, depth) {
+    if (depth > MAX_DETAIL_DEPTH) {
+      throw new Error(`Entry details exceed maximum nesting depth of ${MAX_DETAIL_DEPTH}.`);
+    }
+    if (value === null || typeof value === 'boolean' || typeof value === 'bigint') {
+      return value;
+    }
+    if (typeof value === 'number') {
+      if (!Number.isFinite(value)) {
+        throw new Error('Entry details cannot contain NaN or infinite numbers.');
+      }
+      return value;
+    }
+    if (typeof value === 'string') {
+      assertNoUnpairedSurrogates(value, 'Entry details text');
+      const normalized = value.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+      for (let i = 0; i < normalized.length; i += 1) {
+        const ch = normalized.charCodeAt(i);
+        if ((ch < 32 && ch !== 10 && ch !== 9) || ch === 127) {
+          throw new Error('Entry details text cannot contain control characters.');
+        }
+      }
+      return normalized;
+    }
+    if (Array.isArray(value)) {
+      return value.map((item) => validateJsonDetailValue(item, depth + 1));
+    }
+    if (isPlainObject(value)) {
+      const result = {};
+      for (const key of Object.keys(value)) {
+        if (!key.trim() || key.length > MAX_DETAIL_KEY) {
+          throw new Error('Entry details keys must be non-empty strings.');
+        }
+        assertNoUnpairedSurrogates(key, 'Entry details keys');
+        for (let i = 0; i < key.length; i += 1) {
+          const ch = key.charCodeAt(i);
+          if (ch < 32 || ch === 127) {
+            throw new Error('Entry details keys cannot contain control characters.');
+          }
+        }
+        Object.defineProperty(result, key, {
+          value: validateJsonDetailValue(value[key], depth + 1),
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      }
+      return result;
+    }
+    throw new Error(`Entry details contain an unsupported value type (${typeof value}).`);
+  }
+
+  function validateDetails(value) {
+    if (value === null || value === undefined) return {};
+    if (!isPlainObject(value)) throw new Error('Entry details must be a JSON object.');
+    const cleaned = validateJsonDetailValue(value, 0);
+    const encoded = utf8EncodeStrict(canonicalJson(cleaned));
+    if (encoded.length > MAX_DETAILS_BYTES) {
+      throw new Error(`Entry details must be at most ${MAX_DETAILS_BYTES} bytes.`);
+    }
+    return cleaned;
+  }
+
+  function validateActor(raw) {
+    if (!isPlainObject(raw)) throw new Error('Actor must be an object with kind, id, and name.');
+    const keys = Object.keys(raw);
+    if (
+      keys.length !== 3 ||
+      !Object.prototype.hasOwnProperty.call(raw, 'kind') ||
+      !Object.prototype.hasOwnProperty.call(raw, 'id') ||
+      !Object.prototype.hasOwnProperty.call(raw, 'name')
+    ) {
+      throw new Error('Actor must contain exactly kind, id, and name.');
+    }
+    if (typeof raw.kind !== 'string' || !ACTOR_KINDS.has(raw.kind)) {
+      throw new Error("Actor kind must be 'user' or 'agent'.");
+    }
+    return {
+      kind: raw.kind,
+      id: validateIdentifier(raw.id, 'actor'),
+      name: validateLine(raw.name, 'Actor name', MAX_ACTOR_NAME, true),
+    };
+  }
+
+  function validateEntrySemanticsLenient(actor, category, entryType, attestation, details) {
+    if (actor.kind === 'agent' && category === 'author_work') {
+      throw new Error("Agent-attributed entries cannot be recorded under category 'author_work'.");
+    }
+    if (entryType === 'manual_ai_entry') {
+      if (actor.kind !== 'user' || category !== 'ai_assistance' || attestation !== 'user_attested') {
+        throw new Error('Invalid Manual AI entry attribution or attestation.');
+      }
+    }
+    if (entryType === 'redaction') {
+      const payload = isPlainObject(details) ? details : {};
+      const hasStructured = STRUCTURED_REDACTION_KEYS.some((k) =>
+        Object.prototype.hasOwnProperty.call(payload, k),
+      );
+      if (!hasStructured) return;
+      if (category !== 'record_event') throw new Error("A redaction entry must belong to category 'record_event'.");
+      const targetKind = payload.target_kind;
+      if (typeof targetKind !== 'string' || !REDACTION_TARGET_KINDS.has(targetKind)) {
+        throw new Error('A redaction entry must specify a valid details.target_kind.');
+      }
+      if (!isStrictIntValue(payload.start) || !isStrictIntValue(payload.end) || payload.start < 0n || payload.end <= payload.start) {
+        throw new Error('A redaction entry must specify integer start and end with 0 <= start < end.');
+      }
+      if (targetKind === 'entry') {
+        validateIdentifier(payload.entry_id, 'entry');
+        validateEntryFieldName(payload.field);
+        if (payload.target_seq !== undefined && payload.target_seq !== null) {
+          if (!isStrictIntValue(payload.target_seq) || payload.target_seq < 1n) {
+            throw new Error('Redaction details.target_seq must be a positive integer.');
+          }
+        }
+      } else if (targetKind === 'conversation_turn') {
+        if (typeof payload.conversation_id !== 'string' || !CONV_ID_RE.test(payload.conversation_id)) {
+          throw new Error('Invalid conversation_id in redaction entry.');
+        }
+        if (!isStrictIntValue(payload.turn_index) || payload.turn_index < 1n) {
+          throw new Error('Invalid turn_index in redaction entry.');
+        }
+        validateTurnFieldName(payload.field);
+      } else {
+        if (typeof payload.attachment_id !== 'string' || !ATT_ID_RE.test(payload.attachment_id)) {
+          throw new Error('Invalid attachment_id in redaction entry.');
+        }
+        validateAttachmentFieldName(payload.field);
+      }
+      if (Object.prototype.hasOwnProperty.call(payload, 'span_length')) {
+        if (!isStrictIntValue(payload.span_length) || payload.span_length !== payload.end - payload.start) {
+          throw new Error('Redaction details.span_length must match end - start.');
+        }
+      }
+      validateHex64(payload.span_sha256, 'Redacted span SHA-256');
+      if (Object.prototype.hasOwnProperty.call(payload, 'export_scope')) {
+        validateExportScope(payload.export_scope, false);
+      }
+      if (Object.prototype.hasOwnProperty.call(payload, 'reason')) {
+        validateLine(payload.reason, 'Redaction reason', MAX_REDACTION_REASON, false);
+      }
+    } else if (entryType === 'redaction_removed') {
+      if (category !== 'record_event') throw new Error("A redaction_removed entry must belong to category 'record_event'.");
+      const payload = isPlainObject(details) ? details : {};
+      validateIdentifier(payload.redaction_id, 'redaction');
+      if (Object.prototype.hasOwnProperty.call(payload, 'export_scope')) {
+        validateExportScope(payload.export_scope, false);
+      }
+      if (Object.prototype.hasOwnProperty.call(payload, 'reason')) {
+        validateLine(payload.reason, 'Redaction removal reason', MAX_REDACTION_REASON, false);
+      }
+    }
+  }
+
+  function parseWorkRecordEntry(raw) {
+    if (!isPlainObject(raw)) throw new Error('Work-record entry must be a JSON object.');
+    const keys = Object.keys(raw);
+    if (keys.length !== EXPECTED_ENTRY_KEYS.length || !keys.every((k) => EXPECTED_ENTRY_KEY_SET.has(k))) {
+      throw new Error('Work-record entry has missing or unexpected fields.');
+    }
+    if (!isStrictIntValue(raw.schema_version) || raw.schema_version !== SCHEMA_VERSION) {
+      throw new Error('Unsupported work-record schema version.');
+    }
+    const seqNum = toSafeNumberInt(raw.seq);
+    if (seqNum === null || seqNum < 1) {
+      throw new Error('Entry sequence number must be a positive integer.');
+    }
+    const actor = validateActor(raw.actor);
+    const category = validateCategory(raw.category);
+    const entryType = validateEntryType(raw.entry_type);
+    const attestation = validateAttestation(raw.attestation);
+    const details = validateDetails(raw.details);
+    validateEntrySemanticsLenient(actor, category, entryType, attestation, details);
+    return {
+      schema_version: raw.schema_version,
+      record_id: validateIdentifier(raw.record_id, 'record'),
+      seq: seqNum,
+      entry_id: validateIdentifier(raw.entry_id, 'entry'),
+      timestamp: validateTimestamp(raw.timestamp, 'Entry timestamp'),
+      actor,
+      producer: validateProducer(raw.producer),
+      category,
+      entry_type: entryType,
+      attestation,
+      summary: validateLine(raw.summary, 'Entry summary', MAX_SUMMARY, true),
+      details,
+      prev_hash: validateHex64(raw.prev_hash, 'Previous hash'),
+      content_hash: validateHex64(raw.content_hash, 'Content hash'),
+    };
+  }
+
+  function validateRelativeBundlePath(relpath) {
+    if (typeof relpath !== 'string' || !relpath || relpath.startsWith('/')) {
+      throw new Error(`Invalid bundle file path: ${String(relpath)}`);
+    }
+    if (relpath.includes('\\')) {
+      throw new Error(`Invalid characters in bundle file path: ${relpath}`);
+    }
+    for (let i = 0; i < relpath.length; i += 1) {
+      const ch = relpath.charCodeAt(i);
+      if (ch < 32 || ch === 127) {
+        throw new Error(`Invalid characters in bundle file path: ${relpath}`);
+      }
+    }
+    const parts = relpath.split('/');
+    for (const part of parts) {
+      if (!part || part === '.' || part === '..') {
+        throw new Error(`Bundle file path cannot contain traversal segments: ${relpath}`);
+      }
+    }
+    return relpath;
+  }
+
+  // --- HTML safety validator mirroring _BundleHtmlValidator in bundle.py ---
+  function isSafeBundleHref(href) {
+    if (!href) return false;
+    for (let i = 0; i < href.length; i += 1) {
+      const ch = href.charCodeAt(i);
+      if (ch <= 32 || ch === 127) return false;
+    }
+    if (href.startsWith('#')) {
+      return href.length > 1 && !href.includes(':');
+    }
+    if (href.includes(':') || href.includes('\\') || href.startsWith('//')) {
+      return false;
+    }
+    try {
+      validateRelativeBundlePath(href);
+    } catch (_err) {
+      return false;
+    }
+    return true;
+  }
+
+  function hasRequiredCspDirectives(content) {
+    const directives = new Set(
+      content
+        .split(';')
+        .map((p) => p.trim().toLowerCase())
+        .filter(Boolean),
+    );
+    return (
+      directives.has("default-src 'none'") &&
+      directives.has("style-src 'unsafe-inline'") &&
+      directives.has("base-uri 'none'") &&
+      directives.has("form-action 'none'")
+    );
+  }
+
+  function validateBundleHtml(htmlText) {
+    if (SCRIPT_TAG_RE.test(htmlText)) {
+      return 'Bundle index.html contains a disallowed <script> tag.';
+    }
+    if (EXTERNAL_TAG_URL_RE.test(htmlText)) {
+      return 'Bundle index.html contains a disallowed external resource or link URL.';
+    }
+    const cspValues = [];
+    let inStyle = false;
+    let styleStart = 0;
+    const tagRe = /<!--[\s\S]*?-->|<![^>]*>|<(\/?)([A-Za-z][A-Za-z0-9-]*)((?:\s+[^<>]*?)?)(\/?)>/g;
+    let match;
+    while ((match = tagRe.exec(htmlText)) !== null) {
+      const full = match[0];
+      if (full.startsWith('<!')) continue;
+      const isClose = match[1] === '/';
+      const tag = match[2].toLowerCase();
+      const attrRaw = match[3] || '';
+      if (isClose) {
+        if (inStyle && tag === 'style') {
+          inStyle = false;
+          const cssRaw = htmlText.slice(styleStart, match.index);
+          const cssNoComments = cssRaw.replace(/\/\*[\s\S]*?\*\//g, '');
+          if (UNSAFE_CSS_RE.test(cssNoComments)) {
+            return 'Bundle index.html stylesheet contains disallowed url(), @import, or expression rules.';
+          }
+        }
+        continue;
+      }
+      if (inStyle) {
+        return 'Bundle index.html contains nested markup inside <style>.';
+      }
+      if (!ALLOWED_BUNDLE_HTML_TAGS.has(tag)) {
+        return `Bundle index.html contains disallowed HTML tag <${tag}>.`;
+      }
+      if (tag === 'style') {
+        inStyle = true;
+        styleStart = tagRe.lastIndex;
+      }
+      const attrMap = {};
+      const attrTokenRe = /([A-Za-z_:][A-Za-z0-9_.:-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+      let am;
+      while ((am = attrTokenRe.exec(attrRaw)) !== null) {
+        const key = am[1].toLowerCase();
+        if (key.startsWith('on') || !ALLOWED_BUNDLE_HTML_ATTRS.has(key)) {
+          return `Bundle index.html contains disallowed HTML attribute '${key}' on <${tag}>.`;
+        }
+        const val = am[2] !== undefined ? am[2] : am[3] !== undefined ? am[3] : am[4] !== undefined ? am[4] : '';
+        Object.defineProperty(attrMap, key, {
+          value: val,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      }
+      if (Object.prototype.hasOwnProperty.call(attrMap, 'href')) {
+        if (tag !== 'a') {
+          return `Bundle index.html allows href only on <a>, not <${tag}>.`;
+        }
+        const href = attrMap.href.trim();
+        if (!isSafeBundleHref(href)) {
+          return `Bundle index.html contains disallowed href URL: ${href}.`;
+        }
+      }
+      if (tag === 'meta') {
+        const httpEq = (attrMap['http-equiv'] || '').trim().toLowerCase();
+        if (httpEq === 'content-security-policy') {
+          cspValues.push(attrMap.content || '');
+        } else if (
+          !Object.prototype.hasOwnProperty.call(attrMap, 'charset') &&
+          (attrMap.name || '').trim().toLowerCase() !== 'viewport'
+        ) {
+          return 'Bundle index.html contains a disallowed <meta> tag.';
+        }
+      }
+    }
+    if (inStyle) return 'Bundle index.html has an unclosed <style> block.';
+    if (!cspValues.some((val) => hasRequiredCspDirectives(val))) {
+      return 'Bundle index.html is missing the required offline Content-Security-Policy <meta> tag.';
+    }
+    return null;
+  }
+
+  // --- Redaction & Seal derivation mirroring redactions.py & submission.py ---
+  function parseActiveRedaction(entry) {
+    if (entry.category !== 'record_event') return null;
+    const d = entry.details;
+    if (!isPlainObject(d)) return null;
+    const targetKind = d.target_kind;
+    if (typeof targetKind !== 'string' || !REDACTION_TARGET_KINDS.has(targetKind)) return null;
+    if (!isStrictIntValue(d.start) || !isStrictIntValue(d.end) || d.start < 0n || d.end <= d.start) return null;
+    let cleanedField;
+    try {
+      if (targetKind === 'entry') cleanedField = validateEntryFieldName(d.field);
+      else if (targetKind === 'conversation_turn') cleanedField = validateTurnFieldName(d.field);
+      else cleanedField = validateAttachmentFieldName(d.field);
+    } catch (_err) {
+      return null;
+    }
+    let scope = GLOBAL_EXPORT_SCOPE;
+    if (Object.prototype.hasOwnProperty.call(d, 'export_scope')) {
+      try {
+        scope = validateExportScope(d.export_scope, false);
+      } catch (_err) {
+        return null;
+      }
+    }
+    const expectedLen = d.end - d.start;
+    if (Object.prototype.hasOwnProperty.call(d, 'span_length')) {
+      if (!isStrictIntValue(d.span_length) || d.span_length !== expectedLen) return null;
+    }
+    if (targetKind === 'entry') {
+      try {
+        const entryId = validateIdentifier(d.entry_id, 'entry');
+        return {
+          redaction_id: entry.entry_id,
+          target_kind: 'entry',
+          entry_id: entryId,
+          attachment_id: '',
+          conversation_id: '',
+          export_scope: scope,
+          field: cleanedField,
+        };
+      } catch (_err) {
+        return null;
+      }
+    }
+    if (targetKind === 'conversation_turn') {
+      if (typeof d.conversation_id !== 'string' || !CONV_ID_RE.test(d.conversation_id)) return null;
+      if (!isStrictIntValue(d.turn_index) || d.turn_index < 1n) return null;
+      return {
+        redaction_id: entry.entry_id,
+        target_kind: 'conversation_turn',
+        entry_id: '',
+        attachment_id: '',
+        conversation_id: d.conversation_id,
+        export_scope: scope,
+        field: cleanedField,
+      };
+    }
+    if (typeof d.attachment_id !== 'string' || !ATT_ID_RE.test(d.attachment_id)) return null;
+    return {
+      redaction_id: entry.entry_id,
+      target_kind: 'attachment',
+      entry_id: '',
+      attachment_id: d.attachment_id,
+      conversation_id: '',
+      export_scope: scope,
+      field: cleanedField,
+    };
+  }
+
+  function deriveRedactionsForExport(entries, exportScope, linkedAttIds) {
+    const resolvedScope = validateExportScope(exportScope, true);
+    const activeMap = new Map();
+    for (const entry of entries) {
+      if (entry.category !== 'record_event') continue;
+      if (entry.entry_type === 'redaction') {
+        const parsed = parseActiveRedaction(entry);
+        if (parsed) activeMap.set(parsed.redaction_id, parsed);
+      } else if (entry.entry_type === 'redaction_removed') {
+        const rawRid = isPlainObject(entry.details) ? entry.details.redaction_id : null;
+        if (typeof rawRid === 'string' && rawRid.trim()) {
+          activeMap.delete(rawRid.trim());
+        }
+      }
+    }
+    const matching = [];
+    for (const item of activeMap.values()) {
+      const scopeOk =
+        item.export_scope === GLOBAL_EXPORT_SCOPE ||
+        (resolvedScope !== GLOBAL_EXPORT_SCOPE && item.export_scope === resolvedScope);
+      if (!scopeOk) continue;
+      if (item.target_kind === 'entry' || (item.target_kind === 'attachment' && linkedAttIds.has(item.attachment_id))) {
+        matching.push(item);
+      }
+    }
+    return { resolvedScope, matching };
+  }
+
+  function deriveSubmissionSeals(entries) {
+    const seals = [];
+    const sealBySeq = new Map();
+    const sealById = new Map();
+    for (const entry of entries) {
+      const d = entry.details;
+      if (!isPlainObject(d)) continue;
+      if (entry.entry_type === 'submission_seal') {
+        const subId = d.submission_id;
+        if (typeof subId !== 'string' || !SUB_ID_RE.test(subId)) continue;
+        const hasFile = Boolean(d.has_submitted_file);
+        const item = {
+          submission_id: subId,
+          seq: entry.seq,
+          entry_id: entry.entry_id,
+          timestamp: entry.timestamp,
+          seal_hash: entry.content_hash,
+          sealed_head_seq: d.sealed_head_seq,
+          sealed_head_hash: d.sealed_head_hash,
+          has_submitted_file: hasFile,
+          submission_mode: hasFile ? 'file_attached' : 'no_file_attached',
+          extension: hasFile ? d.extension : null,
+          file_sha256: hasFile ? d.file_sha256 : null,
+          byte_size: hasFile ? d.byte_size : null,
+          raw_filename: hasFile ? d.raw_filename : null,
+          disclosure_text: String(d.disclosure_text || ''),
+          note: String(d.note || ''),
+          actor: entry.actor,
+          post_seal_fingerprint: null,
+        };
+        seals.push(item);
+        sealBySeq.set(entry.seq, item);
+        sealById.set(subId, item);
+      } else if (entry.entry_type === 'record_fingerprint_shared') {
+        const subId = d.submission_id;
+        const sealSeq = toSafeNumberInt(d.seal_seq);
+        const fpSeq = toSafeNumberInt(d.fingerprinted_seq);
+        let target = null;
+        if (typeof subId === 'string' && sealById.has(subId)) target = sealById.get(subId);
+        else if (sealSeq !== null && sealBySeq.has(sealSeq)) target = sealBySeq.get(sealSeq);
+        else if (fpSeq !== null && sealBySeq.has(fpSeq)) target = sealBySeq.get(fpSeq);
+        if (target) {
+          target.post_seal_fingerprint = {
+            entry_id: entry.entry_id,
+            seq: entry.seq,
+            timestamp: entry.timestamp,
+            fingerprint: d.fingerprint,
+            spoken_summary: d.spoken_summary,
+            captured_at: d.captured_at,
+            record_tag: d.record_tag,
+            fingerprinted_seq: d.fingerprinted_seq,
+            fingerprinted_hash: d.fingerprinted_hash,
+            format_version: d.format_version,
+          };
+        }
+      }
+    }
+    return seals;
+  }
+
+  function valuesEqualStrict(a, b) {
+    if (a === b) return true;
+    if (a === null || b === null || a === undefined || b === undefined) return a === b;
+    if (typeof a !== typeof b) return false;
+    if (Array.isArray(a) || Array.isArray(b)) {
+      if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+      return a.every((item, idx) => valuesEqualStrict(item, b[idx]));
+    }
+    if (isPlainObject(a) && isPlainObject(b)) {
+      const ka = Object.keys(a);
+      const kb = Object.keys(b);
+      if (ka.length !== kb.length) return false;
+      return ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && valuesEqualStrict(a[k], b[k]));
+    }
+    return false;
+  }
+
+  // --- Record fingerprint parser matching fingerprint.py ---
+  function parseRecordFingerprint(raw) {
+    if (typeof raw !== 'string') {
+      throw new Error('Malformed Record fingerprint: fingerprint must be plain text.');
+    }
+    assertNoUnpairedSurrogates(raw, 'Record fingerprint');
+    const cleaned = raw.trim();
+    if (!cleaned) throw new Error('Malformed Record fingerprint: fingerprint is empty.');
+    if (cleaned.length > MAX_FINGERPRINT_LENGTH) {
+      throw new Error('Malformed Record fingerprint: exceeds maximum length.');
+    }
+    for (let i = 0; i < cleaned.length; i += 1) {
+      const code = cleaned.charCodeAt(i);
+      if (code > 127 || code < 32 || code === 127) {
+        throw new Error('Malformed Record fingerprint: must contain printable ASCII characters only.');
+      }
+    }
+    const tokens = cleaned.split(' ').filter(Boolean);
+    if (tokens.length !== 5 || tokens[0] !== 'RRFP1') {
+      throw new Error('Malformed Record fingerprint: expected RRFP1 rec=... seq=... sha256=... utc=....');
+    }
+    const expectedKeys = ['rec', 'seq', 'sha256', 'utc'];
+    const fields = {};
+    for (let i = 0; i < 4; i += 1) {
+      const tok = tokens[i + 1];
+      const eq = tok.indexOf('=');
+      if (eq === -1) throw new Error(`Malformed Record fingerprint: expected ${expectedKeys[i]}=... in canonical order.`);
+      const key = tok.slice(0, eq);
+      const val = tok.slice(eq + 1);
+      if (key !== expectedKeys[i] || !val) {
+        throw new Error(`Malformed Record fingerprint: expected ${expectedKeys[i]}=... in canonical order.`);
+      }
+      fields[key] = val;
+    }
+    if (!RECORD_TAG_RE.test(fields.rec)) {
+      throw new Error('Malformed Record fingerprint: invalid record label.');
+    }
+    if (!SEQ_RE.test(fields.seq)) {
+      throw new Error('Malformed Record fingerprint: sequence number must be a positive integer.');
+    }
+    const headSeq = Number(fields.seq);
+    if (!HEX64_RE.test(fields.sha256)) {
+      throw new Error('Malformed Record fingerprint: sha256 digest must be 64 lowercase hex characters.');
+    }
+    const um = UTC_FP_RE.exec(fields.utc);
+    if (!um) {
+      throw new Error('Malformed Record fingerprint: utc timestamp must use YYYY-MM-DDTHH:MM:SSZ format.');
+    }
+    const year = Number(um[1]);
+    const month = Number(um[2]);
+    const day = Number(um[3]);
+    const hour = Number(um[4]);
+    const minute = Number(um[5]);
+    const second = Number(um[6]);
+    if (!isValidCalendarDate(year, month, day) || hour > 23 || minute > 59 || second > 59) {
+      throw new Error('Malformed Record fingerprint: utc timestamp is not a valid calendar date and time.');
+    }
+    const spokenSummary = `Sequence ${headSeq}, ${MONTH_NAMES[month - 1]} ${day}, ${year} at ${um[4]}:${um[5]}:${um[6]} UTC`;
+    return {
+      format_version: 'RRFP1',
+      record_tag: fields.rec,
+      head_seq: headSeq,
+      head_hash: fields.sha256,
+      utc_time: fields.utc,
+      canonical: `RRFP1 rec=${fields.rec} seq=${headSeq} sha256=${fields.sha256} utc=${fields.utc}`,
+      spoken_summary: spokenSummary,
+    };
+  }
+
+  async function computeRecordTag(recordId, hashOpts) {
+    const cleaned = validateIdentifier(recordId, 'record');
+    const digest = await sha256Hex(utf8EncodeStrict(`work-record:${cleaned}`), hashOpts);
+    return digest.slice(0, 16);
+  }
+
+  function issueWithCause(issue) {
+    const cause = issue.cause || ISSUE_CAUSE_MAP.get(issue.code) || 'altered';
+    return { ...issue, cause };
+  }
+
+  function buildMissingManifestResult(message) {
+    const issues = [{ code: 'missing_manifest', cause: 'missing', message }];
+    return {
+      valid: false,
+      status: 'invalid',
+      bundle_integrity_valid: false,
+      source_record_valid: false,
+      record_id: '',
+      entry_count: 0,
+      verified_file_count: 0,
+      redacted_gaps: [],
+      fingerprint_verification: null,
+      issues,
+      limitations_statement: FIXED_CANNOT_PROVE_STATEMENT,
+      report: {
+        overall: {
+          verdict: 'FAIL',
+          headline: `FAIL — Verification failed (missing): ${message}`,
+          causes: ['missing'],
+          has_redactions: false,
+        },
+        chain: {
+          valid: false,
+          entry_count: 0,
+          verified_unredacted_count: 0,
+          redacted_entry_count: 0,
+          head_seq: 0,
+          head_hash: GENESIS_HASH,
+          summary: 'FAIL (missing) — manifest.json is missing; chain could not be checked.',
+          issues: [...issues],
+        },
+        seals: [],
+        attachments: [],
+        fingerprint: {
+          provided: false,
+          valid: null,
+          append_only: null,
+          entries_added_since: null,
+          cause: null,
+          summary: 'No Record fingerprint was provided.',
+        },
+        not_checked: [
+          {
+            kind: 'missing_file',
+            path: BUNDLE_MANIFEST_FILENAME,
+            cause: 'missing',
+            reason: message,
+          },
+        ],
+        cannot_prove: FIXED_CANNOT_PROVE_STATEMENT,
+      },
+    };
+  }
+
+  async function verifyBundleManifest(manifest, options) {
+    const opts = options || {};
+    const fileReader = opts.fileReader || null;
+    const presentPaths = opts.presentPaths || null;
+    const fingerprint = opts.fingerprint !== undefined ? opts.fingerprint : null;
+    const hashOpts = opts.hashOptions || undefined;
+
+    const issues = [];
+    const redactedGaps = [];
+
+    if (!isPlainObject(manifest)) {
+      return {
+        valid: false,
+        status: 'invalid',
+        bundle_integrity_valid: false,
+        source_record_valid: true,
+        record_id: '',
+        entry_count: 0,
+        verified_file_count: 0,
+        redacted_gaps: [],
+        fingerprint_verification: null,
+        issues: [{ code: 'invalid_manifest', cause: 'altered', message: 'Bundle manifest must be a JSON object.' }],
+        limitations_statement: FIXED_CANNOT_PROVE_STATEMENT,
+        report: null,
+      };
+    }
+
+    try {
+      assertManifestNumbers(manifest, 'manifest', true);
+    } catch (err) {
+      issues.push({ code: 'invalid_manifest_number', message: err.message });
+    }
+
+    if (!isStrictIntValue(manifest.bundle_format_version) || manifest.bundle_format_version !== BUNDLE_FORMAT_VERSION) {
+      issues.push({ code: 'unsupported_bundle_version', message: 'Unsupported bundle_format_version.' });
+    }
+    if (!isStrictIntValue(manifest.schema_version) || manifest.schema_version !== SCHEMA_VERSION) {
+      issues.push({ code: 'unsupported_schema_version', message: 'Unsupported schema_version.' });
+    }
+
+    let recordId = '';
+    try {
+      recordId = validateIdentifier(manifest.record_id, 'record');
+    } catch (err) {
+      recordId = String(manifest.record_id || '');
+      issues.push({ code: 'invalid_record_id', message: `Invalid manifest record_id: ${err.message}` });
+    }
+
+    let chain = manifest.chain;
+    if (!isPlainObject(chain)) {
+      issues.push({ code: 'missing_chain', message: 'Bundle manifest is missing the chain section.' });
+      chain = {};
+    }
+
+    const contentWithheld = Boolean(manifest.content_withheld);
+    const verAtExport = manifest.verification_at_export;
+    const sourceTampered = contentWithheld || (isPlainObject(verAtExport) && verAtExport.valid === false);
+
+    let entriesList = chain.entries;
+    if (!Array.isArray(entriesList)) {
+      issues.push({ code: 'invalid_chain_entries', message: 'Manifest chain.entries must be a list.' });
+      entriesList = [];
+    }
+
+    let expectedPrev = String(chain.genesis_hash || GENESIS_HASH);
+    if (expectedPrev !== GENESIS_HASH) {
+      issues.push({ code: 'invalid_genesis_hash', message: 'Manifest chain genesis_hash mismatch.' });
+    }
+
+    const verifiedBySeq = new Map();
+    const parsedUnredacted = [];
+    const redactedChainItems = [];
+    const redactedChainEntryIds = new Set();
+    const redactedSeqByEntryId = new Map();
+    let maxRedactedSeq = 0;
+    const unredactedSeals = [];
+    const latestAttachInChain = new Map();
+    const unlinkedInChain = new Set();
+    let lastTimestamp = '';
+    let lastEntryWasRedacted = false;
+
+    for (let i = 0; i < entriesList.length; i += 1) {
+      const idx = i + 1;
+      const item = entriesList[i];
+      if (!isPlainObject(item)) {
+        issues.push({ code: 'invalid_entry_item', message: `Chain item #${idx} must be an object.` });
+        continue;
+      }
+      const seqVal = toSafeNumberInt(item.seq);
+      if (seqVal === null || seqVal !== idx) {
+        issues.push({ code: 'sequence_gap', message: `Expected sequence #${idx}, got ${String(item.seq)}.`, seq: idx });
+      }
+      let prevHash;
+      let contentHash;
+      try {
+        prevHash = validateHex64(item.prev_hash, 'Entry prev_hash');
+        contentHash = validateHex64(item.content_hash, 'Entry content_hash');
+      } catch (err) {
+        issues.push({ code: 'invalid_hash', message: `Entry #${idx}: ${err.message}`, seq: idx });
+        continue;
+      }
+
+      if (prevHash !== expectedPrev) {
+        issues.push({
+          code: 'chain_link_broken',
+          message: `Entry #${idx} prev_hash does not match preceding content_hash.`,
+          seq: idx,
+        });
+      }
+
+      if (item.redacted === true) {
+        if (item.entry !== undefined && item.entry !== null) {
+          issues.push({
+            code: 'redacted_content_leaked',
+            message: `Redacted entry #${idx} must not contain raw entry content.`,
+            seq: idx,
+          });
+        }
+        if (item.redaction_notice !== REDACTED_BUNDLE_NOTICE) {
+          issues.push({
+            code: 'missing_redaction_notice',
+            message: `Redacted entry #${idx} is missing the required redaction notice label.`,
+            seq: idx,
+          });
+        }
+        const redEid = String(item.entry_id || '');
+        const claimedRids = Array.isArray(item.redaction_ids) ? [...item.redaction_ids] : [];
+        redactedChainItems.push([idx, redEid, claimedRids]);
+        if (redEid) {
+          redactedChainEntryIds.add(redEid);
+          redactedSeqByEntryId.set(redEid, idx);
+        }
+        if (idx > maxRedactedSeq) maxRedactedSeq = idx;
+        redactedGaps.push({
+          kind: 'entry',
+          seq: idx,
+          entry_id: redEid,
+          prev_hash: prevHash,
+          content_hash: contentHash,
+          notice: REDACTED_BUNDLE_NOTICE,
+          redaction_ids: claimedRids,
+        });
+        verifiedBySeq.set(idx, contentHash);
+        expectedPrev = contentHash;
+        lastEntryWasRedacted = true;
+        continue;
+      }
+
+      if (item.redacted !== false) {
+        issues.push({ code: 'invalid_redacted_flag', message: `Entry #${idx} has invalid redacted flag.`, seq: idx });
+        expectedPrev = contentHash;
+        lastEntryWasRedacted = false;
+        continue;
+      }
+
+      const rawEntry = item.entry;
+      let parsedEntry;
+      try {
+        parsedEntry = parseWorkRecordEntry(rawEntry);
+      } catch (err) {
+        issues.push({ code: 'invalid_entry_payload', message: `Entry #${idx}: ${err.message}`, seq: idx });
+        expectedPrev = contentHash;
+        lastEntryWasRedacted = false;
+        continue;
+      }
+
+      if (parsedEntry.record_id !== recordId) {
+        issues.push({ code: 'record_id_mismatch', message: `Entry #${idx} belongs to another record.`, seq: idx });
+      }
+      if (parsedEntry.seq !== idx || parsedEntry.prev_hash !== prevHash || parsedEntry.content_hash !== contentHash) {
+        issues.push({ code: 'entry_metadata_mismatch', message: `Entry #${idx} header mismatch.`, seq: idx });
+      }
+      const bodyWithoutHash = {};
+      for (const k of Object.keys(rawEntry)) {
+        if (k !== 'content_hash') {
+          Object.defineProperty(bodyWithoutHash, k, {
+            value: rawEntry[k],
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
+        }
+      }
+      const recomputed = await sha256Hex(utf8EncodeStrict(canonicalJson(bodyWithoutHash)), hashOpts);
+      if (recomputed !== contentHash) {
+        issues.push({
+          code: 'entry_hash_mismatch',
+          message: `Entry #${idx} content_hash failed SHA-256 recomputation.`,
+          seq: idx,
+        });
+      }
+
+      parsedUnredacted.push(parsedEntry);
+      if (parsedEntry.entry_type === 'submission_seal') {
+        unredactedSeals.push(parsedEntry);
+      } else if (parsedEntry.entry_type === 'evidence_attached') {
+        const attId = parsedEntry.details.attachment_id;
+        if (typeof attId === 'string' && attId) {
+          latestAttachInChain.set(attId, parsedEntry);
+          unlinkedInChain.delete(attId);
+        }
+      } else if (parsedEntry.entry_type === 'evidence_unlinked') {
+        const attId = parsedEntry.details.attachment_id;
+        if (typeof attId === 'string' && attId) {
+          unlinkedInChain.add(attId);
+        }
+      }
+      lastTimestamp = parsedEntry.timestamp;
+      lastEntryWasRedacted = false;
+      verifiedBySeq.set(idx, contentHash);
+      expectedPrev = contentHash;
+    }
+
+    const expectedCount = entriesList.length;
+    const expectedCountBig = BigInt(expectedCount);
+    if (chain.entry_count !== expectedCountBig || chain.head_seq !== expectedCountBig) {
+      issues.push({ code: 'head_count_mismatch', message: 'Manifest chain entry_count/head_seq mismatch.' });
+    }
+    const expectedHeadHash = expectedCount === 0 ? GENESIS_HASH : expectedPrev;
+    if (chain.head_hash !== expectedHeadHash) {
+      issues.push({ code: 'head_hash_mismatch', message: 'Manifest chain head_hash does not match chain tip.' });
+    }
+
+    const headObj = chain.head;
+    if (expectedCount > 0 && !contentWithheld) {
+      if (!isPlainObject(headObj)) {
+        issues.push({ code: 'missing_head', message: 'Manifest chain.head is missing for non-empty bundle.' });
+      } else {
+        try {
+          if (!isStrictIntValue(headObj.schema_version) || headObj.schema_version !== SCHEMA_VERSION) {
+            issues.push({ code: 'invalid_head', message: 'Manifest chain head has unsupported schema_version.' });
+          }
+          validateTimestamp(headObj.updated_at, 'Manifest head updated_at');
+          const headBody = {};
+          for (const k of Object.keys(headObj)) {
+            if (k !== 'checkpoint_hash') {
+              Object.defineProperty(headBody, k, {
+                value: headObj[k],
+                enumerable: true,
+                writable: true,
+                configurable: true,
+              });
+            }
+          }
+          const expectedCp = await sha256Hex(utf8EncodeStrict(canonicalJson(headBody)), hashOpts);
+          if (
+            headObj.record_id !== recordId ||
+            headObj.entry_count !== expectedCountBig ||
+            headObj.head_seq !== expectedCountBig ||
+            headObj.head_hash !== expectedHeadHash ||
+            headObj.checkpoint_hash !== expectedCp
+          ) {
+            issues.push({ code: 'checkpoint_hash_mismatch', message: 'Manifest chain head checkpoint_hash mismatch.' });
+          }
+          if (lastTimestamp && !lastEntryWasRedacted && headObj.updated_at !== lastTimestamp) {
+            issues.push({ code: 'head_timestamp_mismatch', message: 'Manifest chain head updated_at mismatch.' });
+          }
+        } catch (err) {
+          issues.push({ code: 'invalid_head', message: `Invalid manifest head: ${err.message}` });
+        }
+      }
+    }
+
+    // Files table check
+    let filesList = manifest.files;
+    if (!Array.isArray(filesList)) {
+      issues.push({ code: 'invalid_files_list', message: 'Manifest files must be a list.' });
+      filesList = [];
+    }
+
+    const filesByPath = new Map();
+    const fileStatuses = new Map();
+    let verifiedFileCount = 0;
+    for (const fitem of filesList) {
+      if (!isPlainObject(fitem)) {
+        issues.push({ code: 'invalid_file_entry', message: 'Manifest file record must be an object.' });
+        continue;
+      }
+      let rel;
+      let expectedSha;
+      try {
+        rel = validateRelativeBundlePath(fitem.path);
+        expectedSha = validateHex64(fitem.sha256, 'Bundled file SHA-256');
+      } catch (err) {
+        issues.push({ code: 'invalid_file_entry', message: err.message });
+        continue;
+      }
+      const bsize = toSafeNumberInt(fitem.byte_size);
+      if (bsize === null || bsize < 0) {
+        issues.push({ code: 'invalid_file_size', message: `File '${rel}' has invalid byte_size.` });
+        continue;
+      }
+      if (filesByPath.has(rel)) {
+        issues.push({ code: 'duplicate_file_entry', message: `Duplicate manifest entry for '${rel}'.` });
+        continue;
+      }
+      filesByPath.set(rel, fitem);
+      if (fileReader) {
+        const rawBytes = await fileReader(rel);
+        if (rawBytes === null || rawBytes === undefined) {
+          fileStatuses.set(rel, 'missing');
+          issues.push({ code: 'missing_bundled_file', message: `Bundled file missing: '${rel}'.` });
+          continue;
+        }
+        if (rawBytes.length !== bsize) {
+          fileStatuses.set(rel, 'altered');
+          issues.push({ code: 'bundled_file_size_mismatch', message: `Size mismatch for '${rel}'.` });
+          continue;
+        }
+        const actualSha = await sha256Hex(rawBytes, hashOpts);
+        if (actualSha !== expectedSha) {
+          fileStatuses.set(rel, 'altered');
+          issues.push({ code: 'bundled_file_hash_mismatch', message: `SHA-256 mismatch for '${rel}'.` });
+          continue;
+        }
+        if (rel === BUNDLE_HTML_FILENAME) {
+          const htmlStr = new TextDecoder('utf-8', { fatal: false }).decode(rawBytes);
+          const htmlErr = validateBundleHtml(htmlStr);
+          if (htmlErr !== null) {
+            fileStatuses.set(rel, 'altered');
+            issues.push({ code: 'unsafe_bundle_html', message: htmlErr });
+            continue;
+          }
+        }
+        fileStatuses.set(rel, 'verified');
+        verifiedFileCount += 1;
+      } else {
+        fileStatuses.set(rel, 'unchecked');
+      }
+    }
+
+    if (!filesByPath.has(BUNDLE_HTML_FILENAME)) {
+      issues.push({ code: 'missing_bundle_html', message: `Bundle manifest is missing required '${BUNDLE_HTML_FILENAME}'.` });
+    }
+    if (!filesByPath.has(BUNDLE_MARKDOWN_FILENAME)) {
+      issues.push({ code: 'missing_bundle_markdown', message: `Bundle manifest is missing required '${BUNDLE_MARKDOWN_FILENAME}'.` });
+    }
+
+    if (presentPaths) {
+      const expectedSet = new Set(filesByPath.keys());
+      expectedSet.add(BUNDLE_MANIFEST_FILENAME);
+      const stray = [...new Set(presentPaths)].filter((p) => !expectedSet.has(p)).sort();
+      if (stray.length > 0) {
+        issues.push({
+          code: 'unexpected_bundle_files',
+          message: `Unexpected unindexed files in bundle: ${stray.join(', ')}`,
+        });
+      }
+    }
+
+    // Active redactions check
+    const attsListRaw = manifest.attachments;
+    const attsList = Array.isArray(attsListRaw) ? attsListRaw : [];
+    if (attsListRaw !== undefined && attsListRaw !== null && !Array.isArray(attsListRaw)) {
+      issues.push({ code: 'invalid_attachments_list', message: 'Manifest attachments must be a list.' });
+    }
+    const manifestAttIds = new Set(
+      attsList
+        .filter((a) => isPlainObject(a) && typeof a.attachment_id === 'string' && a.attachment_id)
+        .map((a) => a.attachment_id),
+    );
+    let derivedActiveRedactions = [];
+    const justifiedEntryIds = new Map();
+    const justifiedAttIds = new Map();
+    if (!contentWithheld) {
+      try {
+        const res = deriveRedactionsForExport(
+          parsedUnredacted,
+          typeof manifest.export_scope === 'string' && manifest.export_scope ? manifest.export_scope : GLOBAL_EXPORT_SCOPE,
+          manifestAttIds,
+        );
+        derivedActiveRedactions = res.matching;
+        for (const red of derivedActiveRedactions) {
+          if (red.target_kind === 'entry' && red.entry_id) {
+            if (!justifiedEntryIds.has(red.entry_id)) justifiedEntryIds.set(red.entry_id, []);
+            const arr = justifiedEntryIds.get(red.entry_id);
+            if (!arr.includes(red.redaction_id)) arr.push(red.redaction_id);
+          } else if (red.target_kind === 'attachment' && red.attachment_id) {
+            if (!justifiedAttIds.has(red.attachment_id)) justifiedAttIds.set(red.attachment_id, []);
+            const arr = justifiedAttIds.get(red.attachment_id);
+            if (!arr.includes(red.redaction_id)) arr.push(red.redaction_id);
+          }
+        }
+      } catch (err) {
+        issues.push({ code: 'invalid_export_scope', message: `Invalid manifest export_scope: ${err.message}` });
+      }
+      for (const [seqIdx, redEid, claimedRids] of redactedChainItems) {
+        const expectedRids = justifiedEntryIds.get(redEid);
+        if (!redEid || !expectedRids) {
+          issues.push({
+            code: 'unjustified_redaction_gap',
+            message: `Redacted chain entry #${seqIdx} ('${redEid}') has no active in-scope redaction in the verified chain.`,
+            seq: seqIdx,
+          });
+        } else {
+          const allStr = claimedRids.every((r) => typeof r === 'string');
+          const cSet = new Set(claimedRids);
+          const eSet = new Set(expectedRids);
+          if (!allStr || cSet.size !== eSet.size || ![...eSet].every((r) => cSet.has(r))) {
+            issues.push({
+              code: 'redaction_ids_mismatch',
+              message: `Redacted chain entry #${seqIdx} redaction_ids do not match active chain redactions.`,
+              seq: seqIdx,
+            });
+          }
+        }
+      }
+    }
+
+    // Attachments check
+    const manifestAttsById = new Map();
+    const activeByRid = new Map(derivedActiveRedactions.map((r) => [r.redaction_id, r]));
+    for (const att of attsList) {
+      if (!isPlainObject(att)) {
+        issues.push({ code: 'invalid_attachment_entry', message: 'Manifest attachment record must be an object.' });
+        continue;
+      }
+      const aid = att.attachment_id;
+      if (typeof aid !== 'string' || !aid) {
+        issues.push({ code: 'invalid_attachment_entry', message: 'Manifest attachment missing attachment_id.' });
+        continue;
+      }
+      if (manifestAttsById.has(aid)) {
+        issues.push({ code: 'duplicate_attachment_metadata', message: `Duplicate attachment record for '${aid}'.` });
+        continue;
+      }
+      manifestAttsById.set(aid, att);
+      const chainAtt = latestAttachInChain.get(aid) || null;
+      if (att.redacted === true) {
+        if ((att.bundle_path !== null && att.bundle_path !== undefined) || att.redaction_notice !== REDACTED_BUNDLE_NOTICE) {
+          issues.push({ code: 'invalid_redacted_attachment', message: `Redacted attachment '${aid}' invalid.` });
+        } else {
+          if (!contentWithheld) {
+            const attClaimed = att.redaction_ids;
+            if (!Array.isArray(attClaimed) || attClaimed.length === 0 || !attClaimed.every((r) => typeof r === 'string')) {
+              issues.push({ code: 'unjustified_redaction_gap', message: `Redacted attachment '${aid}' lacks active redaction_ids.` });
+            } else {
+              const justifiedViaChain = attClaimed.every((rid) => {
+                const ar = activeByRid.get(rid);
+                return (
+                  ar &&
+                  ((ar.target_kind === 'attachment' && ar.attachment_id === aid) ||
+                    (ar.target_kind === 'entry' && redactedChainEntryIds.has(ar.entry_id)))
+                );
+              });
+              if (!justifiedViaChain) {
+                issues.push({ code: 'unjustified_redaction_gap', message: `Redacted attachment '${aid}' has no active in-scope redaction.` });
+              }
+            }
+            if (chainAtt && !unlinkedInChain.has(aid)) {
+              const cdet = chainAtt.details;
+              if (att.content_sha256 !== cdet.content_sha256 || att.byte_size !== cdet.byte_size) {
+                issues.push({ code: 'attachment_chain_mismatch', message: `Redacted attachment '${aid}' digest/size mismatch vs chain.` });
+              }
+            }
+          }
+          redactedGaps.push({
+            kind: 'attachment',
+            attachment_id: aid,
+            content_sha256: String(att.content_sha256 || ''),
+            notice: REDACTED_BUNDLE_NOTICE,
+            redaction_ids: Array.isArray(att.redaction_ids) ? [...att.redaction_ids] : [],
+          });
+        }
+        continue;
+      }
+      if (att.redacted !== false) {
+        issues.push({ code: 'invalid_attachment_entry', message: `Attachment '${aid}' must specify boolean redacted.` });
+        continue;
+      }
+      if (!contentWithheld) {
+        if (justifiedAttIds.has(aid) || (chainAtt && justifiedEntryIds.has(chainAtt.entry_id))) {
+          issues.push({ code: 'unapplied_attachment_redaction', message: `Attachment '${aid}' has an active redaction but is not redacted.` });
+        }
+        if (!chainAtt || unlinkedInChain.has(aid)) {
+          issues.push({ code: 'unexpected_attachment_metadata', message: `Attachment '${aid}' does not match a linked entry in the verified chain.` });
+        } else {
+          const cdet = chainAtt.details;
+          if (
+            att.content_sha256 !== cdet.content_sha256 ||
+            att.byte_size !== cdet.byte_size ||
+            att.attached_seq !== BigInt(chainAtt.seq)
+          ) {
+            issues.push({
+              code: 'attachment_chain_mismatch',
+              message: `Attachment '${aid}' metadata disagrees with verified chain entry #${chainAtt.seq}.`,
+            });
+          }
+        }
+      }
+      const bpath = att.bundle_path;
+      if (typeof bpath !== 'string' || !bpath) {
+        issues.push({ code: 'missing_attachment_in_files', message: `Attachment '${aid}' has no bundled file path.` });
+      } else {
+        const fmeta = filesByPath.get(bpath);
+        if (!fmeta) {
+          issues.push({ code: 'missing_attachment_in_files', message: `Attachment path '${bpath}' missing from files table.` });
+        } else if (fmeta.sha256 !== att.content_sha256 || fmeta.byte_size !== att.byte_size) {
+          issues.push({ code: 'attachment_manifest_mismatch', message: `Attachment metadata mismatch for '${bpath}'.` });
+        }
+      }
+    }
+
+    if (!contentWithheld) {
+      for (const [aid, chainAtt] of latestAttachInChain.entries()) {
+        if (!unlinkedInChain.has(aid) && chainAtt.seq > maxRedactedSeq && !manifestAttsById.has(aid)) {
+          issues.push({
+            code: 'missing_attachment_metadata',
+            message: `Linked attachment '${aid}' (seq #${chainAtt.seq}) is missing from manifest attachments.`,
+            seq: chainAtt.seq,
+          });
+        }
+      }
+    }
+
+    // Submission seals check
+    const sealsRaw = manifest.submission_seals;
+    const sealsList = Array.isArray(sealsRaw) ? sealsRaw : [];
+    if (sealsRaw !== undefined && sealsRaw !== null && !Array.isArray(sealsRaw)) {
+      issues.push({ code: 'invalid_submission_seals_list', message: 'Manifest submission_seals must be a list.' });
+    }
+    const manifestSealsByEntryId = new Map();
+    const unredactedSealEntryIds = new Set(unredactedSeals.map((e) => e.entry_id));
+    for (const mSeal of sealsList) {
+      if (!isPlainObject(mSeal)) {
+        issues.push({ code: 'invalid_submission_seal', message: 'Manifest submission_seals item must be an object.' });
+        continue;
+      }
+      const seid = mSeal.seal_entry_id;
+      if (typeof seid !== 'string' || !seid) {
+        issues.push({ code: 'invalid_submission_seal', message: 'Manifest submission seal missing seal_entry_id.' });
+        continue;
+      }
+      if (manifestSealsByEntryId.has(seid)) {
+        issues.push({ code: 'duplicate_submission_seal', message: `Duplicate submission seal '${seid}' in manifest.` });
+        continue;
+      }
+      manifestSealsByEntryId.set(seid, mSeal);
+      if (mSeal.redacted === true) {
+        if ((mSeal.bundle_path !== null && mSeal.bundle_path !== undefined) || mSeal.redaction_notice !== REDACTED_BUNDLE_NOTICE) {
+          issues.push({ code: 'invalid_redacted_seal', message: `Redacted submission seal '${seid}' must withhold bundle_path and carry notice.` });
+        }
+        if (!contentWithheld && (!redactedChainEntryIds.has(seid) || !justifiedEntryIds.has(seid))) {
+          issues.push({ code: 'unjustified_redaction_gap', message: `Redacted submission seal '${seid}' has no active redaction in verified chain.` });
+        }
+      } else if (mSeal.redacted !== false) {
+        issues.push({ code: 'invalid_submission_seal', message: `Submission seal '${seid}' must specify boolean redacted.` });
+      } else if (!unredactedSealEntryIds.has(seid)) {
+        issues.push({ code: 'unexpected_submission_seal', message: `Submission seal '${seid}' is not present as an unredacted entry in the verified chain.` });
+      }
+    }
+
+    const expectedSealsByEntryId = new Map(deriveSubmissionSeals(parsedUnredacted).map((s) => [s.entry_id, s]));
+    for (const sealEntry of unredactedSeals) {
+      const mSeal = manifestSealsByEntryId.get(sealEntry.entry_id);
+      if (!mSeal) {
+        issues.push({
+          code: 'missing_submission_seal_metadata',
+          message: `Submission seal #${sealEntry.seq} (${sealEntry.entry_id}) is missing from manifest submission_seals.`,
+          seq: sealEntry.seq,
+        });
+        continue;
+      }
+      if (mSeal.redacted === true) {
+        issues.push({
+          code: 'seal_redacted_mismatch',
+          message: `Unredacted submission seal #${sealEntry.seq} is marked redacted in submission_seals.`,
+          seq: sealEntry.seq,
+        });
+        continue;
+      }
+      const sdet = sealEntry.details;
+      const expectedSeal = expectedSealsByEntryId.get(sealEntry.entry_id);
+      if (!expectedSeal) {
+        issues.push({
+          code: 'invalid_submission_seal_chain_entry',
+          message: `Submission seal #${sealEntry.seq} chain entry failed structural derivation.`,
+          seq: sealEntry.seq,
+        });
+        continue;
+      }
+      const expectedHasFile = Boolean(expectedSeal.has_submitted_file);
+      if (
+        mSeal.submission_id !== expectedSeal.submission_id ||
+        mSeal.seal_seq !== BigInt(expectedSeal.seq) ||
+        mSeal.seal_hash !== expectedSeal.seal_hash ||
+        mSeal.timestamp !== expectedSeal.timestamp ||
+        !valuesEqualStrict(mSeal.sealed_head_seq, expectedSeal.sealed_head_seq) ||
+        mSeal.sealed_head_hash !== expectedSeal.sealed_head_hash ||
+        Boolean(mSeal.has_submitted_file) !== expectedHasFile ||
+        mSeal.submission_mode !== expectedSeal.submission_mode ||
+        mSeal.disclosure_text !== expectedSeal.disclosure_text ||
+        mSeal.note !== expectedSeal.note ||
+        !valuesEqualStrict(mSeal.actor, expectedSeal.actor)
+      ) {
+        issues.push({
+          code: 'submission_seal_chain_mismatch',
+          message: `Submission seal #${sealEntry.seq} metadata disagrees with verified chain entry.`,
+          seq: sealEntry.seq,
+        });
+        continue;
+      }
+      const subId = String(expectedSeal.submission_id);
+      if (expectedHasFile) {
+        if (
+          mSeal.extension !== expectedSeal.extension ||
+          mSeal.raw_filename !== expectedSeal.raw_filename ||
+          mSeal.file_sha256 !== expectedSeal.file_sha256 ||
+          !valuesEqualStrict(mSeal.byte_size, expectedSeal.byte_size)
+        ) {
+          issues.push({
+            code: 'submission_seal_chain_mismatch',
+            message: `Submission seal #${sealEntry.seq} file metadata disagrees with verified chain entry.`,
+            seq: sealEntry.seq,
+          });
+          continue;
+        }
+        if (mSeal.archive_verified !== true) {
+          issues.push({
+            code: 'unverified_submission_archive',
+            message: String(mSeal.integrity_error || `Submitted file for seal #${sealEntry.seq} failed archive verification.`),
+            seq: sealEntry.seq,
+          });
+          continue;
+        }
+        const bpath = mSeal.bundle_path;
+        if (
+          typeof bpath !== 'string' ||
+          !bpath.startsWith(`${SUBMITTED_BUNDLE_DIR}/${subId}/`) ||
+          !filesByPath.has(bpath)
+        ) {
+          issues.push({
+            code: 'missing_submitted_file_in_bundle',
+            message: `Sealed submitted file for seal #${sealEntry.seq} is missing from bundle files list.`,
+            seq: sealEntry.seq,
+          });
+          continue;
+        }
+        const fmeta = filesByPath.get(bpath);
+        if (fmeta.sha256 !== sdet.file_sha256 || !valuesEqualStrict(fmeta.byte_size, sdet.byte_size)) {
+          issues.push({
+            code: 'submitted_file_manifest_mismatch',
+            message: `Sealed submitted file SHA-256/size mismatch in files table for seal #${sealEntry.seq}.`,
+            seq: sealEntry.seq,
+          });
+          continue;
+        }
+      } else {
+        if (
+          (mSeal.extension !== null && mSeal.extension !== undefined) ||
+          (mSeal.raw_filename !== null && mSeal.raw_filename !== undefined) ||
+          (mSeal.file_sha256 !== null && mSeal.file_sha256 !== undefined) ||
+          (mSeal.byte_size !== null && mSeal.byte_size !== undefined) ||
+          (mSeal.bundle_path !== null && mSeal.bundle_path !== undefined)
+        ) {
+          issues.push({
+            code: 'unexpected_submitted_file_path',
+            message: `No-file submission seal #${sealEntry.seq} must not carry file metadata or bundle_path.`,
+            seq: sealEntry.seq,
+          });
+          continue;
+        }
+      }
+
+      const expectedFp = expectedSeal.post_seal_fingerprint;
+      const mFp = mSeal.post_seal_fingerprint;
+      if (isPlainObject(expectedFp)) {
+        const fpKeys = [
+          'entry_id', 'seq', 'timestamp', 'fingerprint', 'spoken_summary',
+          'captured_at', 'record_tag', 'fingerprinted_seq', 'fingerprinted_hash', 'format_version',
+        ];
+        const expectedFpCompat = {
+          ...expectedFp,
+          seq: BigInt(expectedFp.seq),
+        };
+        if (
+          !isPlainObject(mFp) ||
+          mFp.redacted !== false ||
+          fpKeys.some((k) => !valuesEqualStrict(mFp[k], expectedFpCompat[k]))
+        ) {
+          issues.push({
+            code: 'post_seal_fingerprint_mismatch',
+            message: `Submission seal #${sealEntry.seq} post_seal_fingerprint disagrees with verified chain entry.`,
+            seq: sealEntry.seq,
+          });
+        }
+      } else if (mFp !== null && mFp !== undefined) {
+        if (!isPlainObject(mFp) || mFp.redacted !== true) {
+          issues.push({
+            code: 'post_seal_fingerprint_mismatch',
+            message: `Submission seal #${sealEntry.seq} post_seal_fingerprint has no matching unredacted chain entry.`,
+            seq: sealEntry.seq,
+          });
+        } else {
+          const fpEid = mFp.entry_id;
+          const fpSeq = toSafeNumberInt(mFp.seq);
+          if (
+            mFp.redaction_notice !== REDACTED_BUNDLE_NOTICE ||
+            typeof fpEid !== 'string' ||
+            !redactedChainEntryIds.has(fpEid) ||
+            redactedSeqByEntryId.get(fpEid) !== fpSeq ||
+            (!contentWithheld && !justifiedEntryIds.has(fpEid)) ||
+            ['fingerprint', 'spoken_summary', 'captured_at'].some((k) => Object.prototype.hasOwnProperty.call(mFp, k))
+          ) {
+            issues.push({
+              code: 'post_seal_fingerprint_mismatch',
+              message: `Redacted post_seal_fingerprint for seal #${sealEntry.seq} does not match a justified redacted chain entry.`,
+              seq: sealEntry.seq,
+            });
+          }
+        }
+      }
+    }
+
+    const topSeal = manifest.submission_seal;
+    if (sealsList.length > 0) {
+      if (!valuesEqualStrict(topSeal, sealsList[sealsList.length - 1])) {
+        issues.push({ code: 'submission_seal_head_mismatch', message: 'Manifest submission_seal does not match latest entry in submission_seals.' });
+      }
+    } else if (topSeal !== null && topSeal !== undefined) {
+      issues.push({ code: 'unexpected_submission_seal', message: 'Manifest submission_seal is present without submission_seals.' });
+    }
+
+    // Optional Record fingerprint verification
+    const chainFailed = issues.some((iss) => CHAIN_ISSUE_CODES.has(iss.code));
+    let fpResult = null;
+    if (fingerprint !== null && fingerprint !== undefined) {
+      try {
+        const parsedFp = parseRecordFingerprint(fingerprint);
+        let expectedTag = '';
+        if (recordId) {
+          try {
+            expectedTag = await computeRecordTag(recordId, hashOpts);
+          } catch (_err) {
+            expectedTag = '';
+          }
+        }
+        const recordedHash = verifiedBySeq.get(parsedFp.head_seq);
+        if (expectedTag && parsedFp.record_tag !== expectedTag) {
+          fpResult = {
+            valid: false,
+            append_only: false,
+            cause: 'not in this bundle',
+            seq: parsedFp.head_seq,
+            record_tag: parsedFp.record_tag,
+            head_hash: parsedFp.head_hash,
+            utc_time: parsedFp.utc_time,
+            spoken_summary: parsedFp.spoken_summary,
+            entries_added_since: null,
+            message: 'Record fingerprint belongs to a different work record (not in this bundle).',
+          };
+          issues.push({ code: 'record_tag_mismatch', cause: 'not in this bundle', message: fpResult.message });
+        } else if (chainFailed || sourceTampered) {
+          fpResult = {
+            valid: false,
+            append_only: false,
+            cause: 'altered',
+            seq: parsedFp.head_seq,
+            record_tag: parsedFp.record_tag,
+            head_hash: parsedFp.head_hash,
+            utc_time: parsedFp.utc_time,
+            spoken_summary: parsedFp.spoken_summary,
+            entries_added_since: null,
+            message: "Bundle hash chain failed verification, so append-only continuity since this Record fingerprint cannot be verified (altered).",
+          };
+          issues.push({ code: 'fingerprint_chain_tampered', cause: 'altered', message: fpResult.message });
+        } else if (recordedHash === undefined) {
+          fpResult = {
+            valid: false,
+            append_only: false,
+            cause: 'missing',
+            seq: parsedFp.head_seq,
+            record_tag: parsedFp.record_tag,
+            head_hash: parsedFp.head_hash,
+            utc_time: parsedFp.utc_time,
+            spoken_summary: parsedFp.spoken_summary,
+            entries_added_since: null,
+            message: `Fingerprinted sequence #${parsedFp.head_seq} is missing from this bundle (truncated or rebuilt).`,
+          };
+          issues.push({ code: 'fingerprint_seq_missing', cause: 'missing', message: fpResult.message });
+        } else if (recordedHash !== parsedFp.head_hash) {
+          fpResult = {
+            valid: false,
+            append_only: false,
+            cause: 'rebuilt',
+            seq: parsedFp.head_seq,
+            record_tag: parsedFp.record_tag,
+            head_hash: parsedFp.head_hash,
+            utc_time: parsedFp.utc_time,
+            spoken_summary: parsedFp.spoken_summary,
+            entries_added_since: null,
+            message: `Fingerprint hash mismatch at sequence #${parsedFp.head_seq}: the record was rebuilt or altered.`,
+          };
+          issues.push({ code: 'fingerprint_hash_mismatch', cause: 'rebuilt', message: fpResult.message });
+        } else {
+          const addedSince = expectedCount - parsedFp.head_seq;
+          const unit = addedSince === 1 ? 'entry' : 'entries';
+          fpResult = {
+            valid: true,
+            append_only: true,
+            cause: null,
+            seq: parsedFp.head_seq,
+            record_tag: parsedFp.record_tag,
+            head_hash: parsedFp.head_hash,
+            utc_time: parsedFp.utc_time,
+            spoken_summary: parsedFp.spoken_summary,
+            entries_added_since: addedSince,
+            message: `Append-only since sequence #${parsedFp.head_seq} (${parsedFp.utc_time}); ${addedSince} ${unit} added since then.`,
+          };
+        }
+      } catch (err) {
+        fpResult = {
+          valid: false,
+          append_only: false,
+          cause: 'altered',
+          entries_added_since: null,
+          message: err.message,
+        };
+        issues.push({ code: 'invalid_fingerprint', cause: 'altered', message: err.message });
+      }
+    }
+
+    const bundleIssues = issues.map(issueWithCause);
+    const finalIssues = [...bundleIssues];
+    if (sourceTampered) {
+      finalIssues.push({
+        code: 'source_record_tampered',
+        cause: 'altered',
+        message: 'Source work record failed integrity verification at export; bundle content was withheld.',
+      });
+    }
+
+    let overallStatus;
+    if (sourceTampered && bundleIssues.length === 0) {
+      overallStatus = 'source_record_tampered';
+    } else if (finalIssues.length === 0) {
+      overallStatus = 'valid';
+    } else {
+      overallStatus = 'invalid';
+    }
+
+    const allCauses = [];
+    for (const iss of finalIssues) {
+      if (!allCauses.includes(iss.cause)) allCauses.push(iss.cause);
+    }
+
+    const chainIssues = finalIssues.filter((iss) => CHAIN_ISSUE_CODES.has(iss.code) || iss.code === 'source_record_tampered');
+    const chainValid = chainIssues.length === 0;
+    let chainSummary;
+    if (chainValid) {
+      if (expectedCount === 0) {
+        chainSummary = 'PASS — Chain verified intact (0 entries).';
+      } else if (redactedChainItems.length > 0) {
+        const uWord = parsedUnredacted.length === 1 ? 'entry' : 'entries';
+        const rWord = redactedChainItems.length === 1 ? 'entry' : 'entries';
+        chainSummary = `PASS (with redacted gaps) — Verified ${parsedUnredacted.length} unredacted ${uWord} and hash links across ${redactedChainItems.length} redacted ${rWord} (total ${expectedCount}, head #${expectedCount}).`;
+      } else {
+        const eWord = expectedCount === 1 ? 'entry' : 'entries';
+        chainSummary = `PASS — Verified all ${expectedCount} ${eWord} from genesis to head #${expectedCount}.`;
+      }
+    } else {
+      const chainCauses = [...new Set(chainIssues.map((i) => i.cause))].sort().join(', ');
+      chainSummary = `FAIL (${chainCauses}) — ${chainIssues[0].message}`;
+    }
+
+    const sealReports = [];
+    for (const mSeal of sealsList) {
+      if (!isPlainObject(mSeal)) continue;
+      const subId = String(mSeal.submission_id || '');
+      const sealSeqNum = toSafeNumberInt(mSeal.seal_seq);
+      const seid = String(mSeal.seal_entry_id || '');
+      if (mSeal.redacted === true) {
+        sealReports.push({
+          submission_id: subId,
+          seal_seq: sealSeqNum,
+          redacted: true,
+          status: 'withheld',
+          cause: 'not in this bundle',
+          has_submitted_file: Boolean(mSeal.has_submitted_file),
+          submission_mode: mSeal.submission_mode || null,
+          raw_filename: null,
+          file_sha256: mSeal.file_sha256 || null,
+          byte_size: toSafeNumberInt(mSeal.byte_size),
+          bundle_path: null,
+          disclosure_text: '',
+          post_seal_fingerprint: isPlainObject(mSeal.post_seal_fingerprint) ? mSeal.post_seal_fingerprint : null,
+          summary: `WITHHELD (not in this bundle) — Submission seal ${subId || seid} (#${sealSeqNum ?? '?'}): ${REDACTED_BUNDLE_NOTICE}.`,
+        });
+        continue;
+      }
+      const hasFile = Boolean(mSeal.has_submitted_file);
+      const bpath = typeof mSeal.bundle_path === 'string' ? mSeal.bundle_path : null;
+      const sealIssuesForItem = finalIssues.filter(
+        (iss) => iss.seq === sealSeqNum && !CHAIN_ISSUE_CODES.has(iss.code),
+      );
+      const fileState = bpath ? fileStatuses.get(bpath) : null;
+      let itemStatus;
+      let itemCause = null;
+      let itemMsg;
+      if (bpath && (fileState === 'missing' || fileState === 'altered')) {
+        itemCause = fileState;
+        itemStatus = 'fail';
+        itemMsg = `FAIL (${itemCause}) — Submission seal ${subId} (#${sealSeqNum ?? '?'}) submitted file ${mSeal.raw_filename || bpath} is ${itemCause}.`;
+      } else if (sealIssuesForItem.length > 0) {
+        itemCause = sealIssuesForItem[0].cause;
+        itemStatus = 'fail';
+        itemMsg = `FAIL (${itemCause}) — ${sealIssuesForItem[0].message}`;
+      } else if (!hasFile) {
+        itemStatus = 'pass';
+        itemMsg = `PASS — Submission seal ${subId} (#${sealSeqNum ?? '?'}): submitted without an attached file (no_file_attached).`;
+      } else if (fileState === 'verified') {
+        itemStatus = 'pass';
+        itemMsg = `PASS — Submission seal ${subId} (#${sealSeqNum ?? '?'}): submitted file ${mSeal.raw_filename} (${toSafeNumberInt(mSeal.byte_size)} bytes, SHA-256 ${mSeal.file_sha256}) verified.`;
+      } else {
+        itemStatus = 'pass';
+        itemMsg = `PASS (metadata only) — Submission seal ${subId} (#${sealSeqNum ?? '?'}): ${mSeal.raw_filename} SHA-256 ${mSeal.file_sha256}.`;
+      }
+      sealReports.push({
+        submission_id: subId,
+        seal_seq: sealSeqNum,
+        redacted: false,
+        status: itemStatus,
+        cause: itemCause,
+        has_submitted_file: hasFile,
+        submission_mode: mSeal.submission_mode || null,
+        raw_filename: typeof mSeal.raw_filename === 'string' ? mSeal.raw_filename : null,
+        file_sha256: typeof mSeal.file_sha256 === 'string' ? mSeal.file_sha256 : null,
+        byte_size: toSafeNumberInt(mSeal.byte_size),
+        bundle_path: bpath,
+        disclosure_text: typeof mSeal.disclosure_text === 'string' ? mSeal.disclosure_text : '',
+        post_seal_fingerprint: isPlainObject(mSeal.post_seal_fingerprint) ? mSeal.post_seal_fingerprint : null,
+        summary: itemMsg,
+      });
+    }
+
+    const attReports = [];
+    for (const att of attsList) {
+      if (!isPlainObject(att)) continue;
+      const aid = String(att.attachment_id || '');
+      if (att.redacted === true) {
+        attReports.push({
+          attachment_id: aid,
+          kind: typeof att.kind === 'string' ? att.kind : null,
+          raw_filename: null,
+          source_label: null,
+          content_sha256: String(att.content_sha256 || ''),
+          byte_size: toSafeNumberInt(att.byte_size),
+          bundle_path: null,
+          redacted: true,
+          status: 'withheld',
+          cause: 'not in this bundle',
+          summary: `WITHHELD (not in this bundle) — Attachment ${aid} (SHA-256 ${att.content_sha256}): ${REDACTED_BUNDLE_NOTICE}.`,
+        });
+        continue;
+      }
+      const bpath = typeof att.bundle_path === 'string' ? att.bundle_path : null;
+      const fileState = bpath ? fileStatuses.get(bpath) : null;
+      const attIssues = finalIssues.filter(
+        (iss) => (aid && iss.message.includes(aid)) || (bpath && iss.message.includes(bpath)),
+      );
+      let attStatus;
+      let attCause = null;
+      let attMsg;
+      if (fileState === 'missing' || fileState === 'altered') {
+        attCause = fileState;
+        attStatus = 'fail';
+        attMsg = `FAIL (${attCause}) — Attachment ${aid} (${att.raw_filename || bpath}) is ${attCause}.`;
+      } else if (attIssues.length > 0) {
+        attCause = attIssues[0].cause;
+        attStatus = 'fail';
+        attMsg = `FAIL (${attCause}) — ${attIssues[0].message}`;
+      } else if (fileState === 'verified') {
+        attStatus = 'pass';
+        attMsg = `PASS — Attachment ${aid} (${att.raw_filename}, ${toSafeNumberInt(att.byte_size)} bytes, SHA-256 ${att.content_sha256}) verified.`;
+      } else {
+        attStatus = 'pass';
+        attMsg = `PASS (metadata only) — Attachment ${aid} (${att.raw_filename}, SHA-256 ${att.content_sha256}).`;
+      }
+      attReports.push({
+        attachment_id: aid,
+        kind: typeof att.kind === 'string' ? att.kind : null,
+        raw_filename: typeof att.raw_filename === 'string' ? att.raw_filename : null,
+        source_label: typeof att.source_label === 'string' ? att.source_label : null,
+        content_sha256: String(att.content_sha256 || ''),
+        byte_size: toSafeNumberInt(att.byte_size),
+        bundle_path: bpath,
+        redacted: false,
+        status: attStatus,
+        cause: attCause,
+        summary: attMsg,
+      });
+    }
+
+    let fpReport;
+    if (!fpResult) {
+      fpReport = {
+        provided: false,
+        valid: null,
+        append_only: null,
+        entries_added_since: null,
+        cause: null,
+        summary: 'No Record fingerprint was provided. Paste an RRFP1 fingerprint to verify append-only continuity.',
+      };
+    } else if (fpResult.valid) {
+      fpReport = {
+        provided: true,
+        valid: true,
+        append_only: true,
+        entries_added_since: fpResult.entries_added_since,
+        seq: fpResult.seq,
+        utc_time: fpResult.utc_time,
+        spoken_summary: fpResult.spoken_summary,
+        cause: null,
+        summary: `PASS — ${fpResult.message}`,
+      };
+    } else {
+      fpReport = {
+        provided: true,
+        valid: false,
+        append_only: false,
+        entries_added_since: null,
+        cause: fpResult.cause,
+        summary: `FAIL (${fpResult.cause}) — ${fpResult.message}`,
+      };
+    }
+
+    const notChecked = [];
+    for (const gap of redactedGaps) {
+      if (gap.kind === 'entry') {
+        notChecked.push({
+          kind: 'redacted_entry',
+          seq: gap.seq,
+          entry_id: gap.entry_id,
+          content_hash: gap.content_hash,
+          cause: 'not in this bundle',
+          reason: `Entry #${gap.seq} (${gap.entry_id}) — ${REDACTED_BUNDLE_NOTICE} (SHA-256 ${gap.content_hash}).`,
+        });
+      } else if (gap.kind === 'attachment') {
+        notChecked.push({
+          kind: 'redacted_attachment',
+          attachment_id: gap.attachment_id,
+          content_sha256: gap.content_sha256,
+          cause: 'not in this bundle',
+          reason: `Attachment ${gap.attachment_id} — ${REDACTED_BUNDLE_NOTICE} (SHA-256 ${gap.content_sha256}).`,
+        });
+      }
+    }
+    for (const [rel, state] of [...fileStatuses.entries()].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))) {
+      if (state === 'missing') {
+        notChecked.push({
+          kind: 'missing_file',
+          path: rel,
+          cause: 'missing',
+          reason: `Bundled file ${rel} is missing from this bundle and could not be hashed.`,
+        });
+      } else if (state === 'unchecked') {
+        notChecked.push({
+          kind: 'unchecked_file',
+          path: rel,
+          cause: 'not in this bundle',
+          reason: `Bundled file ${rel} bytes were not supplied to manifest-only verification.`,
+        });
+      }
+    }
+    if (!fpResult) {
+      notChecked.push({
+        kind: 'no_external_fingerprint',
+        cause: 'not in this bundle',
+        reason: 'No pasted Record fingerprint was supplied, so append-only continuity against an externally shared timestamp was not checked.',
+      });
+    }
+
+    let headline;
+    if (finalIssues.length === 0) {
+      const eWord = expectedCount === 1 ? 'entry' : 'entries';
+      if (redactedGaps.length > 0) {
+        const gWord = redactedGaps.length === 1 ? 'item' : 'items';
+        headline = `PASS — Bundle verified intact (${expectedCount} ${eWord}, ${redactedGaps.length} redacted ${gWord} withheld and not checkable here).`;
+      } else {
+        headline = `PASS — Bundle verified intact (${expectedCount} ${eWord}).`;
+      }
+    } else {
+      headline = `FAIL — Verification failed (${allCauses.join(', ')}): ${finalIssues[0].message}`;
+    }
+
+    const report = {
+      overall: {
+        verdict: finalIssues.length === 0 ? 'PASS' : 'FAIL',
+        headline,
+        causes: allCauses,
+        has_redactions: redactedGaps.length > 0,
+      },
+      chain: {
+        valid: chainValid,
+        entry_count: expectedCount,
+        verified_unredacted_count: parsedUnredacted.length,
+        redacted_entry_count: redactedChainItems.length,
+        head_seq: expectedCount,
+        head_hash: expectedHeadHash,
+        summary: chainSummary,
+        issues: chainIssues,
+      },
+      seals: sealReports,
+      attachments: attReports,
+      fingerprint: fpReport,
+      not_checked: notChecked,
+      cannot_prove: FIXED_CANNOT_PROVE_STATEMENT,
+    };
+
+    return {
+      valid: finalIssues.length === 0,
+      status: overallStatus,
+      bundle_integrity_valid: bundleIssues.length === 0,
+      source_record_valid: !sourceTampered,
+      record_id: recordId,
+      entry_count: expectedCount,
+      verified_file_count: verifiedFileCount,
+      redacted_gaps: redactedGaps,
+      fingerprint_verification: fpResult,
+      issues: finalIssues,
+      limitations_statement: FIXED_CANNOT_PROVE_STATEMENT,
+      report,
+    };
+  }
+
+  async function verifyBundleFiles(filesMap, options) {
+    const opts = options || {};
+    const fingerprint = opts.fingerprint !== undefined ? opts.fingerprint : null;
+    const hashOpts = opts.hashOptions || undefined;
+
+    if (!filesMap || typeof filesMap.get !== 'function') {
+      throw new Error('Bundle files must be provided as a Map.');
+    }
+    const rawManifestBytes = filesMap.get(BUNDLE_MANIFEST_FILENAME);
+    if (!rawManifestBytes) {
+      return buildMissingManifestResult('Bundle directory is missing manifest.json.');
+    }
+    if (rawManifestBytes.length > MAX_MANIFEST_BYTES) {
+      throw new Error(`Bundle manifest exceeds maximum supported size of ${MAX_MANIFEST_BYTES} bytes.`);
+    }
+    const manifestText = decodeUtf8Strict(rawManifestBytes, 'Bundle manifest');
+    const manifestObj = parseStrictJson(manifestText);
+    return verifyBundleManifest(manifestObj, {
+      fileReader: async (rel) => filesMap.get(rel) || null,
+      presentPaths: Array.from(filesMap.keys()).sort(),
+      fingerprint,
+      hashOptions: hashOpts,
+    });
+  }
+
+  // --- Safe folder / file-list ingestion ---
+  function normalizeDroppedOrPickedEntries(items) {
+    if (!items || items.length === 0) {
+      throw new Error('No files were selected. Choose an unzipped submission bundle folder.');
+    }
+    if (items.length > MAX_BUNDLE_FILE_COUNT) {
+      throw new Error(`Bundle exceeds maximum supported file count (${MAX_BUNDLE_FILE_COUNT}).`);
+    }
+    if (items.length === 1 && items[0].rawPath.toLowerCase().endsWith('.zip')) {
+      throw new Error('Selected a .zip archive. Please unzip the submission bundle first and choose the unzipped folder.');
+    }
+    const rawNormalized = items.map((item) => {
+      const cleaned = item.rawPath.replace(/\\/g, '/').replace(/^\/+/, '');
+      validateRelativeBundlePath(cleaned);
+      return { rel: cleaned, file: item.file };
+    });
+
+    const hasRootManifest = rawNormalized.some((it) => it.rel === BUNDLE_MANIFEST_FILENAME);
+    const firstSegments = new Set(rawNormalized.map((it) => it.rel.split('/')[0]));
+    const allNested = rawNormalized.every((it) => it.rel.includes('/'));
+    const stripPrefix = !hasRootManifest && allNested && firstSegments.size === 1;
+
+    const dedup = new Map();
+    for (const it of rawNormalized) {
+      const finalRel = stripPrefix ? it.rel.slice(it.rel.indexOf('/') + 1) : it.rel;
+      validateRelativeBundlePath(finalRel);
+      if (dedup.has(finalRel)) {
+        throw new Error(`Duplicate relative path in selected bundle: ${finalRel}`);
+      }
+      dedup.set(finalRel, it.file);
+    }
+    return dedup;
+  }
+
+  async function readFileMapFromEntries(entriesMap) {
+    const byteMap = new Map();
+    for (const [rel, file] of entriesMap.entries()) {
+      const maxCap = rel === BUNDLE_MANIFEST_FILENAME ? MAX_MANIFEST_BYTES : MAX_BUNDLE_FILE_BYTES;
+      if (typeof file.size === 'number' && file.size > maxCap) {
+        throw new Error(`Bundle file '${rel}' exceeds maximum supported size (${maxCap} bytes).`);
+      }
+      let buf;
+      try {
+        buf = await file.arrayBuffer();
+      } catch (_err) {
+        throw new Error(`Could not read bundle file '${rel}'. Symbolic links and unreadable files are rejected.`);
+      }
+      const bytes = new Uint8Array(buf);
+      if (bytes.length > maxCap) {
+        throw new Error(`Bundle file '${rel}' exceeds maximum supported size (${maxCap} bytes).`);
+      }
+      byteMap.set(rel, bytes);
+    }
+    return byteMap;
+  }
+
+  async function collectDroppedItems(dataTransfer) {
+    const items = dataTransfer && dataTransfer.items ? Array.from(dataTransfer.items) : [];
+    const entries = items
+      .map((it) => (typeof it.webkitGetAsEntry === 'function' ? it.webkitGetAsEntry() : null))
+      .filter(Boolean);
+
+    if (entries.length > 0) {
+      const collected = [];
+      async function walkEntry(entry, prefix) {
+        if (collected.length > MAX_BUNDLE_FILE_COUNT) {
+          throw new Error(`Bundle exceeds maximum supported file count (${MAX_BUNDLE_FILE_COUNT}).`);
+        }
+        const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+        if (entry.isFile) {
+          const file = await new Promise((resolve, reject) => {
+            entry.file(resolve, reject);
+          });
+          collected.push({ rawPath: rel, file });
+        } else if (entry.isDirectory) {
+          const reader = entry.createReader();
+          while (true) {
+            const batch = await new Promise((resolve, reject) => {
+              reader.readEntries(resolve, reject);
+            });
+            if (!batch || batch.length === 0) break;
+            for (const child of batch) {
+              await walkEntry(child, rel);
+            }
+          }
+        } else {
+          throw new Error(`Unsupported or symlinked entry in dropped folder: ${rel}`);
+        }
+      }
+      for (const entry of entries) {
+        await walkEntry(entry, '');
+      }
+      return collected;
+    }
+
+    const fileList = dataTransfer && dataTransfer.files ? Array.from(dataTransfer.files) : [];
+    return fileList.map((file) => ({
+      rawPath: file.webkitRelativePath || file.name,
+      file,
+    }));
+  }
+
+  // --- Safe DOM rendering (textContent only; zero HTML-string insertion) ---
+  function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function makeBadge(label) {
+    return el('span', 'verdict-badge', label);
+  }
+
+  function addMetaRow(dl, label, value, isCode) {
+    dl.appendChild(el('dt', null, label));
+    const dd = document.createElement('dd');
+    if (isCode) {
+      dd.appendChild(el('code', null, value));
+    } else {
+      dd.textContent = String(value);
+    }
+    dl.appendChild(dd);
+  }
+
+  function renderReportDom(rootEl, result) {
+    rootEl.textContent = '';
+    const report = result.report;
+    if (!report) {
+      const sec = document.createElement('section');
+      sec.appendChild(el('h2', null, '1. Overall result'));
+      const card = el('div', 'result-card is-fail');
+      card.appendChild(makeBadge('FAIL'));
+      card.appendChild(document.createTextNode(result.issues && result.issues[0] ? result.issues[0].message : 'Invalid bundle manifest.'));
+      sec.appendChild(card);
+      rootEl.appendChild(sec);
+
+      const sec7 = document.createElement('section');
+      sec7.appendChild(el('h2', null, '7. What this bundle cannot prove'));
+      sec7.appendChild(el('div', 'result-card', FIXED_CANNOT_PROVE_STATEMENT));
+      rootEl.appendChild(sec7);
+      return;
+    }
+
+    // 1. Overall result
+    const sec1 = document.createElement('section');
+    sec1.setAttribute('aria-labelledby', 'sec-1-heading');
+    const h1 = el('h2', null, '1. Overall result');
+    h1.id = 'sec-1-heading';
+    sec1.appendChild(h1);
+    const overallPass = report.overall.verdict === 'PASS';
+    const card1 = el('div', `result-card ${overallPass ? 'is-pass' : 'is-fail'}`);
+    const p1 = document.createElement('p');
+    p1.appendChild(makeBadge(report.overall.verdict));
+    p1.appendChild(document.createTextNode(report.overall.headline));
+    card1.appendChild(p1);
+    if (!overallPass && Array.isArray(result.issues) && result.issues.length > 0) {
+      const ul = el('ul', 'plain-list');
+      for (const iss of result.issues) {
+        const li = document.createElement('li');
+        li.appendChild(makeBadge(String(iss.cause || 'altered').toUpperCase()));
+        li.appendChild(document.createTextNode(iss.message));
+        ul.appendChild(li);
+      }
+      card1.appendChild(ul);
+    }
+    sec1.appendChild(card1);
+    rootEl.appendChild(sec1);
+
+    // 2. Chain
+    const sec2 = document.createElement('section');
+    sec2.setAttribute('aria-labelledby', 'sec-2-heading');
+    const h2 = el('h2', null, '2. Chain');
+    h2.id = 'sec-2-heading';
+    sec2.appendChild(h2);
+    const card2 = el('div', `result-card ${report.chain.valid ? 'is-pass' : 'is-fail'}`);
+    const p2 = document.createElement('p');
+    p2.appendChild(makeBadge(report.chain.valid ? 'PASS' : 'FAIL'));
+    p2.appendChild(document.createTextNode(report.chain.summary));
+    card2.appendChild(p2);
+    const dl2 = el('dl', 'meta-list');
+    if (result.record_id) addMetaRow(dl2, 'Record ID', result.record_id, true);
+    addMetaRow(dl2, 'Total entries', String(report.chain.entry_count), false);
+    addMetaRow(dl2, 'Unredacted entries verified', String(report.chain.verified_unredacted_count), false);
+    addMetaRow(dl2, 'Redacted entries', String(report.chain.redacted_entry_count), false);
+    addMetaRow(dl2, 'Head sequence', `#${report.chain.head_seq}`, false);
+    addMetaRow(dl2, 'Head SHA-256', report.chain.head_hash, true);
+    card2.appendChild(dl2);
+    sec2.appendChild(card2);
+    rootEl.appendChild(sec2);
+
+    // 3. Seal and submitted file
+    const sec3 = document.createElement('section');
+    sec3.setAttribute('aria-labelledby', 'sec-3-heading');
+    const h3 = el('h2', null, '3. Seal and submitted file');
+    h3.id = 'sec-3-heading';
+    sec3.appendChild(h3);
+    if (report.seals.length === 0) {
+      sec3.appendChild(el('div', 'result-card', 'No Submission seal is recorded in this bundle (not in this bundle).'));
+    } else {
+      for (const seal of report.seals) {
+        const cls = seal.status === 'pass' ? 'is-pass' : seal.status === 'withheld' ? 'is-withheld' : 'is-fail';
+        const badgeTxt = seal.status === 'pass' ? 'PASS' : seal.status === 'withheld' ? 'WITHHELD' : 'FAIL';
+        const card3 = el('div', `result-card ${cls}`);
+        const p3 = document.createElement('p');
+        p3.appendChild(makeBadge(badgeTxt));
+        p3.appendChild(document.createTextNode(seal.summary));
+        card3.appendChild(p3);
+        const dl3 = el('dl', 'meta-list');
+        if (seal.submission_id) addMetaRow(dl3, 'Submission seal ID', seal.submission_id, true);
+        if (seal.seal_seq !== null && seal.seal_seq !== undefined) addMetaRow(dl3, 'Seal sequence', `#${seal.seal_seq}`, false);
+        if (seal.raw_filename) addMetaRow(dl3, 'Submitted filename', seal.raw_filename, true);
+        if (seal.bundle_path) addMetaRow(dl3, 'Bundled path', seal.bundle_path, true);
+        if (seal.file_sha256) addMetaRow(dl3, 'Submitted SHA-256', seal.file_sha256, true);
+        if (seal.byte_size !== null && seal.byte_size !== undefined) addMetaRow(dl3, 'Byte size', `${seal.byte_size} bytes`, false);
+        if (seal.disclosure_text) addMetaRow(dl3, 'Finalized AI disclosure', seal.disclosure_text, false);
+        card3.appendChild(dl3);
+        sec3.appendChild(card3);
+      }
+    }
+    rootEl.appendChild(sec3);
+
+    // 4. Each attachment
+    const sec4 = document.createElement('section');
+    sec4.setAttribute('aria-labelledby', 'sec-4-heading');
+    const h4 = el('h2', null, '4. Each attachment');
+    h4.id = 'sec-4-heading';
+    sec4.appendChild(h4);
+    if (report.attachments.length === 0) {
+      sec4.appendChild(el('div', 'result-card', 'No linked Evidence attachments are listed in this bundle.'));
+    } else {
+      for (const att of report.attachments) {
+        const cls = att.status === 'pass' ? 'is-pass' : att.status === 'withheld' ? 'is-withheld' : 'is-fail';
+        const badgeTxt = att.status === 'pass' ? 'PASS' : att.status === 'withheld' ? 'WITHHELD' : 'FAIL';
+        const card4 = el('div', `result-card ${cls}`);
+        const p4 = document.createElement('p');
+        p4.appendChild(makeBadge(badgeTxt));
+        p4.appendChild(document.createTextNode(att.summary));
+        card4.appendChild(p4);
+        const dl4 = el('dl', 'meta-list');
+        addMetaRow(dl4, 'Attachment ID', att.attachment_id, true);
+        if (att.kind) addMetaRow(dl4, 'Kind', att.kind, false);
+        if (att.raw_filename) addMetaRow(dl4, 'Filename', att.raw_filename, true);
+        if (att.bundle_path) addMetaRow(dl4, 'Bundled path', att.bundle_path, true);
+        if (att.content_sha256) addMetaRow(dl4, 'Content SHA-256', att.content_sha256, true);
+        if (att.byte_size !== null && att.byte_size !== undefined) addMetaRow(dl4, 'Byte size', `${att.byte_size} bytes`, false);
+        card4.appendChild(dl4);
+        sec4.appendChild(card4);
+      }
+    }
+    rootEl.appendChild(sec4);
+
+    // 5. Optional pasted Record fingerprint
+    const sec5 = document.createElement('section');
+    sec5.setAttribute('aria-labelledby', 'sec-5-heading');
+    const h5 = el('h2', null, '5. Optional pasted Record fingerprint');
+    h5.id = 'sec-5-heading';
+    sec5.appendChild(h5);
+    const fp = report.fingerprint;
+    const fpCls = !fp.provided ? '' : fp.valid ? 'is-pass' : 'is-fail';
+    const card5 = el('div', `result-card ${fpCls}`);
+    const p5 = document.createElement('p');
+    if (fp.provided) {
+      p5.appendChild(makeBadge(fp.valid ? 'PASS' : 'FAIL'));
+    }
+    p5.appendChild(document.createTextNode(fp.summary));
+    card5.appendChild(p5);
+    if (fp.provided && fp.valid) {
+      const dl5 = el('dl', 'meta-list');
+      addMetaRow(dl5, 'Append-only since then', 'Yes', false);
+      addMetaRow(dl5, 'Entries added since then', String(fp.entries_added_since), false);
+      addMetaRow(dl5, 'Fingerprinted sequence', `#${fp.seq}`, false);
+      if (fp.utc_time) addMetaRow(dl5, 'Fingerprint UTC time', fp.utc_time, true);
+      if (fp.spoken_summary) addMetaRow(dl5, 'Spoken summary', fp.spoken_summary, false);
+      card5.appendChild(dl5);
+    }
+    sec5.appendChild(card5);
+    rootEl.appendChild(sec5);
+
+    // 6. What could not be checked
+    const sec6 = document.createElement('section');
+    sec6.setAttribute('aria-labelledby', 'sec-6-heading');
+    const h6 = el('h2', null, '6. What could not be checked');
+    h6.id = 'sec-6-heading';
+    sec6.appendChild(h6);
+    if (report.not_checked.length === 0) {
+      sec6.appendChild(el('div', 'result-card', 'Nothing was withheld or missing inside this bundle.'));
+    } else {
+      const hasWithheld = report.not_checked.some((it) => it.kind === 'redacted_entry' || it.kind === 'redacted_attachment');
+      const card6 = el('div', `result-card ${hasWithheld ? 'is-withheld' : ''}`);
+      const ul6 = el('ul', 'plain-list');
+      for (const item of report.not_checked) {
+        const li = document.createElement('li');
+        li.appendChild(document.createTextNode(item.reason));
+        ul6.appendChild(li);
+      }
+      card6.appendChild(ul6);
+      sec6.appendChild(card6);
+    }
+    rootEl.appendChild(sec6);
+
+    // 7. Fixed statement of what the bundle cannot prove
+    const sec7 = document.createElement('section');
+    sec7.setAttribute('aria-labelledby', 'sec-7-heading');
+    const h7 = el('h2', null, '7. What this bundle cannot prove');
+    h7.id = 'sec-7-heading';
+    sec7.appendChild(h7);
+    sec7.appendChild(el('div', 'result-card', report.cannot_prove));
+    rootEl.appendChild(sec7);
+  }
+
+  // --- Browser UI wiring ---
+  function initUi() {
+    if (typeof document === 'undefined') return;
+    const form = document.getElementById('verifier-form');
+    const folderInput = document.getElementById('bundle-folder-input');
+    const filesInput = document.getElementById('bundle-files-input');
+    const dropzone = document.getElementById('bundle-dropzone');
+    const fpInput = document.getElementById('fingerprint-input');
+    const clearBtn = document.getElementById('clear-button');
+    const statusBanner = document.getElementById('status-banner');
+    const resultsRoot = document.getElementById('results-root');
+    if (!form || !folderInput || !filesInput || !dropzone || !fpInput || !clearBtn || !statusBanner || !resultsRoot) {
+      return;
+    }
+
+    let loadedByteMap = null;
+    let activeRunId = 0;
+
+    function announceStatus(message, toneClass) {
+      statusBanner.className = `status-banner ${toneClass || ''}`.trim();
+      statusBanner.textContent = message;
+    }
+
+    async function runVerification() {
+      const myRun = ++activeRunId;
+      if (!loadedByteMap) {
+        announceStatus('Choose an unzipped bundle folder first.', 'is-fail');
+        return;
+      }
+      const rawFp = fpInput.value.trim();
+      const fpArg = rawFp ? rawFp : null;
+      announceStatus('Verifying bundle locally…', '');
+      try {
+        const result = await verifyBundleFiles(loadedByteMap, { fingerprint: fpArg });
+        if (myRun !== activeRunId) return;
+        renderReportDom(resultsRoot, result);
+        const headline = result.report && result.report.overall ? result.report.overall.headline : 'Verification finished.';
+        const tone = result.valid ? (result.redacted_gaps.length > 0 ? 'is-withheld' : 'is-pass') : 'is-fail';
+        announceStatus(headline, tone);
+      } catch (err) {
+        if (myRun !== activeRunId) return;
+        resultsRoot.textContent = '';
+        const sec7 = document.createElement('section');
+        const h7 = el('h2', null, 'What this bundle cannot prove');
+        sec7.appendChild(h7);
+        sec7.appendChild(el('div', 'result-card', FIXED_CANNOT_PROVE_STATEMENT));
+        resultsRoot.appendChild(sec7);
+        announceStatus(`Verification error: ${err && err.message ? err.message : String(err)}`, 'is-fail');
+      }
+    }
+
+    async function loadItemsAndVerify(items) {
+      const myRun = ++activeRunId;
+      announceStatus('Reading selected bundle files locally…', '');
+      try {
+        const normalizedMap = normalizeDroppedOrPickedEntries(items);
+        const byteMap = await readFileMapFromEntries(normalizedMap);
+        if (myRun !== activeRunId) return;
+        loadedByteMap = byteMap;
+        await runVerification();
+      } catch (err) {
+        if (myRun !== activeRunId) return;
+        loadedByteMap = null;
+        announceStatus(`Could not load bundle: ${err && err.message ? err.message : String(err)}`, 'is-fail');
+      }
+    }
+
+    folderInput.addEventListener('change', async () => {
+      const files = Array.from(folderInput.files || []);
+      if (files.length === 0) return;
+      filesInput.value = '';
+      await loadItemsAndVerify(files.map((f) => ({ rawPath: f.webkitRelativePath || f.name, file: f })));
+    });
+
+    filesInput.addEventListener('change', async () => {
+      const files = Array.from(filesInput.files || []);
+      if (files.length === 0) return;
+      folderInput.value = '';
+      await loadItemsAndVerify(files.map((f) => ({ rawPath: f.webkitRelativePath || f.name, file: f })));
+    });
+
+    dropzone.addEventListener('dragover', (event) => {
+      event.preventDefault();
+      dropzone.classList.add('is-dragover');
+    });
+    dropzone.addEventListener('dragleave', () => {
+      dropzone.classList.remove('is-dragover');
+    });
+    dropzone.addEventListener('drop', async (event) => {
+      event.preventDefault();
+      dropzone.classList.remove('is-dragover');
+      try {
+        const items = await collectDroppedItems(event.dataTransfer);
+        if (items.length === 0) {
+          announceStatus('No files found in dropped item.', 'is-fail');
+          return;
+        }
+        folderInput.value = '';
+        filesInput.value = '';
+        await loadItemsAndVerify(items);
+      } catch (err) {
+        loadedByteMap = null;
+        announceStatus(`Could not read dropped bundle: ${err && err.message ? err.message : String(err)}`, 'is-fail');
+      }
+    });
+
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      await runVerification();
+    });
+
+    clearBtn.addEventListener('click', () => {
+      activeRunId += 1;
+      loadedByteMap = null;
+      folderInput.value = '';
+      filesInput.value = '';
+      fpInput.value = '';
+      resultsRoot.textContent = '';
+      const sec7 = document.createElement('section');
+      const h7 = el('h2', null, 'What this bundle cannot prove');
+      sec7.appendChild(h7);
+      sec7.appendChild(el('div', 'result-card', FIXED_CANNOT_PROVE_STATEMENT));
+      resultsRoot.appendChild(sec7);
+      announceStatus('Cleared. Choose an unzipped bundle folder to verify it offline.', '');
+    });
+  }
+
+  initUi();
+
+  return {
+    FIXED_CANNOT_PROVE_STATEMENT,
+    REDACTED_BUNDLE_NOTICE,
+    sha256PureJs,
+    sha256Hex,
+    parseStrictJson,
+    canonicalJson,
+    formatPyFloat,
+    parseRecordFingerprint,
+    validateBundleHtml,
+    verifyBundleManifest,
+    verifyBundleFiles,
+    normalizeDroppedOrPickedEntries,
+  };
+})();
+
+if (typeof globalThis !== 'undefined') {
+  globalThis.__WORK_RECORD_VERIFIER__ = WorkRecordVerifier;
+}
+</script>
+</body>
+</html>
