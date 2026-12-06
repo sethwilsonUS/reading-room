@@ -18,8 +18,9 @@ assistance. The work record is built as a standalone, reusable component
 (`book_library.work_record`) with its own schema and interface rather than a
 course-only feature. It is on by default for course projects and can be enabled for any
 other project or series. Writing stays in the author's chosen editor (such as Google
-Docs or local Word/Markdown), with local `.docx`/`.md` exports checked and sealed
-before submission ([ADR 0015](0015-local-snapshot-diff-proofreading-byo-agent.md)).
+Docs or local Word/Markdown), with local `.docx`/`.md` exports checked and proofread
+before submission and the actually submitted `.docx` or `.pdf` export sealed locally
+([ADR 0015](0015-local-snapshot-diff-proofreading-byo-agent.md)).
 The Reading Room's CLI, web interface, and Agent CLI ([ADR 0016](0016-agent-ready-local-cli-instead-of-stdio-mcp.md))
 are its primary producers, while external tools and scripts can write to the same
 format.
@@ -53,10 +54,11 @@ The author's work:
   through an agent, store it in a **pending-confirmation** state until the author
   explicitly confirms or dismisses it, so unconfirmed agent transcription is never
   presented as confirmed author work.
-- Record pre-pass `.docx`/`.md` **draft snapshots** and reconcile final exported drafts
+- Record pre-pass `.docx`/`.md` **draft snapshots** and compare final exported drafts
   against structured proofreading proposals to record the author's **editorial
   decisions**—each proposed AI edit accepted, rejected, or rewritten, and each
-  acknowledgment with its reason ([ADR 0015](0015-local-snapshot-diff-proofreading-byo-agent.md),
+  acknowledgment with its reason, keeping ambiguous diff matches provisional until
+  confirmed by the author ([ADR 0015](0015-local-snapshot-diff-proofreading-byo-agent.md),
   planned).
 - Never classify assistive technology (such as screen readers, magnifiers,
   text-to-speech, or accessibility dictation) as AI assistance.

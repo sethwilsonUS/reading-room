@@ -113,6 +113,7 @@ keeps its built-in reader focused on PDFs and citation spot-checking:
   for them.
 - **Redaction that preserves chain continuity in exported bundles.** Hashing entry
   bodies separately so redacted content can be withheld while hash links remain
-  checkable adds format complexity for a rare case. Until then, redacted items in an
-  exported bundle are labelled as not checkable in that bundle; revisit if bundles with
-  redactions prove hard for readers to trust.
+  checkable adds format complexity for a rare case. In the current release, redacted
+  entries emit redaction markers alongside private-record verification status; under
+  the planned shared-bundle export, redacted items will be labelled as not checkable
+  in that bundle. Revisit if bundles with redactions prove hard for readers to trust.

@@ -28,12 +28,18 @@ release):
   `--json`) returning active project metadata, effective Course/Project AI policy
   restrictions, active overrides, `local_only_excerpt_bounds`, and work-record status
   without creating record entries or session files.
-- Bind project scope and agent attribution on every library command through `--project`
-  / `LIBRARY_PROJECT` and `--agent-name` / `LIBRARY_AGENT_NAME`. Research commands
-  (`search`, `read`, `contents`, `read-unit`, `cite`, `cite-unit`, `cite-selection`,
-  `create-selection`, `selection`, `annotate`, `usage record`) automatically append
-  attributed `ai_assistance` (and `agent_policy_refusal`) entries to enabled project
-  work records.
+- Bind session-wide project scope and agent attribution through `LIBRARY_PROJECT` and
+  `LIBRARY_AGENT_NAME` across the CLI (governing policy checks, bounded excerpts, and
+  author-only governance guards on inspection and research commands alike, including
+  `status`, `books`, `browse`, `book`, `project show`, `work-record`, and `correction`).
+  Supply explicit `--project` and `--agent-name` flags on `agent context` and
+  research/usage commands (`search`, `read`, `contents`, `read-unit`, `cite`,
+  `cite-unit`, `cite-selection`, `create-selection`, `selection`, `annotate`, `usage`);
+  `correction` and `work-record` accept `--project` only. Research and usage
+  mutations (`search`, `read`, `contents`, `read-unit`, `cite`, `cite-unit`,
+  `cite-selection`, `create-selection`, `selection`, `annotate`, `usage record`)
+  automatically append attributed `ai_assistance` (and `agent_policy_refusal`)
+  entries to enabled project work records.
 - Default `search` to wholly local exact-text search (`--exact`) whenever `--agent-name`
   or `LIBRARY_AGENT_NAME` is active so agents never trigger surprise paid API queries
   unless explicitly requested and permitted.

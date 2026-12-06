@@ -27,17 +27,27 @@ scraping with a **local snapshot-and-diff proofreading workflow** via a bring-yo
 - Keep authoring in the writer's chosen editor (such as Google Docs with its built-in
   Version History, or a local Markdown/Word workflow), with built-in unlogged editor
   writing assistants kept off.
-- Before a proofreading pass, take a dated local **draft snapshot** of the exported
-  `.docx` or `.md` draft inside the project's work record.
+- Before sharing or opening an exported `.docx` or `.md` draft with an external BYO
+  local agent (whose host model can receive opened file contents before the Agent CLI
+  runs; see [AI and privacy](../ai-and-privacy.md)), verify that the Project AI policy
+  (such as `forbid_all_ai` or proofreading restrictions) permits the pass and check
+  whether the draft quotes or embeds material from `local_only` sources. Omit or
+  redact restricted source text before the handoff, or skip external proofreading when
+  policy or source permission forbids it.
+- Before an allowed proofreading pass, take a dated local **draft snapshot** of the
+  exported `.docx` or `.md` draft inside the project's work record.
 - Run proofreading through the author's BYO local agent (Antigravity, Codex, or Claude
   Code) operating on the local draft and Agent CLI. By default the pass targets
   mechanics (spelling, grammar, punctuation, and formatting) and produces structured
   edit proposals rather than silent rewrites, recording them as **AI revisions**;
   substantive observations stay as non-rewriting notes.
 - After the author reviews, accepts, rewrites, or rejects suggestions in their working
-  document and exports the final `.docx` or `.md` file, reconcile the final draft
-  against the pre-pass snapshot and proposed edits via local diff reconciliation,
-  recording the author's **editorial decisions**.
+  document and exports the final `.docx` or `.md` file, compare the final draft
+  against the pre-pass snapshot and proposed edits via local diff reconciliation.
+  Because diffing alone only observes whether proposed wording appears in the final
+  draft—and cannot distinguish accepting a proposal from rejecting it and making the
+  same edit independently—treat ambiguous diff matches as provisional or unresolved
+  until the author confirms the **editorial decisions**.
 
 ## Considered options
 
