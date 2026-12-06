@@ -45,13 +45,11 @@ from .conversations import LinkedConversationExport, conversation_format_label, 
 from .export import (
     _HTML_STYLES,
     _TrustedHtml,
-    _append_md_source_path,
+    _append_md_entry_details,
     _apply_note_field_redactions,
     _author_work_entries,
     _build_attachment_redaction_index,
     _build_redaction_indexes,
-    _detail_pairs,
-    _entry_detail_segments,
     _entry_summary_segments,
     _esc,
     _export_scope_label,
@@ -1286,18 +1284,13 @@ def _render_bundle_markdown(
                 f'- **Timestamp:** {_md_inline(entry.timestamp)}',
             ])
             is_conv_entry = entry.entry_type in ('conversation_linked', 'conversation_unlinked')
-            for key, label, val in _detail_pairs(entry):
-                rendered_val = _segments_to_text(_entry_detail_segments(entry, key, val, entry_redactions))
-                if key == 'source_path' and is_conv_entry:
-                    _append_md_source_path(lines, label, rendered_val)
-                elif '\n' in rendered_val:
-                    lines.extend([
-                        f'- **{label}:**',
-                        '',
-                        _md_verbatim_block(rendered_val) if is_conv_entry else _md_escaped_blockquote(rendered_val),
-                    ])
-                else:
-                    lines.append(f'- **{label}:** {_md_inline(rendered_val)}')
+            _append_md_entry_details(
+                lines,
+                entry,
+                entry_redactions,
+                is_conv_entry=is_conv_entry,
+                escape_multiline=True,
+            )
             lines.extend([
                 f'- **Previous hash:** {_md_code_span(entry.prev_hash)}',
                 f'- **Entry hash:** {_md_code_span(entry.content_hash)}',

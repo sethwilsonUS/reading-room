@@ -1048,7 +1048,11 @@ def test_bundle_verifies_seal_disclosure_fingerprint_renders_markdown_details_an
         category='author_work',
         attestation='user_attested',
         summary='Outlined section transitions.',
-        details={'note': 'Reviewed motif structure carefully.'},
+        details={
+            'note': 'Reviewed motif structure carefully.',
+            '<img src="https://example.com/pixel">': 'Inline value check',
+            '[KeyLink](https://evil.example)': 'Line 1\nLine 2',
+        },
     )
     wr.append(
         pid,
@@ -1119,6 +1123,13 @@ def test_bundle_verifies_seal_disclosure_fingerprint_renders_markdown_details_an
     assert '\\[Phish\\]' in md_timeline
     assert '<script>' not in md_timeline
     assert '&lt;script&gt;' in md_timeline
+    assert '<img' not in md_timeline
+    assert '&lt;img' in md_timeline
+    assert '[keylink](https://evil.example)' not in md_timeline.lower()
+    assert '\\[keylink\\](https://evil.example)' in md_timeline.lower()
+    raw_md_export = lib.export_work_record(pid, fmt='markdown')['content']
+    assert '<img' not in raw_md_export
+    assert '&lt;img' in raw_md_export
 
     # 4. Verify verify_bundle_manifest rejects tampered disclosure_text AND tampered post_seal_fingerprint!
     base_files = dict(bundle['files'])
