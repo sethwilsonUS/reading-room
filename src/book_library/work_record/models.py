@@ -1034,6 +1034,7 @@ class ExportContext:
     author_label: str = 'Author'
     generated_at: str | None = None
     export_scope: str = GLOBAL_EXPORT_SCOPE
+    include_assistive_technology_disclosure: bool = False
 
 
 def entry_type_label(entry_type: str) -> str:

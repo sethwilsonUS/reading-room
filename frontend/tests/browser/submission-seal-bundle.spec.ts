@@ -126,7 +126,13 @@ test('submission seal workflow, post-seal fingerprint, exported zip bundle, and 
   await expect(sealSection).toBeVisible();
 
   const docxPath = testInfo.outputPath('final-submission.docx');
-  fs.writeFileSync(docxPath, makeMinimalDocx(['Submitted final browser essay text.']));
+  const paddedParas = Array.from(
+    { length: 800 },
+    (_, i) => `Submitted final browser essay paragraph ${i + 1} verifying large upload path.`,
+  );
+  const docxBuf = makeMinimalDocx(paddedParas);
+  expect(docxBuf.byteLength).toBeGreaterThan(36_000);
+  fs.writeFileSync(docxPath, docxBuf);
 
   await sealSection.getByLabel(/Attach final submitted file/i).setInputFiles(docxPath);
   await sealSection

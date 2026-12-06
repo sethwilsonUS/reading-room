@@ -3891,6 +3891,23 @@ class WorkRecordStore:
             'entries': [entry.to_dict() for entry in parsed],
         }
 
+    def read_latest_committed_submission_metadata(self, record_id: str) -> dict[str, Any] | None:
+        """Return latest committed submission seal metadata from verified log bytes without inspect locks."""
+        cleaned = validate_identifier(record_id, 'record')
+        record_dir = self._record_dir(cleaned)
+        _assert_ordinary_dir(record_dir, 'Work-record directory')
+        if _lstat_optional(record_dir) is None:
+            return None
+        log_path = record_dir / LOG_FILENAME
+        has_log, raw_log = _read_optional_ordinary_bytes(log_path, 'Work-record log file')
+        if not has_log or raw_log is None or b'"submission_seal"' not in raw_log:
+            return None
+        result, parsed = self._read_chain_only_unlocked(cleaned, record_dir)
+        if not result.valid:
+            return None
+        latest = derive_submission_seals(parsed)['latest_submission']
+        return dict(latest) if isinstance(latest, dict) else None
+
     def entries(self, record_id: str) -> list[WorkRecordEntry]:
         """Return verified entries in sequence order; raises WorkRecordIntegrityError if tampered."""
         cleaned = validate_identifier(record_id, 'record')
@@ -5518,9 +5535,16 @@ class WorkRecordStore:
                     raise ValueError(
                         f'Work-record pending batch journal exceeds maximum of {MAX_BATCH_PENDING_BYTES:,} bytes.'
                     )
+                def _mark_append_attempted() -> None:
+                    nonlocal append_attempted
+                    append_attempted = True
+
                 batch_pending_path = record_dir / BATCH_PENDING_FILENAME
-                _atomic_write_json(batch_pending_path, batch_payload)
-                append_attempted = True
+                _atomic_write_json(
+                    batch_pending_path,
+                    batch_payload,
+                    on_replaced=_mark_append_attempted,
+                )
 
                 cur_verification = verification
                 cur_parsed = list(parsed)
@@ -7587,6 +7611,7 @@ class WorkRecordStore:
             author_label=ctx.author_label,
             generated_at=ctx.generated_at or utc_now(),
             export_scope=resolved_scope,
+            include_assistive_technology_disclosure=ctx.include_assistive_technology_disclosure,
         )
         if is_entry_chain_tampered(verification):
             applicable_redactions: list[ActiveRedaction] = []
@@ -7711,20 +7736,34 @@ class WorkRecordStore:
                     continue
 
         submission_files: dict[str, tuple[bytes, str]] = {}
+        submission_statuses: dict[str, tuple[bool, str]] = {}
         sub_state = derive_submission_seals(parsed)
-        if not withhold_content:
-            for sub in sub_state['submissions']:
-                if not sub.get('has_submitted_file'):
-                    continue
-                sid = str(sub['submission_id'])
-                seal_eid = str(sub['entry_id'])
-                if seal_eid in redacted_entry_ids:
-                    continue
-                try:
-                    sub_meta, raw_bytes = self.read_submission_bytes(cleaned, sid)
-                    submission_files[sid] = (raw_bytes, sub_meta.raw_filename)
-                except (SubmissionNotFoundError, WorkRecordIntegrityError):
-                    continue
+        for sub in sub_state['submissions']:
+            sid = str(sub['submission_id'])
+            seal_eid = str(sub['entry_id'])
+            if not sub.get('has_submitted_file'):
+                submission_statuses[sid] = (True, '')
+                continue
+            if withhold_content or seal_eid in redacted_entry_ids:
+                continue
+            try:
+                sub_meta, raw_bytes = self.read_submission_bytes(cleaned, sid)
+            except (SubmissionNotFoundError, WorkRecordIntegrityError, OSError, ValueError) as exc:
+                submission_statuses[sid] = (False, str(exc) or f'Archived submission {sid!r} could not be verified.')
+                continue
+            if (
+                sub_meta.file_sha256 != sub.get('file_sha256')
+                or sub_meta.byte_size != sub.get('byte_size')
+                or len(raw_bytes) != sub.get('byte_size')
+                or hashlib.sha256(raw_bytes).hexdigest() != sub.get('file_sha256')
+            ):
+                submission_statuses[sid] = (
+                    False,
+                    f'Archived submission {sid!r} does not match the fingerprint recorded in the submission seal.',
+                )
+                continue
+            submission_files[sid] = (raw_bytes, sub_meta.raw_filename)
+            submission_statuses[sid] = (True, '')
 
         bundle_data = build_bundle_contents(
             parsed,
@@ -7734,6 +7773,7 @@ class WorkRecordStore:
             linked_attachments=linked_attachments,
             attachment_files=attachment_files,
             submission_files=submission_files,
+            submission_statuses=submission_statuses,
             export_scope=resolved_scope,
         )
         zip_bytes = (

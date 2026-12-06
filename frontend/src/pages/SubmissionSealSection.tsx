@@ -96,6 +96,7 @@ export function SubmissionSealSection({
   const [exportScope, setExportScope] = useState('all');
 
   const [fileReading, setFileReading] = useState(false);
+  const [fileErrorPending, setFileErrorPending] = useState(false);
   const [sealingPending, setSealingPending] = useState(false);
   const [copyingFingerprint, setCopyingFingerprint] = useState(false);
   const [localError, setLocalError] = useState('');
@@ -145,36 +146,51 @@ export function SubmissionSealSection({
     latestSubmissionRaw && isPlainRecord(latestSubmissionRaw.post_seal_fingerprint)
       ? latestSubmissionRaw.post_seal_fingerprint
       : null;
-  const producedFpLine =
+  const producedFpEntry =
     producedFingerprint && isPlainRecord(producedFingerprint)
-      ? text(producedFingerprint.fingerprint)
-      : '';
+      ? object(producedFingerprint.entry)
+      : {};
+  const producedFpDetails = object(producedFpEntry.details);
+  const producedFpSubmissionId =
+    text(producedFingerprint?.submission_id) || text(producedFpDetails.submission_id);
+  const producedMatchesPostSeal =
+    Boolean(producedFingerprint && isPlainRecord(producedFingerprint)) &&
+    Boolean(producedFpSubmissionId) &&
+    (!latestSubmissionRaw ||
+      !text(latestSubmissionRaw.submission_id) ||
+      text(latestSubmissionRaw.submission_id) === producedFpSubmissionId);
+  const producedFpLine = producedMatchesPostSeal ? text(producedFingerprint?.fingerprint) : '';
   const postSealFpLine = text(latestPostSeal?.fingerprint) || producedFpLine;
   const postSealSpoken =
-    text(latestPostSeal?.spoken_summary) || text(producedFingerprint?.spoken_summary);
-  const postSealUtc = text(latestPostSeal?.captured_at) || text(producedFingerprint?.utc_time);
+    text(latestPostSeal?.spoken_summary) ||
+    (producedMatchesPostSeal ? text(producedFingerprint?.spoken_summary) : '');
+  const postSealUtc =
+    text(latestPostSeal?.captured_at) ||
+    (producedMatchesPostSeal ? text(producedFingerprint?.utc_time) : '');
 
   async function handleFileChange(event: ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
     const readId = ++fileReadIdRef.current;
+    setUploadedBase64('');
+    setUploadedFilename('');
+    setFileReading(false);
+    setFileErrorPending(false);
     setLocalError('');
     if (!file) {
-      setUploadedBase64('');
-      setUploadedFilename('');
       return;
     }
     const lower = file.name.toLowerCase();
     if (!lower.endsWith('.docx') && !lower.endsWith('.pdf')) {
       const msg = 'Submitted work attachment must be a .docx or .pdf file.';
+      setFileErrorPending(true);
       setLocalError(msg);
       announceError?.(msg);
       event.target.value = '';
-      setUploadedBase64('');
-      setUploadedFilename('');
       return;
     }
     if (file.size === 0) {
       const msg = 'The selected submitted file is empty.';
+      setFileErrorPending(true);
       setLocalError(msg);
       announceError?.(msg);
       event.target.value = '';
@@ -182,6 +198,7 @@ export function SubmissionSealSection({
     }
     if (file.size > MAX_BROWSER_SUBMISSION_BYTES) {
       const msg = `Browser upload limit is ${(MAX_BROWSER_SUBMISSION_BYTES / (1024 * 1024)).toFixed(0)} MiB. Enter a local file path instead for larger files.`;
+      setFileErrorPending(true);
       setLocalError(msg);
       announceError?.(msg);
       event.target.value = '';
@@ -193,13 +210,18 @@ export function SubmissionSealSection({
       if (!mountedRef.current || fileReadIdRef.current !== readId) return;
       setUploadedBase64(encodeBase64(new Uint8Array(buf)));
       setUploadedFilename(file.name);
+      setFileErrorPending(false);
       setNoFile(false);
       setSourcePath('');
     } catch {
       if (!mountedRef.current || fileReadIdRef.current !== readId) return;
       const msg = 'Could not read the selected submission file.';
+      setUploadedBase64('');
+      setUploadedFilename('');
+      setFileErrorPending(true);
       setLocalError(msg);
       announceError?.(msg);
+      event.target.value = '';
     } finally {
       if (mountedRef.current && fileReadIdRef.current === readId) {
         setFileReading(false);
@@ -257,6 +279,14 @@ export function SubmissionSealSection({
   function handleSealSubmit(event: FormEvent) {
     event.preventDefault();
     if (busy || sealingPending || fileReading || archived || !enabled || tampered) return;
+    if (!noFile && !sourcePath.trim() && fileErrorPending && !uploadedBase64) {
+      const msg =
+        localError ||
+        'Select a valid .docx or .pdf file, enter a local file path, or check Submitted without an attached file.';
+      setLocalError(msg);
+      announceError?.(msg);
+      return;
+    }
     if (!disclosureText.trim()) {
       const msg = 'Enter your finalized AI disclosure statement before sealing the submission.';
       setLocalError(msg);
@@ -291,6 +321,7 @@ export function SubmissionSealSection({
         setSourcePath('');
         setUploadedBase64('');
         setUploadedFilename('');
+        setFileErrorPending(false);
         if (fileInputRef.current) fileInputRef.current.value = '';
       },
       focusFallback: () => sealResultHeadingRef.current ?? headingRef.current,
@@ -487,10 +518,14 @@ export function SubmissionSealSection({
               onChange={(event) => {
                 const checked = event.target.checked;
                 setNoFile(checked);
+                fileReadIdRef.current += 1;
+                setFileReading(false);
+                setFileErrorPending(false);
                 if (checked) {
                   setUploadedBase64('');
                   setUploadedFilename('');
                   setSourcePath('');
+                  setLocalError('');
                   if (fileInputRef.current) fileInputRef.current.value = '';
                 }
               }}
@@ -534,8 +569,12 @@ export function SubmissionSealSection({
                   onChange={(event) => {
                     setSourcePath(event.target.value);
                     if (event.target.value.trim()) {
+                      fileReadIdRef.current += 1;
+                      setFileReading(false);
+                      setFileErrorPending(false);
                       setUploadedBase64('');
                       setUploadedFilename('');
+                      setLocalError('');
                       if (fileInputRef.current) fileInputRef.current.value = '';
                     }
                   }}

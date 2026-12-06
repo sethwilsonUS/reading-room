@@ -607,3 +607,424 @@ def test_tampered_chain_bundle_withholds_content(tmp_path: Path):
     assert bundle['manifest']['content_withheld'] is True
     assert bundle['manifest']['chain']['entries'][0]['redacted'] is True
     assert bundle['manifest']['chain']['entries'][0]['redaction_notice'] == REDACTED_BUNDLE_NOTICE
+    ver = verify_bundle_directory(
+        _write_dir_for_test(tmp_path / 'tampered-dir-check', bundle['files'])
+    )
+    assert ver['valid'] is False
+    assert ver['status'] == 'source_record_tampered'
+    assert ver['bundle_integrity_valid'] is True
+    assert ver['source_record_valid'] is False
+    assert any(iss['code'] == 'source_record_tampered' for iss in ver['issues'])
+
+
+def _write_dir_for_test(target: Path, files: dict[str, bytes]) -> Path:
+    for rel, raw in files.items():
+        dest = target / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(raw)
+    return target
+
+
+def test_audit_hardening_web_upload_limits_conflicts_and_permissions(tmp_path: Path, monkeypatch, capsys):
+    root, lib, _cid, pid = _setup_course_project(tmp_path)
+    app = create_app(lib)
+    client = TestClient(app, base_url='http://localhost')
+    headers = _csrf_headers(client)
+
+    # >32 KiB ordinary .pdf browser upload must bypass MAX_BODY (32,768) cleanly via allowlist.
+    big_pdf = b'%PDF-1.4\n' + (b'% Comment line for 48 KiB synthetic PDF\n' * 1200) + b'%%EOF\n'
+    assert len(big_pdf) > 40_000
+    b64_payload = base64.b64encode(big_pdf).decode('ascii')
+
+    conflict_resp = client.post(
+        f'/projects/{pid}/work-record/seal-submission',
+        json={
+            'fields': {
+                'disclosure_text': 'Should fail conflict check',
+                'source_path': str(tmp_path / 'other.pdf'),
+                'submitted_base64': b64_payload,
+                'submitted_filename': 'large-submission.pdf',
+            },
+        },
+        headers=headers,
+    )
+    assert conflict_resp.status_code == 400
+
+    ok_resp = client.post(
+        f'/api/ui/projects/{pid}/work-record/seal-submission',
+        json={
+            'fields': {
+                'disclosure_text': 'Large PDF submitted directly via Reading Room browser upload.',
+                'submitted_base64': b64_payload,
+                'submitted_filename': 'large-submission.pdf',
+            },
+        },
+        headers=headers,
+    )
+    assert ok_resp.status_code == 200, ok_resp.text
+    fp = ok_resp.json()['data']['produced_fingerprint']['fingerprint']
+
+    out_dir = tmp_path / 'private-bundle-dir'
+    code, _, err = _cli_main(
+        monkeypatch,
+        capsys,
+        root,
+        'work-record',
+        'export-bundle',
+        pid,
+        '--output-dir',
+        str(out_dir),
+    )
+    assert code == 0, err
+    assert stat.S_IMODE(out_dir.stat().st_mode) == 0o700
+    for item in out_dir.rglob('*'):
+        expected_mode = 0o700 if item.is_dir() else 0o600
+        assert stat.S_IMODE(item.stat().st_mode) == expected_mode, f'Unexpected mode on {item}'
+
+    ver = verify_bundle_directory(out_dir, fingerprint=fp)
+    assert ver['valid'] is True
+
+    # Fail closed if no-clobber directory rename is unsupported on filesystem.
+    import errno
+    from book_library import work_record_cli as wr_cli_mod
+
+    def _fail_rename_no_clobber(_src: str, _dst: Path) -> None:
+        raise OSError(errno.ENOTSUP, 'Operation not supported')
+
+    monkeypatch.setattr(wr_cli_mod, '_atomic_rename_no_clobber', _fail_rename_no_clobber)
+    with pytest.raises(ValueError, match='Cannot atomically write export directory without overwriting'):
+        wr_cli_mod._write_export_directory(tmp_path / 'fail-closed-dir', {'a.txt': b'hello'})
+
+
+def test_audit_hardening_redacted_derived_fields_assistive_opt_in_markdown_escape_and_notes_placement(tmp_path: Path):
+    from book_library.work_record.models import ASSISTIVE_TECHNOLOGY_DISCLOSURE_SENTENCE
+
+    _root, lib, _cid, pid = _setup_course_project(tmp_path)
+    wr = lib.work_record_store()
+
+    long_note = 'Long research note paragraph. ' + ('Evidence detail sentence. ' * 25)
+    wr.add_work_note(
+        pid,
+        note_category='reading',
+        note_date='2026-12-01',
+        source='Bookshare',
+        text=long_note,
+    )
+    manual_entry = wr.append(
+        pid,
+        actor=Actor.user(),
+        entry_type='manual_ai_entry',
+        category='ai_assistance',
+        attestation='user_attested',
+        summary='Used external helper for brainstorm.',
+        details={'tool': 'secret-tool-redacted', 'purpose': 'Brainstorming'},
+    )
+    tool_raw = manual_entry.details['tool']
+    lib.redact_work_record_entry(
+        pid,
+        entry_id=manual_entry.entry_id,
+        field='details.tool',
+        start=0,
+        end=len(tool_raw),
+        reason='Withheld external tool name',
+        export_scope='instructor-share',
+    )
+
+    draft_path = tmp_path / 'secret-draft-redacted.docx'
+    docx(draft_path, ['Copper birds sing near the harbour.'])
+    lib.record_proofread_pass(
+        pid,
+        agent_name='codex',
+        draft_path=draft_path,
+        edits_payload={
+            'edits': [
+                {
+                    'category': 'spelling',
+                    'before': 'harbour',
+                    'after': 'harbor',
+                    'anchor': 'harbour',
+                }
+            ],
+            'comments': [],
+        },
+    )
+    proof_pass = wr.inspect(pid)['proofreading_passes'][0]
+    snap_entry_id = proof_pass['snapshot_entry_id']
+    snap_sha = proof_pass['content_sha256']
+    # Also seal with Markdown link injection attempt in disclosure_text and ai_policy.
+    lib.update_project(
+        pid,
+        ai_policy='Follow [Course Policy](https://evil.example/policy) strictly.',
+        include_assistive_technology_disclosure=False,
+    )
+    lib.seal_work_record_submission(
+        pid,
+        disclosure_text='See ![badge](https://evil.example/img.png) and [site](https://evil.example).',
+    )
+
+    # First check unredacted snapshot SHA-256 (content_sha256) and default assistive setting (opt-in OFF) + Part 1 vs Part 2 Work note placement.
+    bundle_default = lib.export_submission_bundle(pid, fmt='dir', export_scope='instructor-share')
+    html_def = bundle_default['html']
+    md_def = bundle_default['markdown']
+    assert ASSISTIVE_TECHNOLOGY_DISCLOSURE_SENTENCE not in html_def
+    assert ASSISTIVE_TECHNOLOGY_DISCLOSURE_SENTENCE not in md_def
+    assert snap_sha in html_def
+    assert snap_sha in md_def
+    assert 'secret-tool-redacted' not in html_def
+    assert 'secret-tool-redacted' not in md_def
+    # Markdown blockquote links/images must be escaped, never live links.
+    assert '[Course Policy](https://evil.example/policy)' not in md_def
+    assert '![badge](https://evil.example/img.png)' not in md_def
+    assert '\\[Course Policy\\]' in md_def
+    assert '\\[badge\\]' in md_def
+    # Long Work note body must be in Appendix 2.4, NOT Part 1 summary!
+    part1_html = html_def.split('id="part-2-appendix"')[0]
+    part2_html = html_def.split('id="part-2-appendix"')[1]
+    assert 'Evidence detail sentence.' not in part1_html
+    assert 'Evidence detail sentence.' in part2_html
+    part1_md = md_def.split('## 2. Full Evidence Appendix')[0]
+    part2_md = md_def.split('## 2. Full Evidence Appendix')[1]
+    assert 'Evidence detail sentence.' not in part1_md
+    assert 'Evidence detail sentence.' in part2_md
+
+    # Redacting snapshot filename/entry hides secret-draft-redacted.docx in both HTML and Markdown!
+    lib.redact_work_record_entry(
+        pid,
+        entry_id=snap_entry_id,
+        field='details.filename',
+        start=0,
+        end=len('secret-draft-redacted.docx'),
+        reason='Hide draft filename',
+        export_scope='instructor-share',
+    )
+    bundle_red_snap = lib.export_submission_bundle(pid, fmt='dir', export_scope='instructor-share')
+    assert 'secret-draft-redacted.docx' not in bundle_red_snap['html']
+    assert 'secret-draft-redacted.docx' not in bundle_red_snap['markdown']
+
+    # Opt-in ON includes ASSISTIVE_TECHNOLOGY_DISCLOSURE_SENTENCE cleanly.
+    lib.update_project(pid, include_assistive_technology_disclosure=True)
+    bundle_optin = lib.export_submission_bundle(pid, fmt='dir', export_scope='instructor-share')
+    assert ASSISTIVE_TECHNOLOGY_DISCLOSURE_SENTENCE in bundle_optin['html']
+    assert ASSISTIVE_TECHNOLOGY_DISCLOSURE_SENTENCE in bundle_optin['markdown']
+
+
+def test_audit_hardening_agent_bounds_crash_recovery_and_corrupt_archive(tmp_path: Path, monkeypatch):
+    from book_library.agent_checkpoint import AgentCheckpoint
+
+    root, lib, _cid, pid = _setup_course_project(tmp_path)
+    lib.update_project(pid, ai_policy='Agent restriction: max excerpt 100 chars.', ai_policy_restrictions={'max_excerpt_chars': 100})
+
+    # Add finite float in entry details (#11) and verify it exports & verifies cleanly!
+    wr = lib.work_record_store()
+    wr.append(
+        pid,
+        actor=Actor.user(),
+        entry_type='author_note',
+        category='author_work',
+        attestation='user_attested',
+        summary='Calibrated score note.',
+        details={'confidence': 0.875, 'note': 'Safe note'},
+    )
+
+    sub_docx = tmp_path / 'final.docx'
+    docx(sub_docx, ['Essay text.'])
+    long_disc = 'Disclosure statement word ' * 20
+    long_note = 'Submission note word ' * 20
+    sealed = lib.seal_work_record_submission(
+        pid,
+        disclosure_text=long_disc,
+        note=long_note,
+        source_path=sub_docx,
+    )
+
+    # #3: AgentCheckpoint enforces project_excerpt_cap on submission_seal entry + submissions + latest_submission
+    snapshot = lib.project_work_record(pid)
+    bounded = AgentCheckpoint(lib, actor=Actor.agent('Codex'), project=lib.project(pid)).apply_work_record_bounds(snapshot)
+    assert bounded['bounded'] is True
+    assert len(bounded['latest_submission']['disclosure_text']) <= 100
+    assert len(bounded['submissions'][0]['disclosure_text']) <= 100
+    seal_entries = [e for e in bounded['entries'] if e['entry_type'] == 'submission_seal']
+    assert len(seal_entries[0]['details']['disclosure_text']) <= 100
+
+    # #11: Bundle with finite floats in entry details exports and verifies cleanly!
+    bundle = lib.export_submission_bundle(pid, fmt='zip')
+    assert verify_bundle_zip(bundle['zip_bytes'], fingerprint=sealed['fingerprint'])['valid'] is True
+
+    # #7: Preserve archived submission bytes if _fsync_dir fails right after batch_pending.json os.replace!
+    from book_library.work_record import store as wr_store_mod
+
+    orig_fsync_dir = wr_store_mod._fsync_dir
+    calls = {'failed': False}
+
+    def _fail_once_on_pending(path: Path) -> None:
+        pending_file = path / wr_store_mod.BATCH_PENDING_FILENAME
+        if pending_file.exists() and not calls['failed']:
+            calls['failed'] = True
+            raise OSError('Simulated fsync failure after os.replace')
+        orig_fsync_dir(path)
+
+    sub_docx2 = tmp_path / 'final2.docx'
+    docx(sub_docx2, ['Second submission.'])
+    monkeypatch.setattr(wr_store_mod, '_fsync_dir', _fail_once_on_pending)
+    with pytest.raises(OSError, match='Simulated fsync failure'):
+        wr.seal_submission(pid, disclosure_text='Second seal', source_path=sub_docx2)
+    monkeypatch.undo()
+    rec_res = wr.recover(pid)
+    assert rec_res.valid is True
+    inspected_after = wr.inspect(pid)
+    assert len(inspected_after['submissions']) == 2
+    sub2_id = inspected_after['submissions'][-1]['submission_id']
+    meta2, bytes2 = wr.read_submission_bytes(pid, sub2_id)
+    assert bytes2 == sub_docx2.read_bytes()
+    assert meta2.raw_filename == 'final2.docx'
+
+    # #12: Reconcile missing projects.json submitted metadata + idempotent retry after projects.json save failure.
+    from book_library import projects as proj_mod
+    raw_store = proj_mod.load_store(lib)
+    raw_store['projects'][pid]['submitted'] = False
+    raw_store['projects'][pid].pop('submitted_at', None)
+    raw_store['projects'][pid].pop('latest_submission_id', None)
+    proj_mod._save_store(lib, raw_store)
+
+    shown = lib.project(pid)
+    assert shown['submitted'] is True
+    assert shown['latest_submission_id'] == sub2_id
+    listed = {p['id']: p for p in lib.list_projects()}
+    assert listed[pid]['submitted'] is True
+
+    # Retrying identical seal reconciles projects.json without creating a 3rd seal!
+    retry_res = lib.seal_work_record_submission(
+        pid,
+        disclosure_text='Second seal',
+        source_path=sub_docx2,
+    )
+    assert retry_res['submission_id'] == sub2_id
+    assert len(wr.inspect(pid)['submissions']) == 2
+    assert proj_mod.load_store(lib)['projects'][pid]['submitted'] is True
+
+    # #13: Corrupt archived submission bytes on disk -> bundle marks archive_verified=False, omits corrupted bytes, fails verification!
+    sub_content_path = wr._submission_dir(pid, sub2_id) / SUBMISSION_RAW_FILENAME
+    sub_content_path.write_bytes(b'corrupted-bytes')
+    corrupt_bundle = lib.export_submission_bundle(pid, fmt='dir')
+    latest_manifest_seal = corrupt_bundle['manifest']['submission_seal']
+    assert latest_manifest_seal['archive_verified'] is False
+    assert latest_manifest_seal['integrity_error']
+    assert latest_manifest_seal['bundle_path'] is None
+    assert not any(p.startswith(f'submitted/{sub2_id}/') for p in corrupt_bundle['files'])
+    corrupt_ver = verify_bundle_directory(_write_dir_for_test(tmp_path / 'corrupt-sub-dir', corrupt_bundle['files']))
+    assert corrupt_ver['valid'] is False
+    assert any(iss['code'] == 'unverified_submission_archive' for iss in corrupt_ver['issues'])
+
+
+def test_audit_hardening_manifest_and_zip_verifier_checks(tmp_path: Path, monkeypatch):
+    from book_library.work_record import bundle as bundle_mod
+    from book_library.work_record.bundle import verify_bundle_manifest
+
+    _root, lib, _cid, pid = _setup_course_project(tmp_path)
+    att_file = tmp_path / 'notes.txt'
+    att_file.write_text('Attachment content', encoding='utf-8')
+    lib.attach_work_record_evidence(
+        pid,
+        att_file,
+        kind='process_evidence',
+        source_label='Process notes',
+        event_date='2026-12-01',
+    )
+    sub_docx = tmp_path / 'paper.docx'
+    docx(sub_docx, ['Paper body.'])
+    sealed = lib.seal_work_record_submission(pid, disclosure_text='Final statement.', source_path=sub_docx)
+    bundle = lib.export_submission_bundle(pid, fmt='dir')
+    base_files = dict(bundle['files'])
+    base_manifest = json.loads(base_files[BUNDLE_MANIFEST_FILENAME].decode('utf-8'))
+
+    def _check(m_obj: dict, f_map: dict[str, bytes]) -> dict:
+        return verify_bundle_manifest(
+            m_obj,
+            file_reader=lambda rel: f_map.get(rel),
+            present_paths=sorted(f_map),
+            fingerprint=sealed['fingerprint'],
+        )
+
+    assert _check(base_manifest, base_files)['valid'] is True
+
+    # #14: Missing index.html or index.md fails even if omitted from manifest['files']!
+    no_html_files = {k: v for k, v in base_files.items() if k != BUNDLE_HTML_FILENAME}
+    no_html_manifest = json.loads(json.dumps(base_manifest))
+    no_html_manifest['files'] = [f for f in no_html_manifest['files'] if f['path'] != BUNDLE_HTML_FILENAME]
+    res_no_html = _check(no_html_manifest, no_html_files)
+    assert res_no_html['valid'] is False
+    assert any(i['code'] == 'missing_bundle_html' for i in res_no_html['issues'])
+
+    # #17: HTML injection (onclick / javascript href / @import / missing CSP) rejected cleanly!
+    bad_html_files = dict(base_files)
+    bad_html = base_files[BUNDLE_HTML_FILENAME].decode('utf-8').replace('<body>', '<body onclick="alert(1)">')
+    bad_html_bytes = bad_html.encode('utf-8')
+    bad_html_files[BUNDLE_HTML_FILENAME] = bad_html_bytes
+    bad_html_manifest = json.loads(json.dumps(base_manifest))
+    for f in bad_html_manifest['files']:
+        if f['path'] == BUNDLE_HTML_FILENAME:
+            import hashlib
+            f['byte_size'] = len(bad_html_bytes)
+            f['sha256'] = hashlib.sha256(bad_html_bytes).hexdigest()
+    res_bad_html = _check(bad_html_manifest, bad_html_files)
+    assert res_bad_html['valid'] is False
+    assert any(i['code'] == 'unsafe_bundle_html' for i in res_bad_html['issues'])
+
+    # #1: Dropping unredacted attachment or tampering submission_seals against chain.entries fails!
+    dropped_att_manifest = json.loads(json.dumps(base_manifest))
+    dropped_att_manifest['attachments'] = []
+    res_dropped_att = _check(dropped_att_manifest, base_files)
+    assert res_dropped_att['valid'] is False
+    assert any(i['code'] == 'missing_attachment_metadata' for i in res_dropped_att['issues'])
+
+    tampered_seal_manifest = json.loads(json.dumps(base_manifest))
+    tampered_seal_manifest['submission_seals'][0]['file_sha256'] = '0' * 64
+    tampered_seal_manifest['submission_seal'] = tampered_seal_manifest['submission_seals'][-1]
+    res_tampered_seal = _check(tampered_seal_manifest, base_files)
+    assert res_tampered_seal['valid'] is False
+    assert any(i['code'] == 'submission_seal_chain_mismatch' for i in res_tampered_seal['issues'])
+
+    # #9: Spurious redacted=True on chain entry without active in-scope redaction fails!
+    forged_gap_manifest = json.loads(json.dumps(base_manifest))
+    c0 = forged_gap_manifest['chain']['entries'][0]
+    forged_gap_manifest['chain']['entries'][0] = {
+        'seq': c0['seq'],
+        'entry_id': c0['entry_id'],
+        'redacted': True,
+        'prev_hash': c0['prev_hash'],
+        'content_hash': c0['content_hash'],
+        'redaction_notice': REDACTED_BUNDLE_NOTICE,
+        'redaction_ids': ['wre_fake'],
+    }
+    res_forged_gap = _check(forged_gap_manifest, base_files)
+    assert res_forged_gap['valid'] is False
+    assert any(i['code'] == 'unjustified_redaction_gap' for i in res_forged_gap['issues'])
+
+    # #11: Structural float outside chain.entries[*].entry.details still fails!
+    bad_num_manifest = json.loads(json.dumps(base_manifest))
+    bad_num_manifest['redacted_entry_count'] = 0.5
+    res_bad_num = _check(bad_num_manifest, base_files)
+    assert res_bad_num['valid'] is False
+    assert any(i['code'] == 'invalid_manifest_number' for i in res_bad_num['issues'])
+
+    # #15: Duplicate ZIP member path rejected up front!
+    import warnings
+    dup_buf = io.BytesIO()
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', UserWarning)
+        with zipfile.ZipFile(dup_buf, 'w') as zf:
+            for rel, raw in base_files.items():
+                zf.writestr(rel, raw)
+            zf.writestr(BUNDLE_MANIFEST_FILENAME, base_files[BUNDLE_MANIFEST_FILENAME])
+    with pytest.raises(ValueError, match='duplicate member entry'):
+        verify_bundle_zip(dup_buf.getvalue())
+
+    # #16: Oversized manifest.json in ZIP rejected against MAX_MANIFEST_BYTES before reading!
+    orig_max = bundle_mod.MAX_MANIFEST_BYTES
+    monkeypatch.setattr(bundle_mod, 'MAX_MANIFEST_BYTES', 128)
+    try:
+        zip_bytes = bundle_mod.build_bundle_zip_bytes(base_files)
+        with pytest.raises(ValueError, match='exceeds maximum supported size'):
+            verify_bundle_zip(zip_bytes)
+    finally:
+        monkeypatch.setattr(bundle_mod, 'MAX_MANIFEST_BYTES', orig_max)

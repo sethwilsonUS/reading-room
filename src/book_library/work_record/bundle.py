@@ -29,8 +29,10 @@ from __future__ import annotations
 
 import errno
 import hashlib
+from html.parser import HTMLParser
 import io
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -91,6 +93,7 @@ from .models import (
     utc_now,
     validate_hex64,
     validate_identifier,
+    validate_submission_id,
 )
 from .pre_submission import compute_ai_activity_tallies
 from .proofreading import derive_proofreading_passes
@@ -109,6 +112,73 @@ _FILENAME_SLUG_RE = re.compile(r'[^a-z0-9]+')
 _SAFE_LEAF_RE = re.compile(r'[^A-Za-z0-9._-]+')
 _SCRIPT_TAG_RE = re.compile(r'<\s*script\b', re.IGNORECASE)
 _EXTERNAL_TAG_URL_RE = re.compile(r'''(?:href|src|action)\s*=\s*["']\s*(?:https?:|//)''', re.IGNORECASE)
+_UNSAFE_CSS_RE = re.compile(
+    r'(?<![a-z0-9-])(?:url\s*\(|@import\b|expression\s*\(|-moz-binding\s*:|behavior\s*:)',
+    re.IGNORECASE,
+)
+_ALLOWED_BUNDLE_HTML_TAGS: frozenset[str] = frozenset({
+    'html',
+    'head',
+    'meta',
+    'title',
+    'style',
+    'body',
+    'header',
+    'nav',
+    'main',
+    'footer',
+    'section',
+    'article',
+    'aside',
+    'div',
+    'h1',
+    'h2',
+    'h3',
+    'h4',
+    'h5',
+    'h6',
+    'p',
+    'a',
+    'ul',
+    'ol',
+    'li',
+    'dl',
+    'dt',
+    'dd',
+    'table',
+    'thead',
+    'tbody',
+    'tr',
+    'th',
+    'td',
+    'blockquote',
+    'pre',
+    'code',
+    'strong',
+    'em',
+    'span',
+    'del',
+    'ins',
+    'time',
+})
+_ALLOWED_BUNDLE_HTML_ATTRS: frozenset[str] = frozenset({
+    'lang',
+    'charset',
+    'name',
+    'content',
+    'http-equiv',
+    'class',
+    'id',
+    'href',
+    'role',
+    'aria-label',
+    'aria-labelledby',
+    'tabindex',
+    'scope',
+    'datetime',
+    'data-redaction-ids',
+    'data-speaker-role',
+})
 
 _MEDIA_TYPES_BY_EXT: dict[str, str] = {
     '.html': 'text/html; charset=utf-8',
@@ -235,15 +305,186 @@ def _normalize_entry_dict(entry: WorkRecordEntry) -> dict[str, Any]:
     return entry.to_dict()
 
 
-def _assert_no_floats(value: Any, path: str = 'manifest') -> None:
+def _is_safe_bundle_href(href: str) -> bool:
+    if not href or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in href):
+        return False
+    if href.startswith('#'):
+        return len(href) > 1 and ':' not in href
+    if ':' in href or '\\' in href or href.startswith('//'):
+        return False
+    try:
+        _validate_relative_bundle_path(href)
+    except ValueError:
+        return False
+    return True
+
+
+def _has_required_csp_directives(content: str) -> bool:
+    directives = {
+        part.strip().lower()
+        for part in content.split(';')
+        if part.strip()
+    }
+    return {
+        "default-src 'none'",
+        "style-src 'unsafe-inline'",
+        "base-uri 'none'",
+        "form-action 'none'",
+    }.issubset(directives)
+
+
+class _BundleHtmlValidator(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self.error: str | None = None
+        self.csp_values: list[str] = []
+        self._in_style = False
+        self._style_chunks: list[str] = []
+
+    def _set_error(self, message: str) -> None:
+        if self.error is None:
+            self.error = message
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self._check_tag(tag.lower(), attrs)
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self._check_tag(tag.lower(), attrs)
+
+    def handle_endtag(self, tag: str) -> None:
+        ltag = tag.lower()
+        if ltag == 'style':
+            self._in_style = False
+            css_raw = ''.join(self._style_chunks)
+            self._style_chunks.clear()
+            css_no_comments = re.sub(r'/\*.*?\*/', '', css_raw, flags=re.DOTALL)
+            if _UNSAFE_CSS_RE.search(css_no_comments):
+                self._set_error('Bundle index.html stylesheet contains disallowed url(), @import, or expression rules.')
+
+    def handle_data(self, data: str) -> None:
+        if self._in_style:
+            self._style_chunks.append(data)
+
+    def _check_tag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if self._in_style:
+            self._set_error('Bundle index.html contains nested markup inside <style>.')
+            return
+        if tag not in _ALLOWED_BUNDLE_HTML_TAGS:
+            self._set_error(f'Bundle index.html contains disallowed HTML tag <{tag}>.')
+            return
+        if tag == 'style':
+            self._in_style = True
+            self._style_chunks.clear()
+        attr_map: dict[str, str] = {}
+        for raw_key, raw_val in attrs:
+            key = raw_key.lower()
+            if key.startswith('on') or key not in _ALLOWED_BUNDLE_HTML_ATTRS:
+                self._set_error(f'Bundle index.html contains disallowed HTML attribute {key!r} on <{tag}>.')
+                return
+            attr_map[key] = '' if raw_val is None else raw_val
+        if 'href' in attr_map:
+            if tag != 'a':
+                self._set_error(f'Bundle index.html allows href only on <a>, not <{tag}>.')
+                return
+            href = attr_map['href'].strip()
+            if not _is_safe_bundle_href(href):
+                self._set_error(f'Bundle index.html contains disallowed href URL: {href!r}.')
+                return
+        if tag == 'meta':
+            http_eq = attr_map.get('http-equiv', '').strip().lower()
+            if http_eq == 'content-security-policy':
+                self.csp_values.append(attr_map.get('content', ''))
+            elif 'charset' not in attr_map and attr_map.get('name', '').strip().lower() != 'viewport':
+                self._set_error('Bundle index.html contains a disallowed <meta> tag.')
+
+
+def _validate_bundle_html(html_text: str) -> str | None:
+    if _SCRIPT_TAG_RE.search(html_text):
+        return 'Bundle index.html contains a disallowed <script> tag.'
+    if _EXTERNAL_TAG_URL_RE.search(html_text):
+        return 'Bundle index.html contains a disallowed external resource or link URL.'
+    validator = _BundleHtmlValidator()
+    try:
+        validator.feed(html_text)
+        validator.close()
+    except Exception as exc:
+        return f'Bundle index.html could not be parsed cleanly: {exc}'
+    if validator._in_style:
+        return 'Bundle index.html has an unclosed <style> block.'
+    if validator.error is not None:
+        return validator.error
+    if not any(_has_required_csp_directives(val) for val in validator.csp_values):
+        return 'Bundle index.html is missing the required offline Content-Security-Policy <meta> tag.'
+    return None
+
+
+def _assert_finite_numbers(value: Any, path: str) -> None:
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f'Bundle manifest contains a non-finite float at {path}.')
+        return
+    if isinstance(value, dict):
+        for key, item in value.items():
+            _assert_finite_numbers(item, f'{path}.{key}')
+    elif isinstance(value, list):
+        for idx, item in enumerate(value):
+            _assert_finite_numbers(item, f'{path}[{idx}]')
+
+
+def _assert_manifest_numbers(
+    value: Any,
+    path: str = 'manifest',
+    *,
+    allow_entry_details_floats: bool = True,
+) -> None:
     if isinstance(value, float):
         raise ValueError(f'Bundle manifest contains a disallowed float at {path}.')
     if isinstance(value, dict):
         for key, item in value.items():
-            _assert_no_floats(item, f'{path}.{key}')
+            child_path = f'{path}.{key}'
+            if (
+                allow_entry_details_floats
+                and key == 'details'
+                and path.startswith('manifest.chain.entries[')
+                and path.endswith('].entry')
+            ):
+                _assert_finite_numbers(item, child_path)
+            else:
+                _assert_manifest_numbers(item, child_path, allow_entry_details_floats=allow_entry_details_floats)
     elif isinstance(value, list):
         for idx, item in enumerate(value):
-            _assert_no_floats(item, f'{path}[{idx}]')
+            _assert_manifest_numbers(item, f'{path}[{idx}]', allow_entry_details_floats=allow_entry_details_floats)
+
+
+def _visible_manual_tools(
+    entries: Sequence[WorkRecordEntry],
+    *,
+    redacted_entry_ids: Mapping[str, list[str]],
+    entry_redactions: Mapping[tuple[str, str], list[ActiveRedaction]],
+    withhold_content: bool,
+) -> list[str]:
+    if withhold_content:
+        return []
+    tools: set[str] = set()
+    for entry in entries:
+        if entry.category != 'ai_assistance' or entry.entry_type != 'manual_ai_entry':
+            continue
+        if entry.entry_id in redacted_entry_ids:
+            continue
+        if not isinstance(entry.details, dict):
+            continue
+        raw_tool = entry.details.get('tool')
+        if not isinstance(raw_tool, str) or not raw_tool.strip():
+            continue
+        reds = entry_redactions.get((entry.entry_id, 'details.tool'), [])
+        if reds:
+            segs, _ = apply_redactions_to_segments(raw_tool, reds)
+            rendered = _segments_to_text(segs).strip()
+        else:
+            rendered = raw_tool.strip()
+        if rendered:
+            tools.add(rendered)
+    return sorted(tools)
 
 
 def _build_redacted_entry_set(matching_redactions: Sequence[ActiveRedaction]) -> dict[str, list[str]]:
@@ -353,10 +594,44 @@ def _redact_plain_if_entry_redacted(
     return text
 
 
+def _apply_entry_field_text(
+    entry_id: str,
+    field_path: str,
+    raw_val: str,
+    entry_redactions: Mapping[tuple[str, str], list[ActiveRedaction]],
+) -> str:
+    if not entry_id or not raw_val:
+        return raw_val
+    reds = entry_redactions.get((entry_id, field_path), [])
+    if not reds:
+        return raw_val
+    segs, _ = apply_redactions_to_segments(raw_val, reds)
+    return _segments_to_text(segs)
+
+
+def _assistive_technology_bundle_note(ctx: ExportContext) -> str:
+    if ctx.include_assistive_technology_disclosure:
+        return ASSISTIVE_TECHNOLOGY_DISCLOSURE_SENTENCE
+    return (
+        'Read-aloud and assistive-technology sessions are recorded as reading and '
+        'accessibility activity, never as AI assistance.'
+    )
+
+
+def _compact_note_category_summary(confirmed_notes: Sequence[dict[str, Any]]) -> str:
+    counts: dict[str, int] = {}
+    for note in confirmed_notes:
+        cat = str(note.get('note_category') or 'note')
+        label = WORK_NOTE_CATEGORY_LABELS.get(cat, cat.replace('_', ' '))
+        counts[label] = counts.get(label, 0) + 1
+    return ', '.join(f'{count} {label}' for label, count in sorted(counts.items()))
+
+
 def _build_bundle_seal_view(
     raw_seal: dict[str, Any],
     *,
     submission_files: Mapping[str, tuple[bytes, str]],
+    submission_statuses: Mapping[str, tuple[bool, str]] | None = None,
     redacted_entry_ids: Mapping[str, list[str]],
     withhold_content: bool,
 ) -> tuple[dict[str, Any], tuple[str, bytes, str, str] | None]:
@@ -416,8 +691,21 @@ def _build_bundle_seal_view(
     bundled_file: tuple[str, bytes, str, str] | None = None
     bundle_path: str | None = None
     integrity_error = str(raw_seal.get('integrity_error') or '')
+    if submission_statuses is not None and sub_id in submission_statuses:
+        archive_verified, status_err = submission_statuses[sub_id]
+        if status_err:
+            integrity_error = status_err
+    elif has_file:
+        if sub_id in submission_files and not integrity_error:
+            archive_verified = True
+        else:
+            archive_verified = False
+            if not integrity_error:
+                integrity_error = 'Archived submission file is missing or unverified.'
+    else:
+        archive_verified = True
 
-    if has_file and sub_id in submission_files and not integrity_error:
+    if has_file and archive_verified and sub_id in submission_files and not integrity_error:
         raw_bytes, archived_fn = submission_files[sub_id]
         ext = str(raw_seal.get('extension') or Path(archived_fn).suffix or '')
         leaf = _sanitize_bundle_leaf(archived_fn or str(raw_seal.get('raw_filename') or ''), sub_id, ext)
@@ -444,7 +732,7 @@ def _build_bundle_seal_view(
             'disclosure_text': raw_seal.get('disclosure_text') or '',
             'note': raw_seal.get('note') or '',
             'actor': raw_seal.get('actor'),
-            'archive_verified': bool(raw_seal.get('archive_verified', True)),
+            'archive_verified': bool(archive_verified),
             'integrity_error': integrity_error,
             'redacted': False,
             'post_seal_fingerprint': fp_view,
@@ -500,9 +788,10 @@ def _render_bundle_markdown(
             f'(redacted items carry only hashes and "{REDACTED_BUNDLE_NOTICE}")'
         )
     if ctx.ai_policy.strip():
-        lines.extend(['', '**Course or project AI policy:**', '', _md_blockquote(ctx.ai_policy.strip())])
+        lines.extend(['', '**Course or project AI policy:**', '', _md_escaped_blockquote(ctx.ai_policy.strip())])
 
     # Part 1: 1-page Hybrid Process Summary (Author FIRST -> AI Tallies -> Disclosure & Seal)
+    assistive_note = _assistive_technology_bundle_note(ctx)
     lines.extend([
         '',
         '---',
@@ -513,7 +802,7 @@ def _render_bundle_markdown(
         '',
         '### 1.1 Author’s own work',
         '',
-        f'> **Assistive technology note:** {ASSISTIVE_TECHNOLOGY_DISCLOSURE_SENTENCE}',
+        f'> **Assistive technology note:** {assistive_note}',
         '',
     ])
     author_entries = _author_work_entries(list(entries), notes_state)
@@ -528,37 +817,23 @@ def _render_bundle_markdown(
     decision_count = sum(1 for e in entries if e.entry_type == 'editorial_decision')
     read_aloud_count = sum(1 for e in entries if e.entry_type == 'read_aloud')
 
+    notes_summary_line = str(len(confirmed_notes))
+    if not withhold_content and confirmed_notes:
+        cat_summary = _compact_note_category_summary(confirmed_notes)
+        if cat_summary:
+            notes_summary_line = f'{len(confirmed_notes)} ({cat_summary}; full text in Appendix 2.4)'
+    elif withhold_content and confirmed_notes:
+        notes_summary_line = f'{len(confirmed_notes)} ({REDACTED_BUNDLE_NOTICE})'
+
     lines.extend([
         f'- **Author-attributed entries:** {len(author_entries)}',
-        f'- **Confirmed Work notes:** {len(confirmed_notes)}',
+        f'- **Confirmed Work notes:** {notes_summary_line}',
         f'- **Library reading / selections / verifications:** {read_units_count} marked read, {reading_opened_count} opened, {selection_count} selection(s), {quotation_verifications_count} quotation/citation verification(s)',
         f'- **Process-evidence attachments:** {len(process_atts)}',
         f'- **Draft snapshots & author editorial decisions:** {snapshot_count} snapshot(s), {decision_count} editorial decision(s)',
         f'- **Assistive technology (read-aloud, never AI assistance):** {read_aloud_count}',
         '',
     ])
-
-    if not withhold_content and confirmed_notes:
-        lines.append('**Confirmed Work notes (attested by author):**')
-        lines.append('')
-        for note in confirmed_notes:
-            if _note_has_redacted_entry(note, redacted_entry_ids):
-                lines.append(f'- Work note ({_md_code_span(str(note.get("note_id") or ""))}): {REDACTED_BUNDLE_NOTICE}')
-                continue
-            cat_text = _segments_to_text(_note_category_segments(note, entry_redactions))
-            date_text = _apply_note_field_redactions(
-                note, 'note_date', str(note.get('note_date') or ''), entry_redactions
-            )
-            body_text = _apply_note_field_redactions(
-                note, 'text', str(note.get('text') or ''), entry_redactions
-            )
-            src = str(note.get('source') or '').strip()
-            src_suffix = ''
-            if src:
-                src_text = _apply_note_field_redactions(note, 'source', src, entry_redactions)
-                src_suffix = f' [Source: {_md_inline(src_text)}]'
-            lines.append(f'- **{_md_inline(cat_text)}** ({_md_inline(date_text)}){src_suffix}: {_md_inline(body_text)}')
-        lines.append('')
 
     if process_atts:
         lines.append('**Process-evidence attachments:**')
@@ -589,15 +864,21 @@ def _render_bundle_markdown(
         f'selection: {breakdown.get("selection", 0)}, citation: {breakdown.get("citation", 0)}, '
         f'action: {breakdown.get("action", 0)})',
     ])
-    if latest_pre_sub is not None and not withhold_content:
+    if latest_pre_sub is not None:
         ps_eid = str(latest_pre_sub['entry_id'])
-        if ps_eid in redacted_entry_ids:
+        if withhold_content or ps_eid in redacted_entry_ids:
             lines.append(f'- **Pre-submission quotation check:** {REDACTED_BUNDLE_NOTICE}')
         else:
             ps_det = latest_pre_sub['details']
+            draft_fn = _apply_entry_field_text(
+                ps_eid,
+                'details.draft_filename',
+                str(ps_det.get('draft_filename') or 'draft'),
+                entry_redactions,
+            )
             ready_text = 'Ready (soft gate)' if ps_det.get('ready') else f'{ps_det.get("blocking_count", 0)} unacknowledged blocking item(s)'
             lines.append(
-                f'- **Pre-submission quotation check ({_md_inline(str(ps_det.get("draft_filename") or "draft"))}):** '
+                f'- **Pre-submission quotation check ({_md_inline(draft_fn)}):** '
                 f'{ps_det.get("quotation_count", 0)} quotation(s) checked, '
                 f'{ps_det.get("quotation_open_discrepancies", 0)} open discrepancy/ies, status: {_md_inline(ready_text)}'
             )
@@ -654,7 +935,7 @@ def _render_bundle_markdown(
                 lines.append(
                     f'- **Post-seal Record fingerprint (for LMS submission comment):** {_md_code_span(str(fp.get("fingerprint") or ""))}'
                 )
-        lines.extend(['', '**Finalized disclosure statement:**', '', _md_blockquote(str(latest_seal.get('disclosure_text') or ''))])
+        lines.extend(['', '**Finalized disclosure statement:**', '', _md_escaped_blockquote(str(latest_seal.get('disclosure_text') or ''))])
 
     # Part 2: Full Evidence Appendix
     lines.extend([
@@ -720,8 +1001,14 @@ def _render_bundle_markdown(
                 lines.append(f'- Pre-submission check #{e.seq} ({_md_code_span(e.entry_id)}): {REDACTED_BUNDLE_NOTICE}')
                 continue
             det = e.details
+            draft_fn = _apply_entry_field_text(
+                e.entry_id,
+                'details.draft_filename',
+                str(det.get('draft_filename') or ''),
+                entry_redactions,
+            )
             lines.append(
-                f'- **Check #{e.seq}** ({_md_inline(e.timestamp)}): checked `{_md_inline(str(det.get("draft_filename") or ""))}` '
+                f'- **Check #{e.seq}** ({_md_inline(e.timestamp)}): checked `{_md_inline(draft_fn)}` '
                 f'(SHA-256 {_md_code_span(str(det.get("draft_sha256") or ""))}), '
                 f'quotations checked={det.get("quotation_count", 0)}, open discrepancies={det.get("quotation_open_discrepancies", 0)}, '
                 f'blocking={det.get("blocking_count", 0)}, acknowledged={det.get("acknowledged_count", 0)}'
@@ -742,12 +1029,48 @@ def _render_bundle_markdown(
         lines.append('No proofreading passes recorded.')
     else:
         for p in passes:
-            lines.append(
-                f'#### Pass {_md_code_span(str(p.get("pass_id") or ""))} — {_md_inline(str(p.get("filename") or "draft"))} '
-                f'({_md_inline(str(p.get("snapshot_date") or ""))})'
-            )
-            lines.append('')
-            lines.append(f'- **Snapshot ID / SHA-256:** {_md_code_span(str(p.get("snapshot_id") or ""))} / {_md_code_span(str(p.get("snapshot_sha256") or ""))}')
+            snap_eid = str(p.get('snapshot_entry_id') or '')
+            snap_redacted = withhold_content or (bool(snap_eid) and snap_eid in redacted_entry_ids)
+            if snap_redacted:
+                lines.append(
+                    f'#### Pass {_md_code_span(str(p.get("pass_id") or ""))} — {REDACTED_BUNDLE_NOTICE}'
+                )
+                lines.append('')
+                if withhold_content:
+                    lines.append(f'- **Snapshot metadata:** {REDACTED_BUNDLE_NOTICE}')
+                else:
+                    lines.append(
+                        f'- **Snapshot SHA-256:** {_md_code_span(str(p.get("content_sha256") or ""))} '
+                        f'({REDACTED_BUNDLE_NOTICE})'
+                    )
+            else:
+                snap_fn = _apply_entry_field_text(
+                    snap_eid,
+                    'details.filename',
+                    str(p.get('filename') or 'draft'),
+                    entry_redactions,
+                )
+                snap_id = _apply_entry_field_text(
+                    snap_eid,
+                    'details.snapshot_id',
+                    str(p.get('snapshot_id') or ''),
+                    entry_redactions,
+                )
+                snap_date = _apply_entry_field_text(
+                    snap_eid,
+                    'details.snapshot_date',
+                    str(p.get('snapshot_date') or ''),
+                    entry_redactions,
+                )
+                lines.append(
+                    f'#### Pass {_md_code_span(str(p.get("pass_id") or ""))} — {_md_inline(snap_fn)} '
+                    f'({_md_inline(snap_date)})'
+                )
+                lines.append('')
+                lines.append(
+                    f'- **Snapshot ID / SHA-256:** {_md_code_span(snap_id)} / '
+                    f'{_md_code_span(str(p.get("content_sha256") or ""))}'
+                )
             edits = p.get('edits') or []
             if edits:
                 lines.append('- **Proposed mechanics edits & decisions:**')
@@ -756,9 +1079,12 @@ def _render_bundle_markdown(
                     if withhold_content or (eid and eid in redacted_entry_ids):
                         lines.append(f'  - Edit {_md_code_span(str(ed.get("edit_id") or ""))}: {REDACTED_BUNDLE_NOTICE}')
                         continue
+                    cat_txt = _apply_entry_field_text(eid, 'details.category', str(ed.get('category') or ''), entry_redactions)
+                    before_txt = _apply_entry_field_text(eid, 'details.before', str(ed.get('before') or ''), entry_redactions)
+                    after_txt = _apply_entry_field_text(eid, 'details.after', str(ed.get('after') or ''), entry_redactions)
                     lines.append(
-                        f'  - `{_md_inline(str(ed.get("category") or ""))}` [{_md_inline(str(ed.get("classification") or "pending"))}]: '
-                        f'"{_md_inline(str(ed.get("before") or ""))}" -> "{_md_inline(str(ed.get("after") or ""))}"'
+                        f'  - `{_md_inline(cat_txt)}` [{_md_inline(str(ed.get("classification") or "pending"))}]: '
+                        f'"{_md_inline(before_txt)}" -> "{_md_inline(after_txt)}"'
                     )
             comments = p.get('comments') or []
             if comments:
@@ -768,13 +1094,56 @@ def _render_bundle_markdown(
                     if withhold_content or (cid and cid in redacted_entry_ids):
                         lines.append(f'  - Comment {_md_code_span(str(cm.get("comment_id") or ""))}: {REDACTED_BUNDLE_NOTICE}')
                         continue
-                    lines.append(f'  - ({_md_inline(str(cm.get("topic") or "comment"))}) {_md_inline(str(cm.get("comment") or ""))}')
+                    topic_txt = _apply_entry_field_text(cid, 'details.topic', str(cm.get('topic') or 'comment'), entry_redactions)
+                    comment_txt = _apply_entry_field_text(cid, 'details.comment', str(cm.get('comment') or ''), entry_redactions)
+                    lines.append(f'  - ({_md_inline(topic_txt)}) {_md_inline(comment_txt)}')
             lines.append('')
     lines.append('')
 
-    # 2.4 Evidence attachments (bundled + inline)
+    # 2.4 Author Work notes (Confirmed & Pending)
     lines.extend([
-        '### 2.4 Evidence Attachments (Inline & Bundled Files)',
+        '### 2.4 Author Work Notes (Confirmed & Pending)',
+        '',
+    ])
+    if not confirmed_notes and not pending_notes:
+        lines.append('No author Work notes recorded.')
+    elif withhold_content:
+        lines.append(f'Work notes withheld: {REDACTED_BUNDLE_NOTICE}')
+    else:
+        for note in confirmed_notes:
+            if _note_has_redacted_entry(note, redacted_entry_ids):
+                lines.append(f'- Confirmed Work note ({_md_code_span(str(note.get("note_id") or ""))}): {REDACTED_BUNDLE_NOTICE}')
+                continue
+            cat_text = _segments_to_text(_note_category_segments(note, entry_redactions))
+            date_text = _apply_note_field_redactions(
+                note, 'note_date', str(note.get('note_date') or ''), entry_redactions
+            )
+            body_text = _apply_note_field_redactions(
+                note, 'text', str(note.get('text') or ''), entry_redactions
+            )
+            src = str(note.get('source') or '').strip()
+            src_suffix = ''
+            if src:
+                src_text = _apply_note_field_redactions(note, 'source', src, entry_redactions)
+                src_suffix = f' [Source: {_md_inline(src_text)}]'
+            lines.append(f'- **[Confirmed] {_md_inline(cat_text)}** ({_md_inline(date_text)}){src_suffix}: {_md_inline(body_text)}')
+        for note in pending_notes:
+            if _note_has_redacted_entry(note, redacted_entry_ids):
+                lines.append(f'- Pending Work note ({_md_code_span(str(note.get("note_id") or ""))}): {REDACTED_BUNDLE_NOTICE}')
+                continue
+            cat_text = _segments_to_text(_note_category_segments(note, entry_redactions))
+            date_text = _apply_note_field_redactions(
+                note, 'note_date', str(note.get('note_date') or ''), entry_redactions
+            )
+            body_text = _apply_note_field_redactions(
+                note, 'text', str(note.get('text') or ''), entry_redactions
+            )
+            lines.append(f'- **[Pending confirmation] {_md_inline(cat_text)}** ({_md_inline(date_text)}): {_md_inline(body_text)}')
+    lines.append('')
+
+    # 2.5 Evidence attachments (bundled + inline)
+    lines.extend([
+        '### 2.5 Evidence Attachments (Inline & Bundled Files)',
         '',
     ])
     att_by_id = {att.attachment_id: att for att in linked_attachments}
@@ -813,9 +1182,9 @@ def _render_bundle_markdown(
                 lines.append(_md_escaped_blockquote(_segments_to_text(segs)))
             lines.append('')
 
-    # 2.5 Linked conversations
+    # 2.6 Linked conversations
     lines.extend([
-        '### 2.5 Linked Agent Conversations (Complete Transcripts)',
+        '### 2.6 Linked Agent Conversations (Complete Transcripts)',
         '',
     ])
     if not linked_conversations:
@@ -881,9 +1250,9 @@ def _render_bundle_markdown(
                             lines.append(_md_verbatim_block(_segments_to_text(arg_segs)))
                     lines.append('')
 
-    # 2.6 Complete chronological timeline
+    # 2.7 Complete chronological timeline
     lines.extend([
-        '### 2.6 Complete Chronological Work-Record Timeline',
+        '### 2.7 Complete Chronological Work-Record Timeline',
         '',
     ])
     if not entries:
@@ -912,9 +1281,9 @@ def _render_bundle_markdown(
                 '',
             ])
 
-    # 2.7 Verification & Manifest summary
+    # 2.8 Verification & Manifest summary
     lines.extend([
-        '### 2.7 Chain, Redaction & Bundle Verification Summary',
+        '### 2.8 Chain, Redaction & Bundle Verification Summary',
         '',
         f'- **Verification status:** {_md_inline(_verification_label(verification))}',
         f'- **Entry count:** {verification.entry_count}',
@@ -1038,9 +1407,17 @@ def _render_bundle_html(
     decision_count = sum(1 for e in entries if e.entry_type == 'editorial_decision')
     read_aloud_count = sum(1 for e in entries if e.entry_type == 'read_aloud')
 
+    notes_summary_val = str(len(confirmed_notes))
+    if not withhold_content and confirmed_notes:
+        cat_summary = _compact_note_category_summary(confirmed_notes)
+        if cat_summary:
+            notes_summary_val = f'{len(confirmed_notes)} ({cat_summary}; full text in Appendix 2.4)'
+    elif withhold_content and confirmed_notes:
+        notes_summary_val = f'{len(confirmed_notes)} ({REDACTED_BUNDLE_NOTICE})'
+
     author_meta_pairs: list[tuple[str, str | _TrustedHtml]] = [
         ('Author-attributed entries', str(len(author_entries))),
-        ('Confirmed Work notes', str(len(confirmed_notes))),
+        ('Confirmed Work notes', notes_summary_val),
         (
             'Library reading & verifications',
             f'{read_units_count} marked read, {reading_opened_count} opened, '
@@ -1051,10 +1428,15 @@ def _render_bundle_html(
         ('Assistive technology (read-aloud)', f'{read_aloud_count} session(s) — never AI assistance'),
     ]
 
-    notes_cards_html = ''
-    if not withhold_content and confirmed_notes:
+    if not confirmed_notes and not pending_notes:
+        part2_notes_html = '<p class="muted">No author Work notes recorded.</p>'
+    elif withhold_content:
+        part2_notes_html = f'<div class="withheld-box">{_esc(REDACTED_BUNDLE_NOTICE)}</div>'
+    else:
         rendered_notes: list[str] = []
-        for idx, note in enumerate(confirmed_notes, start=1):
+        note_idx = 0
+        for note in confirmed_notes:
+            note_idx += 1
             if _note_has_redacted_entry(note, redacted_entry_ids):
                 rendered_notes.append(
                     f'<li><div class="withheld-box">Work note ({_html_code(str(note.get("note_id") or "")).html}): '
@@ -1064,13 +1446,30 @@ def _render_bundle_html(
                 rendered_notes.append(
                     _render_html_work_note(
                         note,
-                        index=idx,
+                        index=note_idx,
                         pending=False,
                         entry_redactions=entry_redactions,
                         withhold_content=False,
                     )
                 )
-        notes_cards_html = f'<ol class="entry-list">{"".join(rendered_notes)}</ol>'
+        for note in pending_notes:
+            note_idx += 1
+            if _note_has_redacted_entry(note, redacted_entry_ids):
+                rendered_notes.append(
+                    f'<li><div class="withheld-box">Pending Work note ({_html_code(str(note.get("note_id") or "")).html}): '
+                    f'{_esc(REDACTED_BUNDLE_NOTICE)}</div></li>'
+                )
+            else:
+                rendered_notes.append(
+                    _render_html_work_note(
+                        note,
+                        index=note_idx,
+                        pending=True,
+                        entry_redactions=entry_redactions,
+                        withhold_content=False,
+                    )
+                )
+        part2_notes_html = f'<ol class="entry-list">{"".join(rendered_notes)}</ol>'
 
     process_att_html = ''
     if process_atts:
@@ -1096,15 +1495,21 @@ def _render_bundle_html(
     breakdown = tallies.get('agent_cli_breakdown') or {}
     proof_totals = _format_proofread_totals(passes)
     pre_sub_summary = 'No recorded pre-submission check.'
-    if latest_pre_sub is not None and not withhold_content:
+    if latest_pre_sub is not None:
         ps_eid = str(latest_pre_sub['entry_id'])
-        if ps_eid in redacted_entry_ids:
+        if withhold_content or ps_eid in redacted_entry_ids:
             pre_sub_summary = REDACTED_BUNDLE_NOTICE
         else:
             ps_det = latest_pre_sub['details']
+            draft_fn = _apply_entry_field_text(
+                ps_eid,
+                'details.draft_filename',
+                str(ps_det.get('draft_filename') or 'draft'),
+                entry_redactions,
+            )
             ready_word = 'Ready (soft gate)' if ps_det.get('ready') else f'{ps_det.get("blocking_count", 0)} unacknowledged blocking item(s)'
             pre_sub_summary = (
-                f'{ps_det.get("draft_filename") or "draft"}: '
+                f'{draft_fn}: '
                 f'{ps_det.get("quotation_count", 0)} quotation(s) checked, '
                 f'{ps_det.get("quotation_open_discrepancies", 0)} open discrepancy/ies — {ready_word}'
             )
@@ -1260,10 +1665,16 @@ def _render_bundle_html(
                 )
             else:
                 det = e.details
+                draft_fn = _apply_entry_field_text(
+                    e.entry_id,
+                    'details.draft_filename',
+                    str(det.get('draft_filename') or 'draft'),
+                    entry_redactions,
+                )
                 ps_items.append(
                     f'<li><article class="entry-card"><h4>Pre-submission check #{e.seq}</h4>'
                     + _html_dl([
-                        ('Checked draft', str(det.get('draft_filename') or 'draft')),
+                        ('Checked draft', draft_fn),
                         ('Draft SHA-256', _html_code(str(det.get('draft_sha256') or ''))),
                         ('Timestamp (UTC)', _html_time(e.timestamp)),
                         ('Quotations checked', str(det.get('quotation_count', 0))),
@@ -1296,6 +1707,8 @@ def _render_bundle_html(
     else:
         pass_cards: list[str] = []
         for p in passes:
+            snap_eid = str(p.get('snapshot_entry_id') or '')
+            snap_redacted = withhold_content or (bool(snap_eid) and snap_eid in redacted_entry_ids)
             edits_html_list: list[str] = []
             for ed in p.get('edits') or []:
                 eid = str(ed.get('entry_id') or '')
@@ -1304,10 +1717,13 @@ def _render_bundle_html(
                         f'<li>{_html_code(str(ed.get("edit_id") or "")).html}: {_esc(REDACTED_BUNDLE_NOTICE)}</li>'
                     )
                 else:
+                    cat_txt = _apply_entry_field_text(eid, 'details.category', str(ed.get('category') or ''), entry_redactions)
+                    before_txt = _apply_entry_field_text(eid, 'details.before', str(ed.get('before') or ''), entry_redactions)
+                    after_txt = _apply_entry_field_text(eid, 'details.after', str(ed.get('after') or ''), entry_redactions)
                     edits_html_list.append(
-                        f'<li><strong>{_esc(str(ed.get("category") or ""))}</strong> '
+                        f'<li><strong>{_esc(cat_txt)}</strong> '
                         f'[{_esc(str(ed.get("classification") or "pending"))}]: '
-                        f'<del>{_esc(str(ed.get("before") or ""))}</del> → <ins>{_esc(str(ed.get("after") or ""))}</ins></li>'
+                        f'<del>{_esc(before_txt)}</del> → <ins>{_esc(after_txt)}</ins></li>'
                     )
             comments_html_list: list[str] = []
             for cm in p.get('comments') or []:
@@ -1317,22 +1733,44 @@ def _render_bundle_html(
                         f'<li>{_html_code(str(cm.get("comment_id") or "")).html}: {_esc(REDACTED_BUNDLE_NOTICE)}</li>'
                     )
                 else:
+                    topic_txt = _apply_entry_field_text(cid, 'details.topic', str(cm.get('topic') or 'comment'), entry_redactions)
+                    comment_txt = _apply_entry_field_text(cid, 'details.comment', str(cm.get('comment') or ''), entry_redactions)
                     comments_html_list.append(
-                        f'<li><strong>{_esc(str(cm.get("topic") or "comment"))}:</strong> {_esc(str(cm.get("comment") or ""))}</li>'
+                        f'<li><strong>{_esc(topic_txt)}:</strong> {_esc(comment_txt)}</li>'
                     )
             edits_block = f'<ul class="compact-list">{"".join(edits_html_list)}</ul>' if edits_html_list else '<p class="muted">No proposed mechanics edits.</p>'
             comments_block = f'<ul class="compact-list">{"".join(comments_html_list)}</ul>' if comments_html_list else ''
-            pass_cards.append(
-                f'<li><article class="entry-card"><h4>Pass {_html_code(str(p.get("pass_id") or "")).html} — {_esc(str(p.get("filename") or "draft"))}</h4>'
-                + _html_dl([
-                    ('Snapshot ID', _html_code(str(p.get('snapshot_id') or ''))),
-                    ('Snapshot SHA-256', _html_code(str(p.get('snapshot_sha256') or ''))),
-                    ('Snapshot date', str(p.get('snapshot_date') or '')),
-                ])
-                + edits_block
-                + comments_block
-                + '</article></li>'
-            )
+            if snap_redacted:
+                snap_dl_pairs: list[tuple[str, str | _TrustedHtml]] = (
+                    [('Snapshot metadata', REDACTED_BUNDLE_NOTICE)]
+                    if withhold_content
+                    else [
+                        ('Snapshot SHA-256', _html_code(str(p.get('content_sha256') or ''))),
+                        ('Snapshot metadata', REDACTED_BUNDLE_NOTICE),
+                    ]
+                )
+                pass_cards.append(
+                    f'<li><article class="entry-card"><h4>Pass {_html_code(str(p.get("pass_id") or "")).html} — {_esc(REDACTED_BUNDLE_NOTICE)}</h4>'
+                    + _html_dl(snap_dl_pairs)
+                    + edits_block
+                    + comments_block
+                    + '</article></li>'
+                )
+            else:
+                snap_fn = _apply_entry_field_text(snap_eid, 'details.filename', str(p.get('filename') or 'draft'), entry_redactions)
+                snap_id = _apply_entry_field_text(snap_eid, 'details.snapshot_id', str(p.get('snapshot_id') or ''), entry_redactions)
+                snap_date = _apply_entry_field_text(snap_eid, 'details.snapshot_date', str(p.get('snapshot_date') or ''), entry_redactions)
+                pass_cards.append(
+                    f'<li><article class="entry-card"><h4>Pass {_html_code(str(p.get("pass_id") or "")).html} — {_esc(snap_fn)}</h4>'
+                    + _html_dl([
+                        ('Snapshot ID', _html_code(snap_id)),
+                        ('Snapshot SHA-256', _html_code(str(p.get('content_sha256') or ''))),
+                        ('Snapshot date', snap_date),
+                    ])
+                    + edits_block
+                    + comments_block
+                    + '</article></li>'
+                )
         part2_proof_html = f'<ol class="entry-list">{"".join(pass_cards)}</ol>'
 
     # Part 2.4 Evidence attachments
@@ -1485,6 +1923,7 @@ def _render_bundle_html(
 <ul>
 <li><a href="#part-1-summary">1. Hybrid Process Summary</a></li>
 <li><a href="#part-2-appendix">2. Full Evidence Appendix</a></li>
+<li><a href="#appendix-notes">Work notes</a></li>
 <li><a href="#appendix-attachments">Attachments</a></li>
 <li><a href="#appendix-conversations">Linked conversations</a></li>
 <li><a href="#appendix-timeline">Full timeline</a></li>
@@ -1497,9 +1936,8 @@ def _render_bundle_html(
 <p class="scope-note">Author-attributed research, reading, notes, and editorial work appear first, followed by compact recorded AI tallies and the finalized AI disclosure statement.</p>
 <section id="summary-author-work" aria-labelledby="summary-author-heading">
 <h3 id="summary-author-heading">1.1 Author’s own work</h3>
-<p class="scope-note">{_esc(ASSISTIVE_TECHNOLOGY_DISCLOSURE_SENTENCE)}</p>
+<p class="scope-note">{_esc(_assistive_technology_bundle_note(ctx))}</p>
 {_html_dl(author_meta_pairs)}
-{notes_cards_html}
 {process_att_html}
 </section>
 <section id="summary-ai-tallies" aria-labelledby="summary-ai-heading">
@@ -1526,20 +1964,24 @@ def _render_bundle_html(
 <h3 id="appendix-proofreading-heading">2.3 Proofreading Passes, Proposed Edits &amp; Editorial Decisions</h3>
 {part2_proof_html}
 </section>
+<section id="appendix-notes" aria-labelledby="appendix-notes-heading">
+<h3 id="appendix-notes-heading">2.4 Author Work Notes (Confirmed &amp; Pending)</h3>
+{part2_notes_html}
+</section>
 <section id="appendix-attachments" aria-labelledby="appendix-attachments-heading">
-<h3 id="appendix-attachments-heading">2.4 Evidence Attachments (Inline &amp; Bundled Files)</h3>
+<h3 id="appendix-attachments-heading">2.5 Evidence Attachments (Inline &amp; Bundled Files)</h3>
 {part2_atts_html}
 </section>
 <section id="appendix-conversations" aria-labelledby="appendix-conversations-heading">
-<h3 id="appendix-conversations-heading">2.5 Linked Agent Conversations (Complete Transcripts)</h3>
+<h3 id="appendix-conversations-heading">2.6 Linked Agent Conversations (Complete Transcripts)</h3>
 {part2_convs_html}
 </section>
 <section id="appendix-timeline" aria-labelledby="appendix-timeline-heading">
-<h3 id="appendix-timeline-heading">2.6 Complete Chronological Work-Record Timeline</h3>
+<h3 id="appendix-timeline-heading">2.7 Complete Chronological Work-Record Timeline</h3>
 {part2_timeline_html}
 </section>
 <section id="appendix-verification" aria-labelledby="appendix-verification-heading">
-<h3 id="appendix-verification-heading">2.7 Chain, Redaction &amp; Bundle Verification Summary</h3>
+<h3 id="appendix-verification-heading">2.8 Chain, Redaction &amp; Bundle Verification Summary</h3>
 {_html_dl(verify_pairs)}
 {manifest_table_html}
 {issues_html}
@@ -1563,6 +2005,7 @@ def build_bundle_contents(
     linked_attachments: list[LinkedAttachmentExport] | None = None,
     attachment_files: Mapping[str, tuple[bytes, str]] | None = None,
     submission_files: Mapping[str, tuple[bytes, str]] | None = None,
+    submission_statuses: Mapping[str, tuple[bool, str]] | None = None,
     export_scope: str | None = None,
 ) -> dict[str, Any]:
     """Assemble ``index.html``, ``index.md``, bundled binaries, and ``manifest.json``."""
@@ -1661,6 +2104,7 @@ def build_bundle_contents(
         seal_view, bundled_sub = _build_bundle_seal_view(
             raw_seal,
             submission_files=sub_blobs,
+            submission_statuses=submission_statuses,
             redacted_entry_ids=redacted_entry_ids,
             withhold_content=withhold_content,
         )
@@ -1671,6 +2115,12 @@ def build_bundle_contents(
 
     notes_state = derive_work_notes(entries)
     tallies = compute_ai_activity_tallies(entries)
+    tallies['manual_tools'] = _visible_manual_tools(
+        entries,
+        redacted_entry_ids=redacted_entry_ids,
+        entry_redactions=entry_redactions,
+        withhold_content=withhold_content,
+    )
     passes = derive_proofreading_passes(entries)
     latest_pre_sub = _extract_latest_pre_submission(entries)
 
@@ -1736,10 +2186,9 @@ def build_bundle_contents(
         known_conv_ids=known_conv_ids,
         planned_file_digests=binary_digests,
     )
-    if _SCRIPT_TAG_RE.search(html_text):
-        raise ValueError('Refused to emit bundle HTML containing a <script> tag.')
-    if _EXTERNAL_TAG_URL_RE.search(html_text):
-        raise ValueError('Refused to emit bundle HTML containing an external resource or link URL.')
+    html_err = _validate_bundle_html(html_text)
+    if html_err is not None:
+        raise ValueError(f'Refused to emit unsafe bundle HTML: {html_err}')
 
     file_entries_raw[BUNDLE_MARKDOWN_FILENAME] = (
         md_text.encode('utf-8'),
@@ -1832,7 +2281,7 @@ def build_bundle_contents(
         'redactions': manifest_redactions,
         'files': all_file_digests,
     }
-    _assert_no_floats(manifest)
+    _assert_manifest_numbers(manifest)
     manifest_bytes = (json.dumps(manifest, indent=2, ensure_ascii=False, sort_keys=True) + '\n').encode('utf-8')
     if len(manifest_bytes) > MAX_MANIFEST_BYTES:
         raise ValueError(f'Bundle manifest exceeds maximum supported size of {MAX_MANIFEST_BYTES:,} bytes.')
@@ -1912,7 +2361,7 @@ def verify_bundle_manifest(
         }
 
     try:
-        _assert_no_floats(manifest)
+        _assert_manifest_numbers(manifest)
     except ValueError as exc:
         issues.append({'code': 'invalid_manifest_number', 'message': str(exc)})
 
@@ -1934,6 +2383,10 @@ def verify_bundle_manifest(
         chain = {}
 
     content_withheld = bool(manifest.get('content_withheld'))
+    ver_at_export = manifest.get('verification_at_export')
+    source_tampered = content_withheld or (
+        isinstance(ver_at_export, dict) and ver_at_export.get('valid') is False
+    )
     entries_list = chain.get('entries')
     if not isinstance(entries_list, list):
         issues.append({'code': 'invalid_chain_entries', 'message': 'Manifest chain.entries must be a list.'})
@@ -1944,6 +2397,13 @@ def verify_bundle_manifest(
         issues.append({'code': 'invalid_genesis_hash', 'message': 'Manifest chain genesis_hash mismatch.'})
 
     verified_by_seq: dict[int, str] = {}
+    parsed_unredacted: list[WorkRecordEntry] = []
+    redacted_chain_items: list[tuple[int, str, list[Any]]] = []
+    redacted_chain_entry_ids: set[str] = set()
+    max_redacted_seq = 0
+    unredacted_seals: list[WorkRecordEntry] = []
+    latest_attach_in_chain: dict[str, WorkRecordEntry] = {}
+    unlinked_in_chain: set[str] = set()
     last_timestamp = ''
     for idx, item in enumerate(entries_list, start=1):
         if not isinstance(item, dict):
@@ -1980,14 +2440,20 @@ def verify_bundle_manifest(
                     'message': f'Redacted entry #{idx} is missing the required redaction notice label.',
                     'seq': idx,
                 })
+            red_eid = str(item.get('entry_id') or '')
+            claimed_rids = list(item.get('redaction_ids') or [])
+            redacted_chain_items.append((idx, red_eid, claimed_rids))
+            if red_eid:
+                redacted_chain_entry_ids.add(red_eid)
+            max_redacted_seq = max(max_redacted_seq, idx)
             redacted_gaps.append({
                 'kind': 'entry',
                 'seq': idx,
-                'entry_id': str(item.get('entry_id') or ''),
+                'entry_id': red_eid,
                 'prev_hash': prev_hash,
                 'content_hash': content_hash,
                 'notice': REDACTED_BUNDLE_NOTICE,
-                'redaction_ids': list(item.get('redaction_ids') or []),
+                'redaction_ids': claimed_rids,
             })
             verified_by_seq[idx] = content_hash
             expected_prev = content_hash
@@ -2017,6 +2483,18 @@ def verify_bundle_manifest(
                 'message': f'Entry #{idx} content_hash failed SHA-256 recomputation.',
                 'seq': idx,
             })
+        parsed_unredacted.append(parsed_entry)
+        if parsed_entry.entry_type == 'submission_seal':
+            unredacted_seals.append(parsed_entry)
+        elif parsed_entry.entry_type == 'evidence_attached':
+            att_id = parsed_entry.details.get('attachment_id') if isinstance(parsed_entry.details, dict) else None
+            if isinstance(att_id, str) and att_id:
+                latest_attach_in_chain[att_id] = parsed_entry
+                unlinked_in_chain.discard(att_id)
+        elif parsed_entry.entry_type == 'evidence_unlinked':
+            att_id = parsed_entry.details.get('attachment_id') if isinstance(parsed_entry.details, dict) else None
+            if isinstance(att_id, str) and att_id:
+                unlinked_in_chain.add(att_id)
         last_timestamp = parsed_entry.timestamp
         verified_by_seq[idx] = content_hash
         expected_prev = content_hash
@@ -2090,10 +2568,16 @@ def verify_bundle_manifest(
                 continue
             if rel == BUNDLE_HTML_FILENAME:
                 html_str = raw_bytes.decode('utf-8', errors='replace')
-                if _SCRIPT_TAG_RE.search(html_str) or _EXTERNAL_TAG_URL_RE.search(html_str):
-                    issues.append({'code': 'unsafe_bundle_html', 'message': 'Bundle index.html contains disallowed active or external content.'})
+                html_err = _validate_bundle_html(html_str)
+                if html_err is not None:
+                    issues.append({'code': 'unsafe_bundle_html', 'message': html_err})
                     continue
             verified_file_count += 1
+
+    if BUNDLE_HTML_FILENAME not in files_by_path:
+        issues.append({'code': 'missing_bundle_html', 'message': f'Bundle manifest is missing required {BUNDLE_HTML_FILENAME!r}.'})
+    if BUNDLE_MARKDOWN_FILENAME not in files_by_path:
+        issues.append({'code': 'missing_bundle_markdown', 'message': f'Bundle manifest is missing required {BUNDLE_MARKDOWN_FILENAME!r}.'})
 
     if present_paths is not None:
         expected_set = set(files_by_path) | {BUNDLE_MANIFEST_FILENAME}
@@ -2102,46 +2586,223 @@ def verify_bundle_manifest(
         if stray:
             issues.append({'code': 'unexpected_bundle_files', 'message': f'Unexpected unindexed files in bundle: {", ".join(stray)}'})
 
-    # Attachments & redaction gaps
-    atts_list = manifest.get('attachments')
-    if isinstance(atts_list, list):
-        for att in atts_list:
-            if not isinstance(att, dict):
-                continue
-            if att.get('redacted') is True:
-                if att.get('bundle_path') is not None or att.get('redaction_notice') != REDACTED_BUNDLE_NOTICE:
-                    issues.append({'code': 'invalid_redacted_attachment', 'message': f'Redacted attachment {att.get("attachment_id")!r} invalid.'})
-                else:
-                    redacted_gaps.append({
-                        'kind': 'attachment',
-                        'attachment_id': str(att.get('attachment_id') or ''),
-                        'content_sha256': str(att.get('content_sha256') or ''),
-                        'notice': REDACTED_BUNDLE_NOTICE,
-                        'redaction_ids': list(att.get('redaction_ids') or []),
-                    })
-                continue
-            bpath = att.get('bundle_path')
-            if isinstance(bpath, str) and bpath:
-                fmeta = files_by_path.get(bpath)
-                if fmeta is None:
-                    issues.append({'code': 'missing_attachment_in_files', 'message': f'Attachment path {bpath!r} missing from files table.'})
-                elif fmeta.get('sha256') != att.get('content_sha256') or fmeta.get('byte_size') != att.get('byte_size'):
-                    issues.append({'code': 'attachment_manifest_mismatch', 'message': f'Attachment metadata mismatch for {bpath!r}.'})
+    # Derive active in-scope redactions from verified chain entries when content was not withheld
+    atts_list_raw = manifest.get('attachments')
+    atts_list = atts_list_raw if isinstance(atts_list_raw, list) else []
+    if atts_list_raw is not None and not isinstance(atts_list_raw, list):
+        issues.append({'code': 'invalid_attachments_list', 'message': 'Manifest attachments must be a list.'})
+    manifest_att_ids = {
+        str(att.get('attachment_id'))
+        for att in atts_list
+        if isinstance(att, dict) and isinstance(att.get('attachment_id'), str) and att.get('attachment_id')
+    }
+    derived_active_redactions: list[ActiveRedaction] = []
+    justified_entry_ids: dict[str, list[str]] = {}
+    justified_att_ids: dict[str, list[str]] = {}
+    if not content_withheld:
+        try:
+            _, derived_active_redactions = redactions_for_export(
+                parsed_unredacted,
+                export_scope=str(manifest.get('export_scope') or GLOBAL_EXPORT_SCOPE),
+                linked_conversation_ids=set(),
+                linked_attachment_ids=manifest_att_ids,
+            )
+            justified_entry_ids = _build_redacted_entry_set(derived_active_redactions)
+            justified_att_ids = _build_redacted_attachment_set(derived_active_redactions)
+        except ValueError as exc:
+            issues.append({'code': 'invalid_export_scope', 'message': f'Invalid manifest export_scope: {exc}'})
+        for seq_idx, red_eid, claimed_rids in redacted_chain_items:
+            expected_rids = justified_entry_ids.get(red_eid)
+            if not red_eid or not expected_rids:
+                issues.append({
+                    'code': 'unjustified_redaction_gap',
+                    'message': f'Redacted chain entry #{seq_idx} ({red_eid!r}) has no active in-scope redaction in the verified chain.',
+                    'seq': seq_idx,
+                })
+            elif not all(isinstance(r, str) for r in claimed_rids) or set(claimed_rids) != set(expected_rids):
+                issues.append({
+                    'code': 'redaction_ids_mismatch',
+                    'message': f'Redacted chain entry #{seq_idx} redaction_ids do not match active chain redactions.',
+                    'seq': seq_idx,
+                })
 
-    # Submission seal check
-    seal = manifest.get('submission_seal')
-    if isinstance(seal, dict):
-        if seal.get('redacted') is True:
-            if seal.get('bundle_path') is not None or seal.get('redaction_notice') != REDACTED_BUNDLE_NOTICE:
-                issues.append({'code': 'invalid_redacted_seal', 'message': 'Redacted submission_seal must withhold bundle_path and carry notice.'})
-        elif seal.get('has_submitted_file'):
-            bpath = seal.get('bundle_path')
-            if not isinstance(bpath, str) or bpath not in files_by_path:
-                issues.append({'code': 'missing_submitted_file_in_bundle', 'message': 'Sealed submitted file is missing from bundle files list.'})
+    # Attachments & redaction gaps checked against verified chain entries
+    manifest_atts_by_id: dict[str, dict[str, Any]] = {}
+    for att in atts_list:
+        if not isinstance(att, dict):
+            issues.append({'code': 'invalid_attachment_entry', 'message': 'Manifest attachment record must be an object.'})
+            continue
+        aid = att.get('attachment_id')
+        if not isinstance(aid, str) or not aid:
+            issues.append({'code': 'invalid_attachment_entry', 'message': 'Manifest attachment missing attachment_id.'})
+            continue
+        if aid in manifest_atts_by_id:
+            issues.append({'code': 'duplicate_attachment_metadata', 'message': f'Duplicate attachment record for {aid!r}.'})
+            continue
+        manifest_atts_by_id[aid] = att
+        chain_att = latest_attach_in_chain.get(aid)
+        if att.get('redacted') is True:
+            if att.get('bundle_path') is not None or att.get('redaction_notice') != REDACTED_BUNDLE_NOTICE:
+                issues.append({'code': 'invalid_redacted_attachment', 'message': f'Redacted attachment {aid!r} invalid.'})
             else:
-                fmeta = files_by_path[bpath]
-                if fmeta.get('sha256') != seal.get('file_sha256') or fmeta.get('byte_size') != seal.get('byte_size'):
-                    issues.append({'code': 'submitted_file_manifest_mismatch', 'message': 'Sealed submitted file SHA-256/size mismatch in files table.'})
+                if not content_withheld:
+                    att_claimed = att.get('redaction_ids')
+                    valid_att_rids = set(justified_att_ids.get(aid, []))
+                    if chain_att is not None and chain_att.entry_id in justified_entry_ids:
+                        valid_att_rids.update(justified_entry_ids[chain_att.entry_id])
+                    if not isinstance(att_claimed, list) or not att_claimed or not all(isinstance(r, str) for r in att_claimed):
+                        issues.append({'code': 'unjustified_redaction_gap', 'message': f'Redacted attachment {aid!r} lacks active redaction_ids.'})
+                    else:
+                        active_by_rid = {r.redaction_id: r for r in derived_active_redactions}
+                        justified_via_chain = all(
+                            rid in active_by_rid
+                            and (
+                                (active_by_rid[rid].target_kind == 'attachment' and active_by_rid[rid].attachment_id == aid)
+                                or (active_by_rid[rid].target_kind == 'entry' and active_by_rid[rid].entry_id in redacted_chain_entry_ids)
+                            )
+                            for rid in att_claimed
+                        )
+                        if not justified_via_chain:
+                            issues.append({'code': 'unjustified_redaction_gap', 'message': f'Redacted attachment {aid!r} has no active in-scope redaction.'})
+                    if chain_att is not None and aid not in unlinked_in_chain:
+                        cdet = chain_att.details
+                        if att.get('content_sha256') != cdet.get('content_sha256') or att.get('byte_size') != cdet.get('byte_size'):
+                            issues.append({'code': 'attachment_chain_mismatch', 'message': f'Redacted attachment {aid!r} digest/size mismatch vs chain.'})
+                redacted_gaps.append({
+                    'kind': 'attachment',
+                    'attachment_id': aid,
+                    'content_sha256': str(att.get('content_sha256') or ''),
+                    'notice': REDACTED_BUNDLE_NOTICE,
+                    'redaction_ids': list(att.get('redaction_ids') or []),
+                })
+            continue
+        if att.get('redacted') is not False:
+            issues.append({'code': 'invalid_attachment_entry', 'message': f'Attachment {aid!r} must specify boolean redacted.'})
+            continue
+        if not content_withheld:
+            if aid in justified_att_ids or (chain_att is not None and chain_att.entry_id in justified_entry_ids):
+                issues.append({'code': 'unapplied_attachment_redaction', 'message': f'Attachment {aid!r} has an active redaction but is not redacted.'})
+            if chain_att is None or aid in unlinked_in_chain:
+                issues.append({'code': 'unexpected_attachment_metadata', 'message': f'Attachment {aid!r} does not match a linked entry in the verified chain.'})
+            else:
+                cdet = chain_att.details
+                if (
+                    att.get('content_sha256') != cdet.get('content_sha256')
+                    or att.get('byte_size') != cdet.get('byte_size')
+                    or att.get('attached_seq') != chain_att.seq
+                ):
+                    issues.append({'code': 'attachment_chain_mismatch', 'message': f'Attachment {aid!r} metadata disagrees with verified chain entry #{chain_att.seq}.'})
+        bpath = att.get('bundle_path')
+        if not isinstance(bpath, str) or not bpath:
+            issues.append({'code': 'missing_attachment_in_files', 'message': f'Attachment {aid!r} has no bundled file path.'})
+        else:
+            fmeta = files_by_path.get(bpath)
+            if fmeta is None:
+                issues.append({'code': 'missing_attachment_in_files', 'message': f'Attachment path {bpath!r} missing from files table.'})
+            elif fmeta.get('sha256') != att.get('content_sha256') or fmeta.get('byte_size') != att.get('byte_size'):
+                issues.append({'code': 'attachment_manifest_mismatch', 'message': f'Attachment metadata mismatch for {bpath!r}.'})
+
+    if not content_withheld:
+        for aid, chain_att in latest_attach_in_chain.items():
+            if aid not in unlinked_in_chain and chain_att.seq > max_redacted_seq and aid not in manifest_atts_by_id:
+                issues.append({
+                    'code': 'missing_attachment_metadata',
+                    'message': f'Linked attachment {aid!r} (seq #{chain_att.seq}) is missing from manifest attachments.',
+                    'seq': chain_att.seq,
+                })
+
+    # Submission seals check against verified chain entries
+    seals_raw = manifest.get('submission_seals')
+    seals_list = seals_raw if isinstance(seals_raw, list) else []
+    if seals_raw is not None and not isinstance(seals_raw, list):
+        issues.append({'code': 'invalid_submission_seals_list', 'message': 'Manifest submission_seals must be a list.'})
+    manifest_seals_by_entry_id: dict[str, dict[str, Any]] = {}
+    unredacted_seal_entry_ids = {e.entry_id for e in unredacted_seals}
+    for m_seal in seals_list:
+        if not isinstance(m_seal, dict):
+            issues.append({'code': 'invalid_submission_seal', 'message': 'Manifest submission_seals item must be an object.'})
+            continue
+        seid = m_seal.get('seal_entry_id')
+        if not isinstance(seid, str) or not seid:
+            issues.append({'code': 'invalid_submission_seal', 'message': 'Manifest submission seal missing seal_entry_id.'})
+            continue
+        if seid in manifest_seals_by_entry_id:
+            issues.append({'code': 'duplicate_submission_seal', 'message': f'Duplicate submission seal {seid!r} in manifest.'})
+            continue
+        manifest_seals_by_entry_id[seid] = m_seal
+        if m_seal.get('redacted') is True:
+            if m_seal.get('bundle_path') is not None or m_seal.get('redaction_notice') != REDACTED_BUNDLE_NOTICE:
+                issues.append({'code': 'invalid_redacted_seal', 'message': f'Redacted submission seal {seid!r} must withhold bundle_path and carry notice.'})
+            if not content_withheld and (seid not in redacted_chain_entry_ids or seid not in justified_entry_ids):
+                issues.append({'code': 'unjustified_redaction_gap', 'message': f'Redacted submission seal {seid!r} has no active redaction in verified chain.'})
+        elif m_seal.get('redacted') is not False:
+            issues.append({'code': 'invalid_submission_seal', 'message': f'Submission seal {seid!r} must specify boolean redacted.'})
+        elif seid not in unredacted_seal_entry_ids:
+            issues.append({'code': 'unexpected_submission_seal', 'message': f'Submission seal {seid!r} is not present as an unredacted entry in the verified chain.'})
+
+    for seal_entry in unredacted_seals:
+        m_seal = manifest_seals_by_entry_id.get(seal_entry.entry_id)
+        if m_seal is None:
+            issues.append({
+                'code': 'missing_submission_seal_metadata',
+                'message': f'Submission seal #{seal_entry.seq} ({seal_entry.entry_id}) is missing from manifest submission_seals.',
+                'seq': seal_entry.seq,
+            })
+            continue
+        if m_seal.get('redacted') is True:
+            issues.append({
+                'code': 'seal_redacted_mismatch',
+                'message': f'Unredacted submission seal #{seal_entry.seq} is marked redacted in submission_seals.',
+                'seq': seal_entry.seq,
+            })
+            continue
+        sdet = seal_entry.details
+        expected_has_file = bool(sdet.get('has_submitted_file'))
+        if (
+            m_seal.get('submission_id') != sdet.get('submission_id')
+            or m_seal.get('seal_seq') != seal_entry.seq
+            or m_seal.get('seal_hash') != seal_entry.content_hash
+            or m_seal.get('sealed_head_seq') != sdet.get('sealed_head_seq')
+            or m_seal.get('sealed_head_hash') != sdet.get('sealed_head_hash')
+            or bool(m_seal.get('has_submitted_file')) != expected_has_file
+            or m_seal.get('submission_mode') != sdet.get('submission_mode')
+        ):
+            issues.append({
+                'code': 'submission_seal_chain_mismatch',
+                'message': f'Submission seal #{seal_entry.seq} metadata disagrees with verified chain entry.',
+                'seq': seal_entry.seq,
+            })
+            continue
+        if expected_has_file:
+            if m_seal.get('file_sha256') != sdet.get('file_sha256') or m_seal.get('byte_size') != sdet.get('byte_size'):
+                issues.append({
+                    'code': 'submission_seal_chain_mismatch',
+                    'message': f'Submission seal #{seal_entry.seq} file SHA-256/byte_size disagrees with verified chain entry.',
+                    'seq': seal_entry.seq,
+                })
+            elif m_seal.get('archive_verified') is not True:
+                issues.append({
+                    'code': 'unverified_submission_archive',
+                    'message': str(m_seal.get('integrity_error') or f'Submitted file for seal #{seal_entry.seq} failed archive verification.'),
+                    'seq': seal_entry.seq,
+                })
+            else:
+                bpath = m_seal.get('bundle_path')
+                if not isinstance(bpath, str) or bpath not in files_by_path:
+                    issues.append({'code': 'missing_submitted_file_in_bundle', 'message': f'Sealed submitted file for seal #{seal_entry.seq} is missing from bundle files list.', 'seq': seal_entry.seq})
+                else:
+                    fmeta = files_by_path[bpath]
+                    if fmeta.get('sha256') != sdet.get('file_sha256') or fmeta.get('byte_size') != sdet.get('byte_size'):
+                        issues.append({'code': 'submitted_file_manifest_mismatch', 'message': f'Sealed submitted file SHA-256/size mismatch in files table for seal #{seal_entry.seq}.', 'seq': seal_entry.seq})
+        elif m_seal.get('bundle_path') is not None:
+            issues.append({'code': 'unexpected_submitted_file_path', 'message': f'No-file submission seal #{seal_entry.seq} must not reference a bundle_path.', 'seq': seal_entry.seq})
+
+    top_seal = manifest.get('submission_seal')
+    if seals_list:
+        if top_seal != seals_list[-1]:
+            issues.append({'code': 'submission_seal_head_mismatch', 'message': 'Manifest submission_seal does not match latest entry in submission_seals.'})
+    elif top_seal is not None:
+        issues.append({'code': 'unexpected_submission_seal', 'message': 'Manifest submission_seal is present without submission_seals.'})
 
     # Optional Record fingerprint verification against bundled chain
     fp_result: dict[str, Any] | None = None
@@ -2170,9 +2831,25 @@ def verify_bundle_manifest(
             fp_result = {'valid': False, 'message': str(exc)}
             issues.append({'code': 'invalid_fingerprint', 'message': str(exc)})
 
+    bundle_issues = list(issues)
+    if source_tampered:
+        issues.append({
+            'code': 'source_record_tampered',
+            'message': 'Source work record failed integrity verification at export; bundle content was withheld.',
+        })
+
+    if source_tampered and not bundle_issues:
+        overall_status = 'source_record_tampered'
+    elif not issues:
+        overall_status = 'valid'
+    else:
+        overall_status = 'invalid'
+
     return {
         'valid': len(issues) == 0,
-        'status': 'valid' if len(issues) == 0 else 'invalid',
+        'status': overall_status,
+        'bundle_integrity_valid': len(bundle_issues) == 0,
+        'source_record_valid': not source_tampered,
         'record_id': record_id,
         'entry_count': expected_count,
         'verified_file_count': verified_file_count,
@@ -2266,6 +2943,8 @@ def verify_bundle_directory(
             'redacted_gaps': [],
             'verified_file_count': 0,
         }
+    if len(raw_manifest) > MAX_MANIFEST_BYTES:
+        raise ValueError(f'Bundle manifest exceeds maximum supported size of {MAX_MANIFEST_BYTES:,} bytes.')
     manifest_obj = parse_strict_json(raw_manifest.decode('utf-8'))
     return verify_bundle_manifest(
         manifest_obj,
@@ -2294,15 +2973,23 @@ def verify_bundle_zip(
 
 
 def _verify_open_zipfile(zf: zipfile.ZipFile, *, fingerprint: str | None = None) -> dict[str, Any]:
+    seen_names: set[str] = set()
     names: list[str] = []
+    info_by_name: dict[str, zipfile.ZipInfo] = {}
     for info in zf.infolist():
         if info.is_dir():
             continue
-        _validate_relative_bundle_path(info.filename)
+        clean_name = _validate_relative_bundle_path(info.filename)
+        if clean_name != info.filename:
+            raise ValueError(f'Bundle zip contains unsafe member path: {info.filename!r}')
+        if clean_name in seen_names:
+            raise ValueError(f'Bundle zip contains duplicate member entry: {clean_name!r}')
+        seen_names.add(clean_name)
         if stat.S_ISLNK(info.external_attr >> 16):
             raise ValueError(f'Bundle zip cannot contain symbolic link entry: {info.filename!r}')
-        names.append(info.filename)
-    if BUNDLE_MANIFEST_FILENAME not in names:
+        names.append(clean_name)
+        info_by_name[clean_name] = info
+    if BUNDLE_MANIFEST_FILENAME not in info_by_name:
         return {
             'valid': False,
             'status': 'invalid',
@@ -2310,7 +2997,13 @@ def _verify_open_zipfile(zf: zipfile.ZipFile, *, fingerprint: str | None = None)
             'redacted_gaps': [],
             'verified_file_count': 0,
         }
-    raw_manifest = zf.read(BUNDLE_MANIFEST_FILENAME)
+    manifest_info = info_by_name[BUNDLE_MANIFEST_FILENAME]
+    if manifest_info.file_size > MAX_MANIFEST_BYTES:
+        raise ValueError(f'Bundle manifest exceeds maximum supported size of {MAX_MANIFEST_BYTES:,} bytes.')
+    with zf.open(manifest_info, 'r') as manifest_stream:
+        raw_manifest = manifest_stream.read(MAX_MANIFEST_BYTES + 1)
+    if len(raw_manifest) > MAX_MANIFEST_BYTES:
+        raise ValueError(f'Bundle manifest exceeds maximum supported size of {MAX_MANIFEST_BYTES:,} bytes.')
     manifest_obj = parse_strict_json(raw_manifest.decode('utf-8'))
 
     def _zip_reader(rel: str) -> bytes | None:

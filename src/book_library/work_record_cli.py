@@ -167,7 +167,7 @@ def _write_export_bytes(path: Path, raw: bytes) -> int:
                     f'Export destination already exists ({resolved}). Choose a new file path instead of overwriting an existing file.'
                 ) from None
             except OSError as rename_exc:
-                if rename_exc.errno in (errno.EPERM, errno.EOPNOTSUPP, errno.EXDEV, errno.EINVAL, errno.ENOSYS):
+                if rename_exc.errno in (errno.EPERM, errno.EOPNOTSUPP, errno.ENOTSUP, errno.EXDEV, errno.EINVAL, errno.ENOSYS):
                     raise ValueError(
                         f'Cannot atomically write export without overwriting on this filesystem ({resolved}). '
                         'Choose a local filesystem path or omit --output to write to stdout.'
@@ -192,17 +192,24 @@ def _write_export_directory(dir_path: Path, files: Mapping[str, bytes]) -> int:
         )
     resolved.parent.mkdir(parents=True, exist_ok=True)
     staging = resolved.parent / f'.{resolved.name}.staging-{uuid.uuid4().hex[:8]}'
-    staging.mkdir(mode=0o755)
+    staging.mkdir(mode=0o700)
+    os.chmod(staging, 0o700)
     total_bytes = 0
     try:
         for relpath in sorted(files):
             parts = [p for p in relpath.split('/') if p]
             if not parts or any(p in ('.', '..') for p in parts):
                 raise ValueError(f'Unsafe relative bundle path: {relpath!r}')
-            target = staging.joinpath(*parts)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+            curr_dir = staging
+            for part in parts[:-1]:
+                curr_dir = curr_dir / part
+                if not curr_dir.exists():
+                    curr_dir.mkdir(mode=0o700)
+                    os.chmod(curr_dir, 0o700)
+            target = curr_dir / parts[-1]
+            fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
             with os.fdopen(fd, 'wb') as stream:
+                os.fchmod(stream.fileno(), 0o600)
                 raw = files[relpath]
                 stream.write(raw)
                 stream.flush()
@@ -211,10 +218,12 @@ def _write_export_directory(dir_path: Path, files: Mapping[str, bytes]) -> int:
         try:
             _atomic_rename_no_clobber(str(staging), resolved)
         except OSError as exc:
-            if exc.errno in (errno.EPERM, errno.EOPNOTSUPP, errno.EXDEV, errno.EINVAL, errno.ENOSYS):
-                os.rename(staging, resolved)
-            else:
-                raise
+            if exc.errno in (errno.EPERM, errno.EOPNOTSUPP, errno.ENOTSUP, errno.EXDEV, errno.EINVAL, errno.ENOSYS):
+                raise ValueError(
+                    f'Cannot atomically write export directory without overwriting on this filesystem ({resolved}). '
+                    'Choose a local filesystem path.'
+                ) from None
+            raise
     finally:
         if staging.exists():
             shutil.rmtree(staging, ignore_errors=True)

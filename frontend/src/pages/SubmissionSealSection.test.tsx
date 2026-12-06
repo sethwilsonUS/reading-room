@@ -151,4 +151,128 @@ describe('SubmissionSealSection', () => {
       ),
     );
   });
+
+  it('clears stale upload state on invalid/empty selection or mode switch and refuses broken file submit', async () => {
+    const runAction = vi.fn(async () => undefined);
+    const runDownload = vi.fn(async () => true);
+
+    render(
+      <SubmissionSealSection
+        project={buildBaseProject()}
+        workRecord={buildBaseWorkRecord()}
+        busy={false}
+        runAction={runAction}
+        runDownload={runDownload}
+      />,
+    );
+
+    const fileInput = screen.getByLabelText(/Attach final submitted file/i) as HTMLInputElement;
+    const validFile = new File(['valid-docx-bytes'], 'good-essay.docx', {
+      type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    });
+    Object.defineProperty(validFile, 'arrayBuffer', {
+      value: async () => new TextEncoder().encode('valid-docx-bytes').buffer,
+    });
+    fireEvent.change(fileInput, { target: { files: [validFile] } });
+    await waitFor(() => expect(screen.getByText('good-essay.docx')).toBeInTheDocument());
+
+    // Selecting an empty file must clear good-essay.docx and block submission with error alert.
+    const emptyFile = new File([], 'empty.docx', {
+      type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    });
+    fireEvent.change(fileInput, { target: { files: [emptyFile] } });
+    expect(screen.queryByText('good-essay.docx')).toBeNull();
+    expect(screen.getByRole('alert')).toHaveTextContent('The selected submitted file is empty.');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Mark submitted & seal record' }));
+    expect(runAction).not.toHaveBeenCalled();
+
+    // Selecting a valid file, then switching to sourcePath must clear uploaded file state.
+    fireEvent.change(fileInput, { target: { files: [validFile] } });
+    await waitFor(() => expect(screen.getByText('good-essay.docx')).toBeInTheDocument());
+
+    const pathInput = screen.getByLabelText(/Or local submitted file path/i);
+    fireEvent.change(pathInput, { target: { value: 'submission-draft.docx' } });
+    expect(screen.queryByText('good-essay.docx')).toBeNull();
+
+    // In-flight arrayBuffer read must be discarded when switching to noFile before read resolves.
+    let resolveDelayed!: (buf: ArrayBuffer) => void;
+    const delayedFile = new File(['delayed'], 'delayed.pdf', { type: 'application/pdf' });
+    Object.defineProperty(delayedFile, 'arrayBuffer', {
+      value: () =>
+        new Promise<ArrayBuffer>((resolve) => {
+          resolveDelayed = resolve;
+        }),
+    });
+    fireEvent.change(pathInput, { target: { value: '' } });
+    fireEvent.change(fileInput, { target: { files: [delayedFile] } });
+    fireEvent.click(screen.getByLabelText(/Submitted without an attached file/i));
+    resolveDelayed(new TextEncoder().encode('delayed').buffer);
+    await Promise.resolve();
+    expect(screen.queryByText('delayed.pdf')).toBeNull();
+  });
+
+  it('does not render an ordinary pre-seal WorkRecordSection fingerprint as a post-seal LMS fingerprint', () => {
+    const runAction = vi.fn(async () => undefined);
+    const runDownload = vi.fn(async () => true);
+
+    const { rerender } = render(
+      <SubmissionSealSection
+        project={buildBaseProject({ submitted: false })}
+        workRecord={buildBaseWorkRecord({ latest_submission: null })}
+        producedFingerprint={{
+          fingerprint:
+            'RRFP1 rec=0123456789abcdef seq=2 sha256=' +
+            'e'.repeat(64) +
+            ' utc=2026-12-06T02:00:00Z',
+          spoken_summary: 'Ordinary pre-seal fingerprint.',
+          utc_time: '2026-12-06T02:00:00Z',
+          entry: { entry_id: 'wre_plain', seq: 2, details: { fingerprinted_seq: 1 } },
+        }}
+        busy={false}
+        runAction={runAction}
+        runDownload={runDownload}
+      />,
+    );
+
+    expect(screen.queryByRole('heading', { name: 'Post-seal Record fingerprint' })).toBeNull();
+    expect(screen.queryByText(/Meant for your LMS submission comment/i)).toBeNull();
+
+    rerender(
+      <SubmissionSealSection
+        project={buildBaseProject({ submitted: true })}
+        workRecord={buildBaseWorkRecord({
+          latest_submission: {
+            submission_id: 'sub_aaaaaaaaaaaaaaaaaaaaaaaa',
+            seq: 3,
+            sealed_head_seq: 2,
+            sealed_head_hash: 'f'.repeat(64),
+            has_submitted_file: false,
+            submission_mode: 'no_file_attached',
+            disclosure_text: 'Sealed.',
+          },
+        })}
+        producedFingerprint={{
+          fingerprint:
+            'RRFP1 rec=0123456789abcdef seq=3 sha256=' +
+            '1'.repeat(64) +
+            ' utc=2026-12-06T02:05:00Z',
+          spoken_summary: 'Post-seal fingerprint.',
+          utc_time: '2026-12-06T02:05:00Z',
+          entry: {
+            entry_id: 'wre_postseal',
+            seq: 4,
+            details: { submission_id: 'sub_aaaaaaaaaaaaaaaaaaaaaaaa' },
+          },
+        }}
+        busy={false}
+        runAction={runAction}
+        runDownload={runDownload}
+      />,
+    );
+
+    expect(
+      screen.getByRole('heading', { name: 'Post-seal Record fingerprint' }),
+    ).toBeInTheDocument();
+  });
 });

@@ -1297,12 +1297,14 @@ def register_work_record_routes(app, library, page, form, call, identifier):
                 raise HTTPException(413, f'The submitted file exceeds the {MAX_SUBMISSION_BYTES:,}-byte safety limit.')
         if no_file and (raw_source_path or file_bytes is not None):
             raise HTTPException(400, 'Choose either submitting without a file or attaching a .docx/.pdf file, not both.')
+        if raw_source_path and file_bytes is not None:
+            raise HTTPException(400, 'Provide either a local file path or an uploaded file, not both.')
 
         sealed = await run_mutation(
             'seal_work_record_submission',
             cleaned_project_id,
             disclosure_text=disclosure_text,
-            source_path=None if (no_file or file_bytes is not None) else (raw_source_path or None),
+            source_path=None if no_file else (raw_source_path or None),
             file_bytes=None if no_file else file_bytes,
             filename=submitted_filename or None,
             note=note,

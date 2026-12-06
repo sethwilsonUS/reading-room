@@ -38,7 +38,7 @@ from .ai_policy import (
     validate_restrictions,
 )
 from .storage import atomic_json, now, stable, uid, writer
-from .work_record import Actor, WorkRecordIntegrityError, validate_producer
+from .work_record import Actor, WorkRecordIntegrityError, WorkRecordStore, validate_producer
 from .work_record.models import is_strict_int, validate_multiline
 
 SCHEMA_VERSION = 1
@@ -1536,6 +1536,39 @@ def unarchive_series(lib, series_id: str) -> dict[str, Any]:
 # Projects
 # ---------------------------------------------------------------------------
 
+def _reconcile_project_submission_state(lib, item: dict[str, Any], *, pending_delete: bool = False) -> dict[str, Any]:
+    if pending_delete:
+        return item
+    pid = item.get('id')
+    if not isinstance(pid, str) or not pid:
+        return item
+    wr_root = lib.state / 'work-records'
+    record_dir = wr_root / pid
+    try:
+        if record_dir.is_symlink() or not record_dir.is_dir():
+            return item
+        log_path = record_dir / 'entries.jsonl'
+        if log_path.is_symlink() or not log_path.is_file():
+            return item
+        latest_sub = WorkRecordStore(
+            wr_root, cli_root=getattr(lib, 'root', None)
+        ).read_latest_committed_submission_metadata(pid)
+    except (OSError, ValueError, WorkRecordIntegrityError):
+        return item
+    if not isinstance(latest_sub, dict):
+        return item
+    sealed_id = latest_sub.get('submission_id')
+    if not isinstance(sealed_id, str) or not sealed_id:
+        return item
+    sealed_ts = str(latest_sub.get('timestamp') or '')
+    if not item.get('submitted') or item.get('latest_submission_id') != sealed_id:
+        item['submitted'] = True
+        if sealed_ts:
+            item['submitted_at'] = sealed_ts
+        item['latest_submission_id'] = sealed_id
+    return item
+
+
 def list_projects(
     lib,
     *,
@@ -1561,14 +1594,26 @@ def list_projects(
             continue
         if standalone and (project.get('course_id') or project.get('series_id')):
             continue
-        items.append(_decorate_project(store, project))
+        decorated = _decorate_project(store, project)
+        items.append(
+            _reconcile_project_submission_state(
+                lib,
+                decorated,
+                pending_delete=bool(project.get('work_record_pending_delete')),
+            )
+        )
     items.sort(key=lambda p: (bool(p['archived']), p.get('title', '').casefold(), p['id']))
     return items
 
 
 def get_project(lib, project_id: str) -> dict[str, Any]:
     store = load_store(lib)
-    return _decorate_project(store, _require_project(store, project_id))
+    raw = _require_project(store, project_id)
+    return _reconcile_project_submission_state(
+        lib,
+        _decorate_project(store, raw),
+        pending_delete=bool(raw.get('work_record_pending_delete')),
+    )
 
 
 def _resolve_parent(

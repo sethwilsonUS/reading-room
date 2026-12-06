@@ -35,7 +35,7 @@ HERE = Path(__file__).parent
 COOKIE = "book_library_csrf"
 MAX_BODY = 32_768
 _QUOTATION_CHECK_UPLOAD_PATH_RE = re.compile(
-    r"^/(?:api(?:/ui)?/)?projects/[A-Za-z0-9_.:-]+/(?:quotation-check|work-record/pre-submission-check)$"
+    r"^/(?:api(?:/ui)?/)?projects/[A-Za-z0-9_.:-]+/(?:quotation-check|work-record/(?:pre-submission-check|seal-submission))$"
 )
 MODES = ("focused", "balanced", "exploratory")
 FACET_FIELDS = {"subjects", "disciplines", "themes", "motifs", "questions", "forms", "people", "places", "works", "artworks", "biblical_references", "periods", "cultures", "traditions", "media", "approaches"}
