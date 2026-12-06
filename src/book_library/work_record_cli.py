@@ -741,6 +741,29 @@ def run(lib, args) -> dict[str, Any]:
             raise ValueError(
                 'Provide --output-dir <bundle_dir>, --output <bundle.zip>, and/or --tampered-dir <tampered_dir> for sample-bundle.'
             )
+        targets_to_check: list[tuple[str, Path, bool]] = []
+        for flag_name, raw_target, is_dir in (
+            ('--output', args.output, False),
+            ('--output-dir', args.output_dir, True),
+            ('--tampered-dir', args.tampered_dir, True),
+        ):
+            if raw_target is None:
+                continue
+            expanded = raw_target.expanduser()
+            if expanded.is_symlink() or expanded.exists():
+                kind_word = 'directory' if is_dir else 'file'
+                raise ValueError(
+                    f'Sample bundle destination for {flag_name} already exists or is a symlink ({expanded}). '
+                    f'Choose a new {kind_word} path instead of overwriting an existing path.'
+                )
+            resolved = expanded.resolve(strict=False)
+            targets_to_check.append((flag_name, resolved, is_dir))
+        for idx, (flag_a, path_a, is_dir_a) in enumerate(targets_to_check):
+            for flag_b, path_b, is_dir_b in targets_to_check[idx + 1:]:
+                if path_a == path_b:
+                    raise ValueError(f'{flag_a} and {flag_b} must be distinct destination paths.')
+                if (is_dir_a and path_b.is_relative_to(path_a)) or (is_dir_b and path_a.is_relative_to(path_b)):
+                    raise ValueError(f'{flag_a} and {flag_b} cannot be nested inside each other.')
         from .sample_bundle import generate_sample_bundle_artifacts
         generated = generate_sample_bundle_artifacts()
         out_summary: dict[str, Any] = {

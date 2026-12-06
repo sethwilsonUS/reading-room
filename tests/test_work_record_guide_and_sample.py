@@ -4,11 +4,13 @@ from __future__ import annotations
 from html.parser import HTMLParser
 import importlib
 import json
+import os
 from pathlib import Path
 import re
 import shlex
 import shutil
 import sys
+import tempfile
 import typing
 
 import pytest
@@ -99,6 +101,7 @@ def test_guide_structure_accessibility_privacy_and_cli_examples():
     lower = guide_text.lower()
     assert 'stays in private storage on your own computer' in lower
     assert 'stays on the student\'s own computer' in lower
+    assert 'opaque record tag' in lower
     assert REDACTED_BUNDLE_NOTICE in guide_text
     for term in ('read-aloud', 'text recognition', 'screen readers', 'magnification', 'speech-to-text'):
         assert term in lower
@@ -106,13 +109,21 @@ def test_guide_structure_accessibility_privacy_and_cli_examples():
     for cause in ('altered', 'missing', 'rebuilt', 'not in this bundle'):
         assert f'`{cause}`' in instructors_part
     assert '1. **Read the one-page Hybrid Process Summary:**' in instructors_part
+    assert 'open `index.md` as plain text' in instructors_part.lower()
+    assert 'wait to open `index.html` in a browser until step 2 verifies' in instructors_part.lower()
     assert '2. **Open the verifier and pick the unzipped bundle folder:**' in instructors_part
     assert '3. **Optionally paste the Record fingerprint the student shared earlier:**' in instructors_part
     assert '4. **Open the Full Evidence Appendix only if a question remains:**' in instructors_part
+    assert 'manifest.files' in instructors_part
+    assert 'chain.entries' in instructors_part
     assert 'work-record-guide.md' in README_PATH.read_text(encoding='utf-8')
     assert 'work-record-guide.md' in USING_DOC_PATH.read_text(encoding='utf-8')
     assert 'work-record-guide.md' in FORMAT_DOC_PATH.read_text(encoding='utf-8')
     assert 'work-record-guide.md' in LIMITATIONS_DOC_PATH.read_text(encoding='utf-8')
+
+    # Root .gitattributes pins LF / -text for the checked-in sample bundle across platforms.
+    gitattributes = (REPO_ROOT / '.gitattributes').read_text(encoding='utf-8')
+    assert 'examples/work-record-sample-bundle/** -text' in gitattributes
 
     # Every `./bin/library ...` command documented in the guide must parse cleanly via cli.parser().
     cli_p = cli_parser()
@@ -142,11 +153,16 @@ def test_checked_in_sample_bundle_verifies_and_tampered_copy_fails(
         assert (SAMPLE_BUNDLE_DIR / required).is_file()
     assert not (SAMPLE_BUNDLE_DIR / 'work-record-verifier.html').exists()
 
-    # Check repo hygiene inside the checked-in sample bundle (no symlinks, scripts, external URLs, or binary docs).
+    # Check repo hygiene inside the checked-in sample bundle (no symlinks, scripts, external URLs, temp paths, or binary docs).
+    temp_markers = ('/var/folders/', '/private/var/', 'reading-room-sample-bundle-', tempfile.gettempdir())
     for item in SAMPLE_BUNDLE_DIR.rglob('*'):
         assert not item.is_symlink()
         if item.is_file():
             assert item.suffix.lower() not in {'.docx', '.pdf', '.zip', '.sqlite', '.sqlite3', '.db'}
+            if item.name in {BUNDLE_MANIFEST_FILENAME, BUNDLE_MARKDOWN_FILENAME, BUNDLE_HTML_FILENAME}:
+                text = item.read_text(encoding='utf-8')
+                for marker in temp_markers:
+                    assert marker not in text, f'{item.name} disclosed host temp path {marker!r}'
 
     inspector = _SampleHtmlSafetyParser()
     inspector.feed((SAMPLE_BUNDLE_DIR / BUNDLE_HTML_FILENAME).read_text(encoding='utf-8'))
@@ -251,6 +267,11 @@ def test_sample_bundle_cli_command_and_no_clobber_and_launcher(
     assert not (out_dir / 'work-record-verifier.html').exists()
     html_text = (out_dir / BUNDLE_HTML_FILENAME).read_text(encoding='utf-8')
     md_text = (out_dir / BUNDLE_MARKDOWN_FILENAME).read_text(encoding='utf-8')
+    manifest_text = (out_dir / BUNDLE_MANIFEST_FILENAME).read_text(encoding='utf-8')
+    for marker in ('/var/folders/', '/private/var/', 'reading-room-sample-bundle-', tempfile.gettempdir(), str(tmp_path)):
+        assert marker not in manifest_text
+        assert marker not in md_text
+        assert marker not in html_text
     assert '<script' not in html_text.lower()
     assert REDACTED_BUNDLE_NOTICE in md_text
     assert '1 quotation(s) checked, 0 open discrepancy/ies, status: Ready (soft gate)' in md_text
@@ -267,7 +288,7 @@ def test_sample_bundle_cli_command_and_no_clobber_and_launcher(
     assert tampered_res['valid'] is False
     assert 'altered' in tampered_res['report']['overall']['causes']
 
-    # No-clobber guard refuses overwriting existing destinations.
+    # No-clobber guard refuses overwriting existing destinations and nested/duplicate targets upfront with zero partial output.
     code_dup, _out_dup, err_dup = _cli_main(
         monkeypatch,
         capsys,
@@ -279,6 +300,55 @@ def test_sample_bundle_cli_command_and_no_clobber_and_launcher(
     )
     assert code_dup == 1
     assert 'already exists' in err_dup
+
+    nested_parent = tmp_path / 'nested-parent'
+    nested_child = nested_parent / 'tampered'
+    code_nested, _out_nested, err_nested = _cli_main(
+        monkeypatch,
+        capsys,
+        'work-record',
+        'sample-bundle',
+        '--output-dir',
+        str(nested_parent),
+        '--tampered-dir',
+        str(nested_child),
+        '--json',
+    )
+    assert code_nested == 1
+    assert 'nested' in err_nested
+    assert not nested_parent.exists()
+
+    partial_new = tmp_path / 'partial-new'
+    code_partial, _out_partial, err_partial = _cli_main(
+        monkeypatch,
+        capsys,
+        'work-record',
+        'sample-bundle',
+        '--output-dir',
+        str(partial_new),
+        '--tampered-dir',
+        str(out_dir),
+        '--json',
+    )
+    assert code_partial == 1
+    assert 'already exists' in err_partial
+    assert not partial_new.exists()
+
+    dup_dir = tmp_path / 'dup-dir'
+    code_same, _out_same, err_same = _cli_main(
+        monkeypatch,
+        capsys,
+        'work-record',
+        'sample-bundle',
+        '--output-dir',
+        str(dup_dir),
+        '--tampered-dir',
+        str(dup_dir),
+        '--json',
+    )
+    assert code_same == 1
+    assert 'distinct' in err_same
+    assert not dup_dir.exists()
 
     # Plain-text output mode prints clear human-readable summary.
     out_dir_2 = tmp_path / 'generated-sample-2'

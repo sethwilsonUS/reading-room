@@ -271,6 +271,7 @@ def generate_sample_bundle_artifacts() -> dict[str, Any]:
             kind='process_evidence',
             source_label='Working outline',
             event_date='2026-12-01',
+            display_source_path='sample-project/outline-notes.md',
         )
 
         # Share an early milestone Record fingerprint before AI proofreading / later entries.
@@ -297,6 +298,7 @@ def generate_sample_bundle_artifacts() -> dict[str, Any]:
             fmt='codex',
             title='Chicago Punctuation Check',
             project_ids=[pid],
+            display_source_path='sample-project/sample-codex-session.jsonl',
         )
 
         ext_chat_file = tmp_path / 'external-brainstorm-scratch.txt'
@@ -311,6 +313,7 @@ def generate_sample_bundle_artifacts() -> dict[str, Any]:
             kind='external_chat',
             source_label='External web assistant scratchpad',
             event_date='2026-12-02',
+            display_source_path='sample-project/external-brainstorm-scratch.txt',
         )
         ext_att_id = ext_att['attachment']['attachment_id']
         lib.redact_work_record_attachment(
@@ -353,7 +356,12 @@ def generate_sample_bundle_artifacts() -> dict[str, Any]:
                 ('', 'Careful readers seperate a quotation from an interpretation.'),
             ],
         )
-        snap = lib.snapshot_proofread_draft(pid, draft_path=draft_v1, agent_name='codex')
+        snap = lib.snapshot_proofread_draft(
+            pid,
+            draft_path=draft_v1,
+            agent_name='codex',
+            display_source_path='sample-project/draft-v1.docx',
+        )
         edits_payload = {
             'edits': [
                 {

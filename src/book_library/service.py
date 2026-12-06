@@ -3334,7 +3334,7 @@ class Library:
             timestamp=timestamp,
         )
 
-    def attach_work_record_evidence(self, project_id, source_path, *, kind, source_label, event_date=None, note='', actor=None, producer='reading_room', archived_at=None, timestamp=None, max_bytes=None):
+    def attach_work_record_evidence(self, project_id, source_path, *, kind, source_label, event_date=None, note='', actor=None, producer='reading_room', archived_at=None, timestamp=None, max_bytes=None, display_source_path=None):
         from .work_records import attach_work_record_evidence
         return attach_work_record_evidence(
             self,
@@ -3349,6 +3349,7 @@ class Library:
             archived_at=archived_at,
             timestamp=timestamp,
             max_bytes=max_bytes,
+            display_source_path=display_source_path,
         )
 
     def unlink_work_record_evidence(self, project_id, attachment_id, *, reason='', actor=None, producer='reading_room', timestamp=None):
@@ -3561,6 +3562,7 @@ class Library:
         producer='reading_room',
         imported_at=None,
         timestamp=None,
+        display_source_path=None,
     ):
         from .work_records import import_work_record_conversation
         return import_work_record_conversation(
@@ -3574,6 +3576,7 @@ class Library:
             producer=producer,
             imported_at=imported_at,
             timestamp=timestamp,
+            display_source_path=display_source_path,
         )
 
     def link_work_record_conversation(
@@ -3633,6 +3636,7 @@ class Library:
         draft_path,
         agent_name=None,
         producer='reading_room',
+        display_source_path=None,
     ):
         from .work_records import capture_proofread_draft_snapshot
         return capture_proofread_draft_snapshot(
@@ -3641,6 +3645,7 @@ class Library:
             draft_path=draft_path,
             agent_name=agent_name,
             producer=producer,
+            display_source_path=display_source_path,
         )
 
     def record_proofread_pass(

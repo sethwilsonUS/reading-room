@@ -1,6 +1,7 @@
 {
   "files": [
     ".gitignore",
+    ".gitattributes",
     ".env.example",
     ".release-files.json",
     "pyproject.toml",
