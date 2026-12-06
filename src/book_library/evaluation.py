@@ -12,6 +12,7 @@ import contextlib
 from dataclasses import dataclass, field
 import errno
 import fcntl
+import gc
 import hashlib
 import json
 import math
@@ -19,6 +20,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import sys
 import tempfile
 import time
 from typing import Any, Callable
@@ -3370,8 +3372,32 @@ def evaluate_golden_set(
 
     from . import local_embeddings as le
 
+    query_memory_scope_note = (
+        'Cumulative process high-water RSS across sequential engines in one process; '
+        'not an isolated per-engine memory measurement (run each candidate in a separate process for isolated RSS).'
+    )
+
     with track_requests() as paid_counter:
+        prev_local_cid: str | None = None
         for spec in specs:
+            raw_cid = (
+                spec.metadata.get('candidate_id') or spec.metadata.get('local_candidate')
+                if isinstance(spec.metadata, dict)
+                else None
+            )
+            cur_local_cid = raw_cid if isinstance(raw_cid, str) and raw_cid else None
+            if prev_local_cid is not None and cur_local_cid != prev_local_cid:
+                le.clear_encoder_cache()
+                gc.collect()
+                torch_mod = sys.modules.get('torch')
+                mps_mod = getattr(torch_mod, 'mps', None) if torch_mod is not None else None
+                if mps_mod is not None and callable(getattr(mps_mod, 'empty_cache', None)):
+                    try:
+                        mps_mod.empty_cache()
+                    except Exception:
+                        pass
+                prev_local_cid = None
+
             answerable_rows: list[dict[str, Any]] = []
             no_support_rows: list[dict[str, Any]] = []
             engine_metadata: dict[str, Any] = _ensure_finite_json_value(dict(spec.metadata), f'engine.{spec.name}.metadata')
@@ -3615,6 +3641,16 @@ def evaluate_golden_set(
                     f'Engine "{spec.name}" could not evaluate {overall["errored_queries"]} answerable '
                     f'{"query" if overall["errored_queries"] == 1 else "queries"}.'
                 )
+            if no_support_summary['uncached_queries']:
+                warnings.append(
+                    f'Engine "{spec.name}" skipped {no_support_summary["uncached_queries"]} uncached no_support '
+                    f'{"query" if no_support_summary["uncached_queries"] == 1 else "queries"} in cached-only mode; no paid requests were sent.'
+                )
+            if no_support_summary['errored_queries']:
+                warnings.append(
+                    f'Engine "{spec.name}" could not evaluate {no_support_summary["errored_queries"]} no_support '
+                    f'{"query" if no_support_summary["errored_queries"] == 1 else "queries"}.'
+                )
             for engine_warning in engine_warnings:
                 formatted_w = f'Engine "{spec.name}": {engine_warning}'
                 if formatted_w not in warnings:
@@ -3629,6 +3665,8 @@ def evaluate_golden_set(
                 'warnings': engine_warnings,
                 'index_metrics': _collect_engine_index_metrics(lib, spec),
                 'query_memory': {
+                    'measurement_scope': 'cumulative_process_rss',
+                    'note': query_memory_scope_note,
                     'peak_rss_bytes': query_mem['peak_rss_bytes'],
                     'peak_rss_delta_bytes': query_mem['peak_rss_delta_bytes'],
                     'tracemalloc_peak_bytes': query_mem['tracemalloc_peak_bytes'],
@@ -3641,6 +3679,8 @@ def evaluate_golden_set(
                 'fusion_latency_ms': _latency_summary([float(r['fusion_ms']) for r in all_ok_rows if r.get('fusion_ms') is not None]),
             }
             answerable_by_engine[spec.name] = {r['query_id']: r for r in answerable_rows}
+            if cur_local_cid is not None:
+                prev_local_cid = cur_local_cid
 
     comparisons: list[dict[str, Any]] = []
     seen_pairs: set[tuple[str, str]] = set()
@@ -3687,28 +3727,105 @@ def evaluate_golden_set(
     exact_generation = observed_generations[0] if len(observed_generations) == 1 else None
 
     answerable_total = sum(1 for q in selected if q['query_type'] != 'no_support')
+    no_support_total = sum(1 for q in selected if q['query_type'] == 'no_support')
+    total_selected = len(selected)
 
-    def _engine_succeeded(eng_name: str, *, require_openai: bool = False) -> bool:
+    def _engine_eval_outcome(eng_name: str, *, require_openai: bool = False) -> dict[str, Any]:
         rep = engine_reports.get(eng_name)
         if not isinstance(rep, dict):
-            return False
-        if answerable_total > 0:
-            if int(rep.get('overall', {}).get('evaluated_queries') or 0) <= 0:
-                return False
-        elif int(rep.get('no_support', {}).get('evaluated_queries') or 0) <= 0:
-            return False
+            return {
+                'included': False,
+                'status': 'not_included',
+                'complete': False,
+                'partial': False,
+                'evaluated_queries': 0,
+                'total_queries': total_selected,
+                'uncached_queries': 0,
+                'errored_queries': 0,
+                'answerable_evaluated': 0,
+                'answerable_total': answerable_total,
+                'no_support_evaluated': 0,
+                'no_support_total': no_support_total,
+            }
+        overall_rep = rep.get('overall') if isinstance(rep.get('overall'), dict) else {}
+        ns_rep = rep.get('no_support') if isinstance(rep.get('no_support'), dict) else {}
+        ans_eval = int(overall_rep.get('evaluated_queries') or 0)
+        ans_uncached = int(overall_rep.get('uncached_queries') or 0)
+        ans_errored = int(overall_rep.get('errored_queries') or 0)
+        ns_eval = int(ns_rep.get('evaluated_queries') or 0)
+        ns_uncached = int(ns_rep.get('uncached_queries') or 0)
+        ns_errored = int(ns_rep.get('errored_queries') or 0)
+        evaluated_total = ans_eval + ns_eval
+        uncached_total = ans_uncached + ns_uncached
+        errored_total = ans_errored + ns_errored
+        provider_ok = True
         if require_openai:
             sem_eng = rep.get('metadata', {}).get('semantic_engine')
             idx_eng = (rep.get('index_metrics') or {}).get('engine')
-            if (sem_eng or idx_eng) != 'openai':
-                return False
-        return True
+            provider_ok = (sem_eng or idx_eng) == 'openai'
+        if not provider_ok:
+            status = 'failed'
+            is_complete = False
+            is_partial = False
+        elif (
+            total_selected > 0
+            and evaluated_total == total_selected
+            and ans_eval == answerable_total
+            and ns_eval == no_support_total
+            and uncached_total == 0
+            and errored_total == 0
+        ):
+            status = 'complete'
+            is_complete = True
+            is_partial = False
+        elif evaluated_total > 0:
+            status = 'partial'
+            is_complete = False
+            is_partial = True
+        else:
+            status = 'failed'
+            is_complete = False
+            is_partial = False
+        return {
+            'included': True,
+            'status': status,
+            'complete': is_complete,
+            'partial': is_partial,
+            'evaluated_queries': evaluated_total,
+            'total_queries': total_selected,
+            'uncached_queries': uncached_total,
+            'errored_queries': errored_total,
+            'answerable_evaluated': ans_eval,
+            'answerable_total': answerable_total,
+            'no_support_evaluated': ns_eval,
+            'no_support_total': no_support_total,
+        }
 
     all_local_engines = [s.name for s in specs if s.name.startswith(('local:', 'local_hybrid:', 'local_hybrid_rerank:'))]
     local_hr_engines = [n for n in all_local_engines if n.startswith('local_hybrid_rerank:')]
-    local_hr_succeeded = [n for n in local_hr_engines if _engine_succeeded(n)]
-    openai_only_ok = _engine_succeeded('semantic', require_openai=True)
-    openai_hr_ok = _engine_succeeded('hybrid_rerank', require_openai=True)
+    local_hr_outcomes = {n: _engine_eval_outcome(n) for n in local_hr_engines}
+    local_hr_succeeded = [n for n in local_hr_engines if local_hr_outcomes[n]['complete']]
+    local_hr_partial = [n for n in local_hr_engines if local_hr_outcomes[n]['partial']]
+    local_hr_failed = [n for n in local_hr_engines if local_hr_outcomes[n]['status'] == 'failed']
+    if not local_hr_engines:
+        local_hr_status = 'not_included'
+        local_hr_ok = False
+        local_hr_is_partial = False
+    elif len(local_hr_succeeded) == len(local_hr_engines):
+        local_hr_status = 'complete'
+        local_hr_ok = True
+        local_hr_is_partial = False
+    elif local_hr_succeeded or local_hr_partial:
+        local_hr_status = 'partial'
+        local_hr_ok = False
+        local_hr_is_partial = True
+    else:
+        local_hr_status = 'failed'
+        local_hr_ok = False
+        local_hr_is_partial = False
+
+    openai_only_out = _engine_eval_outcome('semantic', require_openai=True)
+    openai_hr_out = _engine_eval_outcome('hybrid_rerank', require_openai=True)
 
     # Warn honestly whenever any partial --work-id local subset engine is evaluated, describing
     # the observed comparison engine and its actual indexed/eligible coverage (never assuming OpenAI
@@ -3718,6 +3835,7 @@ def evaluate_golden_set(
         if prov_name not in engine_reports:
             continue
         prov_rep = engine_reports[prov_name]
+        prov_out = _engine_eval_outcome(prov_name)
         prov_meta = prov_rep.get('metadata') if isinstance(prov_rep.get('metadata'), dict) else {}
         prov_idx = prov_rep.get('index_metrics') if isinstance(prov_rep.get('index_metrics'), dict) else {}
         prov_engine = prov_meta.get('semantic_engine') or prov_idx.get('engine')
@@ -3725,18 +3843,28 @@ def evaluate_golden_set(
         prov_tot = prov_meta.get('total_books') if _is_real_int(prov_meta.get('total_books')) else prov_idx.get('total_books')
         prov_local_only = prov_meta.get('local_only_skipped_books')
         prov_pending = bool(prov_meta.get('pending'))
-        if _engine_succeeded(prov_name) and _is_real_int(prov_cov) and _is_real_int(prov_tot):
-            eng_label = str(prov_engine) if prov_engine else 'configured semantic'
-            qualifiers: list[str] = []
-            if _is_real_int(prov_local_only) and prov_local_only > 0:
-                qualifiers.append(f'{prov_local_only} local-only excluded')
-            if prov_pending:
-                qualifiers.append('pending update')
-            q_str = f' ({", ".join(qualifiers)})' if qualifiers else ''
+        eng_label = str(prov_engine) if prov_engine else 'configured semantic'
+        qualifiers: list[str] = []
+        if _is_real_int(prov_local_only) and prov_local_only > 0:
+            qualifiers.append(f'{prov_local_only} local-only excluded')
+        if prov_pending:
+            qualifiers.append('pending update')
+        q_str = f' ({", ".join(qualifiers)})' if qualifiers else ''
+        if prov_out['complete'] and _is_real_int(prov_cov) and _is_real_int(prov_tot):
             comparison_provider_notes.append(f'"{prov_name}" ({eng_label}) covers {prov_cov}/{prov_tot} books{q_str}')
-        elif _engine_succeeded(prov_name):
-            eng_label = str(prov_engine) if prov_engine else 'configured semantic'
+        elif prov_out['complete']:
             comparison_provider_notes.append(f'"{prov_name}" ({eng_label}) evaluated with unreported book coverage')
+        elif prov_out['partial'] and _is_real_int(prov_cov) and _is_real_int(prov_tot):
+            comparison_provider_notes.append(
+                f'"{prov_name}" ({eng_label}) partially evaluated '
+                f'({prov_out["evaluated_queries"]}/{prov_out["total_queries"]} queries; '
+                f'covers {prov_cov}/{prov_tot} books{q_str})'
+            )
+        elif prov_out['partial']:
+            comparison_provider_notes.append(
+                f'"{prov_name}" ({eng_label}) partially evaluated '
+                f'({prov_out["evaluated_queries"]}/{prov_out["total_queries"]} queries)'
+            )
         else:
             comparison_provider_notes.append(f'"{prov_name}" did not complete evaluation')
 
@@ -3762,27 +3890,75 @@ def evaluate_golden_set(
                     'rebuild without --work-id for a full-library comparison.'
                 )
 
+    all_plans_included = openai_only_out['included'] and openai_hr_out['included'] and bool(local_hr_engines)
+    all_plans_complete = openai_only_out['complete'] and openai_hr_out['complete'] and local_hr_ok
+    any_plan_progress = (
+        openai_only_out['complete']
+        or openai_only_out['partial']
+        or openai_hr_out['complete']
+        or openai_hr_out['partial']
+        or bool(local_hr_succeeded)
+        or bool(local_hr_partial)
+    )
+    if all_plans_complete:
+        plan_status = 'complete'
+    elif not all_plans_included:
+        plan_status = 'incomplete'
+    elif any_plan_progress:
+        plan_status = 'partial'
+    else:
+        plan_status = 'failed'
+
     plan_configurations = {
         'openai_only': {
             'label': 'OpenAI-only',
             'engine': 'semantic' if 'semantic' in engine_reports else None,
-            'included': 'semantic' in engine_reports,
-            'succeeded': openai_only_ok,
+            'included': openai_only_out['included'],
+            'status': openai_only_out['status'],
+            'succeeded': openai_only_out['complete'],
+            'partial': openai_only_out['partial'],
+            'evaluated_queries': openai_only_out['evaluated_queries'],
+            'total_queries': openai_only_out['total_queries'],
+            'uncached_queries': openai_only_out['uncached_queries'],
+            'errored_queries': openai_only_out['errored_queries'],
         },
         'openai_hybrid_rerank': {
             'label': 'OpenAI + fusion + rerank',
             'engine': 'hybrid_rerank' if 'hybrid_rerank' in engine_reports else None,
-            'included': 'hybrid_rerank' in engine_reports,
-            'succeeded': openai_hr_ok,
+            'included': openai_hr_out['included'],
+            'status': openai_hr_out['status'],
+            'succeeded': openai_hr_out['complete'],
+            'partial': openai_hr_out['partial'],
+            'evaluated_queries': openai_hr_out['evaluated_queries'],
+            'total_queries': openai_hr_out['total_queries'],
+            'uncached_queries': openai_hr_out['uncached_queries'],
+            'errored_queries': openai_hr_out['errored_queries'],
         },
         'local_hybrid_rerank': {
             'label': 'Local + fusion + rerank',
             'engines': local_hr_engines,
             'succeeded_engines': local_hr_succeeded,
+            'partial_engines': local_hr_partial,
+            'failed_engines': local_hr_failed,
             'included': bool(local_hr_engines),
-            'succeeded': bool(local_hr_succeeded),
+            'status': local_hr_status,
+            'succeeded': local_hr_ok,
+            'partial': local_hr_is_partial,
+            'total_queries': total_selected,
+            'engine_counts': {
+                n: {
+                    'status': local_hr_outcomes[n]['status'],
+                    'evaluated_queries': local_hr_outcomes[n]['evaluated_queries'],
+                    'total_queries': local_hr_outcomes[n]['total_queries'],
+                    'uncached_queries': local_hr_outcomes[n]['uncached_queries'],
+                    'errored_queries': local_hr_outcomes[n]['errored_queries'],
+                }
+                for n in local_hr_engines
+            },
         },
-        'complete': openai_only_ok and openai_hr_ok and bool(local_hr_succeeded),
+        'status': plan_status,
+        'complete': all_plans_complete,
+        'partial': plan_status == 'partial',
     }
 
     baseline_ref = None

@@ -441,7 +441,7 @@ def _validate_cache_dir(cache_dir: str | Path | None) -> Path | None:
     _validate_text(raw, 'Model cache directory', allow_newlines=False, require_nonempty=True)
     target = Path(raw).expanduser()
     _check_ordinary_cache_path(target)
-    return target
+    return Path(os.path.abspath(str(target)))
 
 
 def _validate_margin(margin_bytes: int | None) -> int:
@@ -769,9 +769,12 @@ def _default_hf_cache_dir() -> Path:
 def _resolve_hf_cache_dir(cache_dir: str | Path | None = None) -> tuple[Path, Path]:
     """Validate and resolve the target HF Hub cache directory and its deepest existing directory."""
     validated_cache = _validate_cache_dir(cache_dir)
-    target = validated_cache if validated_cache is not None else _default_hf_cache_dir()
-    probe = _check_ordinary_cache_path(target)
-    return target, probe
+    if validated_cache is not None:
+        probe = _check_ordinary_cache_path(validated_cache)
+        return validated_cache, probe
+    raw_default = _default_hf_cache_dir()
+    probe = _check_ordinary_cache_path(raw_default)
+    return Path(os.path.abspath(str(raw_default))), probe
 
 
 def _snapshot_download_kwargs(
@@ -2647,6 +2650,33 @@ def _write_work_shard(
         raise
 
 
+def _read_saved_model_cache_dir(cand_root: Path, *, strict: bool = True) -> Path | None:
+    """Read and validate persisted `model_cache_dir` from `current.json` under LOCK_SH without writing."""
+    try:
+        if _lstat_or_none(cand_root / 'current.json', context='Local semantic pointer') is None:
+            return None
+        for _attempt in range(3):
+            with _candidate_reader(cand_root, create=False) as locked:
+                if not locked:
+                    if _lstat_or_none(cand_root / 'current.json', context='Local semantic pointer') is not None:
+                        continue
+                    return None
+                raw_cur = _read_json_strict_dict(cand_root / 'current.json')
+                if not isinstance(raw_cur, dict):
+                    return None
+                raw_cache = raw_cur.get('model_cache_dir')
+                if raw_cache is None:
+                    return None
+                if not isinstance(raw_cache, str) or not raw_cache.strip():
+                    raise ValueError('Corrupt local semantic manifest (model_cache_dir must be a non-empty string).')
+                return _validate_cache_dir(raw_cache)
+    except (ValueError, OSError):
+        if strict:
+            raise
+        return None
+    return None
+
+
 def build_local_candidate_index(
     lib,
     candidate_id: str,
@@ -2675,11 +2705,17 @@ def build_local_candidate_index(
     validated_cache = _validate_cache_dir(cache_dir)
     scope_work_ids = _normalize_work_ids(work_ids)
 
+    spec = get_candidate(candidate_id)
+    cand_root = _ensure_ordinary_hierarchy(lib, spec.id)
+    effective_cache = validated_cache
+    if effective_cache is None:
+        effective_cache = _read_saved_model_cache_dir(cand_root, strict=True)
+
     spec, resolved_encoder = resolve_encoder(
-        candidate_id,
+        spec.id,
         encoder=encoder,
         device=validated_device,
-        cache_dir=validated_cache,
+        cache_dir=effective_cache,
     )
     # Step 1: Strictly read-only disk-space preflight BEFORE creating any directory or lockfile.
     preflight = check_local_candidate_space(
@@ -2700,14 +2736,13 @@ def build_local_candidate_index(
                 '"sentence-transformers" and "huggingface-hub" (Python <3.15). '
                 'Install with `pip install -e ".[local-embeddings]"`.'
             )
-        if _resolve_cached_snapshot(spec, cache_dir=validated_cache) is None:
+        if _resolve_cached_snapshot(spec, cache_dir=effective_cache) is None:
             raise LocalModelNotDownloadedError(
                 f'Local embedding model "{spec.model_id}" (pinned revision {spec.revision[:12]}) '
                 f'is not downloaded locally. Nothing was downloaded automatically. '
                 f'Run `library local-embed download {spec.id} --confirm-download` first.'
             )
 
-    cand_root = _ensure_ordinary_hierarchy(lib, spec.id)
     config = candidate_config(spec)
     config_hash = provider.canonical_hash(config)
 
@@ -2749,10 +2784,36 @@ def build_local_candidate_index(
                 'inspect before rebuilding.'
             )
 
+        # Re-check saved model_cache_dir under the writer lock in case another build updated it concurrently.
+        prev_cache_raw = prev.get('model_cache_dir') if isinstance(prev, dict) else None
+        if validated_cache is None:
+            if prev_cache_raw is not None:
+                if not isinstance(prev_cache_raw, str) or not prev_cache_raw.strip():
+                    raise ValueError(
+                        f'Corrupt local semantic manifest for "{spec.id}" (model_cache_dir must be a non-empty string).'
+                    )
+                locked_cache = _validate_cache_dir(prev_cache_raw)
+            else:
+                locked_cache = None
+            if locked_cache != effective_cache:
+                effective_cache = locked_cache
+                _, resolved_encoder = resolve_encoder(
+                    spec.id,
+                    encoder=encoder,
+                    device=validated_device,
+                    cache_dir=effective_cache,
+                )
+                if isinstance(resolved_encoder, SentenceTransformersLocalEncoder):
+                    if _resolve_cached_snapshot(spec, cache_dir=effective_cache) is None:
+                        raise LocalModelNotDownloadedError(
+                            f'Local embedding model "{spec.model_id}" (pinned revision {spec.revision[:12]}) '
+                            f'is not downloaded locally. Nothing was downloaded automatically. '
+                            f'Run `library local-embed download {spec.id} --confirm-download` first.'
+                        )
+
         # Fast no-op return if generation, config, scope, cache binding, and every shard already match.
-        prev_cache_dir = prev.get('model_cache_dir') if isinstance(prev, dict) else None
-        requested_cache_str = str(validated_cache) if validated_cache is not None else None
-        cache_dir_unchanged = (requested_cache_str is None) or (prev_cache_dir == requested_cache_str)
+        effective_cache_str = str(effective_cache) if effective_cache is not None else None
+        cache_dir_unchanged = (prev_cache_raw == effective_cache_str)
         if cache_dir_unchanged and _is_noop_build(
             cand_root,
             prev,
@@ -2973,9 +3034,7 @@ def build_local_candidate_index(
             'built_at': now(),
             'local_only': True,
             'paid_requests_made': 0,
-            **({'model_cache_dir': str(validated_cache)} if validated_cache is not None else (
-                {'model_cache_dir': str(prev_cache_dir)} if isinstance(prev_cache_dir, str) and prev_cache_dir.strip() else {}
-            )),
+            **({'model_cache_dir': effective_cache_str} if effective_cache_str is not None else {}),
             'metrics': {
                 'indexing_seconds': round(total_seconds, 4),
                 'windowing_seconds': round(windowing_seconds, 4),
@@ -3691,13 +3750,8 @@ def local_candidate_status(
         metrics['cache_size_bytes'] = cache_bytes
 
     effective_status_cache = cache_dir
-    if effective_status_cache is None and check_download and _plain(cand_root / 'current.json'):
-        try:
-            raw_cur = _read_json_strict_dict(cand_root / 'current.json')
-            if isinstance(raw_cur, dict) and isinstance(raw_cur.get('model_cache_dir'), str) and raw_cur['model_cache_dir'].strip():
-                effective_status_cache = raw_cur['model_cache_dir']
-        except ValueError:
-            pass
+    if effective_status_cache is None and check_download:
+        effective_status_cache = _read_saved_model_cache_dir(cand_root, strict=False)
     downloaded = (_resolve_cached_snapshot(spec, cache_dir=effective_status_cache) is not None) if check_download else None
     return {
         **cov,

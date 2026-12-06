@@ -356,6 +356,42 @@ def format_report_text(report: dict[str, Any]) -> str:
             f'OpenAI + fusion + rerank ({openai_hr_cfg.get("engine")}), '
             f'Local + fusion + rerank ({local_list}){failed_note}'
         )
+    elif isinstance(plan_cfg, dict) and (plan_cfg.get('partial') or plan_cfg.get('status') == 'partial'):
+        openai_only_cfg = plan_cfg.get('openai_only') if isinstance(plan_cfg.get('openai_only'), dict) else {}
+        openai_hr_cfg = plan_cfg.get('openai_hybrid_rerank') if isinstance(plan_cfg.get('openai_hybrid_rerank'), dict) else {}
+        local_cfg = plan_cfg.get('local_hybrid_rerank') if isinstance(plan_cfg.get('local_hybrid_rerank'), dict) else {}
+
+        def _fmt_plan_entry(label: str, entry: dict[str, Any]) -> str:
+            eng = entry.get('engine')
+            st = str(entry.get('status') or ('complete' if entry.get('succeeded') else ('partial' if entry.get('partial') else 'failed')))
+            ev_n = entry.get('evaluated_queries')
+            tot_n = entry.get('total_queries')
+            if type(ev_n) is int and type(tot_n) is int and tot_n > 0:
+                return f'{label} ({eng}: {st} {ev_n}/{tot_n})'
+            return f'{label} ({eng}: {st})'
+
+        req_local = list(local_cfg.get('engines') or []) if isinstance(local_cfg.get('engines'), list) else []
+        ok_local = list(local_cfg.get('succeeded_engines') or []) if isinstance(local_cfg.get('succeeded_engines'), list) else []
+        part_local = list(local_cfg.get('partial_engines') or []) if isinstance(local_cfg.get('partial_engines'), list) else []
+        fail_local = (
+            list(local_cfg.get('failed_engines') or [])
+            if isinstance(local_cfg.get('failed_engines'), list)
+            else [e for e in req_local if e not in ok_local and e not in part_local]
+        )
+        local_bits: list[str] = []
+        if ok_local:
+            local_bits.append(', '.join(str(e) for e in ok_local))
+        if part_local:
+            local_bits.append(f'partial: {", ".join(str(e) for e in part_local)}')
+        if fail_local:
+            local_bits.append(f'failed: {", ".join(str(e) for e in fail_local)}')
+        local_summary = '; '.join(local_bits) if local_bits else 'none'
+        lines.append(
+            'Plan configurations (partial — not all selected queries completed): '
+            f'{_fmt_plan_entry("OpenAI-only", openai_only_cfg)}, '
+            f'{_fmt_plan_entry("OpenAI + fusion + rerank", openai_hr_cfg)}, '
+            f'Local + fusion + rerank ({local_summary})'
+        )
     cfg = report.get('config') if isinstance(report.get('config'), dict) else {}
     raw_ks = cfg.get('ks')
     ks = [k for k in raw_ks if isinstance(k, int) and not isinstance(k, bool) and k > 0] if isinstance(raw_ks, list) else list(ev.DEFAULT_KS)
@@ -363,6 +399,7 @@ def format_report_text(report: dict[str, Any]) -> str:
         ks = list(ev.DEFAULT_KS)
     max_k_key = str(max(ks))
     engines = report.get('engines') if isinstance(report.get('engines'), dict) else {}
+    memory_notes: list[str] = []
     for name, engine in engines.items():
         if not isinstance(engine, dict):
             continue
@@ -446,6 +483,26 @@ def format_report_text(report: dict[str, Any]) -> str:
                 idx_bits.append(f'build peak RSS {format_bytes(peak_rss)}')
             if idx_bits:
                 lines.append('    index: ' + '; '.join(idx_bits))
+        q_mem = engine.get('query_memory')
+        if isinstance(q_mem, dict):
+            q_bits: list[str] = []
+            q_rss = q_mem.get('peak_rss_bytes')
+            if type(q_rss) is int and q_rss >= 0:
+                q_bits.append(f'cumulative process peak RSS {format_bytes(q_rss)}')
+            q_delta = q_mem.get('peak_rss_delta_bytes')
+            if type(q_delta) is int and q_delta >= 0:
+                q_bits.append(f'delta +{format_bytes(q_delta)}')
+            q_tm = q_mem.get('tracemalloc_peak_bytes')
+            if type(q_tm) is int and q_tm >= 0:
+                q_bits.append(f'Python heap peak {format_bytes(q_tm)}')
+            q_mps = q_mem.get('mps_driver_allocated_bytes')
+            if type(q_mps) is int and q_mps >= 0:
+                q_bits.append(f'MPS allocated {format_bytes(q_mps)}')
+            if q_bits:
+                lines.append('    query memory (cumulative process RSS, not isolated per engine): ' + '; '.join(q_bits))
+            q_note = q_mem.get('note')
+            if isinstance(q_note, str) and q_note.strip() and q_note.strip() not in memory_notes:
+                memory_notes.append(q_note.strip())
         by_type = engine.get('by_query_type') if isinstance(engine.get('by_query_type'), dict) else {}
         for qtype, qmetrics in by_type.items():
             if not isinstance(qmetrics, dict):
@@ -527,6 +584,8 @@ def format_report_text(report: dict[str, Any]) -> str:
             )
             if isinstance(hit5_val, (int, float)) and not isinstance(hit5_val, bool):
                 lines[-1] += f', Hit@5={hit5_val:.3f}'
+    for mem_note in memory_notes:
+        lines.append(f'Memory note: {mem_note}')
     warnings = report.get('warnings') if isinstance(report.get('warnings'), list) else []
     for warning in warnings:
         lines.append(f'Warning: {warning}')

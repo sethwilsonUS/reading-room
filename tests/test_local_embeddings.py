@@ -627,8 +627,32 @@ def test_three_configuration_plan_comparison_report_and_cli(tmp_path, monkeypatc
         # Verify all three plan configurations are explicitly reported.
         plan_cfg = report['plan_configurations']
         assert plan_cfg['complete'] is True
-        assert plan_cfg['openai_only'] == {'label': 'OpenAI-only', 'engine': 'semantic', 'included': True, 'succeeded': True}
-        assert plan_cfg['openai_hybrid_rerank'] == {'label': 'OpenAI + fusion + rerank', 'engine': 'hybrid_rerank', 'included': True, 'succeeded': True}
+        assert plan_cfg['partial'] is False
+        assert plan_cfg['status'] == 'complete'
+        assert plan_cfg['openai_only'] == {
+            'label': 'OpenAI-only',
+            'engine': 'semantic',
+            'included': True,
+            'status': 'complete',
+            'succeeded': True,
+            'partial': False,
+            'evaluated_queries': 6,
+            'total_queries': 6,
+            'uncached_queries': 0,
+            'errored_queries': 0,
+        }
+        assert plan_cfg['openai_hybrid_rerank'] == {
+            'label': 'OpenAI + fusion + rerank',
+            'engine': 'hybrid_rerank',
+            'included': True,
+            'status': 'complete',
+            'succeeded': True,
+            'partial': False,
+            'evaluated_queries': 6,
+            'total_queries': 6,
+            'uncached_queries': 0,
+            'errored_queries': 0,
+        }
         assert plan_cfg['local_hybrid_rerank']['engines'] == [
             'local_hybrid_rerank:qwen3-embedding-0.6b',
             'local_hybrid_rerank:arctic-embed-l-v2',
@@ -2716,3 +2740,354 @@ def test_p2_integrity_cache_stale_exclusion_subset_unavailability_cache_dir_hub_
                 strict=True,
                 save=False,
             )
+
+
+def test_relative_cache_dir_persists_absolute_and_rebuild_inherits_saved_cache(tmp_path, monkeypatch):
+    _install_socket_guard(monkeypatch)
+    spec = le.get_candidate('qwen3-embedding-0.6b')
+    fake_enc = FakeLocalEncoder(spec)
+
+    work_cwd = tmp_path / 'build-cwd'
+    other_cwd = tmp_path / 'search-cwd'
+    work_cwd.mkdir()
+    other_cwd.mkdir()
+    rel_cache = Path('models') / 'cache'
+    abs_cache = (work_cwd / rel_cache).resolve()
+    abs_cache.mkdir(parents=True)
+    fake_snap = abs_cache / 'snap-ready'
+    fake_snap.mkdir()
+
+    # Relative paths traversing symlinks MUST still be rejected before abspath normalization!
+    sym_target = tmp_path / 'outside-dir'
+    sym_target.mkdir()
+    sym_link = work_cwd / 'link-dir'
+    sym_link.symlink_to(sym_target, target_is_directory=True)
+    monkeypatch.chdir(work_cwd)
+    with pytest.raises(ValueError, match='ordinary directory'):
+        le._validate_cache_dir('link-dir/../models/cache')
+    with pytest.raises(ValueError, match='ordinary directory'):
+        le._validate_cache_dir('link-dir/nested')
+
+    root = tmp_path / 'relcache-books'
+    b1 = docx(root / 'B1' / 'B1.docx', [('Heading1', 'River'), 'Copper birds gather beside the river at dawn.'])
+    lib = seed(root, [{'title': 'River Book', 'author': 'A. Example', 'paths': [b1]}])
+
+    snapshot_checks: list[Path | None] = []
+    encoder_cache_dirs: list[str | None] = []
+
+    def fake_resolve_snapshot(s, *, cache_dir=None):
+        resolved_dir, _ = le._resolve_hf_cache_dir(cache_dir)
+        snapshot_checks.append(resolved_dir)
+        return fake_snap if resolved_dir == abs_cache else None
+
+    def fake_st_encode_passages(self, texts, *, batch_size=32):
+        encoder_cache_dirs.append(self._cache_dir)
+        assert self._cache_dir == str(abs_cache)
+        return fake_enc.encode_passages(texts, batch_size=batch_size)
+
+    def fake_st_encode_queries(self, queries, *, batch_size=32):
+        encoder_cache_dirs.append(self._cache_dir)
+        assert self._cache_dir == str(abs_cache)
+        return fake_enc.encode_queries(queries)
+
+    monkeypatch.setattr(le, '_package_available', lambda _name: True)
+    monkeypatch.setattr(le, '_resolve_cached_snapshot', fake_resolve_snapshot)
+    monkeypatch.setattr(le.SentenceTransformersLocalEncoder, 'encode_passages', fake_st_encode_passages)
+    monkeypatch.setattr(le.SentenceTransformersLocalEncoder, 'encode_queries', fake_st_encode_queries)
+    monkeypatch.setattr(le.SentenceTransformersLocalEncoder, 'count_tokens', lambda self, text: le._offline_count_tokens(text))
+    monkeypatch.setattr(le.SentenceTransformersLocalEncoder, 'token_offsets', lambda self, text: le._offline_token_offsets(text))
+
+    # 1. Build using a relative --cache-dir from work_cwd: saved model_cache_dir MUST be absolute!
+    built = le.build_local_candidate_index(lib, spec.id, cache_dir=str(rel_cache))
+    assert built['changed'] is True
+    assert built['model_cache_dir'] == str(abs_cache)
+    assert Path(built['model_cache_dir']).is_absolute()
+    cand_root = lib.state / 'semantic' / 'local-candidates' / spec.id
+    saved_cur = json.loads((cand_root / 'current.json').read_text(encoding='utf-8'))
+    assert saved_cur['model_cache_dir'] == str(abs_cache)
+
+    # 2. Switch to a completely different working directory where `models/cache` does NOT exist!
+    monkeypatch.chdir(other_cwd)
+    assert not (other_cwd / rel_cache).exists()
+
+    # Uncached search without --cache-dir MUST inherit the saved absolute model_cache_dir!
+    hits = le.search_local_candidate(lib, 'copper birds from another directory', candidate_id=spec.id)
+    assert hits
+    assert encoder_cache_dirs[-1] == str(abs_cache)
+
+    # Status without --cache-dir MUST also see downloaded=True via the saved absolute model_cache_dir!
+    st = le.local_candidate_status(lib, spec.id)
+    assert st['downloaded'] is True
+    assert snapshot_checks[-1] == abs_cache
+
+    # 3. Unchanged rebuild without --cache-dir MUST inherit saved model_cache_dir (not raise LocalModelNotDownloadedError)!
+    noop = le.build_local_candidate_index(lib, spec.id)
+    assert noop['changed'] is False
+    assert noop['model_cache_dir'] == str(abs_cache)
+    assert snapshot_checks[-1] == abs_cache
+
+    # 4. Incremental rebuild after adding a second book without --cache-dir MUST inherit saved model_cache_dir!
+    docx(root / 'B2' / 'B2.docx', [('Heading1', 'Bridge'), 'Silver lanterns glow over the stone bridge at dusk.'])
+    lib.sync(semantic=False)
+    rebuilt = le.build_local_candidate_index(lib, spec.id)
+    assert rebuilt['changed'] is True
+    assert rebuilt['reused_works'] == 1
+    assert rebuilt['rebuilt_works'] == 1
+    assert rebuilt['model_cache_dir'] == str(abs_cache)
+    assert encoder_cache_dirs[-1] == str(abs_cache)
+
+    # 5. Tampered symlink model_cache_dir in current.json fails closed when rebuilding with cache_dir=None!
+    bad_cur = dict(json.loads((cand_root / 'current.json').read_text(encoding='utf-8')))
+    bad_cur['model_cache_dir'] = str(sym_link)
+    (cand_root / 'current.json').write_text(json.dumps(bad_cur), encoding='utf-8')
+    with pytest.raises(ValueError, match='ordinary directory'):
+        le.build_local_candidate_index(lib, spec.id)
+
+
+def test_query_memory_reports_cumulative_process_scope_and_clears_cache_between_candidates(tmp_path, monkeypatch):
+    lib, passages, _ = _synthetic_benchmark_library(tmp_path, monkeypatch)
+    q = 'copper birds beside the river'
+    sem.search(lib, q, limit=5)
+    ev.add_query(
+        lib,
+        q,
+        query_type='direct',
+        relevant_passage_ids=[passages['Water and communal memory']['id']],
+        status='approved',
+        populate_candidates=False,
+    )
+
+    _install_socket_guard(monkeypatch)
+    monkeypatch.setattr(provider, 'embed_openai', lambda *a, **kw: pytest.fail('No paid requests'))
+
+    enc_qwen = FakeLocalEncoder(le.get_candidate('qwen3-embedding-0.6b'))
+    enc_arctic = FakeLocalEncoder(le.get_candidate('arctic-embed-l-v2'))
+    le.build_local_candidate_index(lib, 'qwen3-embedding-0.6b', encoder=enc_qwen)
+    le.build_local_candidate_index(lib, 'arctic-embed-l-v2', encoder=enc_arctic)
+
+    # Seed _ST_MODEL_CACHE with a sentinel and verify evaluate_golden_set clears it between distinct local candidates!
+    clear_calls = {'n': 0}
+    orig_clear = le.clear_encoder_cache
+
+    def spy_clear():
+        clear_calls['n'] += 1
+        orig_clear()
+
+    le._ST_MODEL_CACHE[('sentinel', '0' * 40, 'cpu', None)] = ('fake-model', 'cpu', 1024)
+    monkeypatch.setattr(le, 'clear_encoder_cache', spy_clear)
+
+    with le.use_local_encoder('qwen3-embedding-0.6b', enc_qwen), le.use_local_encoder('arctic-embed-l-v2', enc_arctic):
+        report = ev.compare_plan_configurations(
+            lib,
+            local_candidates=['qwen3-embedding-0.6b', 'arctic-embed-l-v2'],
+            reranker='lexical',
+            resamples=0,
+            save=False,
+        )
+
+    assert clear_calls['n'] >= 1
+    assert ('sentinel', '0' * 40, 'cpu', None) not in le._ST_MODEL_CACHE
+
+    for eng_name, eng_data in report['engines'].items():
+        q_mem = eng_data['query_memory']
+        assert q_mem['measurement_scope'] == 'cumulative_process_rss', eng_name
+        assert 'cumulative' in q_mem['note'].lower()
+        assert 'not an isolated' in q_mem['note'].lower()
+        assert isinstance(q_mem['peak_rss_bytes'], int) and q_mem['peak_rss_bytes'] > 0
+
+    rendered = evaluation_cli.format_report_text(report)
+    assert 'query memory (cumulative process RSS, not isolated per engine):' in rendered
+    assert 'Memory note:' in rendered
+    assert 'not an isolated per-engine memory measurement' in rendered
+
+    # Malformed bool/negative query_memory values must never crash format_report_text.
+    bad_mem_rep = {
+        'report_id': 'eval_bad_mem',
+        'query_count': 0,
+        'answerable_query_count': 0,
+        'no_support_query_count': 0,
+        'paid_requests_made': 0,
+        'config': {'ks': [1, 5]},
+        'engines': {
+            'exact': {
+                'overall': {'evaluated_queries': 0, 'answerable_queries': 0, 'mrr': {'mean': None}, 'hit_at': {}, 'latency_ms': {}},
+                'query_memory': {
+                    'peak_rss_bytes': True,
+                    'peak_rss_delta_bytes': -5,
+                    'tracemalloc_peak_bytes': False,
+                    'mps_driver_allocated_bytes': 'bad',
+                },
+            }
+        },
+    }
+    bad_rendered = evaluation_cli.format_report_text(bad_mem_rep)
+    assert 'query memory' not in bad_rendered
+
+
+def test_plan_configurations_distinguishes_partial_and_complete_across_uncached_and_no_support(tmp_path, monkeypatch):
+    lib, passages, _ = _synthetic_benchmark_library(tmp_path, monkeypatch)
+    fake_openai_embed = provider.embed_openai
+    q1 = 'copper birds beside the river'
+    q2 = 'silver lanterns over the stone bridge'
+    q_ns = 'quantum superconducting turbine specs'
+
+    # Pre-cache ONLY q1 in OpenAI query cache; leave q2 uncached initially!
+    sem.search(lib, q1, limit=5)
+
+    ev.add_query(
+        lib,
+        q1,
+        query_type='direct',
+        relevant_passage_ids=[passages['Water and communal memory']['id']],
+        status='approved',
+        populate_candidates=False,
+    )
+    ev.add_query(
+        lib,
+        q2,
+        query_type='conceptual',
+        relevant_passage_ids=[passages['Rhythms of communal lament']['id']],
+        status='approved',
+        populate_candidates=False,
+    )
+
+    enc_qwen = FakeLocalEncoder(le.get_candidate('qwen3-embedding-0.6b'))
+    le.build_local_candidate_index(lib, 'qwen3-embedding-0.6b', encoder=enc_qwen)
+
+    _install_socket_guard(monkeypatch)
+    monkeypatch.setattr(provider, 'embed_openai', lambda *a, **kw: pytest.fail('No paid requests in cached-only mode'))
+
+    # (a) 1 cached + 1 uncached OpenAI query -> plan_configurations MUST be partial (complete=False)!
+    with le.use_local_encoder('qwen3-embedding-0.6b', enc_qwen):
+        rep_uncached = ev.compare_plan_configurations(
+            lib,
+            local_candidates=['qwen3-embedding-0.6b'],
+            reranker='lexical',
+            resamples=0,
+            strict=False,
+            save=False,
+        )
+    pc_a = rep_uncached['plan_configurations']
+    assert pc_a['complete'] is False
+    assert pc_a['partial'] is True
+    assert pc_a['status'] == 'partial'
+    assert pc_a['openai_only']['status'] == 'partial'
+    assert pc_a['openai_only']['succeeded'] is False
+    assert pc_a['openai_only']['partial'] is True
+    assert pc_a['openai_only']['evaluated_queries'] == 1
+    assert pc_a['openai_only']['total_queries'] == 2
+    assert pc_a['openai_only']['uncached_queries'] == 1
+    assert pc_a['openai_only']['errored_queries'] == 0
+    assert pc_a['openai_hybrid_rerank']['status'] == 'partial'
+    assert pc_a['openai_hybrid_rerank']['succeeded'] is False
+    assert pc_a['openai_hybrid_rerank']['evaluated_queries'] == 1
+    assert pc_a['openai_hybrid_rerank']['uncached_queries'] == 1
+    assert pc_a['local_hybrid_rerank']['status'] == 'complete'
+    assert pc_a['local_hybrid_rerank']['succeeded'] is True
+    assert pc_a['local_hybrid_rerank']['partial'] is False
+    assert pc_a['local_hybrid_rerank']['succeeded_engines'] == ['local_hybrid_rerank:qwen3-embedding-0.6b']
+
+    text_a = evaluation_cli.format_report_text(rep_uncached)
+    assert 'Plan configurations (partial' in text_a
+    assert 'partial 1/2' in text_a
+
+    # (b) Cache q2 so ALL answerable queries pass, then add an uncached no_support query -> STILL partial!
+    monkeypatch.setattr(provider, 'embed_openai', fake_openai_embed)
+    sem.search(lib, q2, limit=5)
+    monkeypatch.setattr(provider, 'embed_openai', lambda *a, **kw: pytest.fail('No paid requests in cached-only mode'))
+    ev.add_query(lib, q_ns, query_type='no_support', status='approved', populate_candidates=False)
+
+    with le.use_local_encoder('qwen3-embedding-0.6b', enc_qwen):
+        rep_ns_uncached = ev.compare_plan_configurations(
+            lib,
+            local_candidates=['qwen3-embedding-0.6b'],
+            reranker='lexical',
+            resamples=0,
+            strict=False,
+            save=False,
+        )
+    pc_b = rep_ns_uncached['plan_configurations']
+    assert rep_ns_uncached['engines']['semantic']['overall']['evaluated_queries'] == 2
+    assert rep_ns_uncached['engines']['semantic']['no_support']['evaluated_queries'] == 0
+    assert rep_ns_uncached['engines']['semantic']['no_support']['uncached_queries'] == 1
+    assert pc_b['complete'] is False
+    assert pc_b['partial'] is True
+    assert pc_b['status'] == 'partial'
+    assert pc_b['openai_only']['status'] == 'partial'
+    assert pc_b['openai_only']['succeeded'] is False
+    assert pc_b['openai_only']['evaluated_queries'] == 2
+    assert pc_b['openai_only']['total_queries'] == 3
+    assert pc_b['openai_only']['uncached_queries'] == 1
+    assert any('uncached no_support' in w for w in rep_ns_uncached['warnings'])
+
+    # (b2) Cache q_ns for OpenAI, then inject a runtime failure on the no_support query for local -> STILL partial!
+    monkeypatch.setattr(provider, 'embed_openai', fake_openai_embed)
+    sem.search(lib, q_ns, limit=5)
+    monkeypatch.setattr(provider, 'embed_openai', lambda *a, **kw: pytest.fail('No paid requests in cached-only mode'))
+
+    orig_search_local = le.search_local_candidate
+
+    def fail_on_ns(lib_arg, query_arg, **kwargs):
+        if query_arg == q_ns:
+            raise RuntimeError('Simulated no_support query failure')
+        return orig_search_local(lib_arg, query_arg, **kwargs)
+
+    monkeypatch.setattr(le, 'search_local_candidate', fail_on_ns)
+    with le.use_local_encoder('qwen3-embedding-0.6b', enc_qwen):
+        rep_ns_err = ev.compare_plan_configurations(
+            lib,
+            local_candidates=['qwen3-embedding-0.6b'],
+            reranker='lexical',
+            resamples=0,
+            strict=False,
+            save=False,
+        )
+    pc_b2 = rep_ns_err['plan_configurations']
+    assert pc_b2['complete'] is False
+    assert pc_b2['partial'] is True
+    assert pc_b2['openai_only']['succeeded'] is True
+    assert pc_b2['openai_hybrid_rerank']['succeeded'] is True
+    assert pc_b2['local_hybrid_rerank']['status'] == 'partial'
+    assert pc_b2['local_hybrid_rerank']['succeeded'] is False
+    assert pc_b2['local_hybrid_rerank']['partial'] is True
+    assert pc_b2['local_hybrid_rerank']['partial_engines'] == ['local_hybrid_rerank:qwen3-embedding-0.6b']
+    assert pc_b2['local_hybrid_rerank']['engine_counts']['local_hybrid_rerank:qwen3-embedding-0.6b']['errored_queries'] == 1
+    assert any('could not evaluate 1 no_support' in w for w in rep_ns_err['warnings'])
+    monkeypatch.setattr(le, 'search_local_candidate', orig_search_local)
+
+    # (c) When ALL selected queries (answerable + no_support) succeed on all plans -> complete=True!
+    with le.use_local_encoder('qwen3-embedding-0.6b', enc_qwen):
+        rep_complete = ev.compare_plan_configurations(
+            lib,
+            local_candidates=['qwen3-embedding-0.6b'],
+            reranker='lexical',
+            resamples=0,
+            strict=False,
+            save=False,
+        )
+    pc_c = rep_complete['plan_configurations']
+    assert pc_c['complete'] is True
+    assert pc_c['partial'] is False
+    assert pc_c['status'] == 'complete'
+    assert pc_c['openai_only']['evaluated_queries'] == 3
+    assert pc_c['openai_hybrid_rerank']['evaluated_queries'] == 3
+    assert pc_c['local_hybrid_rerank']['succeeded'] is True
+
+    # (d) 2 local candidates requested where 1 succeeds completely and 1 is unbuilt -> partial, NOT complete!
+    with le.use_local_encoder('qwen3-embedding-0.6b', enc_qwen):
+        rep_mixed_local = ev.compare_plan_configurations(
+            lib,
+            local_candidates=['qwen3-embedding-0.6b', 'arctic-embed-l-v2'],
+            reranker='lexical',
+            resamples=0,
+            strict=False,
+            save=False,
+        )
+    pc_d = rep_mixed_local['plan_configurations']
+    assert pc_d['complete'] is False
+    assert pc_d['partial'] is True
+    assert pc_d['status'] == 'partial'
+    assert pc_d['local_hybrid_rerank']['status'] == 'partial'
+    assert pc_d['local_hybrid_rerank']['succeeded'] is False
+    assert pc_d['local_hybrid_rerank']['succeeded_engines'] == ['local_hybrid_rerank:qwen3-embedding-0.6b']
+    assert pc_d['local_hybrid_rerank']['failed_engines'] == ['local_hybrid_rerank:arctic-embed-l-v2']
