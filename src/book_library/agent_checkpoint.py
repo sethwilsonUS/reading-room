@@ -19,6 +19,7 @@ from __future__ import annotations
 import bisect
 import copy
 from dataclasses import dataclass
+import hashlib
 import json
 import os
 import re
@@ -61,7 +62,7 @@ from .research import (
     citation_summary,
     source_context,
 )
-from .storage import open_sqlite
+from .storage import open_sqlite, stable
 from .work_record.models import Actor, is_strict_int
 from .work_records import (
     CLI_PRODUCER,
@@ -329,6 +330,20 @@ def _unit_selectable_blocks(lib, unit_id: str) -> list[dict[str, Any]]:
         return []
 
 
+def _selection_item_receipt_id(item: dict[str, Any]) -> str | None:
+    existing = item.get('receipt_id')
+    if isinstance(existing, str) and existing.strip():
+        return existing.strip()
+    sel_id = item.get('id')
+    quotation = item.get('quotation')
+    if isinstance(sel_id, str) and sel_id.strip() and isinstance(quotation, str):
+        sha = item.get('quotation_sha256')
+        if not isinstance(sha, str) or not sha.strip():
+            sha = hashlib.sha256(quotation.encode('utf-8')).hexdigest()
+        return stable('receipt', sel_id.strip(), sha.strip())
+    return None
+
+
 def _load_selection_records_map(lib) -> dict[str, dict[str, Any]]:
     """Parse ``selections.jsonl`` once using strict physical-line JSON parsing."""
     selections_path = lib.state / 'selections.jsonl'
@@ -350,6 +365,9 @@ def _load_selection_records_map(lib) -> dict[str, dict[str, Any]]:
         sel_id = item.get('id')
         if isinstance(sel_id, str) and sel_id:
             records[sel_id] = item
+        rcpt_id = _selection_item_receipt_id(item)
+        if isinstance(rcpt_id, str) and rcpt_id:
+            records[rcpt_id] = item
     return records
 
 
@@ -405,7 +423,7 @@ def _lookup_selection_record(
                 raise PolicyStateError('Saved selections log contains invalid JSON.') from None
             if not isinstance(item, dict):
                 raise PolicyStateError('Saved selections log contains a non-object entry.')
-            if item.get('id') == selection_id:
+            if item.get('id') == selection_id or _selection_item_receipt_id(item) == selection_id:
                 return item
     return None
 
@@ -424,6 +442,37 @@ def lookup_selection_work_id(
     if isinstance(work_id, str) and work_id.strip():
         return work_id
     raise PolicyStateError('Saved selection record is missing a valid work_id.')
+
+
+def lookup_receipt_work_id(lib, receipt: Any) -> str | None:
+    """Resolve ``work_id`` for a receipt ID, selection ID, or JSON receipt payload."""
+    if isinstance(receipt, str):
+        token = receipt.strip()
+        if not token:
+            return None
+        if token.startswith('{'):
+            try:
+                parsed = json.loads(token, parse_constant=reject_json_constant)
+                validate_json_depth(parsed, 'Quotation receipt')
+            except (ValueError, RecursionError, PolicyConfigurationError):
+                return None
+            if not isinstance(parsed, dict):
+                return None
+            receipt = parsed
+        else:
+            return lookup_selection_work_id(lib, token)
+    if isinstance(receipt, dict):
+        inner = receipt.get('quotation_receipt') if isinstance(receipt.get('quotation_receipt'), dict) else receipt
+        for key in ('selection_id', 'id', 'receipt_id'):
+            candidate = inner.get(key, receipt.get(key))
+            if isinstance(candidate, str) and candidate.strip():
+                found = lookup_selection_work_id(lib, candidate.strip())
+                if found is not None:
+                    return found
+        fallback_wid = inner.get('work_id', receipt.get('work_id'))
+        if isinstance(fallback_wid, str) and fallback_wid.strip():
+            return fallback_wid.strip()
+    return None
 
 
 def resolve_usage_work_id(
@@ -2471,6 +2520,38 @@ class AgentCheckpoint:
                             comp['quotation'] = comp_text
                         if isinstance(comp.get('excerpt'), str):
                             comp['excerpt'] = comp_text
+                if isinstance(result.get('quotation_receipt'), dict):
+                    rcpt = result['quotation_receipt']
+                    rcpt['bounded'] = True
+                    kept_block_ids = {
+                        str(r['block_id'])
+                        for r in (kept_ranges or [])
+                        if isinstance(r, dict) and isinstance(r.get('block_id'), str)
+                    }
+                    if isinstance(rcpt.get('source_coordinates'), dict) and kept_ranges is not None:
+                        rcpt['source_coordinates']['source_ranges'] = copy.deepcopy(kept_ranges)
+                        if isinstance(rcpt['source_coordinates'].get('source_anchors'), list):
+                            rcpt['source_coordinates']['source_anchors'] = [
+                                copy.deepcopy(a)
+                                for a in rcpt['source_coordinates']['source_anchors']
+                                if isinstance(a, dict) and a.get('block_id') in kept_block_ids
+                            ]
+                    if isinstance(rcpt.get('component_locators'), list):
+                        kept_comp_locs: list[dict[str, Any]] = []
+                        for comp_loc in rcpt['component_locators']:
+                            if not isinstance(comp_loc, dict):
+                                continue
+                            cl_ranges = comp_loc.get('source_ranges')
+                            if isinstance(cl_ranges, list) and any(
+                                isinstance(r, dict) and r.get('block_id') in kept_block_ids for r in cl_ranges
+                            ):
+                                comp_loc_copy = copy.deepcopy(comp_loc)
+                                comp_loc_copy['source_ranges'] = [
+                                    r for r in cl_ranges
+                                    if isinstance(r, dict) and r.get('block_id') in kept_block_ids
+                                ]
+                                kept_comp_locs.append(comp_loc_copy)
+                        rcpt['component_locators'] = kept_comp_locs
                 any_clipped = True
         elif not segment_requested and eff_max_blocks is not None:
             # Enforce eff_max_blocks across component_citations and single-component passage citations.
@@ -2570,6 +2651,28 @@ class AgentCheckpoint:
                         if prov['evidence']:
                             any_clipped = True
                         prov['evidence'] = ''
+            rcpt = container.get('quotation_receipt')
+            if isinstance(rcpt, dict):
+                for prose_key in ('quotation', 'excerpt'):
+                    rcpt.pop(prose_key, None)
+                rcpt_loc = rcpt.get('locator')
+                if isinstance(rcpt_loc, dict) and isinstance(rcpt_loc.get('evidence'), str):
+                    if rcpt_loc['evidence']:
+                        any_clipped = True
+                    rcpt_loc['evidence'] = ''
+                if isinstance(rcpt.get('component_locators'), list):
+                    for comp_loc in rcpt['component_locators']:
+                        if isinstance(comp_loc, dict) and isinstance(comp_loc.get('locator'), dict):
+                            if isinstance(comp_loc['locator'].get('evidence'), str):
+                                if comp_loc['locator']['evidence']:
+                                    any_clipped = True
+                                comp_loc['locator']['evidence'] = ''
+                if (seg_notes_set or not seg_notes_verified) and isinstance(rcpt.get('locator_warnings'), list):
+                    rcpt['locator_warnings'] = [
+                        w
+                        for w in rcpt['locator_warnings']
+                        if not self._is_segment_note_warning(w, seg_notes_set, provenance_verified=seg_notes_verified)
+                    ]
             if (seg_notes_set or not seg_notes_verified) and isinstance(container.get('warnings'), list):
                 kept_warnings: list[Any] = []
                 for w in container['warnings']:
@@ -2623,6 +2726,31 @@ class AgentCheckpoint:
                     for prov in provenance.values():
                         if isinstance(prov, dict):
                             _clip_field(prov, 'evidence')
+                rcpt = container.get('quotation_receipt')
+                if isinstance(rcpt, dict):
+                    for prose_key in ('quotation', 'excerpt'):
+                        rcpt.pop(prose_key, None)
+                    if isinstance(rcpt.get('locator'), dict):
+                        _clip_field(rcpt['locator'], 'evidence')
+                    if isinstance(rcpt.get('component_locators'), list):
+                        for comp_loc in rcpt['component_locators']:
+                            if isinstance(comp_loc, dict) and isinstance(comp_loc.get('locator'), dict):
+                                _clip_field(comp_loc['locator'], 'evidence')
+                    if (seg_notes_set or not seg_notes_verified) and isinstance(rcpt.get('locator_warnings'), list):
+                        kept_rw: list[Any] = []
+                        for w in rcpt['locator_warnings']:
+                            if self._is_segment_note_warning(w, seg_notes_set, provenance_verified=seg_notes_verified):
+                                if remaining <= 0:
+                                    any_clipped = True
+                                else:
+                                    clipped_w, was_clipped_w = truncate_excerpt(w, remaining)
+                                    remaining = max(0, remaining - len(clipped_w))
+                                    any_clipped = any_clipped or was_clipped_w
+                                    if clipped_w:
+                                        kept_rw.append(clipped_w)
+                            else:
+                                kept_rw.append(w)
+                        rcpt['locator_warnings'] = kept_rw
                 if (seg_notes_set or not seg_notes_verified) and isinstance(container.get('warnings'), list):
                     updated_warnings: list[Any] = []
                     for w in container['warnings']:
@@ -4182,6 +4310,38 @@ class AgentCheckpoint:
                     result['source_ranges'] = kept_ranges
                 if block_q is not None and isinstance(result.get('quotation'), str):
                     result['quotation'] = block_q
+                if isinstance(result.get('quotation_receipt'), dict):
+                    rcpt = result['quotation_receipt']
+                    rcpt['bounded'] = True
+                    kept_block_ids = {
+                        str(r['block_id'])
+                        for r in (kept_ranges or [])
+                        if isinstance(r, dict) and isinstance(r.get('block_id'), str)
+                    }
+                    if isinstance(rcpt.get('source_coordinates'), dict) and kept_ranges is not None:
+                        rcpt['source_coordinates']['source_ranges'] = copy.deepcopy(kept_ranges)
+                        if isinstance(rcpt['source_coordinates'].get('source_anchors'), list):
+                            rcpt['source_coordinates']['source_anchors'] = [
+                                copy.deepcopy(a)
+                                for a in rcpt['source_coordinates']['source_anchors']
+                                if isinstance(a, dict) and a.get('block_id') in kept_block_ids
+                            ]
+                    if isinstance(rcpt.get('component_locators'), list):
+                        kept_comp_locs: list[dict[str, Any]] = []
+                        for comp_loc in rcpt['component_locators']:
+                            if not isinstance(comp_loc, dict):
+                                continue
+                            cl_ranges = comp_loc.get('source_ranges')
+                            if isinstance(cl_ranges, list) and any(
+                                isinstance(r, dict) and r.get('block_id') in kept_block_ids for r in cl_ranges
+                            ):
+                                comp_loc_copy = copy.deepcopy(comp_loc)
+                                comp_loc_copy['source_ranges'] = [
+                                    r for r in cl_ranges
+                                    if isinstance(r, dict) and r.get('block_id') in kept_block_ids
+                                ]
+                                kept_comp_locs.append(comp_loc_copy)
+                        rcpt['component_locators'] = kept_comp_locs
             if wr_details is not None and isinstance(wr_details.get('quotation'), str):
                 wr_block_q, _, wr_clipped, _ = self._bound_selection_quotation_by_blocks(
                     quotation=wr_details.get('quotation'),
@@ -4194,12 +4354,50 @@ class AgentCheckpoint:
                     wr_details['quotation'] = wr_block_q
         if source_policy.max_excerpt_chars is not None:
             remaining = source_policy.max_excerpt_chars
-            used = 0
+
+            def _clip_or_clear(val: str) -> str:
+                nonlocal remaining
+                if remaining <= 0:
+                    return ''
+                clipped_val, _ = truncate_excerpt(val, remaining)
+                remaining = max(0, remaining - len(clipped_val))
+                return clipped_val
+
             if isinstance(result.get('quotation'), str):
-                clipped, _ = truncate_excerpt(result['quotation'], remaining)
-                result['quotation'] = clipped
-                used = len(clipped)
-            self._bound_attached_work_record_entry(result, max(0, remaining - used))
+                result['quotation'] = _clip_or_clear(result['quotation'])
+            _, wr_used = self._bound_attached_work_record_entry(result, remaining)
+            remaining = max(0, remaining - wr_used)
+            top_loc = result.get('locator')
+            if isinstance(top_loc, dict) and isinstance(top_loc.get('evidence'), str):
+                top_loc['evidence'] = _clip_or_clear(top_loc['evidence'])
+            rcpt = result.get('quotation_receipt')
+            if isinstance(rcpt, dict):
+                for prose_key in ('quotation', 'excerpt'):
+                    rcpt.pop(prose_key, None)
+                rcpt_loc = rcpt.get('locator')
+                if isinstance(rcpt_loc, dict) and isinstance(rcpt_loc.get('evidence'), str):
+                    if isinstance(top_loc, dict):
+                        rcpt_loc['evidence'] = top_loc.get('evidence', '')
+                    else:
+                        rcpt_loc['evidence'] = _clip_or_clear(rcpt_loc['evidence'])
+                if isinstance(rcpt.get('component_locators'), list):
+                    for comp_loc in rcpt['component_locators']:
+                        if isinstance(comp_loc, dict) and isinstance(comp_loc.get('locator'), dict):
+                            cl = comp_loc['locator']
+                            if isinstance(cl.get('evidence'), str):
+                                cl['evidence'] = _clip_or_clear(cl['evidence'])
+                if isinstance(rcpt.get('locator_warnings'), list):
+                    kept_rw: list[str] = []
+                    for w in rcpt['locator_warnings']:
+                        if not isinstance(w, str):
+                            continue
+                        if self._is_static_citation_warning(w):
+                            kept_rw.append(w)
+                        elif remaining > 0:
+                            clipped_rw = _clip_or_clear(w)
+                            if clipped_rw:
+                                kept_rw.append(clipped_rw)
+                    rcpt['locator_warnings'] = kept_rw
         result['bounded'] = True
         result['bound_reason'] = source_policy.bound_reason
         result['bound_scope'] = source_policy.bound_scope

@@ -2656,6 +2656,10 @@ class Library:
         from .unit_citations import selection
         return selection(self,selection_id)
 
+    def resolve_selection_receipt(self,receipt):
+        from .unit_citations import resolve_selection_receipt
+        return resolve_selection_receipt(self,receipt)
+
     def cite_unit(self,unit_id,locator=None):
         from .unit_citations import cite_unit
         return cite_unit(self,unit_id,locator=locator)

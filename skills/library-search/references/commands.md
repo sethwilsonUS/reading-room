@@ -89,9 +89,10 @@ library agent context --project "$LIBRARY_PROJECT" --agent-name "$LIBRARY_AGENT_
   bypassed by passing another `--project`.
   - **Automatically logged to enabled Project work records:** `search`, `read`,
     `contents`, `read-unit`, `cite`, `cite-unit`, `cite-selection`,
-    `create-selection`, `selection`, `annotate`, and `usage record` append
-    attributed `ai_assistance` entries (and checkpoint `agent_policy_refusal`
-    entries when refused) whenever the project's work record is enabled.
+    `create-selection`, `selection`, `selection resolve`, `annotate`, and
+    `usage record` append attributed `ai_assistance` entries (and checkpoint
+    `agent_policy_refusal` entries when refused) whenever the project's work
+    record is enabled.
   - **Policy-checked and excerpt-bounded without appending allowed timeline
     entries:** exporting `LIBRARY_PROJECT` and `LIBRARY_AGENT_NAME` also binds
     `status`, `books`, `browse`, `book`, `project show`, `work-record show`,
@@ -388,6 +389,8 @@ library read-unit UNIT_ID --cursor NEXT_CURSOR --project PROJECT_ID --agent-name
 library cite-unit UNIT_ID --project PROJECT_ID --agent-name HOST_NAME --json
 library create-selection UNIT_ID --file /absolute/path/to/source-ranges.json --project PROJECT_ID --agent-name HOST_NAME --json
 library selection SELECTION_ID --project PROJECT_ID --agent-name HOST_NAME --json
+library selection resolve RECEIPT_ID --project PROJECT_ID --agent-name HOST_NAME --json
+library selection resolve --file /absolute/path/to/quotation-receipt.json --project PROJECT_ID --agent-name HOST_NAME --json
 library cite-selection SELECTION_ID --project PROJECT_ID --agent-name HOST_NAME --json
 ```
 
@@ -395,14 +398,24 @@ The ranges file is a JSON list such as
 `[{"block_id":"BLOCK_ID","start":4,"end":27}]` (or pass `--ranges` inline).
 Offsets count Unicode code points in original block text; end is exclusive.
 Include every intervening source block for a contiguous multi-paragraph
-selection. Use returned source coordinates, not quotation searching. Confirm
-`quotation` before citing or recording. Source changes invalidate a saved
-selection instead of moving it. Mixed credits return component citations or
+selection. Use returned source coordinates, not quotation searching. Every
+verbatim quotation placed by an agent must come from an explicit selection and
+carry its returned **quotation receipt** (`quotation_receipt`, including
+`receipt_id`, `selection_id`, `content_fingerprint.quotation_sha256`,
+`source_coordinates`, and `locator`); label any paraphrase explicitly as
+paraphrase rather than presenting it as a verbatim quotation. Confirm
+`quotation` before citing or recording. Resolve receipts deterministically via
+`library selection resolve RECEIPT_ID --json` (or `--file` / inline JSON
+receipt, or `/selections/resolve` in the UI). Source changes or receipt
+mismatches leave the receipt explicitly **unresolved** (`resolved: false`,
+`status: "unresolved"`) with diagnostics instead of silently moving it to
+different text. Mixed credits return component citations or
 warnings; exact anchoring does not verify a printed page. Whole-unit citations
 resolve their own scope. In agent mode on bounded (`local_only` or
 policy-capped) sources, `--cursor` / `--anchor` stepping and oversized
 `create-selection` ranges are refused with `code: "policy_refused"`, and
-returned `quotation` prose in `selection` / `cite-selection` stays bounded.
+returned `quotation` prose in `selection`, `selection resolve`, and
+`cite-selection` stays bounded.
 
 ```sh
 library usage record --project PROJECT_ID --agent-name HOST_NAME --event '{"kind":"used","target_scope":"selection","target_id":"SELECTION_ID","evidence":"/absolute/path/to/research-note.md"}' --json
@@ -444,7 +457,7 @@ All `course`, `series`, and `project` mutations (`create`, `rename`, `update` in
 
 Project work records live under private `.library/work-records/` state, are on by default for Course projects, and can be enabled for any Project or Series (`--work-record` / `--no-work-record` on `series` and `project`, or author-only `work-record enable|disable|default`). Entries are append-only, SHA-256 hash-chained, and never deleted automatically. Projects without the record enabled record nothing and create no work-record files. Courses and Projects accept an optional `--retain-until YYYY-MM-DD` retention end date (clearable with `--clear-retain-until`).
 
-Author reading is never inferred from passive `read`, `read-unit`, `cite`, or page views: use explicit `work-record mark-read` scoped strictly to one `--unit` or `--passage` (never a whole book). Passing `--project PROJECT_ID` (without an agent name) to `create-selection`, `annotate`, `correction apply`, `usage record`, or a verified `cite` / `cite-unit` / `cite-selection --locator '{"verified":true,...}'` routes through the same shared recording function and records an author-attributed entry when the project's work record is enabled. In Agent CLI mode (`--project` / `LIBRARY_PROJECT` with `--agent-name` / `LIBRARY_AGENT_NAME`), library commands (`search`, `read`, `contents`, `read-unit`, `cite`, `cite-unit`, `cite-selection`, `create-selection`, `selection`, `annotate`, and `usage record`) automatically log attributed `ai_assistance` entries (and checkpoint `agent_policy_refusal` entries) whenever the project's work record is enabled; policy-checked inspection commands (`status`, `books`, `browse`, `book`, `project show`, `work-record show`, `work-record list-conversations`, `usage list`, and `correction show|preview|set|evidence`) enforce policy and excerpt bounds without appending allowed timeline entries.
+Author reading is never inferred from passive `read`, `read-unit`, `cite`, or page views: use explicit `work-record mark-read` scoped strictly to one `--unit` or `--passage` (never a whole book). Passing `--project PROJECT_ID` (without an agent name) to `create-selection`, `annotate`, `correction apply`, `usage record`, or a verified `cite` / `cite-unit` / `cite-selection --locator '{"verified":true,...}'` routes through the same shared recording function and records an author-attributed entry when the project's work record is enabled. In Agent CLI mode (`--project` / `LIBRARY_PROJECT` with `--agent-name` / `LIBRARY_AGENT_NAME`), library commands (`search`, `read`, `contents`, `read-unit`, `cite`, `cite-unit`, `cite-selection`, `create-selection`, `selection`, `selection resolve`, `annotate`, and `usage record`) automatically log attributed `ai_assistance` entries (and checkpoint `agent_policy_refusal` entries) whenever the project's work record is enabled; policy-checked inspection commands (`status`, `books`, `browse`, `book`, `project show`, `work-record show`, `work-record list-conversations`, `usage list`, and `correction show|preview|set|evidence`) enforce policy and excerpt bounds without appending allowed timeline entries.
 
 ```sh
 library work-record show PROJECT_ID --json

@@ -63,7 +63,11 @@ def parser():
     unit=sub.add_parser('read-unit'); unit.add_argument('unit_id'); unit.add_argument('--anchor'); unit.add_argument('--cursor',type=int,default=0); unit.add_argument('--max-chars',type=int,default=200000); _add_project_tracking_args(unit)
     cite_unit=sub.add_parser('cite-unit'); cite_unit.add_argument('unit_id'); cite_unit.add_argument('--locator',help='JSON source-verified locator'); _add_project_tracking_args(cite_unit)
     select=sub.add_parser('create-selection'); select.add_argument('unit_id'); select.add_argument('--ranges',help='JSON list of block_id/start/end source ranges'); select.add_argument('--file',type=Path); _add_project_tracking_args(select)
-    selection=sub.add_parser('selection'); selection.add_argument('selection_id'); _add_project_tracking_args(selection)
+    selection=sub.add_parser('selection',help='Inspect a saved selection or resolve a quotation receipt')
+    selection.add_argument('target',help='Saved selection ID, or `resolve` followed by a receipt ID or JSON')
+    selection.add_argument('receipt',nargs='?',default=None,help='With `resolve`: quotation receipt ID, selection ID, or JSON receipt')
+    selection.add_argument('--file',type=Path,default=None,help='With `resolve`: path to a JSON quotation receipt file')
+    _add_project_tracking_args(selection)
     cite_selection=sub.add_parser('cite-selection'); cite_selection.add_argument('selection_id'); cite_selection.add_argument('--locator',help='JSON source-verified locator'); _add_project_tracking_args(cite_selection)
     cite=sub.add_parser('cite'); cite.add_argument('passage_id'); cite.add_argument('--locator',help='JSON locator with type, value, verified and evidence'); cite.add_argument('--format',choices=['all','note','short','bibliography','markdown'],default='all')
     cite.add_argument('--segment',help='First source block ID of a separately credited portion; see component_citations')
@@ -573,18 +577,70 @@ def run(args):
                 return checkpoint.apply_selection_bounds(raw,source_policy)
             return lib.create_selection(args.unit_id,ranges_payload,project_id=project_id,producer=CLI_PRODUCER)
         case 'selection':
-            from .agent_checkpoint import lookup_selection_work_id
+            from .agent_checkpoint import lookup_receipt_work_id, lookup_selection_work_id
+            from .ai_policy import read_strict_text
             from .work_records import CLI_PRODUCER, record_cli_project_activity
             project_id,actor,checkpoint=_prepare_cli_context(lib,args)
+            if args.target=='resolve':
+                if args.file is not None and args.receipt is not None:
+                    raise ValueError('Provide either a receipt argument or --file to `selection resolve`, not both.')
+                if args.file is not None:
+                    raw_receipt_text=read_strict_text(args.file,'Quotation receipt file',max_bytes=1_000_000)
+                    if raw_receipt_text is None:
+                        raise ValueError('Quotation receipt file must be an existing readable file.')
+                    receipt_input=_parse_cli_json(raw_receipt_text,'Quotation receipt')
+                    if not isinstance(receipt_input,dict):
+                        raise ValueError('Quotation receipt JSON must be an object.')
+                elif args.receipt is not None:
+                    raw_receipt_str=args.receipt
+                    if raw_receipt_str.strip().startswith('{'):
+                        receipt_input=_parse_cli_json(raw_receipt_str,'Quotation receipt')
+                        if not isinstance(receipt_input,dict):
+                            raise ValueError('Quotation receipt JSON must be an object.')
+                    else:
+                        receipt_input=raw_receipt_str
+                else:
+                    raise ValueError('Provide a quotation receipt ID, selection ID, JSON receipt, or --file to resolve.')
+                if checkpoint is not None:
+                    checkpoint.enforce_project_policy('selection')
+                    work_id=lookup_receipt_work_id(lib,receipt_input)
+                    raw=lib.resolve_selection_receipt(receipt_input)
+                    resolved_wid=work_id or str(raw.get('work_id') or '')
+                    if resolved_wid:
+                        source_policy=checkpoint.resolve_source_policy(resolved_wid)
+                        result=checkpoint.apply_selection_bounds(raw,source_policy)
+                    else:
+                        result=raw
+                else:
+                    result=lib.resolve_selection_receipt(receipt_input)
+                if project_id is not None:
+                    assert actor is not None
+                    record_cli_project_activity(
+                        lib,
+                        project_id,
+                        action='selection-resolve',
+                        result=result,
+                        actor=actor,
+                        context={
+                            'selection_id': result.get('id') or result.get('selection_id'),
+                            'receipt_id': result.get('receipt_id'),
+                        },
+                        producer=CLI_PRODUCER,
+                    )
+                return result
+            if args.receipt is not None:
+                raise ValueError('Unknown selection action; use `library selection SELECTION_ID` or `library selection resolve RECEIPT`.')
+            if args.file is not None:
+                raise ValueError('--file is only valid with `library selection resolve`.')
             if checkpoint is not None:
                 checkpoint.enforce_project_policy('selection')
-                work_id=lookup_selection_work_id(lib,args.selection_id)
-                raw=lib.selection(args.selection_id)
+                work_id=lookup_selection_work_id(lib,args.target)
+                raw=lib.selection(args.target)
                 resolved_wid=work_id or str(raw.get('work_id') or '')
                 source_policy=checkpoint.resolve_source_policy(resolved_wid)
                 result=checkpoint.apply_selection_bounds(raw,source_policy)
             else:
-                result=lib.selection(args.selection_id)
+                result=lib.selection(args.target)
             if project_id is not None:
                 assert actor is not None
                 record_cli_project_activity(
@@ -593,7 +649,7 @@ def run(args):
                     action='selection',
                     result=result,
                     actor=actor,
-                    context={'selection_id': args.selection_id},
+                    context={'selection_id': args.target},
                     producer=CLI_PRODUCER,
                 )
             return result

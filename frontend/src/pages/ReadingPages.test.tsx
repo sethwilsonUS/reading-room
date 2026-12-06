@@ -9,6 +9,7 @@ import {
   CitationPage,
   PassagePage,
   SelectionPage,
+  SelectionResolvePage,
   UnitPage,
   citationMarkup,
 } from './ReadingPages';
@@ -781,5 +782,97 @@ describe('reading page behavior carried forward from server-rendered markup', ()
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it('displays quotation receipt metadata on SelectionPage and resolves receipts cleanly on SelectionResolvePage', () => {
+    const receipt = {
+      receipt_id: 'receipt_abc123',
+      selection_id: 'selection_xyz789',
+      status: 'resolved',
+      resolved: true,
+      unresolved_reason: null,
+      work_id: 'w1',
+      unit_id: 'u1',
+      content_fingerprint: {
+        algorithm: 'sha256',
+        quotation_sha256: 'deadbeef'.repeat(8),
+        char_count: 11,
+        block_count: 1,
+      },
+      source_coordinates: {
+        work_id: 'w1',
+        unit_id: 'u1',
+        offset_unit: 'unicode_code_points',
+        source_ranges: [{ block_id: 'b1', start: 2, end: 13 }],
+      },
+      locator: { type: 'page', value: '43', display: '43', verified: true },
+      locator_verified: true,
+    };
+    view(
+      '/selections/selection_xyz789',
+      'selection',
+      {
+        action: 'cite',
+        saved: false,
+        selection: {
+          id: 'selection_xyz789',
+          receipt_id: 'receipt_abc123',
+          unit_id: 'u1',
+          work_id: 'w1',
+          title: 'Chapter 1',
+          quotation: '🌿 luminous',
+          quotation_sha256: 'deadbeef'.repeat(8),
+          available: true,
+          resolved: true,
+          status: 'resolved',
+          quotation_receipt: receipt,
+        },
+      },
+      <SelectionPage />,
+    );
+    expect(screen.getByRole('heading', { level: 2, name: 'Quotation receipt' })).toBeVisible();
+    expect(screen.getByText('receipt_abc123')).toBeVisible();
+    expect(screen.getByText('deadbeef'.repeat(8))).toBeVisible();
+    expect(
+      screen.getByRole('link', { name: 'Verify or resolve a quotation receipt' }),
+    ).toHaveAttribute('href', '/selections/resolve?receipt=receipt_abc123');
+
+    const { unmount } = view(
+      '/selections/resolve?receipt=receipt_abc123',
+      'selection_resolve',
+      {
+        query: 'receipt_abc123',
+        resolution: {
+          id: 'selection_xyz789',
+          receipt_id: 'receipt_abc123',
+          unit_id: 'u1',
+          work_id: 'w1',
+          quotation: '🌿 luminous',
+          available: false,
+          resolved: false,
+          status: 'unresolved',
+          unresolved_reason: 'source_changed',
+          error: 'The saved selection belongs to a different source version.',
+          quotation_receipt: {
+            ...receipt,
+            resolved: false,
+            status: 'unresolved',
+            unresolved_reason: 'source_changed',
+          },
+        },
+      },
+      <SelectionResolvePage />,
+    );
+    expect(
+      screen.getByRole('heading', { level: 1, name: 'Resolve quotation receipt.' }),
+    ).toBeVisible();
+    expect(screen.getAllByRole('status').length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByRole('heading', { level: 2, name: 'Receipt unresolved' })).toBeVisible();
+    expect(screen.queryByRole('link', { name: 'Cite this selection' })).toBeNull();
+    expect(screen.getByRole('link', { name: 'View current book contents' })).toHaveAttribute(
+      'href',
+      '/books/w1',
+    );
+    unmount();
   });
 });

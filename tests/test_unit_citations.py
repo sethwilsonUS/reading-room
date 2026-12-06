@@ -286,3 +286,118 @@ def test_exact_selection_respects_user_correction_that_withholds_automatic_compo
     assert result['attribution'] == 'User checked credit'
     assert 'component.user_correction' in result['review_fields']
     assert not result.get('component_citations')
+
+
+def test_quotation_receipt_binds_coordinates_fingerprint_and_locator_and_fails_unresolved_on_change(tmp_path):
+    from test_extract import ExtractTests
+    from book_library.service import Library
+    from book_library.unit_citations import resolve_selection_receipt
+    import hashlib
+
+    root = tmp_path / 'books'; root.mkdir()
+    package = ExtractTests(); package.root = root
+    epub_path = package.epub({'chapter.xhtml': '<h1>Water and Place</h1>'
+                              '<span epub:type="pagebreak" id="p42" title="42"/><p>Copper birds gather by water.</p>'
+                              '<span epub:type="pagebreak" id="p43" title="43"/><p>The community assembles in winter.</p>'},
+                             ['chapter.xhtml'])
+    lib = Library(root); lib.sync(semantic=False)
+    hit = lib.search('copper birds', engine='exact')['direct'][0]
+    verified_book(lib, hit)
+    unit, blocks = install_unit(lib, hit['work_id'], [hit['section_id']])
+    block = next(b for b in blocks if b['text'] == 'The community assembles in winter.')
+    saved = create_selection(lib, unit, [source_range(block, 4, 13)])
+
+    expected_sha = hashlib.sha256('community'.encode('utf-8')).hexdigest()
+    assert saved['receipt_id'].startswith('receipt_')
+    assert saved['quotation_sha256'] == expected_sha
+    assert saved['resolved'] is True
+    assert saved['status'] == 'resolved'
+    assert saved['locator_verified'] is True
+    assert saved['locator']['value'] == '43'
+    receipt = saved['quotation_receipt']
+    assert receipt['receipt_id'] == saved['receipt_id']
+    assert receipt['selection_id'] == saved['id']
+    assert receipt['content_fingerprint'] == {
+        'algorithm': 'sha256',
+        'quotation_sha256': expected_sha,
+        'char_count': 9,
+        'block_count': 1,
+    }
+    assert receipt['source_coordinates']['source_ranges'] == saved['source_ranges']
+    assert receipt['locator_verified'] is True
+    assert receipt['locator']['value'] == '43'
+
+    # Deterministic resolution by receipt_id, selection_id, and JSON receipt payload.
+    by_receipt = resolve_selection_receipt(lib, saved['receipt_id'])
+    by_selection = resolve_selection_receipt(lib, saved['id'])
+    by_json = resolve_selection_receipt(lib, json.dumps(receipt))
+    assert by_receipt == by_selection == by_json
+    assert by_receipt['resolved'] is True and by_receipt['status'] == 'resolved'
+
+    # Tampered/mismatched JSON receipt is explicitly unresolved.
+    tampered = {**receipt, 'content_fingerprint': {**receipt['content_fingerprint'], 'quotation_sha256': '0' * 64}}
+    mismatch = resolve_selection_receipt(lib, tampered)
+    assert mismatch['resolved'] is False
+    assert mismatch['available'] is False
+    assert mismatch['status'] == 'unresolved'
+    assert mismatch['unresolved_reason'] == 'receipt_mismatch'
+    assert mismatch['diagnostics']['fingerprint_matched'] is False
+
+    # Unknown receipt ID is explicitly unresolved.
+    unknown = resolve_selection_receipt(lib, 'receipt_' + 'a' * 24)
+    assert unknown['resolved'] is False
+    assert unknown['status'] == 'unresolved'
+    assert unknown['unresolved_reason'] == 'unknown_receipt'
+
+    # Oversized / invalid JSON inputs fail closed.
+    deep_json = '{"a":' * 140 + '{}' + '}' * 140
+    with pytest.raises(ValueError, match='nesting depth'):
+        resolve_selection_receipt(lib, deep_json)
+    with pytest.raises(ValueError, match='valid JSON'):
+        resolve_selection_receipt(lib, '{"receipt_id": NaN}')
+
+    # Modifying the source file on disk (before re-sync) leaves the receipt unresolved (`source_changed`).
+    original_bytes = epub_path.read_bytes()
+    package.epub({'chapter.xhtml': '<h1>Water and Place</h1>'
+                              '<span epub:type="pagebreak" id="p42" title="42"/><p>Copper birds gather by water.</p>'
+                              '<span epub:type="pagebreak" id="p43" title="43"/><p>Shifted text before community assembles.</p>'},
+                 ['chapter.xhtml'])
+    unresolved_disk = resolve_selection_receipt(lib, saved['receipt_id'])
+    assert unresolved_disk['resolved'] is False
+    assert unresolved_disk['available'] is False
+    assert unresolved_disk['status'] == 'unresolved'
+    assert unresolved_disk['unresolved_reason'] == 'source_changed'
+    assert unresolved_disk['quotation'] == 'community'
+    assert unresolved_disk['quotation_sha256'] == expected_sha
+    assert unresolved_disk['quotation_receipt']['resolved'] is False
+    assert unresolved_disk['quotation_receipt']['status'] == 'unresolved'
+
+    # Re-syncing the changed source file also leaves the receipt explicitly unresolved rather than moving it.
+    assert epub_path.read_bytes() != original_bytes
+    lib.sync(semantic=False)
+    unresolved = resolve_selection_receipt(lib, saved['receipt_id'])
+    assert unresolved['resolved'] is False
+    assert unresolved['available'] is False
+    assert unresolved['status'] == 'unresolved'
+    assert unresolved['unresolved_reason'] in {'source_changed', 'unit_unavailable'}
+    assert unresolved['quotation'] == 'community'
+    assert unresolved['quotation_sha256'] == expected_sha
+    assert unresolved['quotation_receipt']['resolved'] is False
+    assert unresolved['quotation_receipt']['status'] == 'unresolved'
+
+
+def test_removed_unit_leaves_quotation_receipt_explicitly_unresolved(tmp_path):
+    from book_library.unit_citations import resolve_selection_receipt
+
+    lib, hit, unit, blocks, _ = fixture(tmp_path)
+    saved = create_selection(lib, unit, [source_range(blocks[1], 0, 4)])
+    with open_sqlite(work_shard_path(lib, hit['work_id'])) as db:
+        db.execute('DELETE FROM unit_blocks WHERE unit_id=?', (unit,))
+        db.execute('DELETE FROM reading_units WHERE id=?', (unit,))
+    unresolved = resolve_selection_receipt(lib, saved['receipt_id'])
+    assert unresolved['resolved'] is False
+    assert unresolved['available'] is False
+    assert unresolved['status'] == 'unresolved'
+    assert unresolved['unresolved_reason'] == 'unit_unavailable'
+    assert unresolved['quotation'] == 'Café'
+    assert unresolved['quotation_receipt']['source_coordinates']['unit_id'] == unit
