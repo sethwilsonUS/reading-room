@@ -9,6 +9,7 @@ import { ProjectDetailPage, SeriesDetailPage } from './ProjectsPages';
 function makeProjectPage(overrides?: {
   project?: Record<string, unknown>;
   work_record?: Record<string, unknown>;
+  fingerprint_verification?: Record<string, unknown> | null;
   message?: string;
   error?: string;
 }): UiPage {
@@ -78,6 +79,7 @@ function makeProjectPage(overrides?: {
       project,
       usage_entries: [],
       work_record: workRecord,
+      fingerprint_verification: overrides?.fingerprint_verification ?? null,
       message: overrides?.message ?? '',
       error: overrides?.error ?? '',
     },
@@ -2676,5 +2678,166 @@ describe('Project work record UI controls', () => {
     expect(
       screen.getByText('Logos Bible Software · Checked by Jordan Reviewer on 2026-12-05'),
     ).toBeVisible();
+  });
+
+  it('produces, copies with live-region announcement, and verifies Record fingerprints with spoken summaries', async () => {
+    const sampleFp = `RRFP1 rec=0123456789abcdef seq=1 sha256=${'a'.repeat(64)} utc=2026-12-06T03:00:00Z`;
+    const spoken = 'Sequence 1, December 6, 2026 at 03:00:00 UTC';
+    const initial = makeProjectPage();
+    const afterProduce = makeProjectPage({
+      message:
+        'Produced Record fingerprint for sequence #1 (2026-12-06T03:00:00Z) and recorded entry #2.',
+      work_record: {
+        verification: {
+          record_id: 'project_01',
+          valid: true,
+          status: 'valid',
+          entry_count: 2,
+          head_seq: 2,
+          head_hash: 'b'.repeat(64),
+          issues: [],
+        },
+        latest_fingerprint: {
+          fingerprint: sampleFp,
+          format_version: 'RRFP1',
+          record_tag: '0123456789abcdef',
+          fingerprinted_seq: 1,
+          fingerprinted_hash: 'a'.repeat(64),
+          utc_time: '2026-12-06T03:00:00Z',
+          spoken_summary: spoken,
+          note: 'Canvas comment, Paper 1 outline',
+          delivery_claimed: false,
+          entry_id: 'wre_002',
+          entry_seq: 2,
+          recorded_at: '2026-12-06T03:00:00+00:00',
+          actor: { kind: 'user', id: 'author', name: 'Author' },
+        },
+      },
+    });
+    const afterVerifyOk = makeProjectPage({
+      message:
+        'Full chain verified (2 entries). Entry #1 carries the exact fingerprinted hash, and the record has only been appended to since then (1 entry added).',
+      work_record: afterProduce.data.work_record as Record<string, unknown>,
+      fingerprint_verification: {
+        record_id: 'project_01',
+        valid: true,
+        status: 'valid',
+        failure_code: null,
+        message:
+          'Full chain verified (2 entries). Entry #1 carries the exact fingerprinted hash, and the record has only been appended to since then (1 entry added).',
+        chain_valid: true,
+        chain_status: 'valid',
+        current_entry_count: 2,
+        current_head_seq: 2,
+        current_head_hash: 'b'.repeat(64),
+        fingerprinted_seq: 1,
+        fingerprinted_hash: 'a'.repeat(64),
+        fingerprinted_utc: '2026-12-06T03:00:00Z',
+        spoken_summary: spoken,
+        entries_added_since: 1,
+        issues: [],
+      },
+    });
+    const afterVerifyMismatch = makeProjectPage({
+      error:
+        'Hash mismatch at sequence #1: the entry hash in this record does not match the Record fingerprint (the record was rebuilt or altered).',
+      work_record: afterProduce.data.work_record as Record<string, unknown>,
+      fingerprint_verification: {
+        record_id: 'project_01',
+        valid: false,
+        status: 'hash_mismatch',
+        failure_code: 'hash_mismatch',
+        message:
+          'Hash mismatch at sequence #1: the entry hash in this record does not match the Record fingerprint (the record was rebuilt or altered).',
+        chain_valid: true,
+        chain_status: 'valid',
+        current_entry_count: 2,
+        current_head_seq: 2,
+        current_head_hash: 'b'.repeat(64),
+        fingerprinted_seq: 1,
+        fingerprinted_hash: 'a'.repeat(64),
+        fingerprinted_utc: '2026-12-06T03:00:00Z',
+        spoken_summary: spoken,
+        entries_added_since: null,
+        issues: [],
+      },
+    });
+
+    const writeTextMock = vi.fn(async () => {});
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: writeTextMock },
+    });
+
+    const { requests } = renderWithMockFetch(
+      <ProjectDetailPage />,
+      initial,
+      '/projects/project_01',
+      (url, fields) => {
+        if (url.endsWith('/work-record/fingerprint')) {
+          return Response.json(afterProduce);
+        }
+        if (url.endsWith('/work-record/verify-fingerprint')) {
+          if (fields.against === sampleFp) return Response.json(afterVerifyOk);
+          return Response.json(afterVerifyMismatch, { status: 400 });
+        }
+        return Response.json(initial);
+      },
+    );
+
+    // Produce fingerprint with note.
+    const noteInput = await screen.findByLabelText(/Sharing note/i);
+    fireEvent.change(noteInput, { target: { value: 'Canvas comment, Paper 1 outline' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Produce Record fingerprint' }));
+
+    await waitFor(() =>
+      expect(screen.getByLabelText('Latest Record fingerprint')).toHaveValue(sampleFp),
+    );
+    expect(document.getElementById('latest-record-fingerprint-spoken')).toHaveTextContent(spoken);
+    expect(requests.some((r) => r.path.endsWith('/work-record/fingerprint'))).toBe(true);
+
+    // One-action keyboard/click copy announces in permanently mounted status live region.
+    fireEvent.click(screen.getByRole('button', { name: 'Copy fingerprint' }));
+    await waitFor(() => expect(writeTextMock).toHaveBeenCalledWith(sampleFp));
+    await waitFor(() =>
+      expect(screen.getByRole('status')).toHaveTextContent('Fingerprint copied.'),
+    );
+
+    // Clipboard failure falls back to selecting the read-only input without falsely claiming copied.
+    writeTextMock.mockRejectedValueOnce(new Error('Clipboard blocked'));
+    fireEvent.click(screen.getByRole('button', { name: 'Copy fingerprint' }));
+    await waitFor(() =>
+      expect(screen.getByRole('status')).toHaveTextContent(
+        'Fingerprint selected. Press Command+C or Control+C to copy it.',
+      ),
+    );
+
+    // Verify matching fingerprint reports append-only growth in text.
+    fireEvent.change(screen.getByLabelText('Verify against a Record fingerprint'), {
+      target: { value: sampleFp },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Verify fingerprint' }));
+    await waitFor(() =>
+      expect(
+        screen.getByRole('heading', {
+          name: 'Fingerprint verified — append-only growth confirmed',
+        }),
+      ).toBeInTheDocument(),
+    );
+    expect(screen.getByText('1 entry')).toBeInTheDocument();
+
+    // Verify mismatched fingerprint renders typed failure heading & alert.
+    fireEvent.change(screen.getByLabelText('Verify against a Record fingerprint'), {
+      target: { value: sampleFp.replace('aaaa', 'bbbb') },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Verify fingerprint' }));
+    await waitFor(() =>
+      expect(
+        screen.getByRole('heading', {
+          name: 'Verification failed — Hash mismatch (rebuilt or altered)',
+        }),
+      ).toBeInTheDocument(),
+    );
+    expect(screen.getByRole('alert')).toHaveTextContent('Hash mismatch at sequence #1');
   });
 });

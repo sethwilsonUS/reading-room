@@ -88,6 +88,8 @@ def build_entry(
     cleaned_type = validate_entry_type(entry_type)
     if category is not None:
         resolved_category = validate_category(category)
+    elif cleaned_type == 'record_fingerprint_shared':
+        resolved_category = 'ai_assistance' if resolved_actor.kind == 'agent' else 'record_event'
     elif cleaned_type in RECORD_EVENT_ENTRY_TYPES:
         resolved_category = 'record_event'
     elif resolved_actor.kind == 'agent' or cleaned_type in (

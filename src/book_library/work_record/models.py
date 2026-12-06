@@ -54,6 +54,7 @@ ENTRY_TYPES: dict[str, str] = {
     'redaction': 'Visible export redaction',
     'redaction_removed': 'Visible export redaction removed',
     'submission_seal': 'Submission seal',
+    'record_fingerprint_shared': 'Record fingerprint',
     'record_event': 'Record event',
 }
 
@@ -275,6 +276,17 @@ def validate_turn_field_name(field: Any) -> str:
     raise ValueError("Conversation turn field must be 'text', 'thinking', or 'tool_call.<index>.args'.")
 
 
+_DELIVERY_CLAIM_KEYS: frozenset[str] = frozenset({
+    'delivered',
+    'delivered_to',
+    'shared',
+    'shared_with',
+    'recipient',
+    'delivery_confirmed',
+    'delivery_claimed',
+})
+
+
 def validate_entry_semantics(
     *,
     actor: Actor,
@@ -360,6 +372,23 @@ def validate_entry_semantics(
             validate_export_scope(payload['export_scope'], allow_empty=False)
         if 'reason' in payload:
             validate_line(payload['reason'], 'Redaction removal reason', maximum=MAX_REDACTION_REASON, required=False)
+    elif strict_author_types and entry_type == 'record_fingerprint_shared':
+        if attestation != 'system_recorded':
+            raise ValueError("A record_fingerprint_shared entry must carry attestation 'system_recorded'.")
+        if actor.kind == 'agent':
+            if category != 'ai_assistance':
+                raise ValueError(
+                    "An agent-attributed record_fingerprint_shared entry must belong to category 'ai_assistance'."
+                )
+            payload = details if isinstance(details, dict) else {}
+            for claim_key in sorted(_DELIVERY_CLAIM_KEYS):
+                val = payload.get(claim_key)
+                if val not in (None, False, ''):
+                    raise ValueError('An agent-attributed record_fingerprint_shared entry cannot claim delivery.')
+        elif category != 'record_event':
+            raise ValueError(
+                "An author-attributed record_fingerprint_shared entry must belong to category 'record_event'."
+            )
 
 
 def validate_line(value: Any, label: str, *, maximum: int, required: bool = False) -> str:

@@ -33,14 +33,14 @@ format.
   verifications, notes, and manual AI entries), attributed Agent CLI logging across
   local agent hosts, whole byte-identical Antigravity and Codex conversation imports
   linked across projects, visible chained export redactions (global or export-scoped),
+  paste-ready **Record fingerprints** with offline verification of append-only growth,
   and screen-reader-friendly HTML and Markdown timeline exports presenting the author's
   work first.
 - **Planned (not yet implemented in this release):** structured **Work notes** (including
   agent-dictated notes held in a pending-confirmation state), byte-identical **Evidence
   attachments**, local `.docx`/`.md` snapshot-and-diff proofreading reconciliation
   ([ADR 0015](0015-local-snapshot-diff-proofreading-byo-agent.md)), lean pre-submission
-  checks, local offline **Submission seals** on `.docx`/`.pdf` submission exports, and
-  paste-ready **Record fingerprints**.
+  checks, and local offline **Submission seals** on `.docx`/`.pdf` submission exports.
 
 ## Decision
 
@@ -92,7 +92,7 @@ Integrity, retention, and export:
 - On `.docx` or `.pdf` submission export, create a local offline **Submission seal**
   (planned): a SHA-256 fingerprint of the actually submitted `.docx` or `.pdf` file
   together with the work record's state at that moment.
-- Generate paste-ready **Record fingerprints** (planned) so the author can anchor the
+- Generate paste-ready **Record fingerprints** so the author can anchor the
   record's state in external systems without network calls from the library.
 - Never delete records automatically. For course projects, retain them at least
   through the end of the term and any appeal period. Deletion is always an explicit
@@ -116,18 +116,18 @@ Integrity, retention, and export:
   author's recorded work, decisions, and disclosed AI assistance; it cannot prove that
   no unrecorded AI was used outside the record, nor can it establish where ideas
   originated.
-- **Independent time via planned Record fingerprints:** Independent timing comes from
-  planned **Record fingerprints** that the author pastes into external systems with
+- **Independent time via Record fingerprints:** Independent timing comes from
+  **Record fingerprints** that the author pastes into external systems with
   their own clocks (such as a learning-management-system submission comment or an email).
   This keeps sealing and verification wholly offline and avoids external timestamping
   services unless needed later ([deferred work](../deferred.md)).
 - **Author-controlled disclosure:** The author keeps the work record's contents in
   private local storage and reveals them only when asked. Sharing or pasting a
   fingerprint reveals no record contents.
-- **Honest status scope:** **Record fingerprints**, **Work notes** (including
-  agent-dictated pending confirmation), **Evidence attachments**, local snapshot-and-diff
-  proofreading reconciliation, and local `.docx`/`.pdf` **Submission seals** remain
-  **planned** until implemented in subsequent releases.
+- **Honest status scope:** **Work notes** (including agent-dictated pending
+  confirmation), **Evidence attachments**, local snapshot-and-diff proofreading
+  reconciliation, and local `.docx`/`.pdf` **Submission seals** remain **planned**
+  until implemented in subsequent releases.
 
 ## Considered options
 

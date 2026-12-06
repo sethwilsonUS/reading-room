@@ -50,6 +50,16 @@ from .conversations import (
     validate_link_note,
 )
 from .export import is_entry_chain_tampered, render_html, render_markdown, safe_export_filename, summarize_entries
+from .fingerprint import (
+    FINGERPRINT_FORMAT_VERSION,
+    FingerprintVerificationResult,
+    MAX_FINGERPRINT_NOTE,
+    compute_record_tag,
+    format_record_fingerprint,
+    format_spoken_summary,
+    format_utc_fingerprint_time,
+    verify_fingerprint_against_chain,
+)
 from .models import (
     Actor,
     ExportContext,
@@ -2399,6 +2409,28 @@ class WorkRecordStore:
         result, _ = self._read_and_verify_synchronized(cleaned, record_dir)
         return result
 
+    def verify_fingerprint(self, record_id: str, against: str) -> FingerprintVerificationResult:
+        """Verify the full chain and check append-only growth from a Record fingerprint."""
+        cleaned = validate_identifier(record_id, 'record')
+        record_dir = self._record_dir(cleaned)
+        _assert_ordinary_dir(record_dir, 'Work-record directory')
+        if _lstat_optional(record_dir) is None:
+            result, parsed = verify_chain(
+                cleaned,
+                raw_log_bytes=None,
+                raw_head_bytes=None,
+                has_log_file=False,
+                has_head_file=False,
+            )
+        else:
+            result, parsed = self._read_and_verify_synchronized(cleaned, record_dir)
+        return verify_fingerprint_against_chain(
+            record_id=cleaned,
+            against=against,
+            verification=result,
+            entries=parsed,
+        )
+
     def _enrich_linked_conversations(
         self,
         linked: list[dict[str, Any]],
@@ -2666,6 +2698,111 @@ class WorkRecordStore:
             },
             timestamp=timestamp,
         )
+
+    def produce_fingerprint(
+        self,
+        record_id: str,
+        *,
+        note: str = '',
+        actor: Actor | dict[str, Any] | None = None,
+        producer: str = 'work_record',
+        timestamp: str | None = None,
+    ) -> dict[str, Any]:
+        """Produce a paste-safe Record fingerprint for the current head and append a chained entry after it."""
+        cleaned = validate_identifier(record_id, 'record')
+        resolved_actor = Actor.from_dict(actor) if actor is not None else Actor.user()
+        cleaned_producer = validate_producer(producer)
+        cleaned_note = validate_multiline(
+            '' if note is None else note,
+            'Fingerprint note',
+            maximum=MAX_FINGERPRINT_NOTE,
+            required=False,
+        )
+        cleaned_timestamp = (
+            validate_timestamp(timestamp, 'Fingerprint timestamp') if timestamp is not None else None
+        )
+        record_dir = self._record_dir(cleaned)
+        _assert_ordinary_dir(record_dir, 'Work-record directory')
+        if _lstat_optional(record_dir) is None or not _has_record_files(record_dir):
+            raise ValueError('Record at least one work-record entry before producing a Record fingerprint.')
+
+        with self._write_lock(record_dir):
+            verification, parsed = self._recover_pending_unlocked(cleaned, record_dir)
+            if not verification.valid:
+                first_msg = (
+                    verification.issues[0].message
+                    if verification.issues
+                    else 'Hash-chain verification failed.'
+                )
+                raise WorkRecordIntegrityError(
+                    f'Cannot produce a Record fingerprint on a tampered work record {cleaned!r}: {first_msg}',
+                    verification=verification,
+                )
+            if verification.head_seq < 1 or not parsed:
+                raise ValueError('Record at least one work-record entry before producing a Record fingerprint.')
+
+            head_seq = verification.head_seq
+            head_hash = verification.head_hash
+            record_tag = compute_record_tag(cleaned)
+            entry_ts = cleaned_timestamp or utc_now()
+            utc_time = format_utc_fingerprint_time(entry_ts)
+            fingerprint_str = format_record_fingerprint(
+                record_tag=record_tag,
+                head_seq=head_seq,
+                head_hash=head_hash,
+                timestamp=utc_time,
+            )
+            spoken_summary = format_spoken_summary(head_seq=head_seq, utc_time=utc_time)
+            details: dict[str, Any] = {
+                'fingerprint': fingerprint_str,
+                'format_version': FINGERPRINT_FORMAT_VERSION,
+                'record_tag': record_tag,
+                'fingerprinted_seq': head_seq,
+                'fingerprinted_hash': head_hash,
+                'captured_at': utc_time,
+                'spoken_summary': spoken_summary,
+                'delivery_claimed': False,
+            }
+            if cleaned_note:
+                details['note'] = cleaned_note
+            if resolved_actor.kind == 'agent':
+                summary = (
+                    f'Generated Record fingerprint for sequence #{head_seq} ({utc_time}) '
+                    'for author to share (not delivered by agent).'
+                )
+                category = 'ai_assistance'
+            else:
+                summary = f'Produced Record fingerprint for sequence #{head_seq} ({utc_time}).'
+                category = 'record_event'
+
+            entry = self._append_entry_unlocked(
+                cleaned,
+                record_dir,
+                verification,
+                parsed,
+                actor=resolved_actor,
+                entry_type='record_fingerprint_shared',
+                category=category,
+                attestation='system_recorded',
+                summary=summary,
+                details=details,
+                producer=cleaned_producer,
+                timestamp=entry_ts,
+            )
+        return {
+            'record_id': cleaned,
+            'fingerprint': fingerprint_str,
+            'format_version': FINGERPRINT_FORMAT_VERSION,
+            'record_tag': record_tag,
+            'fingerprinted_seq': head_seq,
+            'fingerprinted_hash': head_hash,
+            'utc_time': utc_time,
+            'spoken_summary': spoken_summary,
+            'note': cleaned_note,
+            'actor': resolved_actor.to_dict(),
+            'delivery_claimed': False,
+            'entry': entry.to_dict(),
+        }
 
     # ------------------------------------------------------------------
     # Whole, byte-identical conversation archival & multi-project linking

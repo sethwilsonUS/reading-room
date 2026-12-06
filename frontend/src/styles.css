@@ -3379,6 +3379,32 @@
   .work-record-tamper-alert h3 {
     margin-top: 0;
   }
+  .work-record-fingerprint-panel {
+    margin: 1.5rem 0;
+  }
+  .work-record-fingerprint-panel input {
+    min-width: 0;
+    max-width: 100%;
+    width: 100%;
+    box-sizing: border-box;
+  }
+  .work-record-fingerprint-output {
+    margin-top: 1rem;
+    padding-top: 1rem;
+    border-top: 1px solid var(--line);
+  }
+  .work-record-verify-fingerprint-block {
+    margin-top: 1rem;
+    padding-top: 1rem;
+    border-top: 1px solid var(--line);
+  }
+  .work-record-fingerprint-result {
+    margin-top: 0.85rem;
+  }
+  .work-record-fingerprint-result h4 {
+    margin: 0 0 0.35rem;
+    font-size: 1.05rem;
+  }
   .policy-text {
     white-space: pre-wrap;
     overflow-wrap: anywhere;
@@ -3612,6 +3638,8 @@
     :root[data-theme='high-contrast'] .work-record-redaction-card,
     :root[data-theme='high-contrast'] .work-record-preview-box,
     :root[data-theme='high-contrast'] .work-record-dialog,
+    :root[data-theme='high-contrast'] .work-record-fingerprint-panel,
+    :root[data-theme='high-contrast'] .work-record-fingerprint-result,
     :root[data-theme='high-contrast'] .eval-query-card,
     :root[data-theme='high-contrast'] .eval-candidate-item {
       border: 2px solid var(--control-border);
@@ -3637,6 +3665,8 @@
     .work-record-redaction-card,
     .work-record-preview-box,
     .work-record-dialog,
+    .work-record-fingerprint-panel,
+    .work-record-fingerprint-result,
     button.danger-button,
     .eval-query-card,
     .eval-candidate-item {
@@ -3663,6 +3693,9 @@
     .review-project-picker,
     .work-record-redaction-form,
     .work-record-remove-redaction-form,
+    .work-record-produce-fingerprint-form,
+    .work-record-verify-fingerprint-form,
+    .work-record-fingerprint-output button,
     .work-record-retention-panel,
     .work-record-dialog-backdrop,
     .danger-button,

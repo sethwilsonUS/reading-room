@@ -961,6 +961,13 @@ def main():
             else:
                 print(json.dumps(result['items'],ensure_ascii=False,indent=2))
             for warning in result.get('warnings',[]):print('Review: '+str(warning),file=sys.stderr)
+    elif args.command=='work-record' and args.action=='fingerprint':
+        print(result['fingerprint'])
+        print(f"Spoken summary: {result['spoken_summary']}")
+    elif args.command=='work-record' and args.action=='verify' and getattr(args,'against',None) is not None:
+        print(result['message'])
+        if result.get('spoken_summary'):
+            print(f"Spoken summary: {result['spoken_summary']}")
     elif args.command=='cite':
         keys={'note':'full_note','short':'short_note','bibliography':'bibliography'}
         if args.format in keys:print(result[keys[args.format]])

@@ -265,6 +265,14 @@ def _detail_pairs(entry: WorkRecordEntry) -> list[tuple[str, str, str]]:
         'span_sha256': 'Redacted span SHA-256',
         'export_scope': 'Export scope',
         'original_entry_retained': 'Prior redaction entry retained',
+        'fingerprint': 'Record fingerprint',
+        'format_version': 'Fingerprint format',
+        'record_tag': 'Opaque record label',
+        'fingerprinted_seq': 'Fingerprinted head sequence',
+        'fingerprinted_hash': 'Fingerprinted head SHA-256',
+        'captured_at': 'Fingerprint time (UTC)',
+        'spoken_summary': 'Spoken summary',
+        'delivery_claimed': 'Delivery claimed',
     }
     is_conv_entry = entry.entry_type in ('conversation_linked', 'conversation_unlinked')
     ordered_keys = [

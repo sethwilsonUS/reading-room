@@ -23,12 +23,17 @@ from .ui_models import (
     EvaluationPage,
     IntakeDetailPage,
     PAGE_ADAPTER,
+    ProjectPage,
     UiAction,
     UiBootstrap,
     UiError,
     UiResponse,
 )
-from .work_record_web import CONVERSATION_UI_JSON_SCHEMAS, REDACTION_UI_JSON_SCHEMAS
+from .work_record_web import (
+    CONVERSATION_UI_JSON_SCHEMAS,
+    FINGERPRINT_UI_JSON_SCHEMAS,
+    REDACTION_UI_JSON_SCHEMAS,
+)
 
 COOKIE = "book_library_csrf"
 NONCE_PLACEHOLDER = "__READING_ROOM_NONCE__"
@@ -48,6 +53,7 @@ _UI_PAGE_400_MODELS: dict[str, Any] = {
     "ui_evaluation_refresh_candidates": EvaluationPage | UiError,
     "ui_evaluation_add": EvaluationPage | UiError,
     "ui_evaluation_import_baseline": EvaluationPage | UiError,
+    "ui_verify_work_record_fingerprint": ProjectPage | UiError,
 }
 
 
@@ -223,7 +229,10 @@ def install_ui_routes(app: FastAPI, bundle_dir: Path) -> None:
                 action_schema = deepcopy(
                     CONVERSATION_UI_JSON_SCHEMAS.get(
                         name,
-                        REDACTION_UI_JSON_SCHEMAS.get(name, _UI_ACTION_SCHEMA),
+                        REDACTION_UI_JSON_SCHEMAS.get(
+                            name,
+                            FINGERPRINT_UI_JSON_SCHEMAS.get(name, _UI_ACTION_SCHEMA),
+                        ),
                     )
                 )
                 extra = {
@@ -242,7 +251,7 @@ def install_ui_routes(app: FastAPI, bundle_dir: Path) -> None:
                     "model": UiError,
                     "description": "Uncertain commit or partial work-record durability failure",
                 }
-            elif name in REDACTION_UI_JSON_SCHEMAS:
+            elif name in REDACTION_UI_JSON_SCHEMAS or name in FINGERPRINT_UI_JSON_SCHEMAS:
                 responses[413] = {"model": UiError, "description": "Request body too large"}
                 responses[415] = {"model": UiError, "description": "Unsupported request content type"}
             elif name == "ui_run_quotation_check":
@@ -301,12 +310,17 @@ def install_ui_routes(app: FastAPI, bundle_dir: Path) -> None:
             ("/projects/{project_id}/work-record/redactions", "post"),
             ("/projects/{project_id}/work-record/redactions/remove", "post"),
             ("/projects/{project_id}/work-record/delete", "post"),
+            ("/projects/{project_id}/work-record/fingerprint", "post"),
+            ("/projects/{project_id}/work-record/verify-fingerprint", "post"),
+            ("/api/projects/{project_id}/work-record/verify", "get"),
             ("/api/ui/projects/{project_id}/work-record/conversations/import", "post"),
             ("/api/ui/projects/{project_id}/work-record/conversations/link", "post"),
             ("/api/ui/projects/{project_id}/work-record/conversations/unlink", "post"),
             ("/api/ui/projects/{project_id}/work-record/redactions", "post"),
             ("/api/ui/projects/{project_id}/work-record/redactions/remove", "post"),
             ("/api/ui/projects/{project_id}/work-record/delete", "post"),
+            ("/api/ui/projects/{project_id}/work-record/fingerprint", "post"),
+            ("/api/ui/projects/{project_id}/work-record/verify-fingerprint", "post"),
             ("/api/ui/evaluation", "get"),
             ("/api/page-witnesses", "get"),
             ("/api/page-witnesses", "post"),

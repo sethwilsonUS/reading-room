@@ -1893,12 +1893,14 @@ function ProjectDetailContent({
   usageEntries,
   workRecord,
   quotationAcknowledgments,
+  fingerprintVerification,
   s,
 }: {
   project: JsonObject;
   usageEntries: JsonObject[];
   workRecord: JsonObject;
   quotationAcknowledgments: JsonObject[];
+  fingerprintVerification: JsonObject | null;
   s: ReturnType<typeof useProjectsPage>;
 }) {
   const projectId = text(project.id);
@@ -2084,6 +2086,7 @@ function ProjectDetailContent({
         key={projectId}
         project={project}
         workRecord={workRecord}
+        fingerprintVerification={fingerprintVerification}
         busy={s.busy}
         runAction={s.runAction}
         runDownload={s.runDownload}
@@ -2152,6 +2155,9 @@ export function ProjectDetailPage() {
     return <ProjectsLoading query={s.query} status={s.statusMessage} error={s.errorMessage} />;
   }
   const project = object(s.data.project);
+  const rawFpVer = s.data.fingerprint_verification;
+  const fingerprintVerification =
+    rawFpVer && typeof rawFpVer === 'object' && !Array.isArray(rawFpVer) ? rawFpVer : null;
   return (
     <ProjectDetailContent
       key={text(project.id)}
@@ -2159,6 +2165,7 @@ export function ProjectDetailPage() {
       usageEntries={records(s.data.usage_entries)}
       workRecord={object(s.data.work_record)}
       quotationAcknowledgments={records(s.data.quotation_acknowledgments)}
+      fingerprintVerification={fingerprintVerification}
       s={s}
     />
   );

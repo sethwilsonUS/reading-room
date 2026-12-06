@@ -48,6 +48,7 @@ from .work_record import (
     Actor,
     ExportContext,
     GLOBAL_EXPORT_SCOPE,
+    MAX_FINGERPRINT_NOTE,
     MAX_SUMMARY,
     WorkRecordIntegrityError,
     WorkRecordStore,
@@ -1570,6 +1571,40 @@ def _chain_valid_from_verification(verification: dict[str, Any] | None) -> bool:
     )
 
 
+def _latest_fingerprint_summary(
+    entries: Sequence[dict[str, Any]] | None,
+    chain_valid: bool,
+) -> dict[str, Any] | None:
+    """Return metadata for the most recent verified ``record_fingerprint_shared`` entry, if any."""
+    if not chain_valid or not isinstance(entries, Sequence):
+        return None
+    for entry in reversed(entries):
+        if not isinstance(entry, dict) or entry.get('entry_type') != 'record_fingerprint_shared':
+            continue
+        details = entry.get('details')
+        if not isinstance(details, dict):
+            continue
+        fp = details.get('fingerprint')
+        if not isinstance(fp, str) or not fp.strip():
+            continue
+        return {
+            'fingerprint': fp,
+            'format_version': details.get('format_version') or 'RRFP1',
+            'record_tag': details.get('record_tag') or '',
+            'fingerprinted_seq': details.get('fingerprinted_seq'),
+            'fingerprinted_hash': details.get('fingerprinted_hash') or '',
+            'utc_time': details.get('captured_at') or '',
+            'spoken_summary': details.get('spoken_summary') or '',
+            'note': details.get('note') or '',
+            'delivery_claimed': bool(details.get('delivery_claimed', False)),
+            'entry_id': entry.get('entry_id') or '',
+            'entry_seq': entry.get('seq'),
+            'recorded_at': entry.get('timestamp') or '',
+            'actor': entry.get('actor'),
+        }
+    return None
+
+
 def _with_optional_work_record_snapshot(
     wr_store: WorkRecordStore,
     decorated: dict[str, Any],
@@ -1627,6 +1662,7 @@ def _with_optional_work_record_snapshot(
             'source': decorated.get('work_record_source', 'default'),
             'archived': bool(decorated.get('archived')),
             'retention': evaluate_work_record_retention(retention_project),
+            'latest_fingerprint': _latest_fingerprint_summary(inspected.get('entries'), chain_valid),
             'available_conversations': available,
             'available_conversations_available': available_ok,
         },
@@ -1939,6 +1975,11 @@ def record_project_activity(
             f"Entry type {cleaned_entry_type!r} cannot be recorded via generic activity recording; "
             'use redact or unredact instead.'
         )
+    if cleaned_entry_type == 'record_fingerprint_shared':
+        raise ValueError(
+            "Entry type 'record_fingerprint_shared' cannot be recorded via generic activity recording; "
+            'use work-record fingerprint instead.'
+        )
     cleaned_producer = validate_producer(producer)
     cleaned_summary = validate_line(summary, 'Entry summary', maximum=MAX_SUMMARY, required=True)
     cleaned_attestation = validate_attestation(attestation)
@@ -2035,6 +2076,11 @@ def record_project_entry(
         raise ValueError(
             f"Entry type {cleaned_type!r} cannot be added manually via add-entry; "
             'use redact or unredact instead.'
+        )
+    if cleaned_type == 'record_fingerprint_shared':
+        raise ValueError(
+            "Entry type 'record_fingerprint_shared' cannot be added manually via add-entry; "
+            'use work-record fingerprint instead.'
         )
     recorded = record_project_activity(
         lib,
@@ -4417,15 +4463,91 @@ def get_project_work_record(lib, project_id: str, *, today: dt.date | None = Non
         'source': project.get('work_record_source', 'default'),
         'archived': bool(project.get('archived')),
         'retention': evaluate_work_record_retention(retention_project, today=today),
+        'latest_fingerprint': _latest_fingerprint_summary(inspected.get('entries'), chain_valid),
         'available_conversations': available,
         'available_conversations_available': available_ok,
     }
 
 
-def verify_project_work_record(lib, project_id: str) -> dict[str, Any]:
-    """Verify hash-chain and head-checkpoint integrity for a project's work record."""
+def produce_work_record_fingerprint(
+    lib,
+    project_id: str,
+    *,
+    note: str = '',
+    actor: Actor | dict[str, Any] | None = None,
+    producer: str = 'reading_room',
+    timestamp: str | None = None,
+) -> dict[str, Any]:
+    """Produce a paste-safe Record fingerprint for an enabled active project and log it after the head."""
+    resolved_actor = Actor.from_dict(actor) if actor is not None else Actor.user()
+    cleaned_producer = validate_producer(producer)
+    cleaned_note = validate_multiline(
+        '' if note is None else note,
+        'Fingerprint note',
+        maximum=MAX_FINGERPRINT_NOTE,
+        required=False,
+    )
+    cleaned_timestamp = (
+        validate_timestamp(timestamp, 'Fingerprint timestamp') if timestamp is not None else None
+    )
+    wr_store = work_record_store(lib)
+    with _work_records_writer(lib):
+        project = _prepare_writable_work_record_locked(lib, project_id, wr_store)
+        produced = wr_store.produce_fingerprint(
+            project['id'],
+            note=cleaned_note,
+            actor=resolved_actor,
+            producer=cleaned_producer,
+            timestamp=cleaned_timestamp,
+        )
+    if resolved_actor.kind == 'agent':
+        msg = (
+            f"Generated Record fingerprint for sequence #{produced['fingerprinted_seq']} "
+            f"({produced['utc_time']}); paste it yourself to anchor the record."
+        )
+    else:
+        msg = (
+            f"Produced Record fingerprint for sequence #{produced['fingerprinted_seq']} "
+            f"({produced['utc_time']}) and recorded entry #{produced['entry']['seq']}."
+        )
+    return {
+        **produced,
+        'project_id': project['id'],
+        'project_title': project['title'],
+        'enabled': True,
+        'message': msg,
+    }
+
+
+def verify_project_work_record(
+    lib,
+    project_id: str,
+    *,
+    against: str | None = None,
+) -> dict[str, Any]:
+    """Verify hash-chain integrity, or verify append-only growth against a Record fingerprint."""
     project = get_project(lib, project_id)
-    result = work_record_store(lib).verify(project['id'])
+    store = work_record_store(lib)
+    if against is not None:
+        fp_result = store.verify_fingerprint(project['id'], against)
+        payload = fp_result.to_dict()
+        if (
+            fp_result.failure_code == 'sequence_beyond_head'
+            and not project.get('work_record_enabled')
+            and fp_result.current_entry_count == 0
+        ):
+            payload['message'] = (
+                f"Project work record is off for “{project['title']}” and has 0 stored entries; "
+                f"Record fingerprint sequence #{fp_result.fingerprinted_seq} cannot be verified."
+            )
+        return {
+            **payload,
+            'project_id': project['id'],
+            'project_title': project['title'],
+            'enabled': bool(project.get('work_record_enabled')),
+            'archived': bool(project.get('archived')),
+        }
+    result = store.verify(project['id'])
     return {
         **result.to_dict(),
         'project_id': project['id'],

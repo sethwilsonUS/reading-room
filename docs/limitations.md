@@ -40,6 +40,7 @@ Saved selections and old passage links rely on identifiable source text. Changed
 - Bookshare workflows depend on the site's current UI and the user's account permissions. Manual download followed by local intake is the fallback.
 - Intake progress updates require explicit refresh; automatic polling is deferred.
 - The synthetic demo is read-only and disposable. It cannot be used to test paid review or editing.
+- Project work records and **Record fingerprints** document recorded process and prove that an intact record existed in a given hash-chained state by the time a fingerprint was pasted into an external system and grew append-only from there; they do **not** prove what the record contains, that the record is complete, that no AI was used outside the record, or where ideas came from.
 - Metadata review may fail if the configured provider account cannot use the model. The app does not choose another model automatically.
 - Changing the automatic-review default affects future imports, not already-authorized jobs. Pause existing jobs explicitly.
 
