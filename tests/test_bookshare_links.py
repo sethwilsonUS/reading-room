@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from xml.sax.saxutils import escape
-from zipfile import ZipFile
+from zipfile import ZIP_STORED, ZipFile
 
 from fastapi.testclient import TestClient
 from pypdf import PdfWriter
@@ -15,6 +15,7 @@ from book_library.bookshare_links import (
     BOOKSHARE_READER_ORIGIN,
     build_bookshare_reader_url,
     opf_relative_member,
+    resolve_block_bookshare_reader_url,
     safe_bookshare_id,
     spine_hrefs_from_extraction_metadata,
     validate_bookshare_id,
@@ -531,3 +532,133 @@ def test_cli_human_and_agent_json_modes_respect_policy_and_include_bookshare_url
     assert rc == 1
     assert "policy_refused" in err
     assert "read.bookshare.org" not in out + err
+
+
+def test_audit_regressions_shard_cache_hash_filename_multipkg_and_long_pagebreak(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # 1 & 4: Shard epub_spine_hrefs resolution in read()/read_unit() without extraction cache,
+    # plus printed page spanning >40 short blocks still resolving #p401.
+    root = tmp_path / "books"
+    short_verse = "".join(
+        f"<p>Verse line {i:02d} {'unique_tail_marker' if i == 54 else 'common_line_padding_text_here'}.</p>"
+        for i in range(55)
+    )
+    long_epub = _make_epub(
+        root / "Long Page Book" / "long.epub",
+        opf_path="OEBPS/content.opf",
+        spine_docs={
+            "xhtml/verse.xhtml": (
+                '<h1 id="ch_verse">Long Verse Chapter</h1>'
+                '<p><span epub:type="pagebreak" id="p401" title="401"/>Opening line on page 401.</p>'
+                + short_verse
+            )
+        },
+        title="Long Page Book",
+    )
+    lib = _seed_library(root, [{"title": "Long Page Book", "bookshare_id": "515151", "paths": [long_epub]}])
+
+    # Remove extraction caches so read() and read_unit() MUST resolve epub_spine_hrefs from the work shard.
+    for gz in (root / ".library" / "extractions").glob("*.json.gz"):
+        gz.unlink()
+
+    hit = lib.search("unique_tail_marker", engine="exact")["direct"][0]
+    read_res = lib.read(hit["id"])
+    assert read_res["bookshare_reader_url"] == build_bookshare_reader_url("515151", "xhtml/verse.xhtml#p401")
+
+    full_unit = lib.read_unit(hit["unit_id"])
+    pb_block = next(b for b in full_unit["blocks"] if "Opening line on page 401" in b["text"])
+    tail_block = next(b for b in full_unit["blocks"] if "unique_tail_marker" in b["text"])
+    assert tail_block["global_ordinal"] - pb_block["global_ordinal"] > 40
+    # Verify resolve_block_bookshare_reader_url directly with empty fallback_blocks (must scan >40 blocks in shard).
+    with lib._db() as db:
+        assert (
+            resolve_block_bookshare_reader_url(db, None, lib.book(hit["work_id"]), tail_block)
+            == build_bookshare_reader_url("515151", "xhtml/verse.xhtml#p401")
+        )
+    unit_res = lib.read_unit(hit["unit_id"], anchor=tail_block["id"])
+    assert unit_res["bookshare_reader_url"] == build_bookshare_reader_url("515151", "xhtml/verse.xhtml#p401")
+
+    # 2: Encoded '#' in manifest href (decoded ZIP member 'chapter#1.xhtml') never splits as fragment.
+    assert opf_relative_member("OEBPS/content.opf", "OEBPS/chapter#1.xhtml") is None
+    assert spine_hrefs_from_extraction_metadata({"spine_hrefs": {"OEBPS/ch#1.xhtml": "ch#1.xhtml"}}) == {}
+
+    hash_root = tmp_path / "hash_books"
+    hash_epub = hash_root / "Hash File Book" / "hashfile.epub"
+    hash_epub.parent.mkdir(parents=True, exist_ok=True)
+    with ZipFile(hash_epub, "w") as zf:
+        zf.writestr("mimetype", "application/epub+zip", compress_type=ZIP_STORED)
+        zf.writestr(
+            "META-INF/container.xml",
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+            '<rootfiles><rootfile full-path="OEBPS/content.opf" '
+            'media-type="application/oebps-package+xml"/></rootfiles></container>',
+        )
+        zf.writestr(
+            "OEBPS/content.opf",
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<package version="3.0" xmlns="http://www.idpf.org/2007/opf" unique-identifier="uid">'
+            '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Hash File Book</dc:title></metadata>'
+            '<manifest>'
+            '<item id="item_hash" href="chapter%231.xhtml" media-type="application/xhtml+xml"/>'
+            '</manifest>'
+            '<spine><itemref idref="item_hash"/></spine></package>',
+        )
+        zf.writestr(
+            "OEBPS/chapter#1.xhtml",
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Hash</title></head>'
+            '<body><h1 id="sec1">Hash Named Spine</h1><p>Amber beacon signal in hash named spine.</p></body></html>',
+        )
+    hash_lib = _seed_library(
+        hash_root,
+        [{"title": "Hash File Book", "bookshare_id": "626262", "paths": [hash_epub]}],
+    )
+    hash_hit = hash_lib.search("amber beacon signal", engine="exact")["direct"][0]
+    assert hash_hit["bookshare_reader_url"] == "https://read.bookshare.org/?bookshareId=626262"
+    assert "href=" not in hash_hit["bookshare_reader_url"]
+
+    # 3: Ambiguous legacy multi-OPF package fallback omits ambiguous members cleanly.
+    ambig = spine_hrefs_from_extraction_metadata(
+        {
+            "packages": [{"member": "content.opf"}, {"member": "sub/other.opf"}],
+            "spine_members": ["cover.xhtml", "sub/ch1.xhtml"],
+        }
+    )
+    assert ambig == {"cover.xhtml": "cover.xhtml"}
+    disjoint = spine_hrefs_from_extraction_metadata(
+        {
+            "packages": [{"member": "OEBPS/content.opf"}, {"member": "ALT/other.opf"}],
+            "spine_members": ["OEBPS/ch1.xhtml", "ALT/ch2.xhtml"],
+        }
+    )
+    assert disjoint == {"OEBPS/ch1.xhtml": "ch1.xhtml", "ALT/ch2.xhtml": "ch2.xhtml"}
+
+    # 5: Bookshare DOCX search skips full passage block decoding when no EPUB spine map exists.
+    from book_library import block_records
+
+    docx_root = tmp_path / "docx_books"
+    bks_docx = _make_docx(docx_root / "Docx" / "doc.docx", ["Cedar Ridge", "Obsidian mast signal."])
+    docx_lib = _seed_library(docx_root, [{"title": "Docx", "bookshare_id": "737373", "paths": [bks_docx]}])
+    monkeypatch.setattr(
+        block_records,
+        "blocks_in_range",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("blocks_in_range should not run")),
+    )
+    docx_hit = docx_lib.search("obsidian mast signal", engine="exact")["direct"][0]
+    assert docx_hit["bookshare_reader_url"] == "https://read.bookshare.org/?bookshareId=737373"
+
+    # 6: Corrupt deflate stream (zlib.error) in legacy extraction cache falls back cleanly.
+    work_id = lib.books()[0]["id"]
+    with lib._db() as db:
+        shard_path = db.shard_path(work_id)
+    with open_sqlite(shard_path) as shard_db:
+        shard_db.execute("DELETE FROM metadata WHERE key='epub_spine_hrefs'")
+        shard_db.commit()
+    cache_dir = root / ".library" / "extractions"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cache_name = next(iter(lib.book(work_id)["files"]))["cache"]
+    (cache_dir / cache_name).write_bytes(b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\xff\xff\x00\x00\x00")
+    degraded_read = lib.read(hit["id"])
+    assert degraded_read["bookshare_reader_url"] == "https://read.bookshare.org/?bookshareId=515151"

@@ -257,7 +257,11 @@ def read_unit(lib, unit_id, anchor=None, cursor=0, max_chars=200000, match=None,
     ocr_summary = summarize_blocks_ocr(output)
     unit_reader_url = None
     if book_reader_url:
-        from .bookshare_links import derive_block_bookshare_reader_url
+        from .bookshare_links import (
+            block_anchor_id,
+            derive_block_bookshare_reader_url,
+            resolve_block_bookshare_reader_url,
+        )
         work['bookshare_reader_url'] = book_reader_url
         if marker is not None and requested_anchor == marker.get('id') and not match and anchor_offset == 0:
             target_block = marker
@@ -269,12 +273,28 @@ def read_unit(lib, unit_id, anchor=None, cursor=0, max_chars=200000, match=None,
             target_block = raw[0]
         else:
             target_block = None
-        unit_reader_url = derive_block_bookshare_reader_url(
-            work,
-            target_block,
-            epub_spine_hrefs,
-            fallback_blocks=members,
-        )
+        if (
+            target_block is not None
+            and isinstance(target_block.get('locator'), dict)
+            and target_block['locator'].get('page')
+            and not block_anchor_id(target_block, fallback_blocks=members)
+        ):
+            with lib._db() as db:
+                unit_reader_url = resolve_block_bookshare_reader_url(
+                    db,
+                    getattr(lib, 'state', None),
+                    work,
+                    target_block,
+                    members,
+                    epub_spine_hrefs=epub_spine_hrefs,
+                )
+        else:
+            unit_reader_url = derive_block_bookshare_reader_url(
+                work,
+                target_block,
+                epub_spine_hrefs,
+                fallback_blocks=members,
+            )
         if unit_reader_url:
             unit['bookshare_reader_url'] = unit_reader_url
     if ocr_summary and ocr_summary['low_confidence']:
@@ -305,6 +325,7 @@ def attach_search_targets(lib, result):
         load_work_epub_spine_hrefs,
         resolve_block_bookshare_reader_url,
         work_bookshare_id,
+        work_bookshare_reader_url,
     )
     from .exact_index import resolve_work_db
     with lib._db() as db:
@@ -344,31 +365,31 @@ def attach_search_targets(lib, result):
                     spine_cache[wid] = {}
             w_data = work_cache.get(wid)
             if work_bookshare_id(w_data) is not None:
-                passage_blocks = block_records.blocks_in_range(
-                    target_db, p['work_id'], p['first_ordinal'], p['last_ordinal']
-                )
-                target_block = None
-                if ranges:
-                    target_block = next(
-                        (b for b in passage_blocks if b['id'] == ranges[0]['block_id']),
-                        None,
+                file_spine_map = spine_cache.get(wid, {})
+                if not file_spine_map:
+                    reader_url = work_bookshare_reader_url(w_data)
+                else:
+                    target_block = None
+                    if ranges:
+                        target_block = block_records.block_by_id(
+                            target_db, p['work_id'], ranges[0]['block_id']
+                        )
+                    if target_block is None:
+                        for b in block_records.iter_blocks_in_range(
+                            target_db, p['work_id'], p['first_ordinal'], p['last_ordinal']
+                        ):
+                            if target_block is None:
+                                target_block = b
+                            if not b.get('is_boilerplate') and b.get('kind') != 'pagebreak':
+                                target_block = b
+                                break
+                    reader_url = resolve_block_bookshare_reader_url(
+                        target_db,
+                        getattr(lib, 'state', None),
+                        w_data,
+                        target_block,
+                        epub_spine_hrefs=file_spine_map,
                     )
-                if target_block is None:
-                    target_block = next(
-                        (
-                            b for b in passage_blocks
-                            if not b.get('is_boilerplate') and b.get('kind') != 'pagebreak'
-                        ),
-                        passage_blocks[0] if passage_blocks else None,
-                    )
-                reader_url = resolve_block_bookshare_reader_url(
-                    target_db,
-                    getattr(lib, 'state', None),
-                    w_data,
-                    target_block,
-                    passage_blocks,
-                    epub_spine_hrefs=spine_cache.get(wid, {}),
-                )
                 if reader_url:
                     hit['bookshare_reader_url'] = reader_url
     return result

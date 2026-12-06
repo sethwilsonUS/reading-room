@@ -15,6 +15,7 @@ import re
 import sqlite3
 from typing import Any
 from urllib.parse import quote, unquote, urlsplit
+import zlib
 
 from .ai_policy import reject_json_constant
 
@@ -65,6 +66,36 @@ def safe_bookshare_id(value: Any) -> str | None:
         return None
 
 
+def _validate_epub_path(path_part: str) -> str:
+    """Validate a clean relative EPUB package member path without fragment or unsafe chars."""
+    if not isinstance(path_part, str) or not path_part or len(path_part) > MAX_HREF_LENGTH:
+        raise ValueError('EPUB href path must be a non-empty relative path.')
+    if _has_control_or_surrogate(path_part):
+        raise ValueError('EPUB href contains unsupported control characters.')
+    if path_part != path_part.strip() or path_part.startswith('//') or path_part.startswith('/') or '\\' in path_part:
+        raise ValueError('EPUB href must be a relative path within the OPF package.')
+    if _DRIVE_PREFIX_RE.match(path_part):
+        raise ValueError('EPUB href must not use a drive prefix.')
+    if any(ch in _UNSAFE_PATH_CHARS for ch in path_part):
+        raise ValueError('EPUB href path contains empty or unsafe characters.')
+
+    for candidate in _decode_path_candidates(path_part):
+        if _has_control_or_surrogate(candidate):
+            raise ValueError('EPUB href path contains unsafe decoded characters.')
+        if candidate.startswith('/') or candidate.startswith('\\') or '\\' in candidate or _DRIVE_PREFIX_RE.match(candidate):
+            raise ValueError('EPUB href path must stay relative to the OPF package.')
+        if any(ch in _UNSAFE_PATH_CHARS for ch in candidate):
+            raise ValueError('EPUB href path contains unsafe decoded characters.')
+        cand_parsed = urlsplit(candidate)
+        if cand_parsed.scheme or cand_parsed.netloc or cand_parsed.query:
+            raise ValueError('EPUB href must not encode an external scheme or query.')
+        segments = candidate.split('/')
+        if any(seg in ('', '.', '..') for seg in segments):
+            raise ValueError('EPUB href path must not contain empty or dot traversal segments.')
+
+    return path_part
+
+
 def validate_epub_href(href: Any) -> str:
     """Validate a relative EPUB OPF spine href (with optional fragment ID).
 
@@ -103,23 +134,7 @@ def validate_epub_href(href: Any) -> str:
         path_part = href
         frag_part = None
 
-    if not path_part or any(ch in _UNSAFE_PATH_CHARS for ch in path_part):
-        raise ValueError('EPUB href path contains empty or unsafe characters.')
-
-    for candidate in _decode_path_candidates(path_part):
-        if _has_control_or_surrogate(candidate):
-            raise ValueError('EPUB href path contains unsafe decoded characters.')
-        if candidate.startswith('/') or candidate.startswith('\\') or '\\' in candidate or _DRIVE_PREFIX_RE.match(candidate):
-            raise ValueError('EPUB href path must stay relative to the OPF package.')
-        if any(ch in _UNSAFE_PATH_CHARS for ch in candidate):
-            raise ValueError('EPUB href path contains unsafe decoded characters.')
-        cand_parsed = urlsplit(candidate)
-        if cand_parsed.scheme or cand_parsed.netloc or cand_parsed.query:
-            raise ValueError('EPUB href must not encode an external scheme or query.')
-        segments = candidate.split('/')
-        if any(seg in ('', '.', '..') for seg in segments):
-            raise ValueError('EPUB href path must not contain empty or dot traversal segments.')
-
+    _validate_epub_path(path_part)
     return f'{path_part}#{frag_part}' if frag_part is not None else path_part
 
 
@@ -168,7 +183,7 @@ def opf_relative_member(opf_member: str, target_member: str) -> str | None:
     else:
         rel = target_norm
     try:
-        return validate_epub_href(rel)
+        return _validate_epub_path(rel)
     except ValueError:
         return None
 
@@ -184,7 +199,7 @@ def spine_hrefs_from_extraction_metadata(metadata: Mapping[str, Any] | None) -> 
             if not isinstance(zip_member, str) or not zip_member:
                 continue
             try:
-                result[zip_member] = validate_epub_href(opf_rel)
+                result[zip_member] = _validate_epub_path(opf_rel)
             except ValueError:
                 continue
         return result
@@ -194,25 +209,28 @@ def spine_hrefs_from_extraction_metadata(metadata: Mapping[str, Any] | None) -> 
     spine_members = metadata.get('spine_members')
     if not isinstance(packages, list) or not isinstance(spine_members, list):
         return {}
-    opf_members = [
-        pkg.get('member')
-        for pkg in packages
-        if isinstance(pkg, Mapping) and isinstance(pkg.get('member'), str) and pkg.get('member')
-    ]
+    opf_members = list(
+        dict.fromkeys(
+            pkg.get('member')
+            for pkg in packages
+            if isinstance(pkg, Mapping) and isinstance(pkg.get('member'), str) and pkg.get('member')
+        )
+    )
     if not opf_members:
         return {}
-    # Prefer longest matching OPF directory prefix when multiple rootfiles exist;
-    # fall back to the first declared package if unique at root.
-    ordered_opfs = sorted(opf_members, key=lambda item: len(posixpath.dirname(item)), reverse=True)
     fallback_result: dict[str, str] = {}
     for member in spine_members:
         if not isinstance(member, str) or not member:
             continue
-        for opf_member in ordered_opfs:
-            rel = opf_relative_member(opf_member, member)
-            if rel is not None:
-                fallback_result[member] = rel
-                break
+        matches = [
+            rel
+            for opf_member in opf_members
+            if (rel := opf_relative_member(opf_member, member)) is not None
+        ]
+        # Only emit a relative href when the owning OPF is unambiguous; otherwise
+        # fall back to the book-level URL rather than guessing across packages.
+        if len(matches) == 1:
+            fallback_result[member] = matches[0]
     return fallback_result
 
 
@@ -246,9 +264,14 @@ def load_work_epub_spine_hrefs(
 ) -> dict[str, dict[str, str]]:
     """Load per-file ``{zip_member: opf_relative_href}`` maps from shard metadata or cache."""
     by_file: dict[str, dict[str, str]] = {}
-    if db is not None:
+    target_db = db
+    if db is not None and isinstance(work, Mapping) and isinstance(work.get('id'), str) and work['id']:
+        from .exact_index import resolve_work_db
+
+        target_db = resolve_work_db(db, work['id'])
+    if target_db is not None:
         try:
-            row = db.execute("SELECT value FROM metadata WHERE key='epub_spine_hrefs'").fetchone()
+            row = target_db.execute("SELECT value FROM metadata WHERE key='epub_spine_hrefs'").fetchone()
         except sqlite3.Error:
             row = None
         if row is not None and row[0]:
@@ -264,7 +287,7 @@ def load_work_epub_spine_hrefs(
                     for zip_member, rel_href in mapping.items():
                         if isinstance(zip_member, str) and isinstance(rel_href, str):
                             try:
-                                clean_map[zip_member] = validate_epub_href(rel_href)
+                                clean_map[zip_member] = _validate_epub_path(rel_href)
                             except ValueError:
                                 continue
                     if clean_map:
@@ -290,7 +313,7 @@ def load_work_epub_spine_hrefs(
                 continue
             with gzip.open(cache_path, 'rt', encoding='utf-8') as handle:
                 extraction = json.load(handle, parse_constant=reject_json_constant)
-        except (OSError, ValueError, TypeError, EOFError, RecursionError):
+        except (OSError, ValueError, TypeError, EOFError, RecursionError, zlib.error):
             continue
         if isinstance(extraction, Mapping):
             spine_map = spine_hrefs_from_extraction_metadata(extraction.get('metadata'))
@@ -379,6 +402,10 @@ def derive_block_bookshare_reader_url(
     opf_rel = file_spine.get(member)
     if not opf_rel:
         return book_url
+    try:
+        opf_rel = _validate_epub_path(opf_rel)
+    except ValueError:
+        return book_url
     anchor = block_anchor_id(block, fallback_blocks=fallback_blocks)
     candidate_href = f'{opf_rel}#{anchor}' if anchor else opf_rel
     try:
@@ -422,12 +449,21 @@ def resolve_block_bookshare_reader_url(
     ):
         from . import block_records
 
-        lo = max(0, target_block['global_ordinal'] - 40)
-        resolved_fallback = list(
-            block_records.iter_blocks_in_range(
-                db, work['id'], lo, target_block['global_ordinal']
+        loc = target_block['locator']
+        member = loc.get('member')
+        page = loc.get('page')
+        file_id = target_block.get('file_id')
+        if isinstance(member, str) and member and page:
+            matched_pb = block_records.find_preceding_pagebreak(
+                db,
+                work['id'],
+                target_block['global_ordinal'],
+                member=member,
+                page=page,
+                file_id=file_id if isinstance(file_id, str) else None,
             )
-        )
+            if matched_pb is not None:
+                resolved_fallback = [matched_pb]
     return derive_block_bookshare_reader_url(
         work,
         target_block,
