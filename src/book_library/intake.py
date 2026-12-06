@@ -606,21 +606,42 @@ def enqueue_intake(
                 )
                 commit_intake_registration(lib, pending_registration)
                 identity = acquisition.get('identity') or acquisition['id']
+                known_acq_ids = {acquisition['id']}
+                for cand_aid in acquisition.get('replaces_acquisition_ids') or ():
+                    if isinstance(cand_aid, str) and cand_aid:
+                        known_acq_ids.add(cand_aid)
+                from .ai_permissions import _iter_json_dir, _read_json_nofollow
+                for acq_path in _iter_json_dir(Path(lib.state) / 'acquisitions'):
+                    try:
+                        acq_rec = _read_json_nofollow(acq_path, None, label='Acquisition record')
+                    except (OSError, ValueError):
+                        continue
+                    if isinstance(acq_rec, dict) and acq_rec.get('identity') == identity:
+                        aid = acq_rec.get('id')
+                        if isinstance(aid, str) and (acq_rec.get('superseded_by') in known_acq_ids or aid in known_acq_ids):
+                            known_acq_ids.add(aid)
                 legacy_intake_id = stable('intake', identity, POLICY_VERSION)
                 legacy_existing = read_json(_path(lib, legacy_intake_id))
-                if isinstance(legacy_existing, dict) and legacy_existing.get('acquisition_id') == acquisition['id']:
+                if isinstance(legacy_existing, dict) and legacy_existing.get('acquisition_id') in known_acq_ids:
                     intake_id = legacy_intake_id
                     existing = legacy_existing
                 else:
+                    existing = None
                     intake_id = stable('intake', identity, acquisition['id'], POLICY_VERSION)
-                    candidate_existing = read_json(_path(lib, intake_id))
-                    existing = (
-                        candidate_existing
-                        if isinstance(candidate_existing, dict) and candidate_existing.get('acquisition_id') == acquisition['id']
-                        else None
-                    )
+                    for candidate_aid in [acquisition['id'], *sorted(known_acq_ids - {acquisition['id']})]:
+                        cand_id = stable('intake', identity, candidate_aid, POLICY_VERSION)
+                        candidate_existing = read_json(_path(lib, cand_id))
+                        if isinstance(candidate_existing, dict) and candidate_existing.get('acquisition_id') in known_acq_ids:
+                            intake_id = cand_id
+                            existing = candidate_existing
+                            break
                 if isinstance(existing, dict):
                     changed = False
+                    if existing.get('acquisition_id') != acquisition['id']:
+                        existing['acquisition_id'] = acquisition['id']
+                        if acquisition.get('provider'):
+                            existing['provider'] = acquisition['provider']
+                        changed = True
                     if not _sources_current(existing, lib):
                         _pause(existing, 'source_changed', 'The source changed since this intake. Resume explicitly to review the updated book.')
                         changed = True
@@ -635,7 +656,6 @@ def enqueue_intake(
                     catalog_files = [file for file in lib._catalog()['files'].values() if file['work_id'] in existing_work_ids]
                     requested_hashes = {(file['path'], digest(file['path']) if Path(file['path']).is_file() else None) for file in catalog_files}
                     monitored_files = [{'path': file['path'], 'sha256': digest(file['path']), 'sequence': file.get('sequence', 0)} for file in catalog_files]
-                    from .ai_permissions import _iter_json_dir, _read_json_nofollow
                     for prior_path in _iter_json_dir(Path(lib.state) / 'intakes'):
                         try:
                             prior = _read_json_nofollow(prior_path, None, label='Intake record')
@@ -643,10 +663,18 @@ def enqueue_intake(
                             continue
                         if not isinstance(prior, dict):
                             continue
-                        if (prior.get('acquisition_id') == acquisition['id'] and
+                        if (prior.get('acquisition_id') in known_acq_ids and
                                 set(prior.get('work_ids') or []) == existing_work_ids and
                                 {(file['path'], file.get('sha256')) for file in (prior.get('files') or []) if isinstance(file, dict) and 'path' in file} == requested_hashes):
+                            changed = False
+                            if prior.get('acquisition_id') != acquisition['id']:
+                                prior['acquisition_id'] = acquisition['id']
+                                if acquisition.get('provider'):
+                                    prior['provider'] = acquisition['provider']
+                                changed = True
                             if _reconcile_job_permission(prior, resolved_perm['is_local_only'], semantic_settings.get('engine')):
+                                changed = True
+                            if changed:
                                 _save(lib, prior)
                             return _summary(prior, detail=True, permission=resolved_perm)
                 semantic_readiness = (
@@ -1455,7 +1483,7 @@ def _refresh(lib, intake_id):
         _save(lib, job)
 
 
-def _index(lib, intake_id):
+def _index(lib, intake_id, *, scoped=False):
     with writer(lib.state):
         job = _load(lib, intake_id)
         if job['status'] == 'paused':
@@ -1469,7 +1497,15 @@ def _index(lib, intake_id):
     from .disk_guard import InsufficientDiskSpace
     failure_stage = 'exact_sync'
     try:
-        lib.sync(job['path'], semantic=False)
+        if scoped:
+            scoped_paths = [
+                source['path']
+                for source in (job.get('files') or [])
+                if isinstance(source, dict) and isinstance(source.get('path'), str) and source['path']
+            ]
+            lib._sync_exact(job['path'], rebuild=False, scope_paths=scoped_paths or None)
+        else:
+            lib.sync(job['path'], semantic=False)
         failure_stage = 'review_targets'
         locked_wids: list[str] = []
         unlockable_wids: dict[str, Exception] = {}
@@ -2216,8 +2252,17 @@ def run_exact(lib, intake_id):
             if job['status'] == 'paused':
                 raise ValueError('This intake is paused; resume it before running exact indexing.')
             needs_exact = job.get('stage') in ('registered', 'indexing')
+            if needs_exact:
+                if not scope_current(lib, job):
+                    _pause(job, 'scope_changed', 'Unselected book files appeared in this book’s folder. Move them out or submit an explicit complete selection before running exact indexing.')
+                    _save(lib, job)
+                    return _summary(job, detail=True, permission=_safe_job_permission(lib, job))
+                if not _sources_current(job, lib):
+                    _pause(job, 'source_changed', 'The source changed since this intake. Resume explicitly to review the updated book.')
+                    _save(lib, job)
+                    return _summary(job, detail=True, permission=_safe_job_permission(lib, job))
         if needs_exact:
-            _index(lib, intake_id)
+            _index(lib, intake_id, scoped=True)
             with writer(lib.state):
                 job = _load(lib, intake_id)
                 if job['status'] == 'running' and job['stage'] == 'semantic':

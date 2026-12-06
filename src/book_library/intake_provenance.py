@@ -7,6 +7,7 @@ jobs, mutating original files, or starting paid processing.
 from __future__ import annotations
 
 import copy
+import json
 from pathlib import Path
 import re
 from typing import Any
@@ -20,11 +21,13 @@ from .ai_permissions import (
     _read_json_nofollow,
     _read_store,
     _require_safe_id,
-    bind_acquisition_to_work,
+    carry_provenance_work_permission,
     permission_write_guard,
 )
 from .intake_registration import (
     acquisition_priority,
+    extract_bookshare_id_from_url,
+    is_bookshare_url,
     validate_bookshare_provider_id,
     validate_source_url,
 )
@@ -297,7 +300,7 @@ def set_work_provenance(
     if work_id not in (pre_cat.get('works') or {}):
         raise LookupError('Unknown book identifier.')
 
-    from .disk_guard import check_build_space, exact_build_needed
+    from .disk_guard import check_build_space
 
     exact_updated = False
     with permission_write_guard(lib.state, [work_id]):
@@ -368,6 +371,76 @@ def set_work_provenance(
                         prior_canonical = canonical_records[cand['id']]
                         break
 
+            def _file_sig_list(items: list[dict[str, Any]]) -> list[tuple[str, str]]:
+                return [
+                    (str(Path(str(item.get('path') or '')).expanduser().resolve()), str(item.get('sha256') or ''))
+                    for item in items
+                    if isinstance(item, dict) and item.get('path')
+                ]
+
+            target_sigs = _file_sig_list(file_entries)
+            evidence_canonical = None
+            for cand_rec in ([prior_canonical] if isinstance(prior_canonical, dict) else []) + [
+                canonical_records[a['id']]
+                for a in reversed(existing_acqs)
+                if isinstance(a, dict) and a.get('id') in canonical_records
+            ]:
+                if isinstance(cand_rec, dict) and isinstance(cand_rec.get('files'), list) and _file_sig_list(cand_rec['files']) == target_sigs:
+                    evidence_canonical = cand_rec
+                    break
+
+            preserved_files = copy.deepcopy(evidence_canonical['files']) if evidence_canonical is not None else file_entries
+            preserved_requested_files = (
+                copy.deepcopy(evidence_canonical['requested_files'])
+                if evidence_canonical is not None and isinstance(evidence_canonical.get('requested_files'), list)
+                else copy.deepcopy(preserved_files)
+            )
+            if evidence_canonical is not None and isinstance(evidence_canonical.get('validation'), dict):
+                preserved_validation = copy.deepcopy(evidence_canonical['validation'])
+                preserved_validation['files_hashed'] = True
+            else:
+                preserved_validation = {'files_hashed': True, 'retained_source_checked': False}
+
+            replaces_acq_ids: list[str] = []
+            seen_replaces: set[str] = set()
+            for cand_id in [
+                *(
+                    list(prior_canonical.get('replaces_acquisition_ids') or [])
+                    if isinstance(prior_canonical, dict)
+                    else []
+                ),
+                *[
+                    a.get('id') or a.get('_intake_acquisition_id')
+                    for a in existing_acqs
+                    if isinstance(a, dict)
+                ],
+                *[
+                    old_aid
+                    for old_aid, old_rec in canonical_records.items()
+                    if old_rec.get('identity') == identity
+                    and (
+                        old_rec.get('existing_work_ids') == [work_id]
+                        or (cat.get('acquisitions') or {}).get(old_aid, {}).get('work_id') == work_id
+                    )
+                ],
+            ]:
+                if isinstance(cand_id, str) and cand_id and cand_id != record_id and cand_id not in seen_replaces:
+                    seen_replaces.add(cand_id)
+                    replaces_acq_ids.append(cand_id)
+
+            prior_prov_name = (
+                prior_canonical.get('provider')
+                if isinstance(prior_canonical, dict) and prior_canonical.get('provider')
+                else meta.get('acquisition_provider')
+            )
+            prior_pid_raw = (
+                prior_canonical.get('provider_id')
+                if isinstance(prior_canonical, dict) and prior_canonical.get('provider_id') is not None
+                else meta.get('bookshare_id')
+            )
+            prior_pid_norm = str(prior_pid_raw).strip() if prior_pid_raw is not None and not isinstance(prior_pid_raw, bool) and str(prior_pid_raw).strip() else None
+            same_provenance_identity = (prior_prov_name == clean_provider and prior_pid_norm == clean_pid)
+
             base_metadata = copy.deepcopy(prior_canonical.get('metadata')) if isinstance(prior_canonical, dict) and isinstance(prior_canonical.get('metadata'), dict) else {}
             if not base_metadata.get('title'):
                 base_metadata['title'] = work.get('title') or Path(file_entries[0]['path']).stem
@@ -376,15 +449,22 @@ def set_work_provenance(
                     base_metadata[key] = copy.deepcopy(meta[key])
             if clean_url is not None:
                 base_metadata['source_url'] = clean_url
-            elif 'source_url' not in base_metadata and meta.get('source_url'):
-                if clean_provider == 'bookshare':
-                    try:
-                        validate_bookshare_provider_id(clean_pid, source_urls=(meta.get('source_url'),))
-                        base_metadata['source_url'] = meta['source_url']
-                    except ValueError:
-                        pass
+            else:
+                cand_url = base_metadata.get('source_url') or meta.get('source_url')
+                keep_prior_url = False
+                if isinstance(cand_url, str) and cand_url.strip() and same_provenance_identity:
+                    if clean_provider == 'bookshare':
+                        try:
+                            validate_bookshare_provider_id(clean_pid, source_urls=(cand_url,))
+                            keep_prior_url = True
+                        except ValueError:
+                            keep_prior_url = False
+                    elif not is_bookshare_url(cand_url):
+                        keep_prior_url = True
+                if keep_prior_url:
+                    base_metadata['source_url'] = cand_url
                 else:
-                    base_metadata['source_url'] = meta['source_url']
+                    base_metadata.pop('source_url', None)
 
             existing_record = _read_json_nofollow(record_path, _MISSING, label='Acquisition record')
             effective_source_url = base_metadata.get('source_url')
@@ -404,10 +484,31 @@ def set_work_provenance(
                 and meta.get('acquisition_provider') == clean_provider
                 and meta.get('acquisition_source_label') == clean_label
                 and (clean_provider != 'bookshare' or meta.get('bookshare_id') == clean_pid)
-                and (clean_url is None or meta.get('source_url') == clean_url)
+                and meta.get('source_url') == effective_source_url
                 and all(f.get('acquisition_id') == record_id for f in work_files)
             )
-            if already_matches:
+            active_meta = lib._active()
+            work_is_indexed = False
+            index_stale = False
+            if active_meta:
+                with lib._db() as db:
+                    row = db.execute('SELECT data FROM works WHERE id=?', (work_id,)).fetchone()
+                    work_is_indexed = row is not None
+                    if row is not None:
+                        try:
+                            indexed_data = json.loads(row['data'])
+                            indexed_meta = indexed_data.get('metadata', {}) if isinstance(indexed_data, dict) else {}
+                        except (TypeError, ValueError):
+                            indexed_meta = {}
+                        index_stale = (
+                            indexed_meta.get('acquisition_provider') != clean_provider
+                            or indexed_meta.get('acquisition_source_label') != clean_label
+                            or (clean_provider == 'bookshare' and indexed_meta.get('bookshare_id') != clean_pid)
+                            or (clean_provider != 'bookshare' and indexed_meta.get('bookshare_id') is not None)
+                            or indexed_meta.get('source_url') != effective_source_url
+                        )
+
+            if already_matches and not index_stale:
                 return {
                     'work_id': work_id,
                     'title': work.get('title', ''),
@@ -421,18 +522,25 @@ def set_work_provenance(
                     'exact_index_updated': False,
                 }
 
-            # Check exact index disk space BEFORE mutating catalog/acquisitions when an active index
-            # already contains this work and will need a single-work shard metadata refresh.
-            active_meta = lib._active()
-            work_is_indexed = False
-            if active_meta:
-                with lib._db() as db:
-                    if getattr(db, 'is_sharded', False):
-                        work_is_indexed = work_id in set(db.work_order)
-                    else:
-                        work_is_indexed = bool(db.execute('SELECT 1 FROM works WHERE id=?', (work_id,)).fetchone())
-                if work_is_indexed and exact_build_needed(lib):
-                    check_build_space(lib, 'exact')
+            # Check exact index disk space BEFORE mutating catalog/acquisitions whenever an active index
+            # already contains this work and will receive a single-work shard metadata refresh.
+            if work_is_indexed:
+                check_build_space(lib, 'exact')
+
+            if already_matches and index_stale:
+                lib._refresh_work_exact_metadata_locked(cat, work_id, checked_exact=True)
+                return {
+                    'work_id': work_id,
+                    'title': work.get('title', ''),
+                    'provider': clean_provider,
+                    'provider_id': clean_pid,
+                    'bookshare_id': clean_pid if clean_provider == 'bookshare' else meta.get('bookshare_id'),
+                    'source_label': clean_label,
+                    'source_url': effective_source_url,
+                    'acquisition_id': record_id,
+                    'changed': True,
+                    'exact_index_updated': True,
+                }
 
             prior_prov = (
                 copy.deepcopy(prior_canonical.get('provenance'))
@@ -456,6 +564,10 @@ def set_work_provenance(
             )
             if clean_url is not None:
                 supplied_meta['source_url'] = clean_url
+            elif effective_source_url is not None:
+                supplied_meta['source_url'] = effective_source_url
+            else:
+                supplied_meta.pop('source_url', None)
 
             timestamp = now()
             created_at = (
@@ -474,16 +586,17 @@ def set_work_provenance(
                 'source_label': clean_label,
                 'metadata': base_metadata,
                 'supplied_metadata': supplied_meta,
-                'files': file_entries,
-                'requested_files': copy.deepcopy(file_entries),
+                'files': preserved_files,
+                'requested_files': preserved_requested_files,
                 'provenance': prior_prov,
                 'inspection_evidence': prior_evidence,
                 'discrepancies': prior_discrepancies,
-                'validation': {'files_hashed': True, 'retained_source_checked': False},
+                'validation': preserved_validation,
                 'existing_work_ids': [work_id],
                 'duplicate_candidates': [],
                 'created_at': created_at,
                 'updated_at': timestamp,
+                **({'replaces_acquisition_ids': sorted(replaces_acq_ids)} if replaces_acq_ids else {}),
             }
             if isinstance(prior_canonical, dict) and 'ai_processing_permission' in prior_canonical:
                 canonical_record['ai_processing_permission'] = copy.deepcopy(prior_canonical['ai_processing_permission'])
@@ -492,8 +605,39 @@ def set_work_provenance(
             atomic_json(record_path, canonical_record)
 
             if replace:
-                # Mark superseded canonical acquisitions for this work and drop old catalog bindings
-                # so bootstrap/sync and future idempotent provenance checks stay deterministic.
+                # Mark superseded canonical acquisitions for this work and record superseded legacy
+                # .catalog keys in .library/superseded-acquisitions.json so sync() stays deterministic.
+                sup_path = Path(lib.state) / 'superseded-acquisitions.json'
+                sup_raw = _read_json_nofollow(sup_path, _MISSING, label='Superseded acquisitions')
+                if sup_raw is _MISSING:
+                    sup_doc: dict[str, Any] = {'schema_version': 1, 'legacy_keys': []}
+                elif isinstance(sup_raw, dict):
+                    sup_doc = copy.deepcopy(sup_raw)
+                else:
+                    raise ValueError('Superseded acquisitions record must be a JSON object.')
+                legacy_keys = [
+                    [str(item[0]), str(item[1]), str(item[2])]
+                    for item in sup_doc.get('legacy_keys', [])
+                    if isinstance(item, (list, tuple)) and len(item) == 3
+                ]
+                seen_legacy = {tuple(item) for item in legacy_keys}
+                norm_folder = str(Path(folder).expanduser().resolve())
+                for old_aid, old_entry in (cat.get('acquisitions') or {}).items():
+                    if old_aid == record_id or not isinstance(old_entry, dict) or old_entry.get('work_id') != work_id:
+                        continue
+                    if old_aid not in canonical_records:
+                        old_prov = str(old_entry.get('provider') or 'local').strip() or 'local'
+                        raw_old_pid = old_entry.get('provider_id')
+                        old_pid = str(raw_old_pid).strip() if raw_old_pid is not None and not isinstance(raw_old_pid, bool) else ''
+                        tup = (norm_folder, old_prov, old_pid)
+                        if tup not in seen_legacy:
+                            seen_legacy.add(tup)
+                            legacy_keys.append(list(tup))
+                if legacy_keys:
+                    sup_doc['legacy_keys'] = legacy_keys
+                    sup_doc['updated_at'] = timestamp
+                    atomic_json(sup_path, sup_doc)
+
                 for old_aid, old_rec in list(canonical_records.items()):
                     if old_aid == record_id:
                         continue
@@ -514,7 +658,7 @@ def set_work_provenance(
             cat_record_payload = {
                 **copy.deepcopy(base_metadata),
                 'folder': folder,
-                'files': copy.deepcopy(file_entries),
+                'files': copy.deepcopy(preserved_files),
                 'acquisition_provider': clean_provider,
                 'acquisition_source_label': clean_label,
                 'acquisition_context': {
@@ -552,13 +696,15 @@ def set_work_provenance(
                 meta.pop('bookshare_id', None)
             if effective_source_url is not None:
                 meta['source_url'] = effective_source_url
+            else:
+                meta.pop('source_url', None)
             for file_rec in work_files:
                 file_rec['acquisition_id'] = record_id
             cat['updated_at'] = timestamp
 
             perm_store = _read_store(lib.state)
             acqs_by_work = {work_id: [a for a in cat['acquisitions'].values() if a.get('work_id') == work_id]}
-            bind_acquisition_to_work(
+            carry_provenance_work_permission(
                 lib,
                 record_id,
                 work_id,
@@ -566,8 +712,7 @@ def set_work_provenance(
                 catalog=cat,
                 acquisitions_by_work=acqs_by_work,
                 store=perm_store,
-                locked=True,
-                require_write_lock=True,
+                replaced_acquisition_ids=replaces_acq_ids,
             )
             atomic_json(lib.state / 'catalog.json', cat)
 

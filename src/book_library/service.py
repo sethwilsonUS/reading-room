@@ -200,6 +200,27 @@ class Library:
                     if not p.exists(): atomic_json(p,{**f,'books':[],'origin':'codex','status':'provisional'})
             atomic_json(marker, {'version': 1, 'existing_library': bool(existing), 'created_at': now()})
 
+    def _inventory_entry(self,p,aliases,found):
+        if p.suffix.lower() not in {'.docx','.epub','.pdf'}:
+            return
+        try:
+            st=p.stat(follow_symlinks=False)
+        except OSError:
+            return
+        if not stat_mod.S_ISREG(st.st_mode):
+            return
+        alias=aliases.get(str(p),{})
+        if alias and (st.st_size,st.st_mtime_ns)==(alias.get('size'),alias.get('mtime_ns')) and [st.st_dev,st.st_ino,st.st_ctime_ns]==alias.get('signature'):
+            canonical=Path(alias.get('canonical_path',''))
+            try:
+                original=canonical.stat(follow_symlinks=False)
+            except OSError:
+                original=None
+            if original is not None and stat_mod.S_ISREG(original.st_mode):
+                if (original.st_size,original.st_mtime_ns)==(alias.get('canonical_size'),alias.get('canonical_mtime_ns')) and [original.st_dev,original.st_ino,original.st_ctime_ns]==alias.get('canonical_signature'):
+                    return
+        found[str(p)]={'size':st.st_size,'mtime_ns':st.st_mtime_ns}
+
     def _inventory(self):
         # Never follow directory symlinks or treat derived state as source material.
         found={}
@@ -209,29 +230,32 @@ class Library:
         for base,dirs,files in os.walk(self.root,followlinks=False,onerror=onerror):
             dirs[:]=[d for d in dirs if not d.startswith('.') and not (Path(base)/d).is_symlink()]
             for name in files:
-                p=Path(base)/name
-                if p.suffix.lower() in {'.docx','.epub','.pdf'}:
-                    try:
-                        st=p.stat(follow_symlinks=False)
-                    except OSError:
-                        continue
-                    if not stat_mod.S_ISREG(st.st_mode):
-                        continue
-                    alias=aliases.get(str(p),{})
-                    if alias and (st.st_size,st.st_mtime_ns)==(alias.get('size'),alias.get('mtime_ns')) and [st.st_dev,st.st_ino,st.st_ctime_ns]==alias.get('signature'):
-                        canonical=Path(alias.get('canonical_path',''))
-                        try:
-                            original=canonical.stat(follow_symlinks=False)
-                        except OSError:
-                            original=None
-                        if original is not None and stat_mod.S_ISREG(original.st_mode):
-                            if (original.st_size,original.st_mtime_ns)==(alias.get('canonical_size'),alias.get('canonical_mtime_ns')) and [original.st_dev,original.st_ino,original.st_ctime_ns]==alias.get('canonical_signature'):
-                                continue
-                    found[str(p)]={'size':st.st_size,'mtime_ns':st.st_mtime_ns}
+                self._inventory_entry(Path(base)/name,aliases,found)
         return found
 
-    def _bootstrap(self,cat,*,pending_bindings=None):
+    def _inventory_for_paths(self,scope_paths):
+        """Stat only explicitly scoped regular source files without scanning unrelated folders."""
+        found={}
+        aliases=read_json(self.state/'source-aliases.json',{})
+        if not self.root.is_dir(): raise ValueError('Library root does not exist: '+str(self.root))
+        for raw_path in sorted(scope_paths):
+            p=Path(raw_path)
+            if self.root not in p.parents:
+                continue
+            self._inventory_entry(p,aliases,found)
+        return found
+
+    def _bootstrap(self,cat,*,pending_bindings=None,scope_paths=None):
         before=compact(cat)
+        from .ai_permissions import _MISSING as _SUP_MISSING, _read_json_nofollow
+        sup_raw=_read_json_nofollow(self.state/'superseded-acquisitions.json',_SUP_MISSING,label='Superseded acquisitions')
+        superseded_legacy_keys=set()
+        if sup_raw is not _SUP_MISSING:
+            if not isinstance(sup_raw,dict):
+                raise ValueError('Superseded acquisitions record must be a JSON object.')
+            for item in sup_raw.get('legacy_keys',[]):
+                if isinstance(item,(list,tuple)) and len(item)==3:
+                    superseded_legacy_keys.add((str(item[0]),str(item[1]),str(item[2])))
         source=read_json(self.root/'.catalog/library.json',{})
         books=source.get('books',[]) if isinstance(source,dict) else source
         if isinstance(books,dict): books=list(books.values())
@@ -255,6 +279,15 @@ class Library:
                     key=_catalog_entry_key(b)
                     if key not in seen_catalog_keys:
                         books.append({**b,'source_catalog':manifest_path.name}); seen_catalog_keys.add(key)
+        if superseded_legacy_keys:
+            filtered_legacy=[]
+            for b in books:
+                norm_folder=str(Path(b['folder']).expanduser().resolve())
+                _,prov,pid_str=_catalog_entry_key(b)
+                if (norm_folder,prov,pid_str) in superseded_legacy_keys:
+                    continue
+                filtered_legacy.append(b)
+            books=filtered_legacy
         from .intake_registration import acquisition_books, acquisition_priority
         books.extend(acquisition_books(self))
         normalized_books=[]
@@ -262,6 +295,8 @@ class Library:
             b={**raw_book,'folder':str(Path(raw_book['folder']).expanduser().resolve()),'files':[{**f,'path':str(Path(f['path']).expanduser().resolve())} for f in raw_book.get('files',[])]}
             if self.root not in Path(b['folder']).parents and Path(b['folder'])!=self.root: continue
             if any(self.root not in Path(f['path']).parents for f in b['files']): continue
+            if scope_paths is not None and not any(f['path'] in scope_paths for f in b['files']):
+                continue
             normalized_books.append(b)
         normalized_books.sort(key=acquisition_priority)
         newly_created_work_ids=set()
@@ -466,7 +501,7 @@ class Library:
                     result['restricted_local_semantic']={'state':'pending','error':str(exc) if isinstance(exc,(ValueError,RuntimeError)) else type(exc).__name__,'exact_search_available':True}
         return result
 
-    def _sync_exact(self,path=None,rebuild=False):
+    def _sync_exact(self,path=None,rebuild=False,*,scope_paths=None):
         start=time.perf_counter()
         if path:
             hint=Path(path).expanduser().resolve()
@@ -506,13 +541,14 @@ class Library:
                     lock_created=lock_created,
                     locked_wids=attempt_lock_wids,
                     unlockable_wids=unlockable_wids,
+                    scope_paths=scope_paths,
                 )
             if isinstance(missing_or_result,list):
                 locked_wids=sorted(set(locked_wids)|set(missing_or_result))
                 continue
             return missing_or_result
 
-    def _sync_exact_under_locks(self,*,path,rebuild,start,lock_created,locked_wids,unlockable_wids=None):
+    def _sync_exact_under_locks(self,*,path,rebuild,start,lock_created,locked_wids,unlockable_wids=None,scope_paths=None):
         from .disk_guard import InsufficientDiskSpace, check_build_space, exact_build_needed, reword_refusal
         with writer(self.state):
             checked_exact=False
@@ -554,8 +590,9 @@ class Library:
             old_work_records=copy.deepcopy(cat.get('works',{}))
             existing_work_ids=set(old_work_records)
             permission_warnings=[]
+            scoped_set=({str(Path(p).expanduser().resolve()) for p in scope_paths}|{str(p) for p in scope_paths}) if scope_paths is not None else None
             pending_bindings=[]
-            bootstrapped=self._bootstrap(cat,pending_bindings=pending_bindings)
+            bootstrapped=self._bootstrap(cat,pending_bindings=pending_bindings,scope_paths=scoped_set)
             if pending_bindings:
                 from .ai_permissions import (
                     _acquisitions_by_work,
@@ -662,9 +699,9 @@ class Library:
                                 f'blocked until repaired ({type(exc).__name__}).'
                             ),
                         })
-            inventory=self._inventory()  # Complete scan must succeed before missing-file tombstones.
+            inventory=self._inventory_for_paths(scoped_set) if scoped_set is not None else self._inventory()  # Complete scan must succeed before missing-file tombstones.
             bypath={f['path']:f for f in cat['files'].values()}
-            missing=[f for f in cat['files'].values() if f['path'] not in inventory]
+            missing=[f for f in cat['files'].values() if (scoped_set is None or f['path'] in scoped_set) and f['path'] not in inventory]
             if not checked_exact and (bootstrapped or any(f.get('available') for f in missing)):
                 _check_exact_space(post_init=True)
                 checked_exact=True

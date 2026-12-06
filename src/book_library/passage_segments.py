@@ -25,7 +25,7 @@ def _blocks(rows):
     return [block_records.decode_block_row(row) for row in rows]
 
 
-def validate_segments(value, rows):
+def validate_segments(value, rows, *, allow_legacy_bookshare_url=False):
     from .citations import validate_bibliography
     if not isinstance(value, list) or not 1 <= len(value) <= 100:
         raise ValueError('Segments must be a list of 1–100 source spans.')
@@ -48,7 +48,7 @@ def validate_segments(value, rows):
             raise ValueError('Split mixed material into individually described segments, or leave it unknown.')
         if not isinstance(segment.get('attribution'), str) or not segment['attribution'].strip() or len(segment['attribution']) > 2000:
             raise ValueError('Each segment requires a bounded display credit.')
-        validate_bibliography(segment.get('bibliography'))
+        validate_bibliography(segment.get('bibliography'), allow_legacy_bookshare_url=allow_legacy_bookshare_url)
         if 'notes' in segment and (not isinstance(segment['notes'], str) or len(segment['notes']) > 4000):
             raise ValueError('Segment notes must be text of at most 4,000 characters.')
         if segment['text_type'] == 'scripture' and segment['bibliography'].get('type') != 'scripture':
@@ -65,7 +65,7 @@ def segments_for_passage(passage_id, edits, block_rows):
     if not event or segment_conflict(passage_id, edits):
         return []
     blocks = _blocks(block_rows)
-    validate_segments(event['value'], blocks)
+    validate_segments(event['value'], blocks, allow_legacy_bookshare_url=True)
     positions = {block['id']: i for i, block in enumerate(blocks)}
     return [{**segment, 'segment_id': segment['first_block_id'], 'event': event,
              'blocks': blocks[positions[segment['first_block_id']]:positions[segment['last_block_id']] + 1]}

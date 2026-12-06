@@ -3034,6 +3034,126 @@ def bind_acquisition_to_work(
             return None
 
 
+def carry_provenance_work_permission(
+    lib,
+    acquisition_id: str,
+    work_id: str,
+    *,
+    acquisition_record: dict | None,
+    catalog: dict,
+    acquisitions_by_work: dict[str, list[dict]],
+    store: dict,
+    replaced_acquisition_ids: tuple[str, ...] | list[str] = (),
+) -> dict | None:
+    """Bind provenance acquisition_id while carrying unchanged PDF external_allowed coverage.
+
+    Callers must already hold `permission_write_guard(lib.state, [work_id])` and `writer(lib.state)`.
+    """
+    result = bind_acquisition_to_work(
+        lib,
+        acquisition_id,
+        work_id,
+        acquisition_record=acquisition_record,
+        catalog=catalog,
+        acquisitions_by_work=acquisitions_by_work,
+        store=store,
+        locked=True,
+        require_write_lock=True,
+    )
+    if acquisition_record is None or is_licensed_library_context(acquisition_record):
+        return result
+    active_store = _read_store(lib.state)
+    work_perm = active_store['works'].get(work_id)
+    acq_perm = active_store['acquisitions'].get(acquisition_id)
+    work_files = _files_by_work(catalog).get(work_id, [])
+    acq_files = (
+        acquisition_record.get('files')
+        if isinstance(acquisition_record.get('files'), list)
+        else (
+            acquisition_record['record'].get('files')
+            if isinstance(acquisition_record.get('record'), dict)
+            and isinstance(acquisition_record['record'].get('files'), list)
+            else []
+        )
+    )
+    prior_ext_acq = None
+    for old_aid in replaced_acquisition_ids:
+        cand = active_store['acquisitions'].get(old_aid)
+        if isinstance(cand, dict) and cand.get('permission') == EXTERNAL_ALLOWED:
+            prior_ext_acq = cand
+            break
+    if isinstance(work_perm, dict) and work_perm.get('permission') == LOCAL_ONLY:
+        return {**_decorate(work_perm), 'version': _work_revision(active_store, work_id, acquisitions_by_work.get(work_id, []), work_files)}
+    if isinstance(work_perm, dict) and work_perm.get('permission') == EXTERNAL_ALLOWED:
+        # Only extend covered_acquisition_ids when every PDF in the work and new acquisition
+        # already has matching verified coverage (same file ID or verified SHA-256).
+        all_pdfs_covered = all(
+            _pdf_file_covered_by_work(work_perm, rec)
+            or (
+                isinstance(rec.get('sha256'), str)
+                and rec['sha256']
+                and rec['sha256'] in set(_str_list(work_perm.get('covered_pdf_hashes')))
+            )
+            for rec in [*work_files, *acq_files]
+            if isinstance(rec, dict) and _file_is_pdf(rec)
+        )
+        if all_pdfs_covered:
+            covered = sorted(set(_str_list(work_perm.get('covered_acquisition_ids'))) | {acquisition_id})
+            pdf_cov = _pdf_coverage_fields(
+                work_files,
+                work_perm,
+                allowed_acquisition_ids=set(covered),
+                acquisition_files=acq_files,
+            )
+            work_perm['covered_acquisition_ids'] = covered
+            for key, val in pdf_cov.items():
+                work_perm[key] = val
+            if acq_perm is None and prior_ext_acq is not None:
+                active_store['acquisitions'][acquisition_id] = {
+                    **copy.deepcopy(prior_ext_acq),
+                    'acquisition_id': acquisition_id,
+                    'work_id': work_id,
+                    'covered_acquisition_ids': covered,
+                    'updated_at': now(),
+                }
+            _commit_store_and_history(lib.state, active_store)
+            return _decorate(active_store['works'][work_id])
+    elif work_perm is None and acq_perm is None and prior_ext_acq is not None:
+        # Carry prior explicit acquisition approval when backfilling metadata on unchanged files.
+        prior_hashes = set(_str_list(prior_ext_acq.get('covered_pdf_hashes')))
+        all_pdfs_match = (
+            not any(isinstance(rec, dict) and _file_is_pdf(rec) for rec in [*work_files, *acq_files])
+            or all(
+                isinstance(rec.get('sha256'), str) and rec['sha256'] in prior_hashes
+                for rec in [*work_files, *acq_files]
+                if isinstance(rec, dict) and _file_is_pdf(rec)
+            )
+        )
+        if all_pdfs_match:
+            covered = sorted(set(_str_list(prior_ext_acq.get('covered_acquisition_ids'))) | {acquisition_id})
+            pdf_cov = _pdf_coverage_fields(
+                work_files,
+                prior_ext_acq,
+                allowed_acquisition_ids=set(covered),
+                acquisition_files=acq_files,
+            )
+            work_rev = _work_revision(active_store, work_id, acquisitions_by_work.get(work_id, []), work_files)
+            carried = {
+                **copy.deepcopy(prior_ext_acq),
+                'acquisition_id': acquisition_id,
+                'work_id': work_id,
+                'version': max(int(prior_ext_acq.get('version', 1)), work_rev),
+                'covered_acquisition_ids': covered,
+                'updated_at': now(),
+                **pdf_cov,
+            }
+            active_store['acquisitions'][acquisition_id] = copy.deepcopy(carried)
+            active_store['works'][work_id] = copy.deepcopy(carried)
+            _commit_store_and_history(lib.state, active_store)
+            return _decorate(active_store['works'][work_id])
+    return result
+
+
 def permission_summary(lib, *, catalog: dict | None = None, store: dict | None = None) -> dict:
     """Cheap read-only summary of AI processing permissions across the library."""
     cat = _catalog_for(lib, catalog)

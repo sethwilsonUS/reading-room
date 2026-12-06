@@ -766,3 +766,239 @@ def test_provenance_openapi_schema_and_docs_cli_examples(tmp_path):
             assert ns.command == 'intake'
             parsed_count += 1
     assert parsed_count >= 10
+
+
+def test_audit_regressions_url_conflicts_isbn_run_exact_and_multi_worker(tmp_path, monkeypatch):
+    from book_library import citations
+    from book_library.disk_guard import InsufficientDiskSpace
+    from book_library.intake_registration import extract_bookshare_id_from_url, validate_bookshare_provider_id
+    from book_library.storage import append_jsonl, atomic_json, read_json
+    from test_pdf_intake import make_synthetic_pdf
+
+    # #11 Conflicting IDs within a Bookshare URL are rejected.
+    assert extract_bookshare_id_from_url('https://www.bookshare.org/browse/book/999?id=123') is None
+    assert extract_bookshare_id_from_url('https://www.bookshare.org/browse/book/999?bookId=999') == '999'
+    with pytest.raises(ValueError, match='source_url'):
+        validate_bookshare_provider_id('999', source_urls=('https://www.bookshare.org/browse/book/999?id=123',))
+
+    # #12 Bare ISBN-10 / ISBN-13 without corroborating Bookshare source_url are rejected.
+    with pytest.raises(ValueError, match='ISBN'):
+        validate_bookshare_provider_id('9780306406157')
+    with pytest.raises(ValueError, match='ISBN'):
+        validate_bookshare_provider_id('0306406152')
+    assert (
+        validate_bookshare_provider_id(
+            '9780306406157',
+            source_urls=('https://www.bookshare.org/browse/book/9780306406157',),
+        )
+        == '9780306406157'
+    )
+
+    root = tmp_path / 'books'
+    book_a = _make_epub(root / 'BookA' / 'BookA.epub', 'Book A Title', with_pages=True)
+    # Unrelated broken file that would fail/extract if run_exact scanned the whole library.
+    unrelated = root / 'Unrelated' / 'Broken.epub'
+    unrelated.parent.mkdir(parents=True, exist_ok=True)
+    unrelated.write_bytes(b'not a valid epub zip')
+
+    lib = Library(root)
+    _install_budget(lib)
+
+    # #6 run_exact scopes indexing to the target job/work (unrelated stays untouched).
+    job_a = lib.intake(book_a.parent, {'provider': 'local', 'metadata': {'title': 'Book A Title'}}, local_only=True)
+    exact_a = lib.run_intake_exact(job_a['id'])
+    assert exact_a['readiness']['text'] == 'ready'
+    assert all(str(unrelated) not in f['path'] for f in lib._catalog()['files'].values())
+
+    # #1 run_exact pauses with source_changed if queued file bytes change before indexing.
+    book_changed = _make_epub(root / 'BookChanged' / 'Changed.epub', 'Changed Title', with_pages=True)
+    job_chg = lib.intake(book_changed.parent, {'provider': 'local', 'metadata': {'title': 'Changed Title'}}, local_only=True)
+    _make_epub(book_changed, 'Mutated Title Content', with_pages=True)
+    paused_chg = lib.run_intake_exact(job_chg['id'])
+    assert paused_chg['status'] == 'paused'
+    assert paused_chg['reason_code'] == 'source_changed'
+
+    # #2 Context-free repeat intake after provenance backfill reuses original intake job (no duplicate job).
+    work_a = exact_a['work_ids'][0]
+    acq_a_path = lib.state / 'acquisitions' / f"{job_a['acquisition_id']}.json"
+    acq_a_raw = read_json(acq_a_path)
+    acq_a_raw['files'][0]['source_path'] = '/private/downloads/book_a.zip'
+    acq_a_raw['files'][0]['archive_member'] = 'BookA.epub'
+    acq_a_raw['validation'] = {'files_hashed': True, 'retained_source_checked': True, 'archive_ok': True}
+    atomic_json(acq_a_path, acq_a_raw)
+
+    backfilled = lib.set_work_provenance(
+        work_a,
+        provider='bookshare',
+        provider_id='445566',
+        source_url='https://www.bookshare.org/browse/book/445566',
+    )
+    # #3 Preserved file evidence + validation across metadata-only backfill.
+    new_acq_raw = read_json(lib.state / 'acquisitions' / f"{backfilled['acquisition_id']}.json")
+    assert new_acq_raw['files'][0].get('archive_member') == 'BookA.epub'
+    assert new_acq_raw['validation']['retained_source_checked'] is True
+    assert new_acq_raw['validation']['archive_ok'] is True
+
+    # Re-submitting Book A without context reuses job_a['id'] instead of creating a duplicate.
+    repeat_job = lib.intake(book_a.parent)
+    assert repeat_job['id'] == job_a['id']
+    assert sum(1 for j in lib.intake_status()['intakes'] if j['work_ids'] == [work_a]) == 1
+
+    # #10 Replacing provider_id without --source-url clears stale Bookshare source_url cleanly.
+    replaced_id = lib.set_work_provenance(work_a, provider='bookshare', provider_id='556677', replace=True)
+    assert replaced_id['source_url'] is None
+    assert 'source_url' not in (lib.book(work_a)['metadata'] or {})
+
+    # #7 Disk space check runs on indexed work provenance backfill even when exact_build_needed is False.
+    monkeypatch.setattr('book_library.disk_guard.exact_build_needed', lambda _lib: False)
+    monkeypatch.setattr(
+        'book_library.disk_guard.check_build_space',
+        lambda _lib, _kind: (_ for _ in ()).throw(
+            InsufficientDiskSpace(
+                'Simulated full disk',
+                build='exact',
+                free_bytes=0,
+                safety_margin_bytes=1,
+                available_for_build_bytes=0,
+                estimated_peak_bytes=1,
+                shortfall_bytes=1,
+                details={},
+            )
+        ),
+    )
+    with pytest.raises(InsufficientDiskSpace):
+        lib.set_work_provenance(work_a, provider='bookshare', provider_id='667788', replace=True)
+    monkeypatch.undo()
+
+    # #8 Interrupted exact refresh (stale active shard) is completed on identical repeat backfill.
+    with lib._db() as db:
+        row = db.execute('SELECT data FROM works WHERE id=?', (work_a,)).fetchone()
+        assert json.loads(row['data'])['metadata']['bookshare_id'] == '556677'
+    # Simulate catalog updated to 778899 while exact shard was NOT refreshed yet.
+    monkeypatch.setattr(
+        lib,
+        '_refresh_work_exact_metadata_locked',
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError('Simulated interruption')),
+    )
+    with pytest.raises(RuntimeError, match='Simulated interruption'):
+        lib.set_work_provenance(work_a, provider='bookshare', provider_id='778899', replace=True)
+    monkeypatch.undo()
+    repaired = lib.set_work_provenance(work_a, provider='bookshare', provider_id='778899')
+    assert repaired['changed'] is True
+    assert repaired['exact_index_updated'] is True
+    with lib._db() as db:
+        row = db.execute('SELECT data FROM works WHERE id=?', (work_a,)).fetchone()
+        assert json.loads(row['data'])['metadata']['bookshare_id'] == '778899'
+
+    # #13 Multiple concurrent worker_lifespan processes keep worker_active=True until the last exits.
+    with TestClient(create_app(lib, enable_intake_worker=True), base_url='http://127.0.0.1:18765'):
+        assert lib.intake_status()['worker_active'] is True
+        with TestClient(create_app(lib, enable_intake_worker=True), base_url='http://127.0.0.1:18765'):
+            assert lib.intake_status()['worker_active'] is True
+        assert lib.intake_status()['worker_active'] is True
+    assert lib.intake_status()['worker_active'] is False
+
+    # #4 Historical segment with Bookshare URL loads, cites (omitting URL), and reindexes cleanly;
+    # new segment edits with Bookshare URL are rejected.
+    hit = lib.search('harbor lanterns', engine='exact')['direct'][0]
+    with lib._db() as db:
+        prow = db.execute('SELECT * FROM passages WHERE id=?', (hit['id'],)).fetchone()
+        from book_library import block_records
+        pblocks = block_records.blocks_in_range(db, prow['work_id'], prow['first_ordinal'], prow['last_ordinal'])
+    append_jsonl(
+        lib.state / 'curation.jsonl',
+        {
+            'id': 'edit_legacy_seg_bs',
+            'target_id': hit['id'],
+            'field': 'segments',
+            'origin': 'user',
+            'status': 'confirmed',
+            'evidence': 'Legacy historical segment fixture.',
+            'value': [
+                {
+                    'first_block_id': pblocks[0]['id'],
+                    'last_block_id': pblocks[-1]['id'],
+                    'text_type': 'prose',
+                    'attribution': 'Test Author',
+                    'bibliography': {
+                        'type': 'book',
+                        'title': 'Book A Title',
+                        'url': 'https://www.bookshare.org/browse/book/778899',
+                    },
+                }
+            ],
+        },
+    )
+    unrelated.unlink()
+    unrelated.parent.rmdir()
+    lib.sync(rebuild=True, semantic=False)
+    cited = citations.cite_passage(lib, hit['id'])
+    assert cited['links']['canonical'] is None
+    with pytest.raises(ValueError, match='Bookshare'):
+        lib.annotate(
+            hit['id'],
+            {
+                'field': 'segments',
+                'origin': 'user',
+                'status': 'confirmed',
+                'evidence': 'New write test.',
+                'value': [
+                    {
+                        'first_block_id': pblocks[0]['id'],
+                        'last_block_id': pblocks[-1]['id'],
+                        'text_type': 'prose',
+                        'attribution': 'Test Author',
+                        'bibliography': {
+                            'type': 'book',
+                            'title': 'Book A Title',
+                            'url': 'https://www.bookshare.org/browse/book/778899',
+                        },
+                    }
+                ],
+            },
+        )
+
+    # #5 Carrying explicit PDF permission coverage across metadata-only provenance backfill.
+    pdf_file = make_synthetic_pdf(
+        root / 'PdfExt' / 'Ext.pdf',
+        [{'lines': [(72, 700, 'Approved synthetic PDF prose.', 12, '/F1')]}],
+        page_labels=[(0, {'/S': '/D', '/St': 15})],
+    )
+    pdf_job = lib.intake(
+        pdf_file.parent,
+        {'provider': 'local', 'metadata': {'title': 'Approved PDF'}},
+        ai_permission='external-allowed',
+        ai_permission_reason='Public domain synthetic work',
+    )
+    lib.run_intake_exact(pdf_job['id'])
+    pdf_wid = lib.intake_status(pdf_job['id'])['work_ids'][0]
+    assert lib.ai_permission(pdf_wid)['is_local_only'] is False
+    lib.set_work_provenance(pdf_wid, provider='bookshare', provider_id='223344')
+    assert lib.ai_permission(pdf_wid)['is_local_only'] is False
+
+    # #9 Replacing a legacy .catalog/library.json acquisition stays superseded across sync().
+    legacy_root = tmp_path / 'legacy_books'
+    legacy_ep = _make_epub(legacy_root / 'Legacy' / 'Legacy.epub', 'Legacy Title')
+    (legacy_root / '.catalog').mkdir(parents=True, exist_ok=True)
+    legacy_manifest = {
+        'books': [
+            {
+                'title': 'Legacy Title',
+                'author': 'Legacy Author',
+                'folder': str(legacy_ep.parent),
+                'bookshare_id': '111222',
+                'files': [{'path': str(legacy_ep), 'name': legacy_ep.name, 'format': 'epub'}],
+            }
+        ]
+    }
+    (legacy_root / '.catalog' / 'library.json').write_text(json.dumps(legacy_manifest), encoding='utf-8')
+    legacy_lib = Library(legacy_root)
+    legacy_lib.sync(semantic=False)
+    legacy_wid = legacy_lib.books()[0]['id']
+    legacy_lib.set_work_provenance(legacy_wid, provider='bookshare', provider_id='999111', replace=True)
+    legacy_lib.sync(semantic=False)
+    assert legacy_lib.book(legacy_wid)['metadata']['bookshare_id'] == '999111'
+    repeat_leg = legacy_lib.set_work_provenance(legacy_wid, provider='bookshare', provider_id='999111')
+    assert repeat_leg['changed'] is False
+    # Original .catalog/library.json was never edited.
+    assert json.loads((legacy_root / '.catalog' / 'library.json').read_text(encoding='utf-8')) == legacy_manifest

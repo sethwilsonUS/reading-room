@@ -36,24 +36,45 @@ def is_bookshare_url(value) -> bool:
 
 
 def extract_bookshare_id_from_url(value: str) -> str | None:
-    """Extract the book identifier token from a Bookshare catalog or Web Reader URL."""
+    """Extract the book identifier token from a Bookshare catalog or Web Reader URL.
+
+    Returns None when the input is not a Bookshare URL or contains conflicting
+    book identifiers across path segments and query parameters.
+    """
     if not is_bookshare_url(value):
         return None
     parsed = urlsplit(value.strip())
     query = parse_qs(parsed.query, keep_blank_values=True)
-    for key in ('bookshareId', 'bookshare_id', 'bookId', 'id'):
-        vals = query.get(key)
-        if vals:
-            return vals[0].strip()
-    lower_query = {k.lower(): v for k, v in query.items()}
-    for key in ('bookshareid', 'bookshare_id', 'bookid'):
-        if key in lower_query and lower_query[key]:
-            return lower_query[key][0].strip()
+    candidates: list[str] = []
+    lower_query: dict[str, list[str]] = {}
+    for k, vals in query.items():
+        lower_query.setdefault(k.lower(), []).extend(vals)
+    for key in ('bookshareid', 'bookshare_id', 'bookid', 'id'):
+        for raw_val in lower_query.get(key, ()):
+            cleaned_val = raw_val.strip()
+            if cleaned_val:
+                candidates.append(cleaned_val)
     segments = [seg for seg in parsed.path.split('/') if seg]
     for idx, seg in enumerate(segments):
         if seg.lower() in {'book', 'books'} and idx + 1 < len(segments):
-            return segments[idx + 1].strip()
-    return ''
+            cleaned_seg = segments[idx + 1].strip()
+            if cleaned_seg:
+                candidates.append(cleaned_seg)
+    unique = list(dict.fromkeys(candidates))
+    if len(unique) > 1:
+        return None
+    return unique[0] if unique else ''
+
+
+def _looks_like_valid_isbn(token: str) -> bool:
+    """Return True when an all-digit token passes ISBN-13 (978/979) or ISBN-10 check-digit rules."""
+    if len(token) == 13 and token.startswith(('978', '979')) and token.isdigit():
+        total = sum(int(ch) * (1 if idx % 2 == 0 else 3) for idx, ch in enumerate(token))
+        return total % 10 == 0
+    if len(token) == 10 and token.isdigit():
+        total = sum(int(ch) * (10 - idx) for idx, ch in enumerate(token))
+        return total % 11 == 0
+    return False
 
 
 def validate_source_url(value) -> str:
@@ -74,11 +95,18 @@ def validate_bookshare_provider_id(provider_id, *, source_urls=()) -> str:
     cleaned = str(provider_id).strip()
     if not cleaned or len(cleaned) > 256 or not _NUMERIC_ID_RE.fullmatch(cleaned):
         raise ValueError('Bookshare provider_id must be digits only (^[0-9]+$), not a URL, ISBN, or text.')
+    corroborated_by_url = False
     for url in source_urls:
         if url and is_bookshare_url(url):
             extracted = extract_bookshare_id_from_url(url)
             if not extracted or not _NUMERIC_ID_RE.fullmatch(extracted) or extracted != cleaned:
                 raise ValueError('Bookshare source_url does not match provider_id.')
+            corroborated_by_url = True
+    if _looks_like_valid_isbn(cleaned) and not corroborated_by_url:
+        raise ValueError(
+            'Bookshare provider_id appears to be an ISBN rather than a numeric Bookshare catalog ID; '
+            'supply the Bookshare book ID (or include its matching Bookshare source_url).'
+        )
     return cleaned
 
 

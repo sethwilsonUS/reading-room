@@ -35,11 +35,8 @@ async def worker_lifespan(library):
     alive_lock = _open_worker_lock(library.state / 'intake-worker-alive.lock')
     alive_claimed = False
     try:
-        try:
-            fcntl.flock(alive_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            alive_claimed = True
-        except BlockingIOError:
-            alive_claimed = False
+        fcntl.flock(alive_lock, fcntl.LOCK_SH)
+        alive_claimed = True
         task = asyncio.create_task(_loop(library, stop))
         try:
             yield
