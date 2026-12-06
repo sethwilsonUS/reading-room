@@ -1448,3 +1448,135 @@ def test_single_segment_passage_rejects_locator_without_segment_id(tmp_path):
     )
     assert with_seg['target_scope'] == 'segment'
     assert any(item['field'] == 'locator' for item in with_seg['unverified_fields'])
+
+
+def test_scripture_disputed_work_edition_and_format_require_review(tmp_path):
+    lib, hit, _ = synthetic_book(tmp_path)
+    verified_book(lib, hit, title='Study Bible Text', format='EPUB')
+    bib(
+        lib,
+        hit['section_id'],
+        {
+            'type': 'scripture',
+            'scripture_scope': 'text_only',
+            'bible_translation': 'New Revised Standard Version Updated Edition',
+            'locator': {
+                'type': 'verse',
+                'value': 'Matthew 5:1',
+                'verified': True,
+                'evidence': 'Fixture heading.',
+            },
+        },
+    )
+    # Missing containing-work edition still permits verified Scripture export.
+    baseline = export_csl_json(lib, hit['section_id'])
+    assert baseline['ready'] is True
+    assert baseline['needs_review'] is False
+
+    # Disputed edition on containing work marks Scripture export for review (format stays observed).
+    lib.annotate(
+        hit['work_id'],
+        {
+            'field': 'bibliography',
+            'value': {'edition': '2nd Revised Edition'},
+            'status': 'disputed',
+            'origin': 'user',
+            'evidence': 'Title page printing does not match jacket claim.',
+        },
+    )
+    disputed_ed = export_csl_json(lib, hit['section_id'])
+    assert disputed_ed['ready'] is False
+    assert disputed_ed['needs_review'] is True
+    assert disputed_ed['review_fields'] == ['edition']
+    assert disputed_ed['unverified_fields'] == [
+        {
+            'field': 'edition',
+            'status': 'disputed',
+            'origin': 'user',
+            'evidence': 'Title page printing does not match jacket claim.',
+        }
+    ]
+    assert '[disputed]' in disputed_ed['items'][0]['edition']
+    assert {'tag': 'reading-room:needs-review'} in disputed_ed['zotero_items'][0]['tags']
+    assert {'tag': 'reading-room:disputed'} in disputed_ed['zotero_items'][0]['tags']
+
+    # Provisional format on containing work also marks Scripture export for review.
+    lib2, hit2, _ = synthetic_book(tmp_path / 'fmt')
+    bib(
+        lib2,
+        hit2['section_id'],
+        {
+            'type': 'scripture',
+            'scripture_scope': 'text_only',
+            'bible_translation': 'New Revised Standard Version Updated Edition',
+            'locator': {
+                'type': 'verse',
+                'value': 'Matthew 5:1',
+                'verified': True,
+                'evidence': 'Fixture heading.',
+            },
+        },
+    )
+    lib2.annotate(
+        hit2['work_id'],
+        {
+            'field': 'bibliography',
+            'value': {'format': 'PDF'},
+            'status': 'provisional',
+            'origin': 'codex',
+            'evidence': 'Provisional format guess.',
+        },
+    )
+    prov_fmt = export_csl_json(lib2, hit2['section_id'])
+    assert prov_fmt['ready'] is False
+    assert prov_fmt['needs_review'] is True
+    assert prov_fmt['review_fields'] == ['format']
+    assert any(item['field'] == 'format' and item['status'] == 'provisional' for item in prov_fmt['unverified_fields'])
+    assert '[provisional]' in prov_fmt['items'][0]['medium']
+    assert {'tag': 'reading-room:needs-review'} in prov_fmt['zotero_items'][0]['tags']
+
+
+def test_historical_non_segment_passage_preserves_retired_section_contribution(tmp_path):
+    lib, hit, _ = synthetic_book(tmp_path)
+    verified_book(
+        lib,
+        hit,
+        title='Collected Essays',
+        authors=[],
+        editors=[{'given': 'Alex', 'family': 'Editor'}],
+    )
+    old_pid = hit['id']
+    sec_id = hit['section_id']
+    from book_library.exact_index import work_shard_path
+    with open_sqlite(work_shard_path(lib, hit['work_id'])) as db:
+        row = db.execute('SELECT data FROM sections WHERE id=?', (sec_id,)).fetchone()
+        sec_data = json.loads(row[0])
+        sec_data['attribution'] = 'Closing byline: Ruth Essayist'
+        sec_data['source_bibliography'] = {
+            'origin': 'source_byline',
+            'status': 'confirmed',
+            'evidence': 'Closing byline matches contributor list.',
+            'value': {
+                'type': 'chapter',
+                'title': 'Water and Civic Belonging',
+                'authors': [{'given': 'Ruth', 'family': 'Essayist'}],
+            },
+        }
+        db.execute('UPDATE sections SET data=? WHERE id=?', (json.dumps(sec_data), sec_id))
+        db.commit()
+    from book_library import passage_history
+    passage_history.snapshot(lib)
+
+    # Retire both the passage and its section row from active tables.
+    with open_sqlite(work_shard_path(lib, hit['work_id'])) as db:
+        db.execute('DELETE FROM passages WHERE id=?', (old_pid,))
+        db.execute('DELETE FROM sections WHERE id=?', (sec_id,))
+        db.commit()
+
+    exported = export_csl_json(lib, old_pid, locator=page('14'))
+    item = exported['items'][0]
+    assert item['type'] == 'chapter'
+    assert item['title'] == 'Water and Civic Belonging'
+    assert item['container-title'] == 'Collected Essays'
+    assert item['author'] == [{'given': 'Ruth', 'family': 'Essayist'}]
+    assert item['editor'] == [{'given': 'Alex', 'family': 'Editor'}]

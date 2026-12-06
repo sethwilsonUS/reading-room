@@ -713,8 +713,14 @@ def _build_scripture_entry(
     meta = work.get('metadata', {})
     if 'format' in wb and wb['format']:
         format_name = _clean(wb['format'])
+        format_prov = citations._provenance(work_event, 'format', meta.get('edition_verification'))
+        provenance['format'] = format_prov
         format_status = _field_status(work_event, 'format', has_value=True)
-        provenance['format'] = citations._provenance(work_event, 'format', meta.get('edition_verification'))
+        if format_status == 'verified':
+            verified.append('format')
+        else:
+            review.append('format')
+            unverified.append({'field': 'format', 'status': format_status, 'origin': format_prov['origin'], 'evidence': format_prov['evidence']})
     else:
         format_name = _observed_format(files, meta)
         format_status = 'observed'
@@ -732,7 +738,13 @@ def _build_scripture_entry(
         from_catalog=not in_wb_edition and bool(edition_raw),
     )
     if edition_raw:
-        provenance['edition'] = citations._provenance(work_event, 'edition', meta.get('edition_verification'))
+        edition_prov = citations._provenance(work_event, 'edition', meta.get('edition_verification'))
+        provenance['edition'] = edition_prov
+        if edition_status == 'verified':
+            verified.append('edition')
+        else:
+            review.append('edition')
+            unverified.append({'field': 'edition', 'status': edition_status, 'origin': edition_prov['origin'], 'evidence': edition_prov['evidence']})
     warnings.append(
         'Scripture is normally cited in text or notes without a separate bibliography entry. Cite study notes and commentary separately.'
     )
@@ -1295,19 +1307,26 @@ def _entry_from_citation(
     for note_val in citation.get('_segment_warning_notes') or []:
         if isinstance(note_val, str) and note_val:
             seg_notes.add(note_val)
-    if segment_id:
-        # Resolve exact component bibliography from the passage's recorded segments.
-        from .passage_segments import segments_for_passage
+    blocks: list[dict[str, Any]] = []
+    if passage_id and (segment_id or section is None):
         with lib._db() as db:
             prow = db.execute('SELECT * FROM passages WHERE id=?', (passage_id,)).fetchone()
-            blocks = block_records.blocks_in_range(db, prow['work_id'], prow['first_ordinal'], prow['last_ordinal']) if prow else []
-        if prow is None and passage_id:
+            if prow is not None and segment_id:
+                blocks = block_records.blocks_in_range(db, prow['work_id'], prow['first_ordinal'], prow['last_ordinal'])
+        if prow is None:
             from . import passage_history
             hist = passage_history.resolve(lib, passage_id, verify_bytes=True)
             if hist is not None:
                 blocks = hist.get('blocks') or []
-                if section is None and isinstance(hist.get('section'), dict) and hist['section'].get('data'):
-                    section = json.loads(hist['section']['data'])
+                hist_section = hist.get('section')
+                if isinstance(hist_section, dict):
+                    if section is None and hist_section.get('data'):
+                        section = json.loads(hist_section['data'])
+                    if not section_id and hist_section.get('id'):
+                        section_id = hist_section['id']
+    if segment_id:
+        # Resolve exact component bibliography from the passage's recorded segments.
+        from .passage_segments import segments_for_passage
         segment = next((s for s in segments_for_passage(passage_id, edits, blocks) if s['segment_id'] == segment_id), None)
         if segment is not None:
             sb = copy.deepcopy(segment['bibliography'])
@@ -1330,8 +1349,11 @@ def _entry_from_citation(
                 section_event, sb = citations._annotation(edits, passage_id, section_event)
             from .passage_curation import passage_credit
             credit = passage_credit(passage_id, edits)
-            if credit and section is not None:
-                section = {**section, 'attribution': credit['attribution']}
+            if credit:
+                section = {
+                    **(section or {'id': section_id or passage_id or target_id}),
+                    'attribution': credit['attribution'],
+                }
 
     file_ids = [f['file_id'] for f in identity.get('files', []) if isinstance(f, dict) and f.get('file_id')]
     files = _work_files(cat, work, file_ids or None)
