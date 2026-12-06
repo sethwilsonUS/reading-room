@@ -888,7 +888,7 @@ class AgentCheckpoint:
         elif command_name == 'contents':
             if eff['forbid_contents']:
                 self._refuse_project_rule(command_name, 'forbid_contents')
-        elif command_name in ('cite', 'cite-unit', 'cite-selection'):
+        elif command_name in ('cite', 'cite-unit', 'cite-selection', 'zotero'):
             if eff['forbid_citation_drafting']:
                 self._refuse_project_rule(command_name, 'forbid_citation_drafting')
         elif command_name == 'usage_record':
@@ -2663,6 +2663,66 @@ class AgentCheckpoint:
         result['bound_scope'] = source_policy.bound_scope
         result['source_permission'] = source_policy.source_permission
         result['max_excerpt_chars'] = max_chars
+        return result
+
+    def apply_zotero_bounds(
+        self,
+        raw: dict[str, Any],
+        source_policy: SourcePolicyDecision,
+    ) -> dict[str, Any]:
+        """Keep Zotero CSL-JSON bibliographic records intact while bounding evidence strings."""
+        result = copy.deepcopy(raw)
+        target = result.get('export') if isinstance(result.get('export'), dict) else result
+        if not source_policy.excerpt_bounded:
+            result['bounded'] = False
+            result['bound_reason'] = None
+            result['bound_scope'] = 'none'
+            result['source_permission'] = source_policy.source_permission
+            if target is not result:
+                target['bounded'] = False
+                target['bound_reason'] = None
+                target['bound_scope'] = 'none'
+                target['source_permission'] = source_policy.source_permission
+            return result
+
+        max_chars = source_policy.max_excerpt_chars
+        if max_chars is not None:
+            remaining = max_chars
+
+            def _clip_ev(obj: dict[str, Any]) -> None:
+                nonlocal remaining
+                val = obj.get('evidence')
+                if not isinstance(val, str):
+                    return
+                if remaining <= 0:
+                    obj['evidence'] = ''
+                    return
+                clipped, _ = truncate_excerpt(val, remaining)
+                obj['evidence'] = clipped
+                remaining = max(0, remaining - len(clipped))
+
+            unverified = target.get('unverified_fields')
+            if isinstance(unverified, list):
+                for item in unverified:
+                    if isinstance(item, dict):
+                        _clip_ev(item)
+            provenance = target.get('provenance')
+            if isinstance(provenance, dict):
+                for val in provenance.values():
+                    if isinstance(val, dict):
+                        if 'evidence' in val:
+                            _clip_ev(val)
+                        else:
+                            for nested in val.values():
+                                if isinstance(nested, dict):
+                                    _clip_ev(nested)
+
+        for container in (result, target) if target is not result else (result,):
+            container['bounded'] = True
+            container['bound_reason'] = source_policy.bound_reason
+            container['bound_scope'] = source_policy.bound_scope
+            container['source_permission'] = source_policy.source_permission
+            container['max_excerpt_chars'] = max_chars
         return result
 
     def _apply_snippet_bounds(

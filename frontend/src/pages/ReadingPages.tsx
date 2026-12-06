@@ -12,6 +12,7 @@ import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-do
 import {
   apiAction,
   apiDownload,
+  apiSendToZotero,
   formFields,
   pageKey,
   usePage,
@@ -57,6 +58,193 @@ function ErrorNotice({ error }: { error: unknown }) {
       {errorText(error)}
     </p>
   ) : null;
+}
+
+function ZoteroExportControls({
+  targetId,
+  scope,
+  fields,
+  headingLevel = 2,
+}: {
+  targetId: string;
+  scope: 'work' | 'section' | 'unit' | 'selection' | 'passage';
+  fields?: Fields;
+  headingLevel?: 2 | 3;
+}) {
+  const fieldsKey = JSON.stringify(
+    Object.keys(fields ?? {})
+      .sort()
+      .map((key) => [key, fields?.[key]]),
+  );
+  const entityKey = `${scope}:${targetId}:${fieldsKey}`;
+  const [busyState, setBusyState] = useState<{
+    key: string;
+    action: 'download' | 'send';
+  } | null>(null);
+  const [feedback, setFeedback] = useState<{
+    key: string;
+    message: string;
+    tone: 'status' | 'notice' | 'error';
+  } | null>(null);
+  const busyRef = useRef(false);
+  const controllerRef = useRef<AbortController | null>(null);
+  const requestIdRef = useRef(0);
+  const activeKeyRef = useRef(entityKey);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    activeKeyRef.current = entityKey;
+    busyRef.current = false;
+    return () => {
+      mountedRef.current = false;
+      busyRef.current = false;
+      requestIdRef.current += 1;
+      controllerRef.current?.abort();
+      controllerRef.current = null;
+    };
+  }, [entityKey]);
+
+  const busy = busyState?.key === entityKey ? busyState.action : null;
+  const activeFeedback = feedback?.key === entityKey ? feedback : null;
+  const payload: Fields = { scope, ...fields };
+
+  async function downloadCsl() {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    const id = ++requestIdRef.current;
+    const controller = new AbortController();
+    controllerRef.current = controller;
+    setBusyState({ key: entityKey, action: 'download' });
+    setFeedback({ key: entityKey, message: 'Preparing CSL-JSON export…', tone: 'status' });
+    try {
+      await apiDownload(
+        `/api/zotero/export/${encode(targetId)}`,
+        payload,
+        controller.signal,
+        () =>
+          !controller.signal.aborted &&
+          mountedRef.current &&
+          requestIdRef.current === id &&
+          activeKeyRef.current === entityKey,
+      );
+      if (
+        controller.signal.aborted ||
+        !mountedRef.current ||
+        requestIdRef.current !== id ||
+        activeKeyRef.current !== entityKey
+      )
+        return;
+      setFeedback({
+        key: entityKey,
+        message: 'CSL-JSON download is ready. Import it in Zotero using File → Import.',
+        tone: 'status',
+      });
+    } catch (error) {
+      if (
+        controller.signal.aborted ||
+        (error instanceof DOMException && error.name === 'AbortError') ||
+        !mountedRef.current ||
+        requestIdRef.current !== id ||
+        activeKeyRef.current !== entityKey
+      )
+        return;
+      setFeedback({ key: entityKey, message: errorText(error), tone: 'error' });
+    } finally {
+      if (controllerRef.current === controller) controllerRef.current = null;
+      if (mountedRef.current && requestIdRef.current === id) {
+        busyRef.current = false;
+        setBusyState(null);
+      }
+    }
+  }
+
+  async function sendToZotero() {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    const id = ++requestIdRef.current;
+    const controller = new AbortController();
+    controllerRef.current = controller;
+    setBusyState({ key: entityKey, action: 'send' });
+    setFeedback({ key: entityKey, message: 'Sending record to Zotero…', tone: 'status' });
+    try {
+      const result = await apiSendToZotero(targetId, payload, controller.signal);
+      if (
+        controller.signal.aborted ||
+        !mountedRef.current ||
+        requestIdRef.current !== id ||
+        activeKeyRef.current !== entityKey
+      )
+        return;
+      setFeedback({
+        key: entityKey,
+        message: result.message,
+        tone: result.sent ? 'status' : 'notice',
+      });
+    } catch (error) {
+      if (
+        controller.signal.aborted ||
+        (error instanceof DOMException && error.name === 'AbortError') ||
+        !mountedRef.current ||
+        requestIdRef.current !== id ||
+        activeKeyRef.current !== entityKey
+      )
+        return;
+      setFeedback({ key: entityKey, message: errorText(error), tone: 'error' });
+    } finally {
+      if (controllerRef.current === controller) controllerRef.current = null;
+      if (mountedRef.current && requestIdRef.current === id) {
+        busyRef.current = false;
+        setBusyState(null);
+      }
+    }
+  }
+
+  const headingId = `zotero-export-heading-${scope}`;
+  return (
+    <section aria-labelledby={headingId} aria-busy={busy !== null}>
+      {headingLevel === 3 ? (
+        <h3 id={headingId}>Export to Zotero</h3>
+      ) : (
+        <h2 id={headingId}>Export to Zotero</h2>
+      )}
+      <p className="hint">
+        Exports CSL-JSON keeping scoped contributor roles, edition, book format read, and Reading
+        Room verification state. Unverified or provisional fields stay clearly marked. Send to
+        Zotero talks only to Zotero desktop running on this computer.
+      </p>
+      <div className="selection-actions">
+        <button
+          type="button"
+          className="secondary"
+          aria-disabled={busy !== null}
+          onClick={() => void downloadCsl()}
+        >
+          Download CSL-JSON for Zotero
+        </button>
+        <button
+          type="button"
+          className="secondary"
+          aria-disabled={busy !== null}
+          onClick={() => void sendToZotero()}
+        >
+          Send to Zotero
+        </button>
+      </div>
+      <p
+        role="status"
+        aria-live="polite"
+        className={
+          activeFeedback?.tone === 'error'
+            ? 'notice error'
+            : activeFeedback?.tone === 'notice'
+              ? 'notice'
+              : undefined
+        }
+      >
+        {activeFeedback?.message ?? ''}
+      </p>
+    </section>
+  );
 }
 
 function Values({ value }: { value: unknown }) {
@@ -802,6 +990,9 @@ function BookContent({ data }: { data: DataRecord }) {
               <h3 id="book-semantic-heading">Semantic coverage</h3>
               <p>{formatBookSemanticCoverage(semanticCoverage)}</p>
             </section>
+          )}
+          {Boolean(work.id) && (
+            <ZoteroExportControls targetId={text(work.id)} scope="work" headingLevel={3} />
           )}
           {array(work.files).length > 0 && (
             <details>
@@ -1582,6 +1773,20 @@ function CitationContent({ data }: { data: DataRecord }) {
     event.preventDefault();
     if (!download.isPending) download.mutate(formFields(event.currentTarget));
   }
+  const zoteroFields: Fields = {};
+  if (passageScope && text(data.segment_id)) zoteroFields.segment = text(data.segment_id);
+  const activeLocatorValue = text(locator.value) || text(data.locator_value);
+  if (activeLocatorValue) {
+    zoteroFields.locator_type = text(locator.type) || text(data.locator_type) || 'page';
+    zoteroFields.locator_value = activeLocatorValue;
+    if (locator.verified) zoteroFields.locator_verified = 'yes';
+    if (text(locator.evidence)) zoteroFields.locator_evidence = text(locator.evidence);
+  }
+  const zoteroScope: 'passage' | 'unit' | 'selection' = passageScope
+    ? 'passage'
+    : scope === 'selection'
+      ? 'selection'
+      : 'unit';
   const back = passageScope ? `/read/${encode(target)}` : text(data.back_url, '/books');
   const citationScope: 'selection' | 'unit' | 'passage' =
     scope === 'selection' ? 'selection' : scope === 'unit' ? 'unit' : 'passage';
@@ -1919,6 +2124,7 @@ function CitationContent({ data }: { data: DataRecord }) {
                   <option value="txt">Plain text</option>
                   <option value="md">Markdown</option>
                   <option value="json">Structured citation data</option>
+                  <option value="csl">CSL-JSON (Zotero)</option>
                 </select>
                 <button className="secondary" type="submit" disabled={download.isPending}>
                   Download citation
@@ -1934,6 +2140,14 @@ function CitationContent({ data }: { data: DataRecord }) {
                 </Link>
               </p>
             )
+          )}
+          {Boolean(target) && (
+            <ZoteroExportControls
+              targetId={target}
+              scope={zoteroScope}
+              fields={zoteroFields}
+              headingLevel={2}
+            />
           )}
         </>
       )}

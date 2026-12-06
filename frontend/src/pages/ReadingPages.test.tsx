@@ -273,7 +273,9 @@ describe('reading page behavior carried forward from server-rendered markup', ()
       within(screen.getByRole('combobox', { name: 'Export this citation' }))
         .getAllByRole('option')
         .map((option) => option.getAttribute('value')),
-    ).toEqual(['txt', 'md', 'json']);
+    ).toEqual(['txt', 'md', 'json', 'csl']);
+    expect(screen.getByRole('button', { name: 'Download CSL-JSON for Zotero' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Send to Zotero' })).toBeEnabled();
     for (const control of container.querySelectorAll('input:not([type="hidden"]),textarea,select'))
       expect(control).toHaveAccessibleName();
     expect(container.querySelector('[tabindex="1"]')).toBeNull();
@@ -591,5 +593,180 @@ describe('reading page behavior carried forward from server-rendered markup', ()
     );
     expect(screen.getByText('Semantic coverage status: custom_future_engine.')).toBeVisible();
     expect(screen.queryByText(/Exact-text search only/i)).toBeNull();
+  });
+
+  it('sends book records to local Zotero with graceful unavailable feedback and downloads CSL-JSON', async () => {
+    const user = userEvent.setup();
+    const unavailablePayload = {
+      sent: false,
+      zotero_running: false,
+      status: 'zotero_unavailable',
+      endpoint: 'http://127.0.0.1:23119',
+      message:
+        'Zotero does not appear to be running on this computer. Download CSL-JSON and import it with File → Import.',
+      items_sent: 0,
+      session_id: null,
+      target_id: 'w1',
+      target_scope: 'work',
+      verification_state: 'verified',
+      ready: true,
+      needs_review: false,
+      missing_fields: [],
+      review_fields: [],
+      unverified_fields: [],
+      warnings: [],
+      filename: 'an-anthology.csl.json',
+      csl_item_count: 1,
+    };
+    const fetcher = vi.fn((input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url === '/api/ui/bootstrap')
+        return Promise.resolve(new Response(JSON.stringify({ csrf: 'a'.repeat(64) })));
+      if (url === '/api/zotero/send/w1')
+        return Promise.resolve(new Response(JSON.stringify(unavailablePayload)));
+      if (url === '/api/zotero/export/w1')
+        return Promise.resolve(
+          new Response(
+            JSON.stringify([{ id: 'reading-room:work:w1', type: 'book', title: 'An anthology' }]),
+            {
+              headers: {
+                'Content-Type': 'application/vnd.citationstyles.csl+json',
+                'Content-Disposition': 'attachment; filename="an-anthology.csl.json"',
+              },
+            },
+          ),
+        );
+      return Promise.reject(new Error(`Unexpected URL: ${url}`));
+    });
+    vi.stubGlobal('fetch', fetcher);
+    const createObjectURL = vi.fn(() => 'blob:synthetic-csl');
+    const revokeObjectURL = vi.fn();
+    vi.stubGlobal('URL', Object.assign(URL, { createObjectURL, revokeObjectURL }));
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    try {
+      view('/books/w1', 'book', { work, outline: { nodes, offset: 0 } }, <BookPage />);
+      const zoteroSection = screen
+        .getByRole('heading', { name: 'Export to Zotero' })
+        .closest('section');
+      expect(zoteroSection).not.toBeNull();
+      const liveRegion = within(zoteroSection!).getByRole('status');
+      expect(liveRegion).toBeInTheDocument();
+      await user.click(screen.getByRole('button', { name: 'Send to Zotero' }));
+      expect(await screen.findByText(/Zotero does not appear to be running/)).toBeVisible();
+      await user.click(screen.getByRole('button', { name: 'Download CSL-JSON for Zotero' }));
+      expect(await screen.findByText(/CSL-JSON download is ready/)).toBeVisible();
+      expect(clickSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      clickSpy.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('preserves focus while busy, deduplicates rapid double clicks, and aborts/resets on segment or locator switch', async () => {
+    const user = userEvent.setup();
+    let resolveSend: ((response: Response) => void) | undefined;
+    let sendSignal: AbortSignal | null | undefined;
+    let sendCount = 0;
+    const okPayload = {
+      sent: true,
+      zotero_running: true,
+      status: 'sent',
+      endpoint: 'http://127.0.0.1:23119',
+      message: 'Sent 1 verified record to Zotero.',
+      items_sent: 1,
+      session_id: 'reading-room-abc',
+      target_id: 'p1',
+      target_scope: 'passage',
+      verification_state: 'verified',
+      ready: true,
+      needs_review: false,
+      missing_fields: [],
+      review_fields: [],
+      unverified_fields: [],
+      warnings: [],
+      filename: 'a-book.csl.json',
+      csl_item_count: 1,
+    };
+    const fetcher = vi.fn((input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url === '/api/ui/bootstrap')
+        return Promise.resolve(new Response(JSON.stringify({ csrf: 'b'.repeat(64) })));
+      if (url === '/api/zotero/send/p1') {
+        sendCount += 1;
+        sendSignal = init?.signal;
+        return new Promise<Response>((resolve) => {
+          resolveSend = resolve;
+        });
+      }
+      return Promise.reject(new Error(`Unexpected URL: ${url}`));
+    });
+    vi.stubGlobal('fetch', fetcher);
+    const citation = {
+      full_note: 'Jane Doe, A Book, 42.',
+      short_note: 'Doe, Book, 42.',
+      bibliography: 'Doe, Jane. A Book.',
+      needs_review: false,
+      warnings: [],
+    };
+    const client = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false, staleTime: Infinity },
+        mutations: { retry: false },
+      },
+    });
+    const setPage = (segmentId: string, locatorValue: string) =>
+      client.setQueryData(pageKey('/cite/p1'), {
+        page: 'citation',
+        title: 'Test source',
+        nav: 'books',
+        data: {
+          passage: { id: 'p1', work_id: 'w1', title: 'A Book' },
+          citation,
+          segment_id: segmentId,
+          locator: { type: 'page', value: locatorValue, verified: true, evidence: 'Printed page.' },
+        },
+      });
+    setPage('seg-1', '42');
+    try {
+      const { rerender } = render(
+        <QueryClientProvider client={client}>
+          <MemoryRouter initialEntries={['/cite/p1']}>
+            <CitationPage />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+      const sendButton = screen.getByRole('button', { name: 'Send to Zotero' });
+      sendButton.focus();
+      expect(sendButton).toHaveFocus();
+      // Rapid synchronous double-click before fetch resolves triggers only one POST and keeps focus.
+      sendButton.click();
+      sendButton.click();
+      await expect.poll(() => sendCount).toBe(1);
+      expect(sendButton).toHaveAttribute('aria-disabled', 'true');
+      expect(sendButton).toHaveFocus();
+
+      // Finish the first send, then switch segment/locator and verify stale status clears.
+      resolveSend!(new Response(JSON.stringify(okPayload)));
+      expect(await screen.findByText('Sent 1 verified record to Zotero.')).toBeVisible();
+      expect(sendButton).toHaveAttribute('aria-disabled', 'false');
+
+      // Start another send and switch segment mid-flight: AbortSignal must abort and status must clear.
+      await user.click(sendButton);
+      await expect.poll(() => sendCount).toBe(2);
+      expect(sendSignal?.aborted).toBe(false);
+
+      setPage('seg-2', '99');
+      rerender(
+        <QueryClientProvider client={client}>
+          <MemoryRouter initialEntries={['/cite/p1']}>
+            <CitationPage />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+      expect(sendSignal?.aborted).toBe(true);
+      expect(screen.queryByText('Sent 1 verified record to Zotero.')).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

@@ -857,6 +857,8 @@ def create_app(library: Library | None = None, *, enable_intake_worker: bool | N
     register_unit_routes(app, library, page, form, call, _identifier, _reading_tables)
     from .citation_web import register_citation_routes
     register_citation_routes(app,library,page,form,call,_identifier)
+    from .zotero_export import register_zotero_routes
+    register_zotero_routes(app, library, form, call, _identifier)
     from .review_web import register_review_routes
     register_review_routes(app, library, page, form, call, _identifier)
     from .intake_web import register_intake_routes

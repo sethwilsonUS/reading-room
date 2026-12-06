@@ -76,6 +76,25 @@ test('passage citation previews and verified exports agree without changing meta
   expect(exported.locator.value).toBe('42–43');
   expect(exported.locator.verified).toBe(true);
   expect(exported.locator.evidence).toContain('synthetic test copy');
+
+  const cslDownloadPromise = page.waitForEvent('download');
+  await page.getByRole('button', { name: 'Download CSL-JSON for Zotero' }).click();
+  const cslDownload = await cslDownloadPromise;
+  expect(cslDownload.suggestedFilename()).toMatch(/\.csl\.json$/);
+  const cslItems = JSON.parse(await readFile((await cslDownload.path())!, 'utf8')) as {
+    type: string;
+    title: string;
+    note: string;
+  }[];
+  expect(Array.isArray(cslItems)).toBe(true);
+  expect(cslItems).toHaveLength(1);
+  expect(cslItems[0].type).toBe('book');
+  expect(cslItems[0].note).toContain('Reading Room cited page: 42–43 (verified)');
+  expect(cslItems[0].note).toContain('Reading Room verification: needs review');
+
+  await page.getByRole('button', { name: 'Send to Zotero' }).click();
+  await expect(page.getByText(/Zotero does not appear to be running/i)).toBeVisible();
+
   expect(
     ((await (await request.get('/__testing/state')).json()) as FixtureState).curation_count,
   ).toBe(initial.curation_count);

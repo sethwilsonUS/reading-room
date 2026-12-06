@@ -4,6 +4,7 @@ from __future__ import annotations
 import atexit
 import json
 from pathlib import Path
+import socket
 import sys
 from tempfile import TemporaryDirectory
 
@@ -35,6 +36,9 @@ for _ in range(10):
     if not intake_module.run_next(library):
         break
 library._local_base_url = "http://127.0.0.1:18767"
+with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as _probe:
+    _probe.bind(("127.0.0.1", 0))
+    library._zotero_url = f"http://127.0.0.1:{_probe.getsockname()[1]}"
 searches: list[dict] = []
 original_search = library.search
 original_sync = library.sync

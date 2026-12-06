@@ -3698,6 +3698,42 @@ def record_cli_project_activity(
         }
         if 'bounded' in result:
             details['bounded'] = bool(result['bounded'])
+    elif action in {'zotero_export', 'zotero_send'}:
+        entry_type = 'agent_citation' if is_agent else 'author_action'
+        exported = result.get('export') if isinstance(result.get('export'), dict) else result
+        target_scope = _clip_line(exported.get('target_scope') or ctx.get('scope') or 'work', 40)
+        target_id = _clip_line(exported.get('target_id') or ctx.get('target_id') or '', 160)
+        work_id = _clip_line(exported.get('work_id') or '', 160) or None
+        verification_state = _clip_line(exported.get('verification_state') or 'unverified', 40)
+        ready = bool(exported.get('ready', False))
+        item_count = len(exported.get('items') or [])
+        if action == 'zotero_export':
+            summary = (
+                f'CLI exported CSL-JSON for {target_scope} {target_id} '
+                f'({item_count} item(s), verification: {verification_state}).'
+            )
+        else:
+            status_label = _clip_line(result.get('status') or 'unknown', 60)
+            summary = (
+                f'CLI sent {target_scope} {target_id} to Zotero '
+                f'(status: {status_label}, sent: {"yes" if result.get("sent") else "no"}).'
+            )
+        details = {
+            'cli_command': f'zotero {action.removeprefix("zotero_")}',
+            'target_scope': target_scope,
+            'target_id': target_id,
+            'work_id': work_id,
+            'segment_id': _clip_line(ctx.get('segment_id'), 160) or None,
+            'verification_state': verification_state,
+            'ready': ready,
+            'item_count': item_count,
+        }
+        if action == 'zotero_send':
+            details['sent'] = bool(result.get('sent', False))
+            details['status'] = _clip_line(result.get('status') or '', 60)
+            details['items_sent'] = int(result.get('items_sent') or 0)
+        if 'bounded' in result:
+            details['bounded'] = bool(result['bounded'])
     else:
         raise ValueError(f'Unsupported CLI work-record action: {action}')
 

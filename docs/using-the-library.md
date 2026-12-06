@@ -56,13 +56,28 @@ Reading units and passage views include **Read aloud** controls and a **Read fro
 
 ## Create citation drafts
 
-Choose **Cite this passage** or a reading unit's citation action for Chicago notes-and-bibliography drafts. The app provides a full note, shortened note, and bibliography entry. Copy or export plain text, Markdown, or JSON.
+Choose **Cite this passage** or a reading unit's citation action for Chicago notes-and-bibliography drafts. The app provides a full note, shortened note, and bibliography entry. Copy or export plain text, Markdown, JSON, or CSL-JSON for Zotero.
 
 ```sh
 ./bin/library cite PASSAGE_ID --json
 ./bin/library cite PASSAGE_ID --format note
 ./bin/library cite-unit UNIT_ID --json
 ```
+
+### Export verified records to Zotero
+
+The Reading Room is the evidence layer; Zotero remains your bibliography of record. Export any book, section, reading unit, selection, or passage as standard CSL-JSON (`File → Import` in Zotero) or send it directly to a locally running Zotero desktop instance (`http://127.0.0.1:23119`):
+
+```sh
+./bin/library zotero export WORK_ID --output record.csl.json
+./bin/library zotero export SECTION_ID --json
+./bin/library zotero status --json
+./bin/library zotero send WORK_ID
+```
+
+Exports preserve distinct contributor roles (`author`, `editor`, `translator`, and `container-author` / Zotero `bookAuthor`), the edition and book format actually read, and Reading Room verification status in Zotero's `Extra` field. An edited volume's editors are never turned into chapter authors. Unverified, provisional, or disputed fields stay clearly marked rather than exported as verified fact, and unverified DOIs, URLs, catalog ISBNs, or page locators are kept in notes rather than placed in verified bibliographic fields. `--output` writes to a new file path and refuses to overwrite an existing file.
+
+Direct send talks strictly to Zotero on localhost (`127.0.0.1`, `localhost`, or `::1`), creates new items in Zotero's currently selected collection without altering existing entries, and returns a clear fallback message to import CSL-JSON when Zotero is not running. Both **Download CSL-JSON for Zotero** and **Send to Zotero** are available on book pages and citation views in the Reading Room.
 
 Read the warnings. Unknown contributors, provisional publication facts, and missing page locators remain visible. An editor is not automatically the author of an essay. Extraction block numbers and reflowed screen positions are navigation aids, not printed page numbers.
 

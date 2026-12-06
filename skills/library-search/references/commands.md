@@ -22,6 +22,10 @@ library search 'exact words from a passage' --filter form=poem --json
 library read PASSAGE_ID --project "$LIBRARY_PROJECT" --agent-name "$LIBRARY_AGENT_NAME" --context 3 --json
 library cite PASSAGE_ID --project "$LIBRARY_PROJECT" --agent-name "$LIBRARY_AGENT_NAME" --json
 library cite PASSAGE_ID --segment BLOCK_ID --json
+library zotero export TARGET_ID --output record.csl.json
+library zotero export TARGET_ID --json
+library zotero status --json
+library zotero send TARGET_ID --json
 library search 'beatitudes' --filter text_type=commentary --json
 library search 'water and belonging' --exact --json
 library search 'water and belonging' --with-context --json
@@ -239,6 +243,31 @@ reading link aids resumption, while a catalog link identifies an edition; neithe
 proves a claim without the inspected passage. Respect task-specific output and
 instructor style requirements; the library's Chicago default does not change
 existing lesson gates or class-sharing conventions.
+
+### Zotero CSL-JSON export and local send
+
+`library zotero export TARGET_ID` accepts a work, section, reading unit,
+selection, or passage ID (auto-detected, or set `--scope`). Without `--json` or
+`--output`, stdout emits a standard top-level CSL-JSON array (`[ { ... } ]`)
+ready for Zotero's **File → Import**, while review warnings print to stderr.
+`--output` writes atomically to a new file path and refuses to overwrite an
+existing file. `--json` returns the structured envelope with `items`,
+`verification_state`, `unverified_fields`, `missing_fields`, `provenance`, and
+`warnings`. Scoped contributor roles (`author`, `editor`, `translator`,
+`container-author`), edition, book format read, and Reading Room verification
+state are preserved; unverified, provisional, or disputed values are explicitly
+marked and never silently exported as verified fact.
+
+`--project` and `--agent-name` (or `LIBRARY_PROJECT` / `LIBRARY_AGENT_NAME`)
+work across `library zotero`: agent mode honors `forbid_all_ai` and
+`forbid_citation_drafting`, enforces `local_only` evidence bounds, and records
+Project work-record entries when enabled.
+
+`library zotero status` and `library zotero send TARGET_ID` communicate strictly
+with Zotero desktop's loopback connector (`http://127.0.0.1:23119`, configurable
+only to loopback addresses via `--zotero-url`), never external servers. When
+Zotero is not running, `send` reports a graceful fallback message (exit code 1)
+without modifying Zotero or library records.
 
 ## Evidence-backed metadata
 

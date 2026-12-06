@@ -13,7 +13,7 @@ def _add_project_tracking_args(cmd):
 def parser():
     p=argparse.ArgumentParser(prog='library',description='Local book research: exact sources, explicit connections.')
     p.add_argument('--root',type=Path); sub=p.add_subparsers(dest='command',required=True)
-    from . import agent_cli, correction_cli, evaluation_cli, local_embeddings_cli, onboarding, paid_cli, project_cli, work_record_cli
+    from . import agent_cli, correction_cli, evaluation_cli, local_embeddings_cli, onboarding, paid_cli, project_cli, work_record_cli, zotero_export
     onboarding.add_parsers(sub)
     paid_cli.add_parsers(sub)
     correction_cli.add_parser(sub)
@@ -22,6 +22,7 @@ def parser():
     project_cli.add_parsers(sub)
     work_record_cli.add_parsers(sub)
     agent_cli.add_parsers(sub)
+    zotero_export.add_zotero_parser(sub)
     sync=sub.add_parser('sync'); sync.add_argument('--path'); sync.add_argument('--rebuild',action='store_true'); sync.add_argument('--exact',action='store_true',help='Update exact index only; leave semantic work pending')
     intake=sub.add_parser('intake',help='Prepare a book using your saved optional AI choices')
     intake.add_argument('action',nargs='?',choices=['add','status','pause','resume','undo','review'],default='add')
@@ -273,6 +274,9 @@ def run(args):
     if args.command=='agent':
         from . import agent_cli
         return agent_cli.run(lib,args)
+    if args.command=='zotero':
+        from . import zotero_export
+        return zotero_export.run_zotero_cli(lib,args)
     match args.command:
         case 'sync':
             if not args.exact:
@@ -865,9 +869,25 @@ def main():
     except (ValueError,OSError,LookupError,WorkRecordIntegrityError) as exc:
         print(json.dumps({'error':str(exc)},ensure_ascii=False) if as_json else 'Error: '+str(exc),file=sys.stderr); return 1
     if result is None: return 0
-    if as_json: print(json.dumps(result,ensure_ascii=False,indent=2))
+    if as_json:
+        print(json.dumps(result,ensure_ascii=False,indent=2))
     elif args.command=='work-record' and args.action=='export' and 'content' in result:
         sys.stdout.write(result['content'])
+    elif args.command=='zotero':
+        if args.action=='status':
+            print(result['message'])
+        elif args.action=='send':
+            stream=sys.stdout if result.get('sent') else sys.stderr
+            print(result['message'],file=stream)
+            for warning in result.get('export',{}).get('warnings',[]):print('Review: '+str(warning),file=sys.stderr)
+            return 0 if result.get('sent') else 1
+        else:
+            if result.get('output_path'):
+                state='verified' if result.get('ready') else f"needs review ({result.get('verification_state','unverified')})"
+                print(f"Wrote {len(result['items'])} CSL-JSON item(s) ({state}) to {result['output_path']}")
+            else:
+                print(json.dumps(result['items'],ensure_ascii=False,indent=2))
+            for warning in result.get('warnings',[]):print('Review: '+str(warning),file=sys.stderr)
     elif args.command=='cite':
         keys={'note':'full_note','short':'short_note','bibliography':'bibliography'}
         if args.format in keys:print(result[keys[args.format]])
@@ -901,6 +921,8 @@ def main():
         print('\n'.join(result['warnings']))
     else: print(json.dumps(result,ensure_ascii=False,indent=2))
     if args.command=='work-record' and args.action=='verify' and not result.get('valid',False):
+        return 1
+    if args.command=='zotero' and args.action=='send' and not result.get('sent'):
         return 1
     return 0
 
