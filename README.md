@@ -31,7 +31,7 @@ The library opens in its own window; closing the window stops the server it star
 
 ## What works locally
 
-- Exact-text search, shelves, structured reading, and book contents.
+- Exact-text search, shelves, structured reading, book contents, and explicit Scripture reference indexing (`library scripture passage` using English versification; Hebrew/LXX mapping and contextual inference remain deferred).
 - Chicago notes-and-bibliography citation drafts, with missing or uncertain information marked for review.
 - A zero-dependency **Agent CLI** for Antigravity (Gemini), Codex, and Claude Code: read-only `library agent context --project PROJECT_ID --agent-name HOST_NAME --json`, exact-by-default agent search (`--with-context --json` attaches source text and citation drafts), attributed Project work-record capture via `--project`/`LIBRARY_PROJECT` and `--agent-name`/`LIBRARY_AGENT_NAME`, per-source `local_only` bounded excerpts, Course/Project AI policy enforcement, and author-only governance guards. No MCP server or MCP SDK is required or included.
 - Editable metadata, research focuses, classifications, and separate research-use history.

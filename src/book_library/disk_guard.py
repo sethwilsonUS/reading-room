@@ -2207,6 +2207,7 @@ def exact_build_needed(lib, *, rebuild: bool = False) -> bool:
     if rebuild:
         return True
     from . import exact_index
+    from .scripture_refs import SCRIPTURE_INDEX_VERSION
     from .service import EXTRACT_VERSION, INDEX_VERSION, catalog_signature
     from .structure import ANALYZER_VERSION
 
@@ -2217,7 +2218,11 @@ def exact_build_needed(lib, *, rebuild: bool = False) -> bool:
         return True
     if not exact_index.active_shards_intact(lib, current):
         return True
-    if current.get('index_version') != INDEX_VERSION or current.get('structure_version') != ANALYZER_VERSION:
+    if (
+        current.get('index_version') != INDEX_VERSION
+        or current.get('structure_version') != ANALYZER_VERSION
+        or current.get('scripture_index_version') != SCRIPTURE_INDEX_VERSION
+    ):
         return True
     curation_path = lib.state / 'curation.jsonl'
     curation_hash = digest(curation_path) if _is_plain_file(curation_path) else ''
