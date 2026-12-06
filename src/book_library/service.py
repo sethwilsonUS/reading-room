@@ -858,12 +858,13 @@ class Library:
         verify_source_hashes_on_repair=False,
     ):
             from .extract import extract_file
+            from .scripture_refs import SCRIPTURE_INDEX_VERSION
             import zlib
             current=self._active()
             from .structure import ANALYZER_VERSION
             curation_hash=digest(self.state/'curation.jsonl') if (self.state/'curation.jsonl').exists() else ''
             source_signature=catalog_signature(cat)
-            if not changed and not rebuild and current and current.get('format')==exact_index.GENERATION_FORMAT and current.get('index_version')==INDEX_VERSION and current.get('structure_version')==ANALYZER_VERSION and current.get('curation_hash')==curation_hash and current.get('source_signature')==source_signature and exact_index.active_shards_intact(self,current):
+            if not changed and not rebuild and current and current.get('format')==exact_index.GENERATION_FORMAT and current.get('index_version')==INDEX_VERSION and current.get('structure_version')==ANALYZER_VERSION and current.get('scripture_index_version')==SCRIPTURE_INDEX_VERSION and current.get('curation_hash')==curation_hash and current.get('source_signature')==source_signature and exact_index.active_shards_intact(self,current):
                 from .semantic_library import refresh_acquisition_statuses
                 if refresh_acquisition_statuses(self,cat):
                     atomic_json(self.state/'catalog.json',cat)
@@ -904,6 +905,7 @@ class Library:
                         workid,w,files,edits_by_work.get(workid,()),self.state,
                         index_version=INDEX_VERSION,extract_version=EXTRACT_VERSION,
                         structure_version=ANALYZER_VERSION,block_format=block_records.BLOCK_FORMAT,
+                        scripture_index_version=SCRIPTURE_INDEX_VERSION,
                     )
                     work_sigs[workid]=work_sig
                     old_entry=old_manifest['works'].get(workid) if old_manifest else None
@@ -956,6 +958,7 @@ class Library:
                         workid,works[workid],work_files[workid],edits_by_work.get(workid,()),self.state,
                         index_version=INDEX_VERSION,extract_version=EXTRACT_VERSION,
                         structure_version=ANALYZER_VERSION,block_format=block_records.BLOCK_FORMAT,
+                        scripture_index_version=SCRIPTURE_INDEX_VERSION,
                     )
 
                 affected_old_work_ids=(set(to_build) & old_work_ids) | (old_work_ids - set(works))
@@ -970,6 +973,7 @@ class Library:
                     and old_conn.manifest.get('extract_version')==EXTRACT_VERSION
                     and old_conn.manifest.get('structure_version')==ANALYZER_VERSION
                     and old_conn.manifest.get('block_format')==block_records.BLOCK_FORMAT
+                    and old_conn.manifest.get('scripture_index_version')==SCRIPTURE_INDEX_VERSION
                 ):
                     new_file_fingerprints=work_file_fingerprints_fn(cat)
                     for wid in affected_old_work_ids:
@@ -1009,7 +1013,8 @@ class Library:
                     shard_id,entry=exact_index.build_work_shard(
                         self,workid,w,files,edits,work_sigs[workid],
                         index_version=INDEX_VERSION,structure_version=ANALYZER_VERSION,
-                        extract_version=EXTRACT_VERSION,section_registry=self._section_registry,
+                        extract_version=EXTRACT_VERSION,scripture_index_version=SCRIPTURE_INDEX_VERSION,
+                        section_registry=self._section_registry,
                     )
                     new_shards.append(shard_id)
                     works_entries[workid]=entry
@@ -1024,6 +1029,7 @@ class Library:
                     extract_version=EXTRACT_VERSION,
                     index_version=INDEX_VERSION,
                     structure_version=ANALYZER_VERSION,
+                    scripture_index_version=SCRIPTURE_INDEX_VERSION,
                     section_registry=self._section_registry,
                     gen_id=gen,
                 )
@@ -1393,8 +1399,9 @@ class Library:
             'total_duration_ms': sum(int(((f.get('pdf_text_layer') or {}).get('ocr') or {}).get('duration_ms',0)) for f in ocr_files),
         }
         source_signature=catalog_signature(cat)
+        from .scripture_refs import SCRIPTURE_INDEX_VERSION
         from .structure import ANALYZER_VERSION
-        result['index_pending']=bool(current and (current.get('source_signature')!=source_signature or current.get('index_version')!=INDEX_VERSION or current.get('structure_version')!=ANALYZER_VERSION))
+        result['index_pending']=bool(current and (current.get('source_signature')!=source_signature or current.get('index_version')!=INDEX_VERSION or current.get('structure_version')!=ANALYZER_VERSION or current.get('scripture_index_version')!=SCRIPTURE_INDEX_VERSION))
         result['extraction_warnings']=[{'path':f['path'],'warnings':f.get('extraction_warnings',[])} for f in cat['files'].values() if f.get('extraction_warnings')]
         result['curation_pending']=(digest(self.state/'curation.jsonl') if (self.state/'curation.jsonl').exists() else '')!=current.get('curation_hash','')
         if current:
@@ -1834,6 +1841,18 @@ class Library:
             if k=='author' and norm(v) not in norm(w['author']): return False
             if k in ('subject','form') and norm(v) not in [norm(t) for t in w.get('profile',{}).get(k+'s',[])]: return False
         return True
+
+    def scripture_passage(self, reference, *, book=None, limit=100, source_kind=None):
+        """Return explicit indexed Scripture references covering ``reference``, grouped by book."""
+        with self._db() as db:
+            return exact_index.query_scripture_refs(
+                db,
+                reference,
+                book=book,
+                limit=limit,
+                source_kind=source_kind,
+                lib=self,
+            )
 
     def _hit(self,row,w):
         data=json.loads(row['data']); text=row['text']

@@ -937,7 +937,7 @@ class AgentCheckpoint:
         eff = self.effective_restrictions
         if eff['forbid_all_ai']:
             self._refuse_project_rule(command_name, 'forbid_all_ai')
-        if command_name == 'search':
+        if command_name in ('search', 'scripture passage'):
             if eff['forbid_search']:
                 self._refuse_project_rule(command_name, 'forbid_search')
             if exact is False:
@@ -5119,6 +5119,144 @@ class AgentCheckpoint:
                 )
             ),
         }
+        return result
+
+    def apply_scripture_passage_bounds(self, raw: dict[str, Any]) -> dict[str, Any]:
+        """Enforce live per-source and project excerpt bounds on `scripture passage`."""
+        result = copy.deepcopy(raw)
+        any_bounded = False
+        bound_reasons: list[str] = []
+        bounded_books: list[dict[str, Any]] = []
+
+        for raw_book in result.get('books') or []:
+            if not isinstance(raw_book, dict):
+                continue
+            book_entry = copy.deepcopy(raw_book)
+            raw_work_id = book_entry.get('work_id')
+            if not isinstance(raw_work_id, str) or not raw_work_id.strip():
+                raise PolicyStateError(
+                    'Refused agent scripture passage query because a matched book entry is missing its work_id.'
+                )
+            work_id = raw_work_id.strip()
+            decision = self.resolve_source_policy(work_id)
+            book_entry['source_permission'] = decision.source_permission
+            book_entry['bound_scope'] = decision.bound_scope
+            book_entry['bounded'] = decision.excerpt_bounded
+            if decision.excerpt_bounded:
+                any_bounded = True
+                if decision.bound_reason and decision.bound_reason not in bound_reasons:
+                    bound_reasons.append(decision.bound_reason)
+                book_entry['bound_reason'] = decision.bound_reason
+                book_entry['max_excerpt_chars'] = decision.max_excerpt_chars
+                book_entry['max_excerpt_blocks'] = decision.max_excerpt_blocks
+
+            used_chars = 0
+            seen_blocks: set[str] = set()
+            exhausted_reason = (
+                f'{decision.bound_reason} Cumulative excerpt budget for this source in this query was reached; '
+                'normalized Scripture references and locators are retained without additional prose.'
+                if decision.bound_reason
+                else 'Cumulative excerpt budget for this source in this query was reached.'
+            )
+            bounded_matches: list[dict[str, Any]] = []
+            for raw_match in book_entry.get('matches') or []:
+                if not isinstance(raw_match, dict):
+                    continue
+                match = copy.deepcopy(raw_match)
+                match['source_permission'] = decision.source_permission
+                match['bound_scope'] = decision.bound_scope
+                if decision.excerpt_bounded:
+                    block_key = str(match.get('block_id') or match.get('id') or len(bounded_matches))
+                    blocks_exhausted = False
+                    if block_key not in seen_blocks:
+                        if (
+                            decision.max_excerpt_blocks is not None
+                            and len(seen_blocks) >= decision.max_excerpt_blocks
+                        ):
+                            blocks_exhausted = True
+                        else:
+                            seen_blocks.add(block_key)
+
+                    remaining_chars = (
+                        max(0, decision.max_excerpt_chars - used_chars)
+                        if decision.max_excerpt_chars is not None
+                        else None
+                    )
+                    chars_exhausted = remaining_chars is not None and remaining_chars <= 0
+                    match['bounded'] = True
+                    match['max_excerpt_chars'] = decision.max_excerpt_chars
+                    match['max_excerpt_blocks'] = decision.max_excerpt_blocks
+
+                    if blocks_exhausted or chars_exhausted:
+                        match['raw_text'] = ''
+                        match['section_title'] = ''
+                        loc = match.get('locator')
+                        if isinstance(loc, dict):
+                            if 'evidence' in loc and isinstance(loc['evidence'], str):
+                                loc['evidence'] = ''
+                            loc_rung = str(loc.get('rung') or '').strip()
+                            if loc_rung not in ('printed_page', 'standard_reference', 'unavailable'):
+                                for lfield in ('display', 'value'):
+                                    if lfield in loc and isinstance(loc[lfield], str):
+                                        loc[lfield] = ''
+                            witness = loc.get('witness')
+                            if isinstance(witness, dict):
+                                for wfield in ('edition_evidence', 'notes', 'revocation_reason'):
+                                    if wfield in witness and isinstance(witness[wfield], str):
+                                        witness[wfield] = ''
+                        match['excerpt_exhausted'] = True
+                        match['bound_reason'] = exhausted_reason
+                    else:
+                        match['excerpt_exhausted'] = False
+                        match['bound_reason'] = decision.bound_reason
+                        if remaining_chars is not None:
+                            _, used_a = _clip_text_fields_in_budget(
+                                match,
+                                ('raw_text', 'section_title'),
+                                remaining_chars,
+                            )
+                            used_chars += used_a
+                            rem_after = max(0, decision.max_excerpt_chars - used_chars)
+                            loc = match.get('locator')
+                            if isinstance(loc, dict):
+                                loc_rung = str(loc.get('rung') or '').strip()
+                                loc_fields = (
+                                    ('evidence',)
+                                    if loc_rung in ('printed_page', 'standard_reference', 'unavailable')
+                                    else ('evidence', 'display', 'value')
+                                )
+                                _, used_b = _clip_text_fields_in_budget(
+                                    loc,
+                                    loc_fields,
+                                    rem_after,
+                                )
+                                used_chars += used_b
+                                rem_after = max(0, decision.max_excerpt_chars - used_chars)
+                                witness = loc.get('witness')
+                                if isinstance(witness, dict):
+                                    _, used_c = _clip_text_fields_in_budget(
+                                        witness,
+                                        ('edition_evidence', 'notes', 'revocation_reason'),
+                                        rem_after,
+                                    )
+                                    used_chars += used_c
+                else:
+                    match['bounded'] = False
+                bounded_matches.append(match)
+            book_entry['matches'] = bounded_matches
+            bounded_books.append(book_entry)
+
+        result['books'] = bounded_books
+        result['bounded'] = any_bounded
+        result['bound_reason'] = (
+            bound_reasons[0]
+            if len(bound_reasons) == 1
+            else (
+                'One or more matched books belong to bounded or local-only sources; excerpts were bounded per policy.'
+                if any_bounded
+                else None
+            )
+        )
         return result
 
     @staticmethod

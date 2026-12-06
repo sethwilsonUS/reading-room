@@ -28,6 +28,7 @@ import sqlite3
 import stat
 import threading
 from typing import Any
+import unicodedata
 
 from .storage import (
     ClosingConnection,
@@ -36,6 +37,7 @@ from .storage import (
     now,
     open_sqlite,
     read_json,
+    stable,
     uid,
     writer,
 )
@@ -75,6 +77,9 @@ CREATE TABLE outline_nodes(id TEXT PRIMARY KEY,work_id TEXT,parent_id TEXT,ordin
 CREATE TABLE reading_units(id TEXT PRIMARY KEY,work_id TEXT,node_id TEXT,title TEXT,ordinal INTEGER,data TEXT) WITHOUT ROWID;
 CREATE TABLE unit_blocks(unit_id TEXT,block_id TEXT,ordinal INTEGER,role TEXT,PRIMARY KEY(unit_id,block_id)) WITHOUT ROWID;
 CREATE INDEX unit_blocks_block ON unit_blocks(block_id);
+CREATE TABLE scripture_refs(id TEXT PRIMARY KEY,work_id TEXT NOT NULL,section_id TEXT NOT NULL,block_id TEXT NOT NULL,ordinal INTEGER NOT NULL,source_kind TEXT NOT NULL,resolution_kind TEXT NOT NULL DEFAULT 'explicit',raw_text TEXT NOT NULL,normalized_ref TEXT NOT NULL,book_code TEXT NOT NULL,start_chapter INTEGER NOT NULL,start_verse INTEGER,end_chapter INTEGER NOT NULL,end_verse INTEGER,start_key INTEGER NOT NULL,end_key INTEGER NOT NULL,open_ended INTEGER NOT NULL DEFAULT 0,locator_json TEXT NOT NULL) WITHOUT ROWID;
+CREATE INDEX scripture_refs_range ON scripture_refs(book_code,start_key,end_key);
+CREATE INDEX scripture_refs_block ON scripture_refs(block_id);
 '''
 
 _EXACT_TABLES = (
@@ -90,6 +95,7 @@ _EXACT_TABLES = (
     'outline_nodes',
     'reading_units',
     'unit_blocks',
+    'scripture_refs',
 )
 _KNOWN_GEN_DIRS = frozenset({'shards', 'operations'})
 _KNOWN_GEN_FILES = frozenset({'.DS_Store', 'readers.lock'})
@@ -449,8 +455,14 @@ def compute_work_signature(
     extract_version: str,
     structure_version: str,
     block_format: str,
+    scripture_index_version: str | None = None,
 ) -> str:
     """Compute a deterministic hash covering every input to one work's exact shard."""
+    from .scripture_refs import SCRIPTURE_INDEX_VERSION
+
+    resolved_scripture_version = (
+        SCRIPTURE_INDEX_VERSION if scripture_index_version is None else scripture_index_version
+    )
     work_payload = {
         key: value
         for key, value in effective_work.items()
@@ -470,11 +482,116 @@ def compute_work_signature(
         'extract_version': extract_version,
         'structure_version': structure_version,
         'block_format': block_format,
+        'scripture_index_version': resolved_scripture_version,
         'work': work_payload,
         'files': file_payloads,
         'edits': sorted_edits,
     }
     return hashlib.sha256(_canonical_json(payload).encode('utf-8')).hexdigest()
+
+
+def populate_work_scripture_refs(
+    db: sqlite3.Connection,
+    work_id: str,
+    *,
+    edits: Mapping[tuple[str, str], Mapping[str, Any]] | None = None,
+) -> int:
+    """Extract and index explicit Scripture references from normalized work blocks."""
+    from . import block_records, citations
+    from .scripture_refs import extract_scripture_references
+
+    sections_by_id: dict[str, dict[str, Any]] = {}
+    for sec_id, sec_title, sec_raw_data in db.execute(
+        'SELECT id, title, data FROM sections WHERE work_id=?',
+        (work_id,),
+    ):
+        sec_data = json.loads(sec_raw_data) if sec_raw_data else {}
+        if not isinstance(sec_data, dict):
+            sec_data = {}
+        sec_data.setdefault('id', sec_id)
+        sec_data.setdefault('title', sec_title or '')
+        sections_by_id[sec_id] = sec_data
+
+    rows: list[tuple[Any, ...]] = []
+    for blk in block_records.iter_blocks_for_work(db, work_id):
+        kind = blk.get('kind')
+        if kind not in ('heading', 'paragraph'):
+            continue
+        if blk.get('is_boilerplate') or blk.get('is_navigation'):
+            continue
+        text = blk.get('text')
+        if not isinstance(text, str) or not text.strip():
+            continue
+        refs = extract_scripture_references(text, source_kind=kind)
+        if not refs:
+            continue
+
+        sec_id = str(blk.get('section_id') or '')
+        sec = sections_by_id.get(sec_id, {})
+        if not sec.get('structure_role') and blk.get('structure_role'):
+            sec = {**sec, 'structure_role': blk['structure_role']}
+
+        section_event = edits.get((sec_id, 'bibliography'), {}) if edits else {}
+        sb = section_event.get('value', {}) if isinstance(section_event, Mapping) else {}
+        if not isinstance(sb, Mapping):
+            sb = {}
+        field_events = section_event.get('field_events', {}) if isinstance(section_event, Mapping) else {}
+        std_ref_event = field_events.get('standard_reference', section_event) if isinstance(field_events, Mapping) else section_event
+        if not isinstance(std_ref_event, Mapping):
+            std_ref_event = {}
+        bib_std_verified = (
+            std_ref_event.get('status') == 'confirmed'
+            and bool(str(std_ref_event.get('evidence') or '').strip())
+        )
+        bib_std_evidence = str(std_ref_event.get('evidence') or '')
+
+        locator_warnings: list[str] = []
+        resolved_locator = citations.resolve_locator_ladder(
+            None,
+            [blk],
+            sec,
+            bib_locator=sb.get('locator'),
+            bib_standard_reference=sb.get('standard_reference'),
+            bib_standard_reference_verified=bib_std_verified,
+            bib_standard_reference_evidence=bib_std_evidence,
+            warnings=locator_warnings,
+        )
+        locator_json = json.dumps(resolved_locator, ensure_ascii=False, separators=(',', ':'))
+
+        raw_ord = blk.get('global_ordinal')
+        ordinal = raw_ord if _is_strict_int(raw_ord) else (
+            blk.get('ordinal') if _is_strict_int(blk.get('ordinal')) else 0
+        )
+        block_id = str(blk.get('id') or '')
+        for idx, ref in enumerate(refs):
+            ref_id = stable('sref', work_id, block_id, idx, ref.book_code, ref.start_key, ref.end_key)
+            rows.append((
+                ref_id,
+                work_id,
+                sec_id,
+                block_id,
+                ordinal,
+                kind,
+                ref.resolution_kind,
+                ref.raw_text,
+                ref.normalized_ref,
+                ref.book_code,
+                ref.start_chapter,
+                ref.start_verse,
+                ref.end_chapter,
+                ref.end_verse,
+                ref.start_key,
+                ref.end_key,
+                1 if ref.open_ended else 0,
+                locator_json,
+            ))
+
+    if rows:
+        db.executemany(
+            'INSERT INTO scripture_refs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            rows,
+        )
+    return len(rows)
 
 
 def resolve_edit_owners(
@@ -641,13 +758,18 @@ def build_work_shard(
     index_version: str,
     structure_version: str,
     extract_version: str | None = None,
+    scripture_index_version: str | None = None,
     section_registry: Mapping[str, Any] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Index one work into a brand-new immutable SQLite shard under an ADR 0009 journal."""
     from . import block_records
+    from .scripture_refs import SCRIPTURE_INDEX_VERSION
     from .service import EXTRACT_VERSION, compact
 
     resolved_extract_version = EXTRACT_VERSION if extract_version is None else extract_version
+    resolved_scripture_version = (
+        SCRIPTURE_INDEX_VERSION if scripture_index_version is None else scripture_index_version
+    )
     gen_root = generations_root(lib)
     if (gen_root.exists() or gen_root.is_symlink()) and not _plain(gen_root, directory=True):
         raise ValueError('Exact generations require an ordinary directory.')
@@ -665,6 +787,7 @@ def build_work_shard(
     try:
         db.executescript(SHARD_SCHEMA)
         lib._index_work(db, w, files, edits)
+        populate_work_scripture_refs(db, work_id, edits=edits)
         # Derive the persisted work signature from the exact work, section, and passage
         # targets materialized in this rebuilt shard (plus section_registry owners) so
         # restored passage/section edits after a tombstone round-trip are always hashed.
@@ -691,6 +814,7 @@ def build_work_shard(
             extract_version=resolved_extract_version,
             structure_version=structure_version,
             block_format=block_records.BLOCK_FORMAT,
+            scripture_index_version=resolved_scripture_version,
         )
         db.execute(
             'INSERT INTO works VALUES(?,?,?,?)',
@@ -720,6 +844,7 @@ def build_work_shard(
                 ('block_format', block_records.BLOCK_FORMAT),
                 ('index_version', index_version),
                 ('structure_version', structure_version),
+                ('scripture_index_version', resolved_scripture_version),
                 ('passages', str(passages_total)),
                 ('fts_total_tokens', str(fts_total_tokens)),
             ],
@@ -771,9 +896,15 @@ def publish_generation(
     structure_version: str,
     section_registry: dict[str, Any],
     gen_id: str,
+    scripture_index_version: str | None = None,
 ) -> dict[str, Any]:
     """Write ``generation.json`` and atomically switch ``current.json`` to ``gen_id``."""
     from . import block_records
+    from .scripture_refs import SCRIPTURE_INDEX_VERSION
+
+    resolved_scripture_version = (
+        SCRIPTURE_INDEX_VERSION if scripture_index_version is None else scripture_index_version
+    )
 
     gen_root = generations_root(lib)
     built_at = now()
@@ -798,6 +929,7 @@ def publish_generation(
         'index_version': index_version,
         'structure_version': structure_version,
         'block_format': block_records.BLOCK_FORMAT,
+        'scripture_index_version': resolved_scripture_version,
         'totals': totals,
         'work_order': work_order,
         'works': works_entries,
@@ -826,6 +958,7 @@ def publish_generation(
         'index_version': index_version,
         'structure_version': structure_version,
         'block_format': block_records.BLOCK_FORMAT,
+        'scripture_index_version': resolved_scripture_version,
     }
     atomic_json(lib.state / 'current.json', current)
     # Atomic pointer replacement is the publication commit point. Clearing build
@@ -1001,6 +1134,7 @@ def rollback_exact_generation(lib, target_generation: str | None = None) -> dict
                 'index_version': manifest.get('index_version'),
                 'structure_version': manifest.get('structure_version'),
                 'block_format': manifest.get('block_format'),
+                'scripture_index_version': manifest.get('scripture_index_version'),
             }
         elif has_legacy:
             info, _ = _legacy_generation_info(legacy)
@@ -2088,7 +2222,7 @@ class ShardedConnection:
             ('generation', self.generation),
             ('format', GENERATION_FORMAT),
         ]
-        for key in ('block_format', 'index_version', 'structure_version'):
+        for key in ('block_format', 'index_version', 'structure_version', 'scripture_index_version'):
             val = self.manifest.get(key)
             if val is not None:
                 rows.append((key, str(val)))
@@ -2648,3 +2782,562 @@ def resolve_entity_db(db, kind: str, entity_id: str):
         owner = db.find_owner(kind, entity_id)
         return db.shard_for_work(owner) if owner is not None else None
     return db
+
+
+_MAX_SCRIPTURE_LIMIT = 500
+_MAX_BOOK_FILTER_CHARS = 500
+_SCRIPTURE_SOURCE_KINDS = frozenset({'heading', 'paragraph'})
+_UNAVAILABLE_SCRIPTURE_LOCATOR = {
+    'type': None,
+    'value': None,
+    'display': '',
+    'verified': False,
+    'origin': 'unavailable',
+    'origin_label': 'Unavailable',
+    'rung': 'unavailable',
+    'ladder_reason': (
+        'Locator rung unavailable: no printed page, page witness, standard reference, '
+        'or chapter/section heading is available.'
+    ),
+    'evidence': '',
+}
+
+
+def _norm_filter_text(value: str) -> str:
+    return ''.join(
+        ch for ch in unicodedata.normalize('NFKD', value).casefold()
+        if not unicodedata.combining(ch)
+    )
+
+
+def _validate_book_filter(book: str | None) -> str | None:
+    if book is None:
+        return None
+    if not isinstance(book, str):
+        raise ValueError('Book filter must be a string.')
+    try:
+        book.encode('utf-8')
+    except UnicodeEncodeError:
+        raise ValueError('Book filter must contain valid UTF-8 text.') from None
+    if any((ord(ch) < 32 and ch != '\t') or ord(ch) == 127 for ch in book):
+        raise ValueError('Book filter cannot contain control characters.')
+    cleaned = ' '.join(book.split()).strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > _MAX_BOOK_FILTER_CHARS:
+        raise ValueError(f'Book filter must be at most {_MAX_BOOK_FILTER_CHARS} characters.')
+    return cleaned
+
+
+def _has_scripture_refs_table(conn: sqlite3.Connection) -> bool:
+    return (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='scripture_refs' LIMIT 1"
+        ).fetchone()
+        is not None
+    )
+
+
+def _decode_scripture_locator(raw_json: Any) -> dict[str, Any]:
+    if not isinstance(raw_json, str) or not raw_json.strip():
+        return dict(_UNAVAILABLE_SCRIPTURE_LOCATOR)
+    try:
+        parsed = json.loads(raw_json)
+    except (ValueError, TypeError):
+        return dict(_UNAVAILABLE_SCRIPTURE_LOCATOR)
+    if not isinstance(parsed, dict):
+        return dict(_UNAVAILABLE_SCRIPTURE_LOCATOR)
+    return parsed
+
+
+def _work_matches_book_filter(work_id: str, title: str, book_filter: str | None) -> bool:
+    if book_filter is None:
+        return True
+    if book_filter == work_id:
+        return True
+    return _norm_filter_text(book_filter) in _norm_filter_text(title)
+
+
+def _build_file_currency_map(
+    wdata: Mapping[str, Any],
+    cat_files: Mapping[str, Any] | None = None,
+) -> dict[str, dict[str, Any]]:
+    lookup: dict[str, dict[str, Any]] = {}
+    raw_files = wdata.get('files')
+    if isinstance(raw_files, list):
+        for item in raw_files:
+            if isinstance(item, Mapping) and isinstance(item.get('id'), str):
+                lookup[item['id']] = dict(item)
+    if isinstance(cat_files, Mapping):
+        work_id = wdata.get('id')
+        for fid, item in cat_files.items():
+            if (
+                isinstance(fid, str)
+                and isinstance(item, Mapping)
+                and (work_id is None or item.get('work_id') == work_id)
+                and fid not in lookup
+            ):
+                lookup[fid] = dict(item)
+    return lookup
+
+
+def _is_source_file_current(
+    file_id: str | None,
+    file_lookup: Mapping[str, Mapping[str, Any]],
+    cache: dict[str, bool],
+) -> bool:
+    if not file_id or file_id not in file_lookup:
+        return True
+    if file_id in cache:
+        return cache[file_id]
+    frec = file_lookup[file_id]
+    path_str = frec.get('path')
+    if not isinstance(path_str, str) or not path_str:
+        cache[file_id] = False
+        return False
+    try:
+        st = Path(path_str).stat()
+    except OSError:
+        cache[file_id] = False
+        return False
+    is_current = st.st_size == frec.get('size') and st.st_mtime_ns == frec.get('mtime_ns')
+    cache[file_id] = is_current
+    return is_current
+
+
+def _resolve_live_match_locator(
+    lib,
+    conn: sqlite3.Connection,
+    work_id: str,
+    work_data: Mapping[str, Any],
+    section_id: str,
+    block_id: str,
+    passage_id: str | None,
+    *,
+    section_cache: dict[str, dict[str, Any]],
+    file_lookup: Mapping[str, Mapping[str, Any]],
+    live_edits: Mapping[tuple[str, str], Mapping[str, Any]],
+    fallback_locator_json: Any,
+) -> dict[str, Any]:
+    from . import block_records, citations
+
+    blk = block_records.block_by_id(conn, work_id, block_id)
+    if blk is None:
+        return _decode_scripture_locator(fallback_locator_json)
+
+    if section_id not in section_cache:
+        srow = conn.execute(
+            'SELECT title, data FROM sections WHERE id=? AND work_id=?',
+            (section_id, work_id),
+        ).fetchone()
+        sec_data: dict[str, Any] = {}
+        if srow is not None:
+            try:
+                parsed = json.loads(srow[1]) if srow[1] else {}
+                if isinstance(parsed, dict):
+                    sec_data = parsed
+            except (ValueError, TypeError):
+                sec_data = {}
+            sec_data.setdefault('title', srow[0] or '')
+        sec_data.setdefault('id', section_id)
+        section_cache[section_id] = sec_data
+    sec_data = section_cache[section_id]
+    if not sec_data.get('structure_role') and blk.get('structure_role'):
+        sec_data = {**sec_data, 'structure_role': blk['structure_role']}
+
+    section_event, sb = citations._annotation(live_edits, section_id, sec_data.get('source_bibliography'))
+    if passage_id:
+        passage_bib = live_edits.get((passage_id, 'bibliography'))
+        if passage_bib:
+            section_event, sb = citations._annotation(live_edits, passage_id, section_event)
+
+    field_events = section_event.get('field_events', {}) if isinstance(section_event, Mapping) else {}
+    std_ref_event = field_events.get('standard_reference', section_event) if isinstance(field_events, Mapping) else section_event
+    if not isinstance(std_ref_event, Mapping):
+        std_ref_event = {}
+
+    witness_targets: list[tuple[str, str]] = []
+    if passage_id:
+        witness_targets.append(('passage', passage_id))
+    urow = conn.execute('SELECT unit_id FROM unit_blocks WHERE block_id=? LIMIT 1', (block_id,)).fetchone()
+    if urow is not None and isinstance(urow[0], str) and urow[0]:
+        witness_targets.append(('unit', urow[0]))
+    if section_id:
+        witness_targets.append(('section', section_id))
+
+    source_hashes: dict[str, Any] = {}
+    fid = blk.get('file_id')
+    if isinstance(fid, str) and fid in file_lookup:
+        sha = file_lookup[fid].get('sha256')
+        if sha:
+            source_hashes[fid] = sha
+
+    locator_warnings: list[str] = []
+    return citations.resolve_locator_ladder(
+        lib,
+        [blk],
+        sec_data,
+        bib_locator=sb.get('locator') if isinstance(sb, Mapping) else None,
+        bib_standard_reference=sb.get('standard_reference') if isinstance(sb, Mapping) else None,
+        bib_standard_reference_verified=citations._verified(section_event, 'standard_reference'),
+        bib_standard_reference_evidence=str(std_ref_event.get('evidence') or ''),
+        warnings=locator_warnings,
+        work_id=work_id,
+        edition_id=work_data.get('edition_id'),
+        source_hashes=source_hashes,
+        witness_targets=witness_targets,
+        work=work_data,
+        edits=live_edits,
+    )
+
+
+def _collect_work_scripture_matches(
+    conn: sqlite3.Connection,
+    work_id: str,
+    spans: Sequence[Mapping[str, Any]],
+    *,
+    source_kind: str | None,
+    limit: int,
+    file_lookup: Mapping[str, Mapping[str, Any]],
+    probe_only: bool = False,
+    lib: Any = None,
+    work_data: Mapping[str, Any] | None = None,
+    live_edits: Mapping[tuple[str, str], Mapping[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], bool, int]:
+    sql = (
+        'SELECT s.id, s.work_id, s.section_id, s.block_id, s.ordinal, s.source_kind, '
+        's.resolution_kind, s.raw_text, s.normalized_ref, s.book_code, '
+        's.start_chapter, s.start_verse, s.end_chapter, s.end_verse, '
+        's.start_key, s.end_key, s.open_ended, s.locator_json, b.file_id '
+        'FROM scripture_refs s '
+        'LEFT JOIN blocks b ON b.id = s.block_id '
+        'WHERE s.work_id = ? AND s.book_code = ? AND s.start_key <= ? AND s.end_key >= ?'
+    )
+    if source_kind is not None:
+        sql += ' AND s.source_kind = ?'
+
+    seen_ids: set[str] = set()
+    valid_rows: list[tuple[Any, ...]] = []
+    file_currency_cache: dict[str, bool] = {}
+    stale_skipped = 0
+
+    for span in spans:
+        params: list[Any] = [
+            work_id,
+            span['book_code'],
+            span['end_key'],
+            span['start_key'],
+        ]
+        if source_kind is not None:
+            params.append(source_kind)
+        for row in conn.execute(sql, params):
+            row_id = row[0]
+            if row_id in seen_ids:
+                continue
+            seen_ids.add(row_id)
+            file_id = row[18]
+            if not _is_source_file_current(file_id, file_lookup, file_currency_cache):
+                stale_skipped += 1
+                continue
+            valid_rows.append(row)
+
+    if not valid_rows:
+        return [], False, stale_skipped
+
+    if probe_only:
+        return [], True, stale_skipped
+
+    valid_rows.sort(key=lambda r: (r[4], r[14], r[0]))
+    has_more = len(valid_rows) > limit
+    winners = valid_rows[:limit]
+
+    wanted_section_ids = {r[2] for r in winners if r[2]}
+    section_titles: dict[str, str] = {}
+    if wanted_section_ids:
+        placeholders = ','.join('?' for _ in wanted_section_ids)
+        for sec_id, sec_title in conn.execute(
+            f'SELECT id, title FROM sections WHERE work_id=? AND id IN ({placeholders})',
+            [work_id, *sorted(wanted_section_ids)],
+        ):
+            section_titles[sec_id] = sec_title or ''
+
+    section_cache: dict[str, dict[str, Any]] = {}
+    passage_cache: dict[int, str | None] = {}
+    matches: list[dict[str, Any]] = []
+    for (
+        ref_id,
+        row_work_id,
+        section_id,
+        block_id,
+        ordinal,
+        row_source_kind,
+        resolution_kind,
+        raw_text,
+        normalized_ref,
+        book_code,
+        start_chapter,
+        start_verse,
+        end_chapter,
+        end_verse,
+        _start_key,
+        _end_key,
+        open_ended,
+        locator_json,
+        _file_id,
+    ) in winners:
+        if ordinal not in passage_cache:
+            prow = conn.execute(
+                'SELECT id FROM passages WHERE work_id=? AND first_ordinal<=? AND last_ordinal>=? ORDER BY ordinal LIMIT 1',
+                (work_id, ordinal, ordinal),
+            ).fetchone()
+            passage_cache[ordinal] = prow[0] if prow else None
+        passage_id = passage_cache[ordinal]
+        if lib is not None and work_data is not None and live_edits is not None:
+            locator = _resolve_live_match_locator(
+                lib,
+                conn,
+                work_id,
+                work_data,
+                section_id,
+                block_id,
+                passage_id,
+                section_cache=section_cache,
+                file_lookup=file_lookup,
+                live_edits=live_edits,
+                fallback_locator_json=locator_json,
+            )
+        else:
+            locator = _decode_scripture_locator(locator_json)
+        matches.append({
+            'id': ref_id,
+            'work_id': row_work_id,
+            'section_id': section_id,
+            'section_title': section_titles.get(section_id, ''),
+            'block_id': block_id,
+            'passage_id': passage_id,
+            'source_kind': row_source_kind,
+            'resolution_kind': resolution_kind,
+            'raw_text': raw_text,
+            'normalized_ref': normalized_ref,
+            'book_code': book_code,
+            'start_chapter': start_chapter,
+            'start_verse': start_verse,
+            'end_chapter': end_chapter,
+            'end_verse': end_verse,
+            'open_ended': bool(open_ended),
+            'locator': locator,
+        })
+    return matches, has_more, stale_skipped
+
+
+def query_scripture_refs(
+    db,
+    reference: str,
+    *,
+    book: str | None = None,
+    limit: int = 100,
+    source_kind: str | None = None,
+    lib: Any = None,
+) -> dict[str, Any]:
+    """Query explicit Scripture references overlapping ``reference``, grouped by book.
+
+    Supports both :class:`ShardedConnection` and legacy SQLite connections, and
+    degrades gracefully when an older exact index lacks ``scripture_refs``.
+    """
+    from .scripture_refs import (
+        VERSIFICATION,
+        VERSIFICATION_NOTE,
+        parse_scripture_query,
+    )
+
+    parsed_query = parse_scripture_query(reference)
+    book_filter = _validate_book_filter(book)
+    if not _is_strict_int(limit) or not 1 <= limit <= _MAX_SCRIPTURE_LIMIT:
+        raise ValueError(f'Limit must be an integer between 1 and {_MAX_SCRIPTURE_LIMIT}.')
+    if source_kind is not None and source_kind not in _SCRIPTURE_SOURCE_KINDS:
+        raise ValueError("Source kind must be 'heading' or 'paragraph'.")
+
+    spans = parsed_query['spans']
+    warnings: list[str] = []
+    missing_scripture_shards = 0
+    indexed_shards = 0
+    stale_skipped_total = 0
+
+    cat_files: Mapping[str, Any] | None = None
+    live_edits: Mapping[tuple[str, str], Mapping[str, Any]] | None = None
+    if lib is not None:
+        cat = lib._catalog()
+        cat_files = cat.get('files') if isinstance(cat, Mapping) else None
+        _, live_edits = lib._effective(cat)
+
+    def _extract_work_meta(
+        work_id: str,
+        raw_title: Any,
+        raw_author: Any,
+        raw_data: Any,
+    ) -> tuple[str, str, str | None, dict[str, Any]]:
+        title = str(raw_title or '')
+        author = str(raw_author or '')
+        edition: str | None = None
+        wdata: dict[str, Any] = {}
+        try:
+            parsed = json.loads(raw_data) if raw_data else {}
+            if isinstance(parsed, dict):
+                wdata = parsed
+                meta = wdata.get('metadata')
+                if isinstance(meta, dict):
+                    raw_ed = meta.get('edition')
+                    edition = str(raw_ed) if raw_ed is not None else None
+        except (ValueError, TypeError):
+            wdata = {}
+        return title, author, edition, wdata
+
+    work_candidates: list[tuple[str, str]] = []
+    if isinstance(db, ShardedConnection):
+        db._ensure_open()
+        for work_id in db.work_order:
+            wmeta = db._works[work_id]
+            title = str(wmeta.get('title', ''))
+            if _work_matches_book_filter(work_id, title, book_filter):
+                work_candidates.append((work_id, title))
+    else:
+        if not _has_scripture_refs_table(db):
+            return {
+                'query': parsed_query,
+                'versification': VERSIFICATION,
+                'versification_note': VERSIFICATION_NOTE,
+                'resolution_kinds': ['explicit'],
+                'index_available': False,
+                'total_matches': 0,
+                'total_books': 0,
+                'truncated': False,
+                'books': [],
+                'warnings': [
+                    'The active exact index does not include Scripture reference data yet; '
+                    'run `library sync --exact` to build it.'
+                ],
+            }
+        for wid, wtitle in db.execute('SELECT id, title FROM works'):
+            wid_str = str(wid)
+            title = str(wtitle or '')
+            if _work_matches_book_filter(wid_str, title, book_filter):
+                work_candidates.append((wid_str, title))
+
+    work_candidates.sort(key=lambda item: (item[1].casefold(), item[0]))
+
+    books_out: list[dict[str, Any]] = []
+    remaining = limit
+    truncated = False
+    total_matches = 0
+    is_sharded = isinstance(db, ShardedConnection)
+
+    for work_id, candidate_title in work_candidates:
+        if is_sharded:
+            conn = db.shard_for_work(work_id)
+            if not _has_scripture_refs_table(conn):
+                missing_scripture_shards += 1
+                continue
+            indexed_shards += 1
+            manifest_meta = db._works.get(work_id, {})
+            fallback_author = str(manifest_meta.get('author', ''))
+        else:
+            conn = db
+            fallback_author = ''
+
+        wrow = conn.execute(
+            'SELECT title, author, data FROM works WHERE id=?',
+            (work_id,),
+        ).fetchone()
+        if wrow is not None:
+            title, author, edition, wdata = _extract_work_meta(
+                work_id, wrow[0] or candidate_title, wrow[1] or fallback_author, wrow[2]
+            )
+        else:
+            title, author, edition, wdata = candidate_title, fallback_author, None, {}
+
+        wdata_with_id = {'id': work_id, **wdata}
+        file_lookup = _build_file_currency_map(wdata_with_id, cat_files)
+
+        if remaining <= 0:
+            if truncated:
+                continue
+            _, has_any, stale_count = _collect_work_scripture_matches(
+                conn,
+                work_id,
+                spans,
+                source_kind=source_kind,
+                limit=1,
+                file_lookup=file_lookup,
+                probe_only=True,
+            )
+            stale_skipped_total += stale_count
+            if has_any:
+                truncated = True
+            continue
+
+        matches, has_more, stale_count = _collect_work_scripture_matches(
+            conn,
+            work_id,
+            spans,
+            source_kind=source_kind,
+            limit=remaining,
+            file_lookup=file_lookup,
+            probe_only=False,
+            lib=lib,
+            work_data=wdata_with_id,
+            live_edits=live_edits,
+        )
+        stale_skipped_total += stale_count
+        if has_more:
+            truncated = True
+        if not matches:
+            continue
+
+        remaining -= len(matches)
+        total_matches += len(matches)
+        books_out.append({
+            'work_id': work_id,
+            'title': title,
+            'author': author,
+            'edition': edition,
+            'match_count': len(matches),
+            'matches': matches,
+        })
+
+    index_available = (not is_sharded) or not (indexed_shards == 0 and missing_scripture_shards > 0)
+
+    if not index_available:
+        warnings.append(
+            'The active exact index does not include Scripture reference data yet; '
+            'run `library sync --exact` to build it.'
+        )
+    elif missing_scripture_shards > 0:
+        warnings.append(
+            f'{missing_scripture_shards} indexed book(s) lack Scripture reference data; '
+            'run `library sync --exact` to update them.'
+        )
+
+    if stale_skipped_total > 0:
+        warnings.append(
+            f'Skipped {stale_skipped_total} explicit Scripture match(es) from source file(s) '
+            'that changed or disappeared since the last sync; run `library sync --exact` to refresh.'
+        )
+
+    if truncated:
+        warnings.append(
+            f'Showing the first {limit} matching Scripture reference(s); '
+            'narrow your reference or increase --limit to see more.'
+        )
+
+    return {
+        'query': parsed_query,
+        'versification': VERSIFICATION,
+        'versification_note': VERSIFICATION_NOTE,
+        'resolution_kinds': ['explicit'],
+        'index_available': index_available,
+        'total_matches': total_matches,
+        'total_books': len(books_out),
+        'truncated': truncated,
+        'books': books_out,
+        'warnings': warnings,
+    }
