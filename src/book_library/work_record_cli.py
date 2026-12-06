@@ -8,10 +8,13 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import sys
 import tempfile
 from typing import Any
 import uuid
+import zipfile
+import zlib
 
 from .agent_checkpoint import assert_author_only_cli, resolve_agent_cli_checkpoint
 from .ai_policy import read_strict_text, validate_json_depth
@@ -22,8 +25,11 @@ from .work_record import (
     CATEGORIES,
     GLOBAL_EXPORT_SCOPE,
     WORK_NOTE_CATEGORIES,
+    build_bundle_failure_result,
     parse_proofread_payload_json,
     validate_work_note_category,
+    verify_bundle_directory,
+    verify_bundle_zip,
 )
 from .work_records import CLI_PRODUCER, evaluate_work_record_retention
 
@@ -272,6 +278,7 @@ def add_parsers(subparsers):
             'unacknowledge-pre-submission',
             'seal-submission',
             'export-bundle',
+            'verify-bundle',
         ],
         help='Work-record action to run',
     )
@@ -323,7 +330,8 @@ def add_parsers(subparsers):
     wr.add_argument('--export-scope', dest='export_scope', default=None, help="Export scope label ('all' or a named export profile for redact / export)")
     wr.add_argument('--title', default='', help='Optional conversation title (import-conversation)')
     wr.add_argument('--note', default='', help='Optional note (mark-read / verify-quotation / confirm-note / edit-note / attach-evidence / conversation link / fingerprint entries)')
-    wr.add_argument('--against', default=None, help='Record fingerprint string to verify against this Project work record (verify)')
+    wr.add_argument('--against', default=None, help='Record fingerprint string to verify against this Project work record (verify / verify-bundle)')
+    wr.add_argument('--bundle', dest='bundle_path', type=Path, default=None, help='Path to an unzipped submission bundle directory or .zip archive (verify-bundle)')
     wr.add_argument('--reason', default='', help='Optional reason recorded on dismiss-note, unlink-evidence, conversation unlink, or redaction entries')
     wr.add_argument('--resume', action='store_true', help='Recover pending records and skip targets already linked/unlinked (link-conversation / unlink-conversation)')
     wr.add_argument('--date', dest='event_date', default=None, help='Date in YYYY-MM-DD format (add-manual / add-note / edit-note / attach-evidence)')
@@ -382,8 +390,8 @@ def run(lib, args) -> dict[str, Any]:
     project_id = args.project_id
     explicit_agent = getattr(args, 'agent_name', None)
 
-    if getattr(args, 'against', None) is not None and action != 'verify':
-        raise ValueError('--against is only supported on work-record verify.')
+    if getattr(args, 'against', None) is not None and action not in ('verify', 'verify-bundle'):
+        raise ValueError('--against is only supported on work-record verify and verify-bundle.')
 
     if getattr(args, 'resume', False):
         if action == 'import-conversation':
@@ -723,6 +731,57 @@ def run(lib, args) -> dict[str, Any]:
             actor=Actor.user(),
             producer=args.producer,
         )
+
+    if action == 'verify-bundle':
+        checkpoint = resolve_agent_cli_checkpoint(
+            lib,
+            project_id=None,
+            agent_name=explicit_agent,
+            command_name='work-record verify-bundle',
+            readonly=True,
+        )
+        if checkpoint is not None:
+            checkpoint.enforce_project_policy('work-record verify-bundle')
+        candidates: list[Path] = []
+        if getattr(args, 'bundle_path', None) is not None:
+            candidates.append(args.bundle_path)
+        if getattr(args, 'conversation_file', None) is not None:
+            candidates.append(args.conversation_file)
+        if project_id is not None:
+            candidates.append(Path(project_id))
+        if len(candidates) != 1:
+            raise ValueError('Provide exactly one bundle path (positional path, --bundle, or --file) for verify-bundle.')
+        target = candidates[0].expanduser()
+        raw_str = str(target)
+        if not raw_str.strip() or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_str):
+            raise ValueError('Bundle path must be a valid file or directory path.')
+        try:
+            st = os.lstat(target)
+        except FileNotFoundError:
+            raise ValueError(f'Bundle path does not exist: {target}') from None
+        if stat.S_ISLNK(st.st_mode):
+            raise ValueError('Bundle path cannot be a symbolic link.')
+        if stat.S_ISDIR(st.st_mode):
+            try:
+                return verify_bundle_directory(target, fingerprint=args.against)
+            except (UnicodeDecodeError, ValueError, OSError) as exc:
+                return build_bundle_failure_result(
+                    'unreadable_bundle',
+                    'altered',
+                    f'Could not read bundle directory: {exc}',
+                )
+        if stat.S_ISREG(st.st_mode):
+            if target.suffix.lower() != '.zip':
+                raise ValueError('Bundle file must be an unzipped bundle directory or a .zip archive.')
+            try:
+                return verify_bundle_zip(target, fingerprint=args.against)
+            except (zipfile.BadZipFile, zlib.error, EOFError, UnicodeDecodeError, ValueError, OSError) as exc:
+                return build_bundle_failure_result(
+                    'unreadable_bundle',
+                    'altered',
+                    f'Could not read bundle archive: {exc}',
+                )
+        raise ValueError('Bundle path must be an ordinary directory or .zip file.')
 
     if not project_id:
         project_id = _resolve_single_project_id(args) if action in ('show', 'verify', 'list-evidence') else project_id
