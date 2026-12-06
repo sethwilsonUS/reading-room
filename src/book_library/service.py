@@ -3573,6 +3573,88 @@ class Library:
         from .work_records import list_work_record_conversations
         return list_work_record_conversations(self, project_id=project_id)
 
+    def snapshot_proofread_draft(
+        self,
+        project_id,
+        *,
+        draft_path,
+        agent_name=None,
+        producer='reading_room',
+    ):
+        from .work_records import capture_proofread_draft_snapshot
+        return capture_proofread_draft_snapshot(
+            self,
+            project_id,
+            draft_path=draft_path,
+            agent_name=agent_name,
+            producer=producer,
+        )
+
+    def record_proofread_pass(
+        self,
+        project_id,
+        *,
+        agent_name,
+        draft_path=None,
+        snapshot_id=None,
+        edits_payload=None,
+        edits_json=None,
+        conversation_id=None,
+        attachment_id=None,
+        producer='reading_room',
+    ):
+        from .work_records import record_proofread_pass
+        return record_proofread_pass(
+            self,
+            project_id,
+            agent_name=agent_name,
+            draft_path=draft_path,
+            snapshot_id=snapshot_id,
+            edits_payload=edits_payload,
+            edits_json=edits_json,
+            conversation_id=conversation_id,
+            attachment_id=attachment_id,
+            producer=producer,
+        )
+
+    def reconcile_proofread_pass(
+        self,
+        project_id,
+        *,
+        draft_path,
+        pass_id=None,
+        agent_name=None,
+        producer='reading_room',
+    ):
+        from .work_records import reconcile_proofread_pass
+        return reconcile_proofread_pass(
+            self,
+            project_id,
+            draft_path=draft_path,
+            pass_id=pass_id,
+            agent_name=agent_name,
+            producer=producer,
+        )
+
+    def confirm_proofread_decisions(
+        self,
+        project_id,
+        *,
+        pass_id,
+        decisions,
+        note='',
+        producer='reading_room',
+    ):
+        from .work_records import confirm_proofread_decisions
+        return confirm_proofread_decisions(
+            self,
+            project_id,
+            pass_id=pass_id,
+            decisions=decisions,
+            note=note,
+            producer=producer,
+        )
+
     def usage(self, limit=50, *, project_id=None):
         from .projects import enrich_usage_event, load_store
         events = list(reversed(jsonl(self.state / 'usage.jsonl')))

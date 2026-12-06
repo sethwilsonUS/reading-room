@@ -96,6 +96,13 @@ def summarize_entries(entries: list[WorkRecordEntry]) -> dict[str, Any]:
             'evidence_attached',
         )
     ]
+    proofread_pass_ids = {
+        str(e.details.get('pass_id')).strip()
+        for e in entries
+        if e.entry_type in ('draft_snapshot', 'ai_revision')
+        and isinstance(e.details.get('pass_id'), str)
+        and str(e.details.get('pass_id')).strip()
+    }
     conversation_links = derive_conversation_links(entries)
     work_notes_state = derive_work_notes(entries)
     attachment_state = derive_evidence_attachments(entries)
@@ -136,6 +143,10 @@ def summarize_entries(entries: list[WorkRecordEntry]) -> dict[str, Any]:
         'external_chat_attachment_count': sum(
             1 for item in linked_attachments if item.get('kind') == 'external_chat'
         ),
+        'proofread_pass_count': len(proofread_pass_ids),
+        'ai_revision_count': ai_type_counts.get('ai_revision', 0),
+        'draft_snapshot_count': author_type_counts.get('draft_snapshot', 0),
+        'editorial_decision_count': author_type_counts.get('editorial_decision', 0),
         'active_redaction_count': len(redaction_state['active']),
         'redaction_event_count': len(redaction_events),
         'record_event_count': len(record_events),
@@ -197,6 +208,10 @@ ARCHIVE_ONLY_ISSUE_CODES: frozenset[str] = frozenset({
     'attachment_hash_mismatch',
     'attachment_size_mismatch',
     'attachment_meta_mismatch',
+    'snapshot_archive_corrupt',
+    'missing_snapshot_archive',
+    'snapshot_hash_mismatch',
+    'snapshot_size_mismatch',
 })
 
 _TAMPERED_ENTRY_WITHHELD_NOTICE = (
@@ -319,9 +334,43 @@ def _detail_pairs(entry: WorkRecordEntry) -> list[tuple[str, str, str]]:
         'record_tag': 'Opaque record label',
         'fingerprinted_seq': 'Fingerprinted head sequence',
         'fingerprinted_hash': 'Fingerprinted head SHA-256',
-        'captured_at': 'Fingerprint time (UTC)',
+        'captured_at': 'Captured (UTC)',
         'spoken_summary': 'Spoken summary',
         'delivery_claimed': 'Delivery claimed',
+        'pass_id': 'Proofreading pass ID',
+        'snapshot_id': 'Draft snapshot ID',
+        'snapshot_date': 'Snapshot date',
+        'draft_format': 'Draft format',
+        'filename': 'Draft filename',
+        'extracted_text_sha256': 'Extracted text SHA-256',
+        'body_paragraph_count': 'Body paragraphs',
+        'footnote_count': 'Footnotes / endnotes',
+        'revision_kind': 'Revision kind',
+        'edit_id': 'Edit ID',
+        'category': 'Mechanics category',
+        'before': 'Before',
+        'after': 'After',
+        'anchor': 'Anchor',
+        'context': 'Context',
+        'comment_id': 'Comment ID',
+        'comment': 'Substantive comment',
+        'topic': 'Topic',
+        'attachment_id': 'Attachment ID',
+        'decision_kind': 'Editorial decision kind',
+        'current_filename': 'Current draft filename',
+        'current_format': 'Current draft format',
+        'current_sha256': 'Current draft SHA-256',
+        'current_byte_size': 'Current draft byte size',
+        'total_edits': 'Total proposed edits',
+        'adopted_count': 'Adopted count',
+        'rejected_count': 'Rejected count',
+        'rewritten_count': 'Rewritten count',
+        'ambiguous_count': 'Ambiguous count',
+        'unresolved_count': 'Unresolved count',
+        'provisional': 'Provisional',
+        'confirmed': 'Author confirmed',
+        'ambiguity_notice': 'Reconciliation boundary notice',
+        'outcomes': 'Reconciled outcomes',
     }
     is_conv_entry = entry.entry_type in ('conversation_linked', 'conversation_unlinked')
     ordered_keys = [
@@ -3559,8 +3608,15 @@ def _render_html_entry(
         'span_sha256',
         'field',
         'export_scope',
+        'pass_id',
+        'snapshot_id',
+        'edit_id',
+        'comment_id',
+        'attachment_id',
+        'current_sha256',
+        'extracted_text_sha256',
     }
-    time_detail_keys = {'event_date', 'imported_at'}
+    time_detail_keys = {'event_date', 'imported_at', 'captured_at', 'snapshot_date'}
     for key, label, val in _detail_pairs(entry):
         raw_val = entry.details.get(key)
         detail_segs = _entry_detail_segments(entry, key, val, entry_map)

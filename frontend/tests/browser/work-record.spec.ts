@@ -1281,3 +1281,127 @@ test('hybrid Work notes, Evidence attachments, inline attachment redaction, and 
     await fs.rm(tempDir, { recursive: true, force: true });
   }
 });
+
+test('local proofreading pass archival, separation of mechanics edits & comments, reconciliation, and 3-theme accessibility', async ({
+  page,
+}) => {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'rr-proofread-'));
+  try {
+    const draftV1 = path.join(tempDir, 'chapter1_v1.md');
+    const draftV2 = path.join(tempDir, 'chapter1_v2.md');
+    await fs.writeFile(
+      draftV1,
+      '# Opening Chapter\n\nThe essay opens with teh typo and <script>ignored</script> example.\n\nSecond paragraph cites Watson, 1999 in text.\n',
+      'utf8',
+    );
+    await fs.writeFile(
+      draftV2,
+      '# Opening Chapter\n\nThe essay opens with the typo and <script>ignored</script> example.\n\nSecond paragraph cites Watson (1999, p. 12) in text.\n',
+      'utf8',
+    );
+
+    const uniqueSuffix = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const courseTitle = `Proofread Ethics ${uniqueSuffix}`;
+    const projectTitle = `Diff Draft Paper ${uniqueSuffix}`;
+
+    await page.goto('/projects');
+    await page.getByRole('button', { name: 'Create a course', exact: true }).click();
+    await page.getByLabel('Term', { exact: true }).fill('Spring 2027');
+    await page.getByLabel('Course title', { exact: true }).fill(courseTitle);
+    await page.getByRole('button', { name: 'Create course', exact: true }).click();
+    await expect(page.getByRole('status').first()).toContainText('Created course');
+
+    await page.getByRole('link', { name: courseTitle, exact: true }).click();
+    await page.getByLabel('Project title', { exact: true }).fill(projectTitle);
+    await page.getByRole('button', { name: 'Create project', exact: true }).click();
+    await expect(page.getByRole('status').first()).toContainText(
+      `Created project “${projectTitle}”`,
+    );
+    await page.getByRole('link', { name: projectTitle, exact: true }).click();
+
+    await expect(
+      page.getByRole('heading', { name: 'Local proofreading passes and reconciliation', level: 3 }),
+    ).toBeVisible();
+
+    // Record a local proofreading pass via UI
+    await page.getByLabel('Agent name', { exact: true }).fill('codex-proofreader');
+    await page
+      .getByLabel('Exported draft path (.docx, .md, or .txt)', { exact: true })
+      .fill(draftV1);
+    await page.getByLabel('Structured proofreading JSON', { exact: true }).fill(
+      JSON.stringify({
+        edits: [
+          { category: 'spelling', before: 'teh', after: 'the', anchor: 'Opening' },
+          {
+            category: 'turabian',
+            before: 'Watson, 1999',
+            after: 'Watson 1999.',
+            anchor: 'Paragraph 2',
+          },
+        ],
+        comments: [
+          { topic: 'structure', anchor: 'Opening', comment: 'Expand the thesis transition.' },
+        ],
+      }),
+    );
+    await page.getByRole('button', { name: 'Record proofreading pass', exact: true }).click();
+    await expect(page.getByRole('status').first()).toContainText('Recorded proofreading pass');
+
+    await expect(page.getByText('Proposed mechanics edits (2)')).toBeVisible();
+    await expect(page.getByText('Substantive comments (1)')).toBeVisible();
+    await expect(page.locator('.proofread-comments-subsection')).toContainText(
+      'Expand the thesis transition.',
+    );
+
+    // Reconcile against v2 draft
+    await page
+      .getByLabel('Current draft path (.docx, .md, or .txt)', { exact: true })
+      .fill(draftV2);
+    await page.getByRole('button', { name: 'Reconcile draft changes', exact: true }).click();
+    await expect(page.getByRole('status').first()).toContainText('Reconciled proofreading pass');
+    await expect(page.locator('.proofread-reconciliation-box')).toContainText(
+      '1 adopted, 0 rejected, 1 rewritten, 0 ambiguous',
+    );
+
+    // Confirm editorial decisions explicitly
+    await page.getByRole('button', { name: 'Confirm editorial decisions', exact: true }).click();
+    await expect(page.getByRole('status').first()).toContainText(
+      'Confirmed author editorial decisions',
+    );
+    await expect(page.getByText('Author confirmed')).toHaveCount(2);
+
+    // Verify 3-theme WCAG accessibility & 320px/200% zoom reflow
+    for (const theme of ['paper', 'dark', 'high-contrast'] as const) {
+      await page.getByLabel('Appearance').selectOption(theme);
+      const axeRes = await new AxeBuilder({ page })
+        .withTags(['wcag2a', 'wcag2aa', 'wcag21aa'])
+        .analyze();
+      expect(
+        axeRes.violations.map((v) => `${v.id}: ${v.description}`),
+        `proofreading-page-${theme}`,
+      ).toEqual([]);
+    }
+    await page.getByLabel('Appearance').selectOption('paper');
+    await page.setViewportSize({ width: 320, height: 800 });
+    await page.evaluate(() => {
+      document.documentElement.style.fontSize = '200%';
+    });
+    expect(
+      await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+    ).toBe(true);
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.evaluate(() => {
+      document.documentElement.style.fontSize = '';
+    });
+    await page.emulateMedia({ colorScheme: 'light', media: 'print' });
+    expect(
+      await page.evaluate(() => {
+        const forms = document.querySelector('.work-record-proofread-forms');
+        return forms ? getComputedStyle(forms).display === 'none' : false;
+      }),
+    ).toBe(true);
+    await page.emulateMedia({ colorScheme: 'light', media: 'screen' });
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
+});

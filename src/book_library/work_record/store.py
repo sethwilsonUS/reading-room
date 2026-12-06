@@ -78,6 +78,19 @@ from .hybrid import (
     utc_attachment_timestamp,
     validate_attachment_note,
 )
+from .proofreading import (
+    DRAFT_ARCHIVE_FILENAMES,
+    DRAFT_META_FILENAME,
+    ExtractedDraft,
+    SNAPSHOTS_DIRNAME,
+    derive_proofreading_passes,
+    extract_draft_text,
+    parse_proofread_payload_json,
+    read_draft_source_file,
+    snapshot_id_from_sha256,
+    validate_json_depth_and_utf8,
+    validate_snapshot_id,
+)
 from .models import (
     Actor,
     ExportContext,
@@ -87,6 +100,7 @@ from .models import (
     MAX_ATTACHMENT_META_BYTES,
     MAX_ATTACHMENT_SOURCE_LABEL,
     MAX_DESCRIPTION,
+    MAX_DRAFT_BYTES,
     MAX_SUMMARY,
     MAX_TOOL,
     MAX_WORK_NOTE_COMMENT,
@@ -134,20 +148,45 @@ from .redactions import (
 LOG_FILENAME = 'entries.jsonl'
 HEAD_FILENAME = 'head.json'
 PENDING_FILENAME = 'pending.json'
+BATCH_PENDING_FILENAME = '.pending-batch.json'
 LOCK_FILENAME = '.lock'
 DIR_READY_FILENAME = '.dir-ready'
 DIR_SETUP_PENDING_FILENAME = '.dir-setup-pending'
+_CANONICAL_SNAPSHOT_BLOB = 'draft.bin'
+_CAPTURES_DIRNAME = '_captures'
 _COMMIT_EVIDENCE_FILENAMES = (HEAD_FILENAME, LOG_FILENAME, PENDING_FILENAME)
 _MAX_READY_MARKER_BYTES = 64 * 1024
 _DIR_STABILITY_RETRIES = 4
 _STAGING_PREFIX = '.importing-'
 MAX_CONVERSATION_META_BYTES = 1 * 1024 * 1024  # 1 MiB ceiling for immutable meta.json
+MAX_SNAPSHOT_META_BYTES = 1 * 1024 * 1024  # 1 MiB ceiling for immutable snapshot meta.json
+_EXPECTED_SNAPSHOT_META_KEYS: frozenset[str] = frozenset({
+    'schema_version',
+    'snapshot_id',
+    'draft_format',
+    'content_sha256',
+    'byte_size',
+    'source_path',
+    'raw_filename',
+    'archive_filename',
+    'archived_at',
+    'extracted_text_sha256',
+    'body_paragraph_count',
+    'footnote_count',
+    'char_count',
+})
 _T = TypeVar('_T')
-_DELETABLE_RECORD_FILENAMES: frozenset[str] = frozenset({LOG_FILENAME, HEAD_FILENAME, PENDING_FILENAME})
+_DELETABLE_RECORD_FILENAMES: frozenset[str] = frozenset({
+    LOG_FILENAME,
+    HEAD_FILENAME,
+    PENDING_FILENAME,
+    BATCH_PENDING_FILENAME,
+})
 _ALLOWED_RECORD_FILENAMES: frozenset[str] = frozenset({
     LOG_FILENAME,
     HEAD_FILENAME,
     PENDING_FILENAME,
+    BATCH_PENDING_FILENAME,
     LOCK_FILENAME,
     DIR_READY_FILENAME,
     DIR_SETUP_PENDING_FILENAME,
@@ -1383,13 +1422,57 @@ class WorkRecordStore:
             )
         _clear_setup_pending(self.base_dir)
 
-    def _fsync_archive_dirs(self, conv_root: Path) -> None:
+    def _fsync_archive_dirs(self, archive_root: Path, *, label: str = 'Conversation archive directory') -> None:
         """Flush archive root (and any incomplete or relocated store setup) to stable storage."""
         self._ensure_store_ready(allow_pre_upgrade=False)
-        conv_fp = _dir_fingerprint((conv_root, conv_root.parent))
-        if _ready_marker_state(conv_root, conv_fp, 'Conversation archive directory') != 'valid':
-            self._sync_child_dir_ready(conv_root, 'Conversation archive directory')
-        _fsync_dir(conv_root)
+        archive_fp = _dir_fingerprint((archive_root, archive_root.parent))
+        if _ready_marker_state(archive_root, archive_fp, label) != 'valid':
+            self._sync_child_dir_ready(archive_root, label)
+        _fsync_dir(archive_root)
+
+    def _snapshots_root(self) -> Path:
+        _assert_ordinary_dir(self.base_dir, 'Work-record store directory')
+        snap_root = self.base_dir / SNAPSHOTS_DIRNAME
+        _assert_ordinary_dir(snap_root, 'Draft snapshot archive directory')
+        if self.base_dir.exists():
+            resolved_base = self.base_dir.resolve()
+            resolved_root = (resolved_base / SNAPSHOTS_DIRNAME).resolve()
+            if resolved_root.parent != resolved_base:
+                raise ValueError('Invalid draft snapshot archive directory path.')
+        return snap_root
+
+    def _snapshot_dir(self, snapshot_id: str) -> Path:
+        cleaned = validate_snapshot_id(snapshot_id)
+        snap_root = self._snapshots_root()
+        snap_dir = snap_root / cleaned
+        _assert_ordinary_dir(snap_dir, 'Archived draft snapshot directory')
+        if snap_root.exists():
+            resolved_root = snap_root.resolve()
+            resolved_child = (resolved_root / cleaned).resolve()
+            if resolved_child.parent != resolved_root:
+                raise ValueError('Invalid draft snapshot archive path.')
+        return snap_dir
+
+    def _read_snapshots_synchronized(self, reader: Callable[[Path], _T]) -> _T:
+        """Read ``_snapshots/`` safely against concurrent first-archive lock creation."""
+        snap_root = self._snapshots_root()
+        lock_path = snap_root / LOCK_FILENAME
+        for _ in range(5):
+            lock_st = _lstat_optional(lock_path)
+            if lock_st is not None:
+                if stat.S_ISLNK(lock_st.st_mode):
+                    raise ValueError('Work-record lock file must be an ordinary file.')
+                with self._read_lock(snap_root):
+                    return reader(snap_root)
+            try:
+                snapshot = reader(snap_root)
+            except FileNotFoundError:
+                continue
+            if _lstat_optional(lock_path) is not None:
+                continue
+            return snapshot
+        with self._read_lock(snap_root):
+            return reader(snap_root)
 
     def _fsync_attachment_dirs(self, att_project_dir: Path) -> None:
         """Flush attachment archive roots and project directory to stable storage."""
@@ -1500,7 +1583,7 @@ class WorkRecordStore:
     ) -> Iterator[None]:
         _assert_ordinary_dir(self.base_dir, 'Work-record store directory')
         _assert_ordinary_dir(target_dir, label)
-        is_conv_root = target_dir.name == CONVERSATIONS_DIRNAME
+        is_conv_root = target_dir.name in (CONVERSATIONS_DIRNAME, SNAPSHOTS_DIRNAME)
         is_att_project = target_dir.parent.name == ATTACHMENTS_DIRNAME and target_dir.parent.parent == self.base_dir
         is_archive_dir = is_conv_root or is_att_project
         self._ensure_store_ready(allow_pre_upgrade=not is_archive_dir)
@@ -2712,8 +2795,9 @@ class WorkRecordStore:
         work_note_issues = self._verify_work_notes(parsed)
         conv_issues, conv_cache = self._verify_referenced_conversations_with_cache(parsed)
         att_issues, att_cache = self._verify_referenced_attachments_with_cache(record_id, parsed)
+        snap_issues = self._verify_referenced_snapshots(parsed)
         redaction_issues = self._verify_active_redactions(record_id, parsed, conv_cache, att_cache)
-        extra_issues = work_note_issues + conv_issues + att_issues + redaction_issues
+        extra_issues = work_note_issues + conv_issues + att_issues + snap_issues + redaction_issues
         if extra_issues:
             all_issues = result.issues + tuple(extra_issues)
             result = VerificationResult(
@@ -2880,6 +2964,58 @@ class WorkRecordStore:
                     f'Work record recovery failed for {record_id!r}: {first_msg}',
                     verification=verification,
                 )
+        batch_path = record_dir / BATCH_PENDING_FILENAME
+        if _lstat_optional(batch_path) is not None:
+            raw_batch = _read_ordinary_bytes(
+                batch_path,
+                'Work-record pending batch journal',
+                max_bytes=4 * 1024 * 1024,
+            )
+            batch_obj = parse_proofread_payload_json(
+                raw_batch.decode('utf-8'),
+                label='Work-record pending batch journal',
+            )
+            queued = batch_obj.get('entries') if isinstance(batch_obj, dict) else None
+            if not isinstance(queued, list):
+                raise WorkRecordIntegrityError(
+                    f'Pending batch journal for {record_id!r} is malformed.'
+                )
+            seen_ids = {entry.entry_id for entry in parsed}
+            cur_parsed = list(parsed)
+            cur_verification = verification
+            for raw_item in queued:
+                candidate = WorkRecordEntry.from_dict(raw_item)
+                if candidate.entry_id in seen_ids:
+                    continue
+                appended = self._append_entry_unlocked(
+                    record_id,
+                    record_dir,
+                    cur_verification,
+                    cur_parsed,
+                    actor=candidate.actor,
+                    entry_type=candidate.entry_type,
+                    summary=candidate.summary,
+                    category=candidate.category,
+                    details=candidate.details,
+                    producer=candidate.producer,
+                    attestation=candidate.attestation,
+                    timestamp=candidate.timestamp,
+                    entry_id=candidate.entry_id,
+                )
+                seen_ids.add(appended.entry_id)
+                cur_parsed.append(appended)
+                cur_verification = VerificationResult(
+                    record_id=record_id,
+                    valid=True,
+                    status='valid',
+                    entry_count=appended.seq,
+                    head_seq=appended.seq,
+                    head_hash=appended.content_hash,
+                    issues=(),
+                )
+            batch_path.unlink()
+            _fsync_dir(record_dir)
+            verification, parsed = cur_verification, cur_parsed
         return verification, parsed
 
     def recover(self, record_id: str) -> VerificationResult:
@@ -3332,6 +3468,7 @@ class WorkRecordStore:
                 verified_archive_cache=att_cache,
             ),
             'evidence_history': attachments_state['history'],
+            'proofreading_passes': derive_proofreading_passes(parsed),
             'redactions': redaction_state['active'],
             'redaction_history': redaction_state['history'],
             'export_scopes': redaction_state['export_scopes'],
@@ -3417,6 +3554,514 @@ class WorkRecordStore:
                 timestamp=timestamp,
                 entry_id=entry_id,
             )
+
+    def append_batch(
+        self,
+        record_id: str,
+        specs: Sequence[dict[str, Any]],
+    ) -> list[WorkRecordEntry]:
+        """Validate and append a sequence of hash-chained entries under one exclusive record lock."""
+        if not specs:
+            return []
+        cleaned = validate_identifier(record_id, 'record')
+        for spec in specs:
+            cleaned_entry_type = validate_entry_type(spec.get('entry_type'))
+            if cleaned_entry_type in ('redaction', 'redaction_removed'):
+                raise ValueError(
+                    f"Entry type {cleaned_entry_type!r} cannot be recorded via append_batch(); "
+                    'use redact_entry(), redact_conversation_turn(), or remove_redaction() instead.'
+                )
+        record_dir = self._record_dir(cleaned)
+        with self._write_lock(record_dir):
+            verification, parsed = self._recover_pending_unlocked(cleaned, record_dir)
+            cur_verification = verification
+            cur_parsed = list(parsed)
+            seen_ids = {entry.entry_id for entry in cur_parsed}
+            # Phase 0: pre-build and validate every entry in memory before writing disk bytes.
+            sim_seq = cur_verification.entry_count
+            sim_head = cur_verification.head_hash
+            prebuilt: list[WorkRecordEntry] = []
+            for spec in specs:
+                sim_seq += 1
+                candidate = build_entry(
+                    record_id=cleaned,
+                    seq=sim_seq,
+                    prev_hash=sim_head,
+                    actor=spec['actor'],
+                    entry_type=spec['entry_type'],
+                    summary=spec['summary'],
+                    category=spec.get('category'),
+                    details=spec.get('details'),
+                    producer=spec.get('producer', 'work_record'),
+                    attestation=spec.get('attestation', 'system_recorded'),
+                    timestamp=spec.get('timestamp'),
+                    entry_id=spec.get('entry_id'),
+                )
+                if candidate.entry_id in seen_ids:
+                    raise ValueError(
+                        f'Work-record entry identifier {candidate.entry_id!r} already exists in record {cleaned!r}.'
+                    )
+                seen_ids.add(candidate.entry_id)
+                sim_head = candidate.content_hash
+                prebuilt.append(candidate)
+
+            batch_pending_path = record_dir / BATCH_PENDING_FILENAME
+            _atomic_write_json(
+                batch_pending_path,
+                {'schema_version': SCHEMA_VERSION, 'entries': [item.to_dict() for item in prebuilt]},
+            )
+            written: list[WorkRecordEntry] = []
+            for candidate in prebuilt:
+                entry = self._append_entry_unlocked(
+                    cleaned,
+                    record_dir,
+                    cur_verification,
+                    cur_parsed,
+                    actor=candidate.actor,
+                    entry_type=candidate.entry_type,
+                    summary=candidate.summary,
+                    category=candidate.category,
+                    details=candidate.details,
+                    producer=candidate.producer,
+                    attestation=candidate.attestation,
+                    timestamp=candidate.timestamp,
+                    entry_id=candidate.entry_id,
+                )
+                written.append(entry)
+                cur_parsed.append(entry)
+                cur_verification = VerificationResult(
+                    record_id=cleaned,
+                    valid=True,
+                    status='valid',
+                    entry_count=entry.seq,
+                    head_seq=entry.seq,
+                    head_hash=entry.content_hash,
+                    issues=(),
+                )
+            batch_pending_path.unlink(missing_ok=True)
+            _fsync_dir(record_dir)
+            return written
+
+    def _validate_snapshot_meta(self, raw_meta: Any, expected_id: str) -> dict[str, Any]:
+        if not isinstance(raw_meta, dict) or set(raw_meta.keys()) != _EXPECTED_SNAPSHOT_META_KEYS:
+            raise ValueError('Draft snapshot metadata has missing or unexpected fields.')
+        validate_json_depth_and_utf8(raw_meta, 'Draft snapshot metadata')
+        if not is_strict_int(raw_meta['schema_version']) or raw_meta['schema_version'] != SCHEMA_VERSION:
+            raise ValueError('Unsupported draft snapshot metadata schema version.')
+        snap_id = validate_snapshot_id(raw_meta['snapshot_id'])
+        if snap_id != expected_id:
+            raise ValueError(f'Draft snapshot metadata ID {snap_id!r} does not match directory {expected_id!r}.')
+        fmt = raw_meta['draft_format']
+        if not isinstance(fmt, str) or fmt not in DRAFT_ARCHIVE_FILENAMES:
+            raise ValueError('Invalid draft_format in snapshot metadata.')
+        sha = validate_hex64(raw_meta['content_sha256'], 'Draft snapshot SHA-256')
+        if snapshot_id_from_sha256(sha) != snap_id:
+            raise ValueError('Draft snapshot SHA-256 does not match snapshot_id.')
+        byte_size = raw_meta['byte_size']
+        if not is_strict_int(byte_size) or byte_size < 0:
+            raise ValueError('Draft snapshot byte_size must be a non-negative integer.')
+        archive_filename = raw_meta['archive_filename']
+        if archive_filename not in (_CANONICAL_SNAPSHOT_BLOB, DRAFT_ARCHIVE_FILENAMES[fmt]):
+            raise ValueError('Draft snapshot archive_filename does not match draft_format.')
+        validate_timestamp(raw_meta['archived_at'], 'Snapshot archived_at')
+        validate_hex64(raw_meta['extracted_text_sha256'], 'Extracted text SHA-256')
+        for count_key in ('body_paragraph_count', 'footnote_count', 'char_count'):
+            if not is_strict_int(raw_meta[count_key]) or raw_meta[count_key] < 0:
+                raise ValueError(f'Draft snapshot {count_key} must be a non-negative integer.')
+        return dict(raw_meta)
+
+    def _inspect_snapshot_archive(
+        self,
+        snapshot_id: str,
+        *,
+        expected_sha256: str | None = None,
+        expected_byte_size: int | None = None,
+        expected_format: str | None = None,
+    ) -> tuple[dict[str, Any] | None, bytes | None, str | None, str]:
+        try:
+            cleaned_id = validate_snapshot_id(snapshot_id)
+            snap_dir = self._snapshot_dir(cleaned_id)
+            snap_dir_fd = _open_ordinary_dir_fd(snap_dir, 'Archived draft snapshot directory', allow_missing_tail=True)
+        except (OSError, ValueError) as exc:
+            detail = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
+            return None, None, 'snapshot_archive_corrupt', detail
+
+        if snap_dir_fd is None:
+            return (
+                None,
+                None,
+                'missing_snapshot_archive',
+                f'Archived draft snapshot {cleaned_id!r} is missing.',
+            )
+        os.close(snap_dir_fd)
+
+        meta_path = snap_dir / DRAFT_META_FILENAME
+        try:
+            meta_raw = _read_ordinary_bytes(
+                meta_path,
+                'Archived draft snapshot metadata',
+                max_bytes=MAX_SNAPSHOT_META_BYTES,
+            )
+            meta_obj = parse_proofread_payload_json(meta_raw.decode('utf-8'), label='Draft snapshot metadata')
+            meta = self._validate_snapshot_meta(meta_obj, cleaned_id)
+        except FileNotFoundError:
+            return (
+                None,
+                None,
+                'missing_snapshot_archive',
+                f'Archived metadata for draft snapshot {cleaned_id!r} is missing.',
+            )
+        except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
+            detail = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
+            return (
+                None,
+                None,
+                'snapshot_archive_corrupt',
+                f'Archived metadata for draft snapshot {cleaned_id!r} is invalid: {detail}',
+            )
+
+        if expected_sha256 is not None and meta['content_sha256'] != expected_sha256:
+            return (
+                meta,
+                None,
+                'snapshot_hash_mismatch',
+                f'Draft snapshot {cleaned_id!r} SHA-256 metadata does not match recorded entry.',
+            )
+        if expected_byte_size is not None and meta['byte_size'] != expected_byte_size:
+            return (
+                meta,
+                None,
+                'snapshot_size_mismatch',
+                f'Draft snapshot {cleaned_id!r} byte size metadata does not match recorded entry.',
+            )
+        if (
+            expected_format is not None
+            and meta['archive_filename'] != _CANONICAL_SNAPSHOT_BLOB
+            and meta['draft_format'] != expected_format
+        ):
+            return (
+                meta,
+                None,
+                'snapshot_archive_corrupt',
+                f'Draft snapshot {cleaned_id!r} format metadata does not match recorded entry.',
+            )
+
+        raw_path = snap_dir / meta['archive_filename']
+        try:
+            raw_bytes = _read_ordinary_bytes(
+                raw_path,
+                'Archived draft snapshot file',
+                max_bytes=MAX_DRAFT_BYTES,
+            )
+        except FileNotFoundError:
+            return (
+                meta,
+                None,
+                'missing_snapshot_archive',
+                f'Archived file for draft snapshot {cleaned_id!r} is missing.',
+            )
+        except _ArchiveSizeExceededError:
+            return (
+                meta,
+                None,
+                'snapshot_size_mismatch',
+                f'Archived file for draft snapshot {cleaned_id!r} exceeds the maximum supported draft size.',
+            )
+        except (OSError, ValueError) as exc:
+            detail = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
+            return (
+                meta,
+                None,
+                'snapshot_archive_corrupt',
+                f'Could not read archived file for draft snapshot {cleaned_id!r}: {detail}',
+            )
+
+        if len(raw_bytes) != meta['byte_size']:
+            return (
+                meta,
+                None,
+                'snapshot_size_mismatch',
+                f'Archived file byte size for draft snapshot {cleaned_id!r} does not match recorded metadata.',
+            )
+        actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+        if actual_sha != meta['content_sha256']:
+            return (
+                meta,
+                None,
+                'snapshot_hash_mismatch',
+                f'Archived file SHA-256 for draft snapshot {cleaned_id!r} does not match recorded metadata.',
+            )
+        return meta, raw_bytes, None, ''
+
+    def _verify_referenced_snapshots(self, entries: list[WorkRecordEntry]) -> list[VerificationIssue]:
+        to_check: list[tuple[int, str, str | None, int | None, str | None]] = []
+        checked: set[tuple[str, str | None, int | None, str | None]] = set()
+        malformed_issues: list[VerificationIssue] = []
+        for entry in entries:
+            if entry.entry_type != 'draft_snapshot':
+                continue
+            if entry.details.get('managed_snapshot_archive') is not True:
+                continue
+            try:
+                snap_id = validate_snapshot_id(entry.details.get('snapshot_id'))
+            except ValueError:
+                malformed_issues.append(
+                    VerificationIssue(
+                        code='snapshot_archive_corrupt',
+                        message=f'Draft snapshot entry #{entry.seq} has an invalid snapshot_id.',
+                        seq=entry.seq,
+                    )
+                )
+                continue
+            raw_sha = entry.details.get('content_sha256')
+            expected_sha: str | None = None
+            if raw_sha is not None:
+                try:
+                    expected_sha = validate_hex64(raw_sha, 'Draft snapshot SHA-256')
+                except ValueError:
+                    malformed_issues.append(
+                        VerificationIssue(
+                            code='snapshot_archive_corrupt',
+                            message=f'Draft snapshot entry #{entry.seq} has an invalid content_sha256.',
+                            seq=entry.seq,
+                        )
+                    )
+                    continue
+                if snapshot_id_from_sha256(expected_sha) != snap_id:
+                    malformed_issues.append(
+                        VerificationIssue(
+                            code='snapshot_hash_mismatch',
+                            message=f'Draft snapshot entry #{entry.seq} snapshot_id does not match content_sha256.',
+                            seq=entry.seq,
+                        )
+                    )
+                    continue
+            raw_size = entry.details.get('byte_size')
+            expected_size: int | None = None
+            if raw_size is not None:
+                if not is_strict_int(raw_size) or raw_size < 0:
+                    malformed_issues.append(
+                        VerificationIssue(
+                            code='snapshot_size_mismatch',
+                            message=f'Draft snapshot entry #{entry.seq} has an invalid byte_size.',
+                            seq=entry.seq,
+                        )
+                    )
+                    continue
+                expected_size = raw_size
+            raw_fmt = entry.details.get('draft_format')
+            expected_fmt = raw_fmt if isinstance(raw_fmt, str) and raw_fmt in DRAFT_ARCHIVE_FILENAMES else None
+            key = (snap_id, expected_sha, expected_size, expected_fmt)
+            if key in checked:
+                continue
+            checked.add(key)
+            to_check.append((entry.seq, *key))
+
+        if not to_check:
+            return malformed_issues
+
+        def _check_all(_snap_root: Path) -> list[VerificationIssue]:
+            issues: list[VerificationIssue] = []
+            for seq, snap_id, expected_sha, expected_size, expected_fmt in to_check:
+                _, _, code, message = self._inspect_snapshot_archive(
+                    snap_id,
+                    expected_sha256=expected_sha,
+                    expected_byte_size=expected_size,
+                    expected_format=expected_fmt,
+                )
+                if code is not None:
+                    issues.append(VerificationIssue(code=code, message=message, seq=seq))
+            return issues
+
+        return malformed_issues + self._read_snapshots_synchronized(_check_all)
+
+    def archive_draft_snapshot(
+        self,
+        source_path: Path | str,
+        *,
+        timestamp: str | None = None,
+    ) -> dict[str, Any]:
+        """Store a dated, byte-identical private draft snapshot (0o600) and return extracted text."""
+        raw_bytes, sha256_hex, snap_id, draft_format, display_path, leaf_name = read_draft_source_file(source_path)
+        extracted = extract_draft_text(raw_bytes, draft_format)
+        archived_at = validate_timestamp(timestamp, 'Snapshot timestamp') if timestamp is not None else utc_now()
+        archive_filename = _CANONICAL_SNAPSHOT_BLOB
+        disk_meta_payload = {
+            'schema_version': SCHEMA_VERSION,
+            'snapshot_id': snap_id,
+            'draft_format': draft_format,
+            'content_sha256': sha256_hex,
+            'byte_size': len(raw_bytes),
+            'source_path': _CANONICAL_SNAPSHOT_BLOB,
+            'raw_filename': _CANONICAL_SNAPSHOT_BLOB,
+            'archive_filename': archive_filename,
+            'archived_at': archived_at,
+            'extracted_text_sha256': extracted.extracted_text_sha256,
+            'body_paragraph_count': extracted.body_paragraph_count,
+            'footnote_count': extracted.footnote_count,
+            'char_count': extracted.char_count,
+        }
+        self._validate_snapshot_meta(disk_meta_payload, snap_id)
+
+        snap_root = self._snapshots_root()
+        with self._write_lock(snap_root, label='Draft snapshot archive directory'):
+            _cleanup_stale_staging_dirs(snap_root)
+            snap_dir = self._snapshot_dir(snap_id)
+            if _lstat_optional(snap_dir) is not None:
+                existing_meta, _, issue_code, issue_msg = self._inspect_snapshot_archive(
+                    snap_id,
+                    expected_sha256=sha256_hex,
+                    expected_byte_size=len(raw_bytes),
+                    expected_format=draft_format,
+                )
+                if issue_code is not None or existing_meta is None:
+                    raise WorkRecordIntegrityError(
+                        f'Existing archived draft snapshot {snap_id!r} failed integrity verification: {issue_msg}'
+                    )
+                _fsync_ordinary_file(snap_dir / existing_meta['archive_filename'], 'Archived draft snapshot file')
+                _fsync_ordinary_file(snap_dir / DRAFT_META_FILENAME, 'Archived draft snapshot metadata')
+                _fsync_dir(snap_dir)
+                self._fsync_archive_dirs(snap_root, label='Draft snapshot archive directory')
+                pass_snapshot = {
+                    'schema_version': SCHEMA_VERSION,
+                    'snapshot_id': snap_id,
+                    'draft_format': draft_format,
+                    'content_sha256': sha256_hex,
+                    'byte_size': len(raw_bytes),
+                    'source_path': display_path,
+                    'raw_filename': leaf_name,
+                    'archive_filename': existing_meta['archive_filename'],
+                    'archived_at': archived_at,
+                    'extracted_text_sha256': extracted.extracted_text_sha256,
+                    'body_paragraph_count': extracted.body_paragraph_count,
+                    'footnote_count': extracted.footnote_count,
+                    'char_count': extracted.char_count,
+                }
+                return {
+                    'snapshot': pass_snapshot,
+                    'extracted': extracted,
+                    'already_archived': True,
+                }
+
+            staging_dir = Path(tempfile.mkdtemp(prefix=f'{_STAGING_PREFIX}{snap_id}-', dir=snap_root))
+            try:
+                staged_raw = staging_dir / archive_filename
+                staged_meta = staging_dir / DRAFT_META_FILENAME
+                raw_fd = _open_ordinary_file(
+                    staged_raw,
+                    os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                    'Staged draft snapshot file',
+                    mode=0o600,
+                )
+                with os.fdopen(raw_fd, 'wb') as raw_stream:
+                    os.fchmod(raw_stream.fileno(), 0o600)
+                    raw_stream.write(raw_bytes)
+                    raw_stream.flush()
+                    os.fsync(raw_stream.fileno())
+                meta_fd = _open_ordinary_file(
+                    staged_meta,
+                    os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                    'Staged draft snapshot metadata',
+                    mode=0o600,
+                )
+                with os.fdopen(meta_fd, 'w', encoding='utf-8') as meta_stream:
+                    os.fchmod(meta_stream.fileno(), 0o600)
+                    json.dump(disk_meta_payload, meta_stream, ensure_ascii=False, indent=2, sort_keys=True)
+                    meta_stream.write('\n')
+                    meta_stream.flush()
+                    os.fsync(meta_stream.fileno())
+                _fsync_dir(staging_dir)
+                os.rename(staging_dir, snap_dir)
+                self._fsync_archive_dirs(snap_root, label='Draft snapshot archive directory')
+            finally:
+                if _lstat_optional(staging_dir) is not None:
+                    shutil.rmtree(staging_dir, ignore_errors=True)
+            pass_snapshot = {
+                **disk_meta_payload,
+                'source_path': display_path,
+                'raw_filename': leaf_name,
+            }
+            return {
+                'snapshot': pass_snapshot,
+                'extracted': extracted,
+                'already_archived': False,
+            }
+
+    def record_draft_capture(self, project_id: str, snapshot_meta: dict[str, Any]) -> dict[str, Any]:
+        """Store a project-scoped baseline capture descriptor under ``_snapshots/_captures/``."""
+        cleaned_pid = validate_identifier(project_id, 'project')
+        snap_id = validate_snapshot_id(snapshot_meta.get('snapshot_id'))
+        snap_root = self._snapshots_root()
+        with self._write_lock(snap_root, label='Draft snapshot archive directory'):
+            captures_root = snap_root / _CAPTURES_DIRNAME
+            _assert_ordinary_dir(captures_root, 'Draft snapshot capture directory')
+            proj_dir = captures_root / cleaned_pid
+            _assert_ordinary_dir(proj_dir, 'Project draft snapshot capture directory')
+            capture_path = proj_dir / f'{snap_id}.json'
+            payload = dict(snapshot_meta)
+            payload['project_id'] = cleaned_pid
+            _atomic_write_json(capture_path, payload)
+            return payload
+
+    def get_draft_capture(self, project_id: str, snapshot_id: str) -> dict[str, Any]:
+        """Read a previously captured project-scoped draft baseline descriptor."""
+        cleaned_pid = validate_identifier(project_id, 'project')
+        snap_id = validate_snapshot_id(snapshot_id)
+
+        def _read(_snap_root: Path) -> dict[str, Any]:
+            captures_root = _snap_root / _CAPTURES_DIRNAME
+            _assert_ordinary_dir(captures_root, 'Draft snapshot capture directory')
+            proj_dir = captures_root / cleaned_pid
+            _assert_ordinary_dir(proj_dir, 'Project draft snapshot capture directory')
+            capture_path = proj_dir / f'{snap_id}.json'
+            if _lstat_optional(capture_path) is None:
+                raise ValueError(
+                    f'No baseline draft snapshot capture {snap_id!r} was recorded for project {cleaned_pid!r}.'
+                )
+            raw = _read_ordinary_bytes(
+                capture_path,
+                'Draft snapshot capture descriptor',
+                max_bytes=MAX_SNAPSHOT_META_BYTES,
+            )
+            parsed = parse_proofread_payload_json(
+                raw.decode('utf-8'),
+                label='Draft snapshot capture descriptor',
+            )
+            if not isinstance(parsed, dict) or parsed.get('project_id') != cleaned_pid:
+                raise ValueError('Draft snapshot capture descriptor does not match project.')
+            validated = self._validate_snapshot_meta(
+                {k: v for k, v in parsed.items() if k in _EXPECTED_SNAPSHOT_META_KEYS},
+                snap_id,
+            )
+            validated['source_path'] = str(parsed.get('source_path') or '')
+            validated['raw_filename'] = str(parsed.get('raw_filename') or '')
+            return validated
+
+        return self._read_snapshots_synchronized(_read)
+
+    def read_archived_snapshot(
+        self,
+        snapshot_id: str,
+        *,
+        expected_sha256: str | None = None,
+        expected_byte_size: int | None = None,
+        draft_format: str | None = None,
+    ) -> tuple[dict[str, Any], ExtractedDraft]:
+        """Read and verify an archived byte-identical draft snapshot and return its extracted text."""
+        cleaned_id = validate_snapshot_id(snapshot_id)
+        meta, raw_bytes, code, msg = self._read_snapshots_synchronized(
+            lambda _root: self._inspect_snapshot_archive(
+                cleaned_id,
+                expected_sha256=expected_sha256,
+                expected_byte_size=expected_byte_size,
+                expected_format=draft_format,
+            )
+        )
+        if code is not None or meta is None or raw_bytes is None:
+            raise WorkRecordIntegrityError(msg or f'Archived draft snapshot {cleaned_id!r} failed verification.')
+        use_fmt = draft_format if isinstance(draft_format, str) and draft_format in DRAFT_ARCHIVE_FILENAMES else meta['draft_format']
+        extracted = extract_draft_text(raw_bytes, use_fmt)
+        return meta, extracted
 
     def add_manual_ai_entry(
         self,

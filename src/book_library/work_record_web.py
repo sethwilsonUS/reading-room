@@ -8,12 +8,14 @@ from typing import Any
 from fastapi import HTTPException, Query, Request
 from fastapi.responses import Response
 
+from .agent_checkpoint import PolicyRefusalError
 from .projects import ProjectNotFoundError
 from .ui_models import UiAction, UiError, WorkRecordActivityResponse
 from .work_record import (
     AttachmentNotFoundError,
     ConversationNotFoundError,
     GLOBAL_EXPORT_SCOPE,
+    MAX_ACTOR_NAME,
     MAX_ATTACHMENT_NOTE,
     MAX_ATTACHMENT_SOURCE_LABEL,
     MAX_CONVERSATION_TITLE,
@@ -30,6 +32,7 @@ from .work_record import (
     PartialWorkRecordOperationError,
     WorkRecordIntegrityError,
     conversation_format_label,
+    parse_proofread_payload_json,
 )
 from .work_records import MAX_NOTE
 
@@ -226,6 +229,22 @@ _DELETE_WORK_RECORD_FIELDS: dict[str, dict[str, Any]] = {
     'confirm_project_id': {'type': 'string', 'minLength': 1, 'maxLength': 160},
     'acknowledge_retention_risk': {'type': 'string', 'maxLength': 16},
 }
+_RECORD_PROOFREAD_FIELDS: dict[str, dict[str, Any]] = {
+    'agent_name': {'type': 'string', 'minLength': 1, 'maxLength': MAX_ACTOR_NAME},
+    'draft_path': {'type': 'string', 'minLength': 1, 'maxLength': MAX_SOURCE_PATH},
+    'edits_json': {'type': 'string', 'minLength': 1, 'maxLength': 28_000},
+    'conversation_id': {'type': 'string', 'maxLength': 64},
+    'attachment_id': {'type': 'string', 'maxLength': 160},
+}
+_RECONCILE_PROOFREAD_FIELDS: dict[str, dict[str, Any]] = {
+    'draft_path': {'type': 'string', 'minLength': 1, 'maxLength': MAX_SOURCE_PATH},
+    'pass_id': {'type': 'string', 'maxLength': 160},
+}
+_CONFIRM_PROOFREAD_FIELDS: dict[str, dict[str, Any]] = {
+    'pass_id': {'type': 'string', 'minLength': 1, 'maxLength': 160},
+    'decisions_json': {'type': 'string', 'minLength': 1, 'maxLength': 28_000},
+    'note': {'type': 'string', 'maxLength': MAX_NOTE},
+}
 _ADD_REDACTION_OPENAPI = _conversation_form_openapi(
     _ADD_REDACTION_FIELDS,
     required=['start', 'end'],
@@ -262,6 +281,18 @@ FINGERPRINT_UI_JSON_SCHEMAS: dict[str, dict[str, Any]] = {
         required=['against'],
     ),
 }
+_RECORD_PROOFREAD_OPENAPI = _conversation_form_openapi(
+    _RECORD_PROOFREAD_FIELDS,
+    required=['agent_name', 'draft_path', 'edits_json'],
+)
+_RECONCILE_PROOFREAD_OPENAPI = _conversation_form_openapi(
+    _RECONCILE_PROOFREAD_FIELDS,
+    required=['draft_path'],
+)
+_CONFIRM_PROOFREAD_OPENAPI = _conversation_form_openapi(
+    _CONFIRM_PROOFREAD_FIELDS,
+    required=['pass_id', 'decisions_json'],
+)
 CONVERSATION_UI_JSON_SCHEMAS: dict[str, dict[str, Any]] = {
     'ui_import_work_record_conversation': _conversation_json_action_schema(
         _IMPORT_CONVERSATION_FIELDS,
@@ -288,6 +319,18 @@ REDACTION_UI_JSON_SCHEMAS: dict[str, dict[str, Any]] = {
     'ui_delete_work_record': _conversation_json_action_schema(
         _DELETE_WORK_RECORD_FIELDS,
         required=['confirm', 'confirm_project_id'],
+    ),
+    'ui_record_proofread_pass': _conversation_json_action_schema(
+        _RECORD_PROOFREAD_FIELDS,
+        required=['agent_name', 'draft_path', 'edits_json'],
+    ),
+    'ui_reconcile_proofread_pass': _conversation_json_action_schema(
+        _RECONCILE_PROOFREAD_FIELDS,
+        required=['draft_path'],
+    ),
+    'ui_confirm_proofread_decisions': _conversation_json_action_schema(
+        _CONFIRM_PROOFREAD_FIELDS,
+        required=['pass_id', 'decisions_json'],
     ),
 }
 _ADD_WORK_NOTE_FIELDS: dict[str, dict[str, Any]] = {
@@ -403,6 +446,8 @@ def register_work_record_routes(app, library, page, form, call, identifier):
             return await call(method, *args, **kwargs)
         except (ProjectNotFoundError, ConversationNotFoundError, AttachmentNotFoundError) as exc:
             raise HTTPException(404, str(exc)) from None
+        except PolicyRefusalError:
+            raise
         except WorkRecordIntegrityError as exc:
             raise HTTPException(409, str(exc)) from None
         except PartialWorkRecordOperationError as exc:
@@ -481,6 +526,7 @@ def register_work_record_routes(app, library, page, form, call, identifier):
                     'evidence_attachments': [],
                     'unlinked_evidence_attachments': [],
                     'evidence_history': [],
+                    'proofreading_passes': [],
                     'redactions': [],
                     'redaction_history': [],
                     'export_scopes': [],
@@ -1076,6 +1122,115 @@ def register_work_record_routes(app, library, page, form, call, identifier):
             project_id,
             data.get('format', 'html'),
             export_scope=data.get('export_scope', ''),
+        )
+
+    @app.post(
+        '/projects/{project_id}/work-record/proofread/record',
+        responses=deepcopy(_REDACTION_FORM_HTML_RESPONSES),
+        openapi_extra=deepcopy(_RECORD_PROOFREAD_OPENAPI),
+    )
+    async def record_proofread_pass(request: Request, project_id: str):
+        data = await form(request)
+        agent_name = clean(data.get('agent_name', ''), MAX_ACTOR_NAME)
+        if not agent_name:
+            raise HTTPException(400, 'Provide the local agent name for this proofreading pass.')
+        raw_draft_path = data.get('draft_path', '')
+        if len(raw_draft_path) > MAX_SOURCE_PATH:
+            raise HTTPException(400, f'Please keep this field to {MAX_SOURCE_PATH:,} characters or fewer.')
+        edits_json = data.get('edits_json', '')
+        conversation_id = clean(data.get('conversation_id', ''), 64) or None
+        attachment_id = clean(data.get('attachment_id', ''), 160) or None
+        cleaned_project_id = identifier(project_id)
+        result = await run_mutation(
+            'record_proofread_pass',
+            cleaned_project_id,
+            agent_name=agent_name,
+            draft_path=raw_draft_path,
+            edits_json=edits_json,
+            conversation_id=conversation_id,
+            attachment_id=attachment_id,
+            producer='reading_room_ui',
+        )
+        snap = result['snapshot']
+        edit_count = int(result['edit_count'])
+        comment_count = int(result['comment_count'])
+        return await render_after_saved(
+            request,
+            cleaned_project_id,
+            message=(
+                f"Recorded proofreading pass {result['pass_id']} from {result['agent_name']} "
+                f"with .{snap['draft_format']} draft snapshot ({snap['snapshot_id']}, "
+                f"{edit_count} mechanics {'edit' if edit_count == 1 else 'edits'}, "
+                f"{comment_count} substantive {'comment' if comment_count == 1 else 'comments'})."
+            ),
+            saved_entry=result['draft_snapshot_entry'],
+        )
+
+    @app.post(
+        '/projects/{project_id}/work-record/proofread/reconcile',
+        responses=deepcopy(_REDACTION_FORM_HTML_RESPONSES),
+        openapi_extra=deepcopy(_RECONCILE_PROOFREAD_OPENAPI),
+    )
+    async def reconcile_proofread_pass(request: Request, project_id: str):
+        data = await form(request)
+        raw_draft_path = data.get('draft_path', '')
+        if len(raw_draft_path) > MAX_SOURCE_PATH:
+            raise HTTPException(400, f'Please keep this field to {MAX_SOURCE_PATH:,} characters or fewer.')
+        pass_id = clean(data.get('pass_id', ''), 160) or None
+        cleaned_project_id = identifier(project_id)
+        result = await run_mutation(
+            'reconcile_proofread_pass',
+            cleaned_project_id,
+            draft_path=raw_draft_path,
+            pass_id=pass_id,
+            producer='reading_room_ui',
+        )
+        return await render_after_saved(
+            request,
+            cleaned_project_id,
+            message=(
+                f"Reconciled proofreading pass {result['pass_id']}: "
+                f"{result['adopted_count']} adopted, {result['rejected_count']} rejected, "
+                f"{result['rewritten_count']} rewritten, {result['ambiguous_count']} ambiguous."
+            ),
+            saved_entry=result['entry'],
+        )
+
+    @app.post(
+        '/projects/{project_id}/work-record/proofread/confirm',
+        responses=deepcopy(_REDACTION_FORM_HTML_RESPONSES),
+        openapi_extra=deepcopy(_CONFIRM_PROOFREAD_OPENAPI),
+    )
+    async def confirm_proofread_decisions(request: Request, project_id: str):
+        data = await form(request)
+        pass_id = clean(data.get('pass_id', ''), 160)
+        if not pass_id:
+            raise HTTPException(400, 'Provide the proofreading pass ID to confirm.')
+        raw_decisions = data.get('decisions_json', '')
+        try:
+            parsed_decisions = parse_proofread_payload_json(raw_decisions, label='Editorial decisions JSON')
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        if not isinstance(parsed_decisions, dict):
+            raise HTTPException(400, 'Editorial decisions must be a JSON object mapping edit_id to classification.')
+        note = clean(data.get('note', ''), MAX_NOTE)
+        cleaned_project_id = identifier(project_id)
+        result = await run_mutation(
+            'confirm_proofread_decisions',
+            cleaned_project_id,
+            pass_id=pass_id,
+            decisions=parsed_decisions,
+            note=note,
+            producer='reading_room_ui',
+        )
+        return await render_after_saved(
+            request,
+            cleaned_project_id,
+            message=(
+                f"Confirmed author editorial decisions for pass {result['pass_id']} "
+                f"({result['confirmed_count']} edit(s) confirmed; {result['unresolved_count']} unresolved)."
+            ),
+            saved_entry=result['entry'],
         )
 
     @app.get('/api/work-record/conversations', responses=deepcopy(_CONVERSATION_LIST_RESPONSES))

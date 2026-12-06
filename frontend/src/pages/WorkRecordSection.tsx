@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { apiGet, type Fields, type JsonObject, type UiPage } from '../api';
 import { humanize, number, object, records, text } from './AdminShared';
+import { ProofreadingSection } from './ProofreadingSection';
 
 type RunAction = (
   path: string,
@@ -1149,6 +1150,11 @@ export function WorkRecordSection({
   const manualAiCount = number(summary.manual_ai_count);
   const agentActionCount = number(summary.agent_action_count);
   const convEventCount = number(summary.conversation_link_event_count);
+  const proofreadingPasses = records(workRecord.proofreading_passes);
+  const proofreadPassCount = number(summary.proofread_pass_count) || proofreadingPasses.length;
+  const draftSnapshotCount = number(summary.draft_snapshot_count);
+  const aiRevisionCount = number(summary.ai_revision_count);
+  const editorialDecisionCount = number(summary.editorial_decision_count);
   const linkedTitleCounts = new Map<string, number>();
   for (const conv of linkedConversations) {
     const label = text(conv.title) || text(conv.conversation_id);
@@ -1276,6 +1282,14 @@ export function WorkRecordSection({
             <dt>Evidence attachments</dt>
             <dd>
               {verificationUnavailable ? 'Unavailable (refresh needed)' : linkedAttachments.length}
+            </dd>
+          </div>
+          <div>
+            <dt>Proofreading passes</dt>
+            <dd>
+              {verificationUnavailable
+                ? 'Unavailable (refresh needed)'
+                : `${proofreadPassCount} (${draftSnapshotCount} snapshots, ${aiRevisionCount} AI revisions, ${editorialDecisionCount} editorial decisions)`}
             </dd>
           </div>
           <div>
@@ -3915,6 +3929,20 @@ export function WorkRecordSection({
         )}
       </div>
 
+      <ProofreadingSection
+        projectId={projectId}
+        project={project}
+        workRecord={workRecord}
+        linkedConversations={linkedConversations}
+        enabled={enabled}
+        archived={archived}
+        isTampered={tampered}
+        verificationUnavailable={verificationUnavailable}
+        busy={busy}
+        runAction={runAction}
+        announceError={announceError}
+      />
+
       <div className="work-record-entries">
         <h3 id="work-record-timeline-heading">Recorded entries</h3>
         {verificationUnavailable && entries.length > 0 && (
@@ -3947,6 +3975,10 @@ export function WorkRecordSection({
               const isRedactionEvent =
                 entryType === 'redaction' || entryType === 'redaction_removed';
               const isFingerprintEvent = entryType === 'record_fingerprint_shared';
+              const isProofreadEvent =
+                entryType === 'draft_snapshot' ||
+                entryType === 'ai_revision' ||
+                entryType === 'editorial_decision';
               const eventDate = text(details.event_date);
               const verifiedFields = Array.isArray(details.verified_fields)
                 ? details.verified_fields.map((item) => text(item)).filter(Boolean)
@@ -4289,6 +4321,81 @@ export function WorkRecordSection({
                                 : 'No (author shares manually)'}
                             </dd>
                           </div>
+                        </>
+                      ) : isProofreadEvent ? (
+                        <>
+                          <div>
+                            <dt>Summary</dt>
+                            <dd>{text(entry.summary)}</dd>
+                          </div>
+                          {text(details.pass_id) && (
+                            <div>
+                              <dt>Proofreading pass</dt>
+                              <dd>
+                                <code>{text(details.pass_id)}</code>
+                              </dd>
+                            </div>
+                          )}
+                          {text(details.snapshot_id) && (
+                            <div>
+                              <dt>Snapshot ID</dt>
+                              <dd>
+                                <code>{text(details.snapshot_id)}</code>
+                              </dd>
+                            </div>
+                          )}
+                          {text(details.filename) && (
+                            <div>
+                              <dt>Draft file</dt>
+                              <dd>
+                                <code>{text(details.filename)}</code>
+                                {text(details.draft_format)
+                                  ? ` (${text(details.draft_format).toUpperCase()})`
+                                  : ''}
+                              </dd>
+                            </div>
+                          )}
+                          {text(details.category) && (
+                            <div>
+                              <dt>Category</dt>
+                              <dd>{humanize(text(details.category))}</dd>
+                            </div>
+                          )}
+                          {text(details.before) && (
+                            <div>
+                              <dt>Proposed edit</dt>
+                              <dd>
+                                <code>{text(details.before)}</code> →{' '}
+                                <code>{text(details.after)}</code>
+                              </dd>
+                            </div>
+                          )}
+                          {text(details.comment) && (
+                            <div>
+                              <dt>Substantive comment</dt>
+                              <dd className="policy-text">{text(details.comment)}</dd>
+                            </div>
+                          )}
+                          {text(details.decision_kind) && (
+                            <div>
+                              <dt>Decision kind</dt>
+                              <dd>{humanize(text(details.decision_kind))}</dd>
+                            </div>
+                          )}
+                          {text(details.rule) && (
+                            <div>
+                              <dt>Policy rule</dt>
+                              <dd>
+                                <code>{text(details.rule)}</code>
+                              </dd>
+                            </div>
+                          )}
+                          {text(details.reason) && (
+                            <div>
+                              <dt>Reason</dt>
+                              <dd className="policy-text">{text(details.reason)}</dd>
+                            </div>
+                          )}
                         </>
                       ) : (
                         <>

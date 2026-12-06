@@ -496,7 +496,7 @@ describe('Project work record UI controls', () => {
     );
     expect(screen.getByRole('alert')).toHaveTextContent('could not refresh research history');
     expect(screen.getByText('Refresh needed')).toBeInTheDocument();
-    expect(screen.getAllByText('Unavailable (refresh needed)')).toHaveLength(9);
+    expect(screen.getAllByText('Unavailable (refresh needed)')).toHaveLength(10);
     expect(
       screen.getByText(/Showing the most recently saved entry\. Reload the page/i),
     ).toBeInTheDocument();
@@ -2334,7 +2334,7 @@ describe('Project work record UI controls', () => {
     expect(screen.getByText('Refresh needed')).toBeInTheDocument();
     expect(screen.queryByText('Verified intact')).not.toBeInTheDocument();
     expect(screen.queryByText('Integrity warning — tampering detected')).not.toBeInTheDocument();
-    expect(screen.getAllByText('Unavailable (refresh needed)')).toHaveLength(9);
+    expect(screen.getAllByText('Unavailable (refresh needed)')).toHaveLength(10);
     expect(screen.queryByLabelText('Export redaction scope')).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Delete work record…' })).not.toBeInTheDocument();
 
@@ -3298,5 +3298,292 @@ describe('Project work record UI controls', () => {
     );
     expect(screen.getByRole('button', { name: 'Save revision' })).toBeInTheDocument();
     expect(editTextArea.value).toBe('Newer in-flight typing.');
+  });
+
+  it('displays policy refusal & author override controls, separates mechanics edits from comments, and confirms provisional reconciliations', async () => {
+    const blockedPage = makeProjectPage({
+      project: {
+        effective_ai_policy_restrictions: { forbid_proofreading: true },
+        ai_policy_restriction_sources: { forbid_proofreading: 'course' },
+        active_ai_policy_overrides: [],
+      },
+      work_record: {
+        proofreading_passes: [],
+      },
+    });
+    const unblockedPage = makeProjectPage({
+      project: {
+        effective_ai_policy_restrictions: { forbid_proofreading: false },
+        ai_policy_restriction_sources: { forbid_proofreading: 'overridden' },
+        active_ai_policy_overrides: [
+          {
+            id: 'ov_01',
+            rule: 'forbid_proofreading',
+            reason: 'Instructor permitted local check.',
+            actor: { kind: 'user', id: 'author', name: 'Author' },
+          },
+        ],
+      },
+      work_record: {
+        proofreading_passes: [],
+      },
+      message: 'Recorded author override for Project AI policy rule “forbid_proofreading”.',
+    });
+    const recordedPage = makeProjectPage({
+      project: {
+        effective_ai_policy_restrictions: { forbid_proofreading: false },
+        ai_policy_restriction_sources: { forbid_proofreading: 'overridden' },
+        active_ai_policy_overrides: [
+          {
+            id: 'ov_01',
+            rule: 'forbid_proofreading',
+            reason: 'Instructor permitted local check.',
+            actor: { kind: 'user', id: 'author', name: 'Author' },
+          },
+        ],
+      },
+      work_record: {
+        summary: {
+          total_entries: 4,
+          author_work_count: 1,
+          ai_assistance_count: 2,
+          manual_ai_count: 0,
+          agent_action_count: 2,
+          record_event_count: 1,
+          proofread_pass_count: 1,
+          draft_snapshot_count: 1,
+          ai_revision_count: 2,
+          editorial_decision_count: 0,
+        },
+        proofreading_passes: [
+          {
+            pass_id: 'prpass_01',
+            snapshot_id: 'snap_01',
+            snapshot_date: '2026-12-05',
+            draft_format: 'docx',
+            filename: 'essay.docx',
+            source_path: '/tmp/essay.docx',
+            content_sha256: 'b'.repeat(64),
+            byte_size: 4096,
+            body_paragraph_count: 5,
+            footnote_count: 1,
+            agent_name: 'codex-proofreader',
+            edits: [
+              {
+                edit_id: 'ed_01',
+                category: 'spelling',
+                before: 'teh',
+                after: 'the',
+                anchor: 'Paragraph 1',
+                classification: 'ambiguous',
+                reason: 'Matched two candidate locations; awaiting confirmation.',
+                needs_author_confirmation: true,
+                confirmed: false,
+              },
+            ],
+            comments: [
+              {
+                comment_id: 'cmt_01',
+                topic: 'structure',
+                anchor: 'Section 2',
+                comment: 'Clarify thesis transition.',
+              },
+            ],
+            latest_reconciliation: {
+              current_filename: 'essay_v2.docx',
+              current_sha256: 'c'.repeat(64),
+              adopted_count: 0,
+              rejected_count: 0,
+              rewritten_count: 0,
+              ambiguous_count: 1,
+              unresolved_count: 1,
+              provisional: true,
+            },
+          },
+        ],
+      },
+      message: 'Recorded local proofreading pass prpass_01.',
+    });
+    const confirmedPage = makeProjectPage({
+      project: unblockedPage.data.project as Record<string, unknown>,
+      work_record: {
+        proofreading_passes: [
+          {
+            pass_id: 'prpass_01',
+            snapshot_id: 'snap_01',
+            snapshot_date: '2026-12-05',
+            draft_format: 'docx',
+            filename: 'essay.docx',
+            content_sha256: 'b'.repeat(64),
+            byte_size: 4096,
+            body_paragraph_count: 5,
+            footnote_count: 1,
+            agent_name: 'codex-proofreader',
+            edits: [
+              {
+                edit_id: 'ed_01',
+                category: 'spelling',
+                before: 'teh',
+                after: 'the',
+                classification: 'adopted',
+                needs_author_confirmation: false,
+                confirmed: true,
+              },
+            ],
+            comments: [
+              {
+                comment_id: 'cmt_01',
+                topic: 'structure',
+                anchor: 'Section 2',
+                comment: 'Clarify thesis transition.',
+              },
+            ],
+            latest_reconciliation: {
+              current_filename: 'essay_v2.docx',
+              current_sha256: 'c'.repeat(64),
+              adopted_count: 1,
+              rejected_count: 0,
+              rewritten_count: 0,
+              ambiguous_count: 0,
+              unresolved_count: 0,
+              provisional: false,
+            },
+          },
+        ],
+      },
+      message:
+        'Confirmed author editorial decisions for pass prpass_01 (1 edit(s) confirmed; 0 unresolved).',
+    });
+
+    const { requests } = renderWithMockFetch(
+      <ProjectDetailPage />,
+      blockedPage,
+      '/projects/project_01',
+      (url) => {
+        if (url.endsWith('/ai-policy/overrides')) return Response.json(unblockedPage);
+        if (url.endsWith('/work-record/proofread/record')) return Response.json(recordedPage);
+        if (url.endsWith('/work-record/proofread/confirm')) return Response.json(confirmedPage);
+        return Response.json(blockedPage);
+      },
+    );
+
+    // 1. Blocked state hides agent record form and surfaces override form
+    expect(
+      await screen.findByText(/BYO-agent proofreading blocked by Project AI policy/i),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Record proofreading pass' }),
+    ).not.toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('Author override reason'), {
+      target: { value: 'Instructor permitted local check.' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Record author override' }));
+
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Record proofreading pass' })).toBeInTheDocument(),
+    );
+
+    // 2. Record a pass -> renders mechanics edits strictly separated from substantive comments + provisional notice
+    fireEvent.change(screen.getByLabelText('Agent name'), {
+      target: { value: 'codex-proofreader' },
+    });
+    fireEvent.change(screen.getByLabelText(/Exported draft path/), {
+      target: { value: '/tmp/essay.docx' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Record proofreading pass' }));
+
+    await waitFor(() =>
+      expect(screen.getByText('Proposed mechanics edits (1)')).toBeInTheDocument(),
+    );
+    expect(screen.getByText('Substantive comments (1)')).toBeInTheDocument();
+    expect(
+      screen.getByText(/observed wording matches do not establish author intent/i),
+    ).toBeInTheDocument();
+
+    // 3. Author confirms ambiguous edit -> moves focus cleanly when confirm form unmounts
+    fireEvent.change(screen.getByLabelText(/Decision for ed_01/i), {
+      target: { value: 'adopted' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm editorial decisions' }));
+
+    await waitFor(() => expect(screen.getByText('Author confirmed')).toBeInTheDocument());
+    const confirmReq = requests.find((r) => r.path.endsWith('/work-record/proofread/confirm'));
+    expect(confirmReq?.fields.decisions_json).toBe(JSON.stringify({ ed_01: 'adopted' }));
+    expect(screen.getByRole('status')).toHaveTextContent('Confirmed author editorial decisions');
+  });
+
+  it('offers only active blocking rules in override selector and disambiguates whitespace-only proposals', () => {
+    const partialOverridePage = makeProjectPage({
+      project: {
+        effective_ai_policy_restrictions: {
+          forbid_proofreading: false,
+          forbid_all_ai: true,
+        },
+        ai_policy_restriction_sources: {
+          forbid_proofreading: 'overridden',
+          forbid_all_ai: 'course',
+        },
+        active_ai_policy_overrides: [
+          {
+            id: 'ov_01',
+            rule: 'forbid_proofreading',
+            reason: 'Proofreading approved.',
+            actor: { kind: 'user', id: 'author', name: 'Author' },
+          },
+        ],
+      },
+      work_record: {
+        proofreading_passes: [
+          {
+            pass_id: 'prpass_ws',
+            snapshot_id: 'snap_ws',
+            snapshot_date: '2026-12-05',
+            draft_format: 'txt',
+            filename: 'ws.txt',
+            content_sha256: 'd'.repeat(64),
+            byte_size: 42,
+            body_paragraph_count: 1,
+            footnote_count: 0,
+            agent_name: 'codex',
+            edits: [
+              {
+                edit_id: 'ed_ws',
+                category: 'punctuation',
+                before: '  ',
+                after: '',
+                classification: 'adopted',
+                needs_author_confirmation: false,
+                confirmed: true,
+              },
+            ],
+            comments: [],
+            latest_reconciliation: {
+              adopted_count: 1,
+              rejected_count: 0,
+              rewritten_count: 0,
+              ambiguous_count: 0,
+              unresolved_count: 0,
+              provisional: false,
+            },
+          },
+        ],
+      },
+    });
+
+    renderWithMockFetch(<ProjectDetailPage />, partialOverridePage, '/projects/project_01', () =>
+      Response.json(partialOverridePage),
+    );
+
+    const ruleSelect = screen.getByLabelText('Policy rule to override');
+    const options = within(ruleSelect).getAllByRole('option');
+    expect(options).toHaveLength(1);
+    expect(options[0]).toHaveValue('forbid_all_ai');
+
+    expect(screen.getByLabelText('whitespace (2 characters)')).toBeInTheDocument();
+    expect(screen.getByLabelText('empty string')).toBeInTheDocument();
+    expect(
+      screen.getByText(/Author editorial decision summary \(no diff comparison recorded yet\)/),
+    ).toBeInTheDocument();
   });
 });

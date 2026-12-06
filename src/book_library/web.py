@@ -202,7 +202,14 @@ def create_app(library: Library | None = None, *, enable_intake_worker: bool | N
             ))
         return secure_response(error_response(request, 507, str(exc), "Not enough free disk space"))
 
+    from .agent_checkpoint import PolicyRefusalError
     from .work_record import WorkRecordIntegrityError
+
+    @app.exception_handler(PolicyRefusalError)
+    async def policy_refusal_error(request: Request, exc: PolicyRefusalError) -> Any:
+        if request.url.path.startswith("/api/"):
+            return secure_response(JSONResponse(exc.to_error_payload(), status_code=403))
+        return secure_response(error_response(request, 403, str(exc), "Project AI policy refused"))
 
     @app.exception_handler(WorkRecordIntegrityError)
     async def work_record_integrity_error(request: Request, exc: WorkRecordIntegrityError) -> Any:

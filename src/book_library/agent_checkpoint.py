@@ -748,6 +748,12 @@ _WORK_RECORD_DETAIL_PROSE_FIELDS: tuple[str, ...] = (
     'reason',
     'source',
     'source_label',
+    'before',
+    'after',
+    'anchor',
+    'context',
+    'comment',
+    'observed_text',
 )
 
 
@@ -968,6 +974,9 @@ class AgentCheckpoint:
         elif command_name in ('cite', 'cite-unit', 'cite-selection', 'zotero'):
             if eff['forbid_citation_drafting']:
                 self._refuse_project_rule(command_name, 'forbid_citation_drafting')
+        elif command_name in ('snapshot-draft', 'record-proofread', 'reconcile-proofread'):
+            if eff['forbid_proofreading']:
+                self._refuse_project_rule(command_name, 'forbid_proofreading')
         elif command_name == 'usage_record':
             if eff['forbid_record_use']:
                 self._refuse_project_rule(command_name, 'forbid_record_use')
@@ -3589,6 +3598,17 @@ class AgentCheckpoint:
                 max_chars,
             )
             any_clipped = any_clipped or clipped_details
+            raw_outcomes = details.get('outcomes')
+            if isinstance(raw_outcomes, list):
+                for outcome in raw_outcomes:
+                    if isinstance(outcome, dict):
+                        out_clipped, out_used = _clip_text_fields_in_budget(
+                            outcome,
+                            ('observed_text', 'before', 'after'),
+                            max(0, max_chars - used),
+                        )
+                        any_clipped = any_clipped or out_clipped
+                        used += out_used
         summary = entry.get('summary')
         if isinstance(summary, str) and len(summary) > max_chars:
             if max_chars <= 0:
@@ -3996,7 +4016,79 @@ class AgentCheckpoint:
                 _, used = _clip_text_fields_in_budget(latest_fp, ('note',), remaining)
                 budget[bucket_key] = budget.get(bucket_key, 0) + used
 
-        result['bounded'] = any_bounded
+        passes = result.get('proofreading_passes')
+        if isinstance(passes, list) and proj_cap is not None:
+            bucket_key = '__unresolved__'
+            cap_reason = f'Bounded excerpt enforced by Project AI policy: at most {proj_cap} characters per agent call.'
+            for p_item in passes:
+                if not isinstance(p_item, dict):
+                    continue
+                edits_list = p_item.get('edits')
+                if isinstance(edits_list, list):
+                    for edit_item in edits_list:
+                        if not isinstance(edit_item, dict):
+                            continue
+                        if any(
+                            isinstance(edit_item.get(f), str) and edit_item[f]
+                            for f in ('before', 'after', 'anchor', 'context', 'note', 'observed_text')
+                        ):
+                            any_bounded = True
+                            if cap_reason not in bound_reasons:
+                                bound_reasons.append(cap_reason)
+                        rem = max(0, proj_cap - budget.get(bucket_key, 0))
+                        _, used = _clip_text_fields_in_budget(
+                            edit_item,
+                            ('before', 'after', 'anchor', 'context', 'note', 'observed_text'),
+                            rem,
+                        )
+                        budget[bucket_key] = budget.get(bucket_key, 0) + used
+                comments_list = p_item.get('comments')
+                if isinstance(comments_list, list):
+                    for comment_item in comments_list:
+                        if not isinstance(comment_item, dict):
+                            continue
+                        if any(
+                            isinstance(comment_item.get(f), str) and comment_item[f]
+                            for f in ('comment', 'anchor', 'topic')
+                        ):
+                            any_bounded = True
+                            if cap_reason not in bound_reasons:
+                                bound_reasons.append(cap_reason)
+                        rem = max(0, proj_cap - budget.get(bucket_key, 0))
+                        _, used = _clip_text_fields_in_budget(
+                            comment_item,
+                            ('comment', 'anchor', 'topic'),
+                            rem,
+                        )
+                        budget[bucket_key] = budget.get(bucket_key, 0) + used
+                rec_targets: list[dict[str, Any]] = []
+                recs = p_item.get('reconciliations')
+                if isinstance(recs, list):
+                    rec_targets.extend(r for r in recs if isinstance(r, dict))
+                latest_r = p_item.get('latest_reconciliation')
+                if isinstance(latest_r, dict):
+                    rec_targets.append(latest_r)
+                for rec_item in rec_targets:
+                    rec_outcomes = rec_item.get('outcomes')
+                    if isinstance(rec_outcomes, list):
+                        for outcome in rec_outcomes:
+                            if not isinstance(outcome, dict):
+                                continue
+                            if any(
+                                isinstance(outcome.get(f), str) and outcome[f]
+                                for f in ('observed_text', 'before', 'after')
+                            ):
+                                any_bounded = True
+                                if cap_reason not in bound_reasons:
+                                    bound_reasons.append(cap_reason)
+                            rem = max(0, proj_cap - budget.get(bucket_key, 0))
+                            _, used = _clip_text_fields_in_budget(
+                                outcome,
+                                ('observed_text', 'before', 'after'),
+                                rem,
+                            )
+                            budget[bucket_key] = budget.get(bucket_key, 0) + used
+
         if proj_cap is not None:
             remaining_proj = max(0, proj_cap - budget.get('__unresolved__', 0))
             for list_key in ('work_notes', 'pending_work_notes'):
@@ -4058,6 +4150,34 @@ class AgentCheckpoint:
                 if any_bounded
                 else None
             )
+        )
+        return result
+
+    def apply_proofread_reconciliation_bounds(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Apply Project AI policy excerpt bounds to agent-mode ``reconcile-proofread`` output."""
+        proj_cap = self._project_excerpt_cap()
+        if proj_cap is None:
+            return payload
+        result = copy.deepcopy(payload)
+        remaining = proj_cap
+        outcomes = result.get('outcomes')
+        if isinstance(outcomes, list):
+            for outcome in outcomes:
+                if not isinstance(outcome, dict):
+                    continue
+                _, used = _clip_text_fields_in_budget(
+                    outcome,
+                    ('observed_text', 'before', 'after'),
+                    remaining,
+                )
+                remaining = max(0, remaining - used)
+        entry = result.get('entry')
+        if isinstance(entry, dict):
+            _, used = self._bound_work_record_entry_dict(entry, remaining)
+            remaining = max(0, remaining - used)
+        result['bounded'] = True
+        result['bound_reason'] = (
+            f'Bounded excerpt enforced by Project AI policy: at most {proj_cap} characters per agent call.'
         )
         return result
 

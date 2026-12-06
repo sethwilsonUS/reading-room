@@ -1888,6 +1888,230 @@ export function SeriesDetailPage() {
   );
 }
 
+const POLICY_RULE_LABELS: Record<string, string> = {
+  forbid_all_ai: 'Forbid all agent AI commands',
+  forbid_proofreading: 'Forbid BYO-agent proofreading passes',
+  forbid_search: 'Forbid agent search',
+  forbid_semantic_search: 'Forbid agent semantic search',
+  forbid_reading: 'Forbid agent passage reading',
+  forbid_contents: 'Forbid agent contents listing',
+  forbid_citation_drafting: 'Forbid agent citation drafting',
+  forbid_record_use: 'Forbid agent research-use recording',
+};
+
+const POLICY_SOURCE_LABELS: Record<string, string> = {
+  course: 'Course syllabus',
+  project: 'Project rule',
+  course_and_project: 'Course & Project',
+  overridden: 'Overridden by author',
+  none: 'Allowed',
+};
+
+function ProjectAiPolicyRestrictionsPanel({
+  project,
+  archived,
+  s,
+}: {
+  project: JsonObject;
+  archived: boolean;
+  s: ReturnType<typeof useProjectsPage>;
+}) {
+  const projectId = text(project.id);
+  const encodedId = encodeURIComponent(projectId);
+  const effective = object(project.effective_ai_policy_restrictions);
+  const sources = object(project.ai_policy_restriction_sources);
+  const overrides = records(project.active_ai_policy_overrides);
+
+  const activeRestrictions = Object.entries(effective).filter(([, active]) => active === true);
+  const blockedRule =
+    effective.forbid_all_ai === true
+      ? 'forbid_all_ai'
+      : effective.forbid_proofreading === true
+        ? 'forbid_proofreading'
+        : '';
+
+  const [selectedRule, setSelectedRule] = useState(blockedRule || 'forbid_proofreading');
+  const [overrideReason, setOverrideReason] = useState('');
+  const [revokeReasons, setRevokeReasons] = useState<Record<string, string>>({});
+  const headingRef = useRef<HTMLHeadingElement>(null);
+
+  const availableRules = activeRestrictions.map(([rule]) => rule);
+  const effectiveRule = availableRules.includes(selectedRule)
+    ? selectedRule
+    : availableRules[0] || '';
+
+  if (activeRestrictions.length === 0 && overrides.length === 0) {
+    return null;
+  }
+
+  return (
+    <aside
+      className="notice policy-box project-policy-restrictions"
+      aria-labelledby="project-policy-restrictions-heading"
+    >
+      <h2 id="project-policy-restrictions-heading" ref={headingRef} tabIndex={-1}>
+        Project AI policy rules and author overrides
+      </h2>
+      {blockedRule ? (
+        <p className="policy-text">
+          <strong>Proofreading status:</strong> Blocked by active rule <code>{blockedRule}</code>{' '}
+          (source:{' '}
+          {POLICY_SOURCE_LABELS[text(sources[blockedRule], 'none')] ??
+            humanize(text(sources[blockedRule]))}
+          ). Agent runs cannot record an override on the author’s behalf.
+        </p>
+      ) : (
+        <p className="policy-text">
+          <strong>Proofreading status:</strong> Allowed under current Project AI policy rules.
+        </p>
+      )}
+
+      {activeRestrictions.length > 0 && (
+        <ul className="project-policy-rules-list">
+          {activeRestrictions.map(([rule]) => {
+            const source = text(sources[rule], 'none');
+            return (
+              <li key={rule}>
+                <code>{rule}</code> — {POLICY_RULE_LABELS[rule] ?? humanize(rule)} (
+                {POLICY_SOURCE_LABELS[source] ?? humanize(source)})
+              </li>
+            );
+          })}
+        </ul>
+      )}
+
+      {overrides.length > 0 && (
+        <div className="project-policy-overrides">
+          <h3>Active author overrides</h3>
+          <ul className="project-policy-overrides-list">
+            {overrides.map((item) => {
+              const overrideId = text(item.id);
+              const rule = text(item.rule);
+              const reason = text(item.reason);
+              const actor = object(item.actor);
+              const revokeReason = revokeReasons[overrideId] ?? '';
+              return (
+                <li key={overrideId} className="project-policy-override-item">
+                  <p>
+                    <code>{overrideId}</code> overrides <code>{rule}</code> — “{reason}” (recorded
+                    by {text(actor.name, 'Author')})
+                  </p>
+                  {!archived && (
+                    <form
+                      className="inline-edit-form"
+                      onSubmit={(event) => {
+                        event.preventDefault();
+                        if (s.busy) return;
+                        void s.runAction(
+                          `/projects/${encodedId}/ai-policy/overrides/revoke`,
+                          {
+                            override_id: overrideId,
+                            reason: revokeReason.trim(),
+                          },
+                          {
+                            onSuccess: () => {
+                              setRevokeReasons((prev) => {
+                                if ((prev[overrideId] ?? '') !== revokeReason) return prev;
+                                const next = { ...prev };
+                                delete next[overrideId];
+                                return next;
+                              });
+                            },
+                            focusFallback: () => headingRef.current,
+                          },
+                        );
+                      }}
+                    >
+                      <label htmlFor={`revoke-reason-${overrideId}`}>
+                        Revoke reason for {overrideId} <span className="optional">(optional)</span>
+                      </label>
+                      <input
+                        id={`revoke-reason-${overrideId}`}
+                        type="text"
+                        maxLength={2000}
+                        value={revokeReason}
+                        onChange={(event) => {
+                          const val = event.target.value;
+                          setRevokeReasons((prev) => ({ ...prev, [overrideId]: val }));
+                        }}
+                      />
+                      <button type="submit" aria-disabled={s.busy}>
+                        Revoke override {overrideId}
+                      </button>
+                    </form>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      )}
+
+      {!archived && blockedRule && (
+        <form
+          className="projects-subform project-policy-override-form"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (s.busy) return;
+            const submittedReason = overrideReason;
+            if (!submittedReason.trim()) {
+              s.announceError('Provide an author override reason before submitting.');
+              return;
+            }
+            void s.runAction(
+              `/projects/${encodedId}/ai-policy/overrides`,
+              {
+                rule: effectiveRule,
+                reason: submittedReason.trim(),
+              },
+              {
+                onSuccess: () => {
+                  setOverrideReason((cur) => (cur === submittedReason ? '' : cur));
+                },
+                focusFallback: () => headingRef.current,
+              },
+            );
+          }}
+        >
+          <h3>Record author override</h3>
+          <p className="hint">
+            Record an explicit author-approved exception only when permitted by your course or
+            editorial guidelines.
+          </p>
+          <label htmlFor="project-override-rule">Policy rule to override</label>
+          <select
+            id="project-override-rule"
+            name="rule"
+            value={effectiveRule}
+            onChange={(event) => setSelectedRule(event.target.value)}
+          >
+            {availableRules.map((rule) => (
+              <option key={rule} value={rule}>
+                {rule} — {POLICY_RULE_LABELS[rule] ?? humanize(rule)}
+              </option>
+            ))}
+          </select>
+          <label htmlFor="project-override-reason">Author override reason</label>
+          <input
+            id="project-override-reason"
+            name="reason"
+            type="text"
+            maxLength={2000}
+            value={overrideReason}
+            onChange={(event) => setOverrideReason(event.target.value)}
+            placeholder="Instructor approved local proofreading check"
+          />
+          <div className="form-actions">
+            <button type="submit" aria-disabled={s.busy}>
+              Record author override
+            </button>
+          </div>
+        </form>
+      )}
+    </aside>
+  );
+}
+
 function ProjectDetailContent({
   project,
   usageEntries,
@@ -1980,6 +2204,13 @@ function ProjectDetailContent({
           </p>
         </aside>
       )}
+
+      <ProjectAiPolicyRestrictionsPanel
+        key={`policy-${projectId}`}
+        project={project}
+        archived={archived}
+        s={s}
+      />
 
       <section className="projects-section" aria-labelledby="project-details-heading">
         <h2 id="project-details-heading">Project details</h2>
