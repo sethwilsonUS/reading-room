@@ -169,6 +169,18 @@ def _apply_extraction_state(file_record, cache_name, extraction):
         file_record.update(state='ready',cache=cache_name,error=None)
 
 
+def _record_extracted_isbns(cat, file_record, extraction):
+    from .review_assessments import extraction_metadata_isbns
+
+    fid = file_record.get('id')
+    if not isinstance(fid, str) or not fid:
+        return
+    cat.setdefault('extracted_isbns', {})[fid] = {
+        'sha256': file_record.get('sha256') or '',
+        'isbns': extraction_metadata_isbns(extraction),
+    }
+
+
 class Library:
     def __init__(self,root=None,*,free_space=None,ocr_backend=None):
         self.root=Path(root or os.environ.get('LIBRARY_ROOT') or default_library_root()).expanduser().resolve()
@@ -755,6 +767,7 @@ class Library:
                         with gzip.open(tmp,'wt',encoding='utf-8') as out: json.dump(data,out,ensure_ascii=False)
                         os.replace(tmp,cache); extracted+=1
                         _apply_extraction_state(f,cache.name,data)
+                        _record_extracted_isbns(cat,f,data)
                         if f.get('state')=='failed':
                             errors.append({'path':source,'error':f['error']})
                     elif Path(source).suffix.lower()=='.pdf' or not f.get('state'):
@@ -768,11 +781,13 @@ class Library:
                                 with gzip.open(tmp,'wt',encoding='utf-8') as out: json.dump(data,out,ensure_ascii=False)
                                 os.replace(tmp,cache); extracted+=1
                             _apply_extraction_state(f,cache.name,data)
+                            _record_extracted_isbns(cat,f,data)
                         except (OSError,EOFError,ValueError,TypeError,KeyError,zlib.error):
                             data=extract_file(Path(source),ocr_backend=self._ocr_backend,ocr_cache_dir=self.state/'ocr',pdf_sha256=sha); tmp=cache.with_suffix('.tmp')
                             with gzip.open(tmp,'wt',encoding='utf-8') as out: json.dump(data,out,ensure_ascii=False)
                             os.replace(tmp,cache); extracted+=1
                             _apply_extraction_state(f,cache.name,data)
+                            _record_extracted_isbns(cat,f,data)
                         if f.get('state')=='failed':
                             errors.append({'path':source,'error':f['error']})
                     else:
@@ -928,6 +943,7 @@ class Library:
                                 with gzip.open(tmp,'wt',encoding='utf-8') as out: json.dump(cached,out,ensure_ascii=False)
                                 os.replace(tmp,cache);extracted+=1
                                 _apply_extraction_state(f,cache.name,cached)
+                                _record_extracted_isbns(cat,f,cached)
                                 if f.get('state')=='failed':
                                     errors.append({'path':f['path'],'error':f['error']})
                             except Exception as exc:

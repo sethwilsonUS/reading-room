@@ -217,7 +217,7 @@ def test_cli_course_show_with_holdings_filters_missing_uses_opf_isbn_and_enforce
     monkeypatch,
 ):
     from zipfile import ZipFile
-    from book_library import ai_permissions, intake_provenance
+    from book_library import ai_permissions, intake_provenance, projects as projects_mod
     from book_library.service import Library
     from test_service import docx
 
@@ -308,9 +308,19 @@ def test_cli_course_show_with_holdings_filters_missing_uses_opf_isbn_and_enforce
     assert empty_shown['holdings']['summary']['total_readings'] == 0
     assert scan_calls == []
 
-    # Restore permission loader while keeping the block-scan spy.
+    # Restore permission loader while keeping the block-scan spy, and verify
+    # newly indexed EPUBs do not decompress full extraction caches during holdings lookup.
     monkeypatch.undo()
     monkeypatch.setattr(intake_provenance, '_printed_page_status_by_work', _spy_scan)
+    monkeypatch.setattr(
+        projects_mod.gzip,
+        'open',
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError('should not decompress extraction caches for indexed books')),
+    )
+
+    cat_indexed = json.loads(cat_path.read_text(encoding='utf-8'))
+    epub_files = [f for f in cat_indexed['files'].values() if f.get('work_id') == epub_work_id]
+    assert cat_indexed['extracted_isbns'][epub_files[0]['id']]['isbns'] == ['9780131103627']
 
     _cmd(root, 'course', 'reading-add', course['id'], '--title', 'Completely Other', '--author', 'Nobody', '--isbn', '978-0-13-110362-7')
     _cmd(root, 'course', 'reading-add', course['id'], '--title', 'Harbor Signals', '--author', 'Marcus Holt')
@@ -352,6 +362,123 @@ def test_cli_course_show_with_holdings_filters_missing_uses_opf_isbn_and_enforce
 
     # Block scan was scoped strictly to candidate matched/related works.
     assert scan_calls == [{epub_work_id}]
+
+
+def test_cli_course_show_with_holdings_respects_cleared_credits_and_legacy_extraction_fallback(
+    tmp_path,
+    monkeypatch,
+):
+    from zipfile import ZipFile
+    from book_library import projects as projects_mod
+    from book_library.service import Library
+    from test_service import docx
+
+    root = tmp_path / 'books'
+    # 1. Book with superseded catalog author/editor metadata cleared by bibliography curation.
+    cleared_path = docx(
+        root / 'Author, Old - Cleared Credits' / 'Cleared Credits.docx',
+        [('Heading1', 'Chapter 1'), 'Opening prose for cleared credits.'],
+    )
+    assert cleared_path.is_file()
+
+    # 2. Legacy EPUB whose catalog file record omits extracted_isbns.
+    epub_dir = root / 'Vance, Elena - Legacy Harbor'
+    epub_dir.mkdir(parents=True)
+    epub_path = epub_dir / 'Legacy Harbor.epub'
+    opf = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">'
+        '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
+        '<dc:title>Legacy Harbor</dc:title>'
+        '<dc:creator>Elena Vance</dc:creator>'
+        '<dc:identifier id="uid">urn:isbn:978-0-13-110362-7</dc:identifier>'
+        '</metadata>'
+        '<manifest><item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest>'
+        '<spine><itemref idref="ch1"/></spine>'
+        '</package>'
+    )
+    ch1 = '<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Ch1</title></head><body><p>Legacy harbor bells.</p></body></html>'
+    with ZipFile(epub_path, 'w') as zf:
+        zf.writestr('mimetype', 'application/epub+zip')
+        zf.writestr('META-INF/container.xml', '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>')
+        zf.writestr('OEBPS/content.opf', opf)
+        zf.writestr('OEBPS/ch1.xhtml', ch1)
+
+    lib = Library(root)
+    lib.sync(semantic=False)
+    cleared_wid = next(w['id'] for w in lib.books() if 'Cleared Credits' in w['title'])
+    legacy_wid = next(w['id'] for w in lib.books() if w['id'] != cleared_wid)
+
+    cat_path = lib.state / 'catalog.json'
+    cat_data = json.loads(cat_path.read_text(encoding='utf-8'))
+    cat_data['works'][cleared_wid]['author'] = 'Old Catalog Author'
+    cat_data['works'][cleared_wid]['contributors'] = [
+        {'name': 'Old Catalog Author', 'role': 'author'},
+        {'name': 'Old Catalog Editor', 'role': 'editor'},
+    ]
+    cat_data['works'][cleared_wid].setdefault('metadata', {}).update({
+        'authors': ['Old Metadata Author'],
+        'editors': ['Old Metadata Editor'],
+    })
+    cat_data['works'][legacy_wid].setdefault('metadata', {}).update({'editors': ['Superseded Editor']})
+    for file_rec in cat_data['files'].values():
+        if file_rec.get('work_id') == legacy_wid:
+            (cat_data.get('extracted_isbns') or {}).pop(file_rec['id'], None)
+    cat_path.write_text(json.dumps(cat_data), encoding='utf-8')
+
+    # Explicitly clear authors and editors on cleared_wid; replace editors on legacy_wid.
+    lib.annotate(
+        cleared_wid,
+        {
+            'field': 'bibliography',
+            'value': {'title': 'Cleared Credits', 'authors': [], 'editors': None},
+            'origin': 'user',
+            'status': 'confirmed',
+            'evidence': 'Anonymous work confirmed.',
+        },
+    )
+    lib.annotate(
+        legacy_wid,
+        {
+            'field': 'bibliography',
+            'value': {'title': 'Legacy Harbor', 'authors': [{'literal': 'Elena Vance'}], 'editors': [{'literal': 'Marcus Holt'}]},
+            'origin': 'user',
+            'status': 'confirmed',
+            'evidence': 'Verified title page.',
+        },
+    )
+
+    course = _cmd(root, 'course', 'create', '--term', 'Spring 2027', '--title', 'Credit & Legacy Check')
+    _cmd(root, 'course', 'reading-add', course['id'], '--title', 'Cleared Credits', '--author', 'Old Catalog Author')
+    _cmd(root, 'course', 'reading-add', course['id'], '--title', 'Cleared Credits', '--author', 'Old Catalog Editor')
+    _cmd(root, 'course', 'reading-add', course['id'], '--title', 'Cleared Credits', '--author', 'Old Metadata Author')
+    _cmd(root, 'course', 'reading-add', course['id'], '--title', 'Legacy Harbor', '--author', 'Superseded Editor')
+    _cmd(root, 'course', 'reading-add', course['id'], '--title', 'Legacy Harbor', '--author', 'Marcus Holt')
+    _cmd(root, 'course', 'reading-add', course['id'], '--title', 'Other Title', '--author', 'Nobody', '--isbn', '978-0-13-110362-7')
+
+    opened_caches: list[str] = []
+    orig_gzip_open = projects_mod.gzip.open
+
+    def _spy_gzip_open(path, *args, **kwargs):
+        opened_caches.append(str(path))
+        return orig_gzip_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(projects_mod.gzip, 'open', _spy_gzip_open)
+    shown = _cmd(root, 'course', 'show', course['id'], '--with-holdings')
+    readings = shown['holdings']['readings']
+    old_auth, old_ed, old_meta_auth, superseded_ed, current_ed, legacy_isbn = readings
+
+    assert old_auth['matched'] is False
+    assert old_ed['matched'] is False
+    assert old_meta_auth['matched'] is False
+    assert superseded_ed['matched'] is False
+    assert current_ed['matched'] is True
+    assert current_ed['match_basis'] == 'title_editor'
+    assert legacy_isbn['matched'] is True
+    assert legacy_isbn['match_basis'] == 'isbn'
+    assert legacy_isbn['matches'][0]['work_id'] == legacy_wid
+    # Only the legacy file lacking extracted_isbns fell back to reading its extraction cache.
+    assert len(opened_caches) == 1
 
 
 def test_cli_main_json_outputs_and_clean_errors(tmp_path, monkeypatch, capsys):

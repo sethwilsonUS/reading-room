@@ -790,8 +790,9 @@ def _contributor_names_by_role(value: Any) -> tuple[list[str], list[str]]:
 def _extraction_metadata_isbns(
     lib,
     available_files: list[dict[str, Any]],
-    normalize_isbn,
 ) -> set[str]:
+    from .review_assessments import extraction_metadata_isbns
+
     found: set[str] = set()
     state_dir = Path(lib.state)
     for file_rec in available_files:
@@ -806,25 +807,7 @@ def _extraction_metadata_isbns(
                 extraction = json.load(handle, parse_constant=reject_json_constant)
         except (OSError, ValueError, TypeError, EOFError, RecursionError, zlib.error):
             continue
-        if not isinstance(extraction, dict):
-            continue
-        ext_meta = extraction.get('metadata')
-        if not isinstance(ext_meta, dict):
-            continue
-        raw_candidates: list[Any] = [ext_meta.get('isbn')]
-        pkg_props = ext_meta.get('package_properties')
-        if isinstance(pkg_props, dict) and pkg_props.get('identifier'):
-            raw_candidates.append(pkg_props.get('identifier'))
-        for pkg in ext_meta.get('packages') or ():
-            if isinstance(pkg, dict):
-                for prop in pkg.get('properties') or ():
-                    if isinstance(prop, dict) and prop.get('name') == 'identifier':
-                        raw_candidates.append(prop.get('value'))
-        for raw in raw_candidates:
-            if isinstance(raw, (str, int)) and not isinstance(raw, bool):
-                parsed = normalize_isbn(str(raw))
-                if parsed:
-                    found.add(parsed)
+        found.update(extraction_metadata_isbns(extraction))
     return found
 
 
@@ -836,6 +819,7 @@ def _work_isbns(
     *,
     lib=None,
     available_files: list[dict[str, Any]] | None = None,
+    catalog_extracted_isbns: dict[str, Any] | None = None,
     include_extraction: bool = False,
 ) -> set[str]:
     bib = eff_work.get('bibliography') if isinstance(eff_work.get('bibliography'), dict) else {}
@@ -868,8 +852,25 @@ def _work_isbns(
             parsed = normalize_isbn(str(raw))
             if parsed:
                 found.add(parsed)
-    if include_extraction and lib is not None and available_files:
-        found.update(_extraction_metadata_isbns(lib, available_files, normalize_isbn))
+    legacy_files: list[dict[str, Any]] = []
+    extracted_map = catalog_extracted_isbns if isinstance(catalog_extracted_isbns, dict) else {}
+    for file_rec in available_files or ():
+        fid = file_rec.get('id')
+        entry = extracted_map.get(fid) if isinstance(fid, str) else None
+        if (
+            isinstance(entry, dict)
+            and entry.get('sha256') == (file_rec.get('sha256') or '')
+            and isinstance(entry.get('isbns'), list)
+        ):
+            for raw in entry['isbns']:
+                if isinstance(raw, (str, int)) and not isinstance(raw, bool):
+                    parsed = normalize_isbn(str(raw))
+                    if parsed:
+                        found.add(parsed)
+        else:
+            legacy_files.append(file_rec)
+    if include_extraction and lib is not None and legacy_files:
+        found.update(_extraction_metadata_isbns(lib, legacy_files))
     return found
 
 
@@ -963,12 +964,12 @@ def course_reading_holdings(
             title_candidates = []
 
         # Keep authors, editors, and translators distinct.
-        bib_authors = _person_strings(bib.get('authors'))
-        bib_editors = _person_strings(bib.get('editors'))
+        # Respect explicit curation presence (including None / []) rather than
+        # falling back to superseded catalog credits.
         contrib_authors, contrib_editors = _contributor_names_by_role(eff_work.get('contributors'))
         raw_author = str(eff_work.get('author') or '').strip()
-        if bib_authors:
-            author_candidates = list(dict.fromkeys(bib_authors))
+        if 'authors' in bib:
+            author_candidates = list(dict.fromkeys(_person_strings(bib.get('authors'))))
         else:
             author_candidates = list(dict.fromkeys([
                 *_person_strings(raw_author),
@@ -976,12 +977,14 @@ def course_reading_holdings(
                 *_person_strings(meta.get('authors')),
                 *_person_strings(winning.get('metadata', {}).get('authors') if winning and isinstance(winning.get('metadata'), dict) else None),
             ]))
-        editor_candidates = list(dict.fromkeys([
-            *bib_editors,
-            *contrib_editors,
-            *_person_strings(meta.get('editors')),
-            *_person_strings(winning.get('metadata', {}).get('editors') if winning and isinstance(winning.get('metadata'), dict) else None),
-        ]))
+        if 'editors' in bib:
+            editor_candidates = list(dict.fromkeys(_person_strings(bib.get('editors'))))
+        else:
+            editor_candidates = list(dict.fromkeys([
+                *contrib_editors,
+                *_person_strings(meta.get('editors')),
+                *_person_strings(winning.get('metadata', {}).get('editors') if winning and isinstance(winning.get('metadata'), dict) else None),
+            ]))
 
         display_title = title_candidates[0] if title_candidates else str(work_id)
         display_author = ', '.join(author_candidates)
@@ -1002,6 +1005,7 @@ def course_reading_holdings(
                 normalize_isbn,
                 lib=lib,
                 available_files=available_files,
+                catalog_extracted_isbns=cat.get('extracted_isbns'),
                 include_extraction=any_entry_has_isbn,
             ),
             '_titles': title_candidates,
