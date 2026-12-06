@@ -780,10 +780,13 @@ def _parse_single_item(
     val1, after1, is_roman1 = first_num
 
     # If a verse part directly follows the first number, it is only valid when
-    # val1 is already a verse (single-chapter book or comma verse continuation).
+    # val1 is already a verse (single-chapter book or verse-mode / explicit-v. continuation).
     first_vpart = ''
     pm1 = _VERSE_PART_RE.match(text[after1:])
-    if pm1 and ((spec.is_single_chapter and not had_ch_prefix) or (is_continuation and verse_mode and separator == ',')):
+    if pm1 and (
+        (spec.is_single_chapter and not had_ch_prefix)
+        or (is_continuation and ((verse_mode and separator == ',') or had_v_prefix))
+    ):
         first_vpart = pm1.group(1).lower()
         after1 += len(pm1.group(1))
 

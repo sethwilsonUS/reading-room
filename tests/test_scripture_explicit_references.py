@@ -565,9 +565,21 @@ def test_scripture_parser_audit_edge_cases():
     with pytest.raises(ValueError):
         scripture_refs.parse_scripture_query('Gen 1:67')
 
-    # Single-chapter comma continuation with explicit verse prefix stays inside chapter
+    # Single-chapter comma/semicolon continuations with explicit verse prefix and verse parts
     assert [m.normalized_ref for m in scripture_refs.extract_scripture_references('Compare Gen 1, vv. 2-4 here.')] == [
         'Gen 1:2-4',
+    ]
+    assert [m.normalized_ref for m in scripture_refs.extract_scripture_references('Compare Gen 1, vv. 2a-4 here.')] == [
+        'Gen 1:2a-4',
+    ]
+    assert [m.normalized_ref for m in scripture_refs.extract_scripture_references('Compare Gen 1; vv. 2a-4b here.')] == [
+        'Gen 1',
+        'Gen 1:2a-4b',
+    ]
+    assert [m.normalized_ref for m in scripture_refs.extract_scripture_references('See Gen 1, vv. 2a-b and Rom 8:1; v. 4a.')] == [
+        'Gen 1:2a-b',
+        'Rom 8:1',
+        'Rom 8:4a',
     ]
 
     # Semicolon + Roman numeral chapter continuation (including Roman 'v.')
@@ -816,12 +828,57 @@ def test_scripture_cli_agent_policy_bounds_and_text_status(tmp_path, capsys, mon
     first, second = matches
     assert first['bounded'] is True
     assert first['excerpt_exhausted'] is False
-    assert len(first['raw_text']) + len(first['section_title']) + len(first['locator'].get('evidence') or '') <= 100
+    first_loc = first['locator']
+    assert first_loc['rung'] == 'chapter_or_section'
+    assert (
+        len(first['raw_text'])
+        + len(first['section_title'])
+        + len(first_loc.get('evidence') or '')
+        + len(first_loc.get('display') or '')
+        + len(first_loc.get('value') or '')
+        <= 100
+    )
     assert second['bounded'] is True
     assert second['excerpt_exhausted'] is True
     assert second['raw_text'] == ''
     assert second['section_title'] == ''
+    assert second['locator']['rung'] == 'chapter_or_section'
+    assert (second['locator'].get('evidence') or '') == ''
+    assert (second['locator'].get('display') or '') == ''
+    assert (second['locator'].get('value') or '') == ''
     assert second['normalized_ref'] == 'Rom 8:29'
+
+    # Heading/source-derived locator.display and locator.value also obey shared char budget even when section_title is empty
+    from book_library.agent_checkpoint import AgentCheckpoint
+    from book_library.work_record import Actor
+
+    cp = AgentCheckpoint(lib, actor=Actor.agent('agent-tester'), project=proj_allowed)
+    direct_bounded = cp.apply_scripture_passage_bounds({
+        'books': [{
+            'work_id': work_id,
+            'matches': [{
+                'id': 'm1',
+                'block_id': 'b1',
+                'raw_text': 'Rom 8:28',
+                'section_title': '',
+                'normalized_ref': 'Rom 8:28',
+                'locator': {
+                    'rung': 'chapter_or_section',
+                    'display': 'Long Section Heading ' * 10,
+                    'value': 'Long Section Heading ' * 10,
+                    'evidence': '',
+                },
+            }],
+        }],
+    })
+    d_match = direct_bounded['books'][0]['matches'][0]
+    d_loc = d_match['locator']
+    assert (
+        len(d_match['raw_text']) + len(d_loc.get('display') or '') + len(d_loc.get('value') or '')
+        <= 100
+    )
+    assert d_loc['display'] != ''
+    assert (d_loc.get('value') or '') == ''
 
     # Plain-text locator verification status rendering
     rendered = scripture_cli.format_passage_text({

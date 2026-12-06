@@ -5194,6 +5194,11 @@ class AgentCheckpoint:
                         if isinstance(loc, dict):
                             if 'evidence' in loc and isinstance(loc['evidence'], str):
                                 loc['evidence'] = ''
+                            loc_rung = str(loc.get('rung') or '').strip()
+                            if loc_rung not in ('printed_page', 'standard_reference', 'unavailable'):
+                                for lfield in ('display', 'value'):
+                                    if lfield in loc and isinstance(loc[lfield], str):
+                                        loc[lfield] = ''
                             witness = loc.get('witness')
                             if isinstance(witness, dict):
                                 for wfield in ('edition_evidence', 'notes', 'revocation_reason'):
@@ -5214,9 +5219,15 @@ class AgentCheckpoint:
                             rem_after = max(0, decision.max_excerpt_chars - used_chars)
                             loc = match.get('locator')
                             if isinstance(loc, dict):
+                                loc_rung = str(loc.get('rung') or '').strip()
+                                loc_fields = (
+                                    ('evidence',)
+                                    if loc_rung in ('printed_page', 'standard_reference', 'unavailable')
+                                    else ('evidence', 'display', 'value')
+                                )
                                 _, used_b = _clip_text_fields_in_budget(
                                     loc,
-                                    ('evidence',),
+                                    loc_fields,
                                     rem_after,
                                 )
                                 used_chars += used_b
