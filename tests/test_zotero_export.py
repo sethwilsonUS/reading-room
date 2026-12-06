@@ -1389,3 +1389,62 @@ def test_historical_passage_and_segment_resolve_via_passage_history(tmp_path):
     exported = export_csl_json(lib, old_pid, segment_id=first_blk, locator=page('12'))
     assert exported['target_scope'] == 'segment'
     assert exported['items'][0]['author'] == [{'given': 'Historic', 'family': 'Writer'}]
+
+
+def test_single_segment_passage_rejects_locator_without_segment_id(tmp_path):
+    lib, hit, _ = synthetic_book(tmp_path)
+    verified_book(lib, hit)
+    with lib._db() as db:
+        blk_ids = [
+            r[0]
+            for r in db.execute(
+                'SELECT id FROM blocks WHERE section_id=? ORDER BY ordinal',
+                (hit['section_id'],),
+            ).fetchall()
+        ]
+    seg_id = blk_ids[0]
+    lib.annotate(
+        hit['id'],
+        {
+            'field': 'segments',
+            'value': [
+                {
+                    'first_block_id': blk_ids[0],
+                    'last_block_id': blk_ids[-1],
+                    'text_type': 'scripture',
+                    'attribution': 'ESV Scripture',
+                    'bibliography': {
+                        'type': 'scripture',
+                        'scripture_scope': 'text_only',
+                        'bible_translation': 'English Standard Version',
+                        'locator': {
+                            'type': 'verse',
+                            'value': 'Matthew 5:1',
+                            'verified': True,
+                            'evidence': 'Detected reference header.',
+                        },
+                    },
+                }
+            ],
+            'status': 'provisional',
+            'origin': 'codex',
+            'evidence': 'Provisional single-segment Scripture record.',
+        },
+    )
+
+    with pytest.raises(ValueError, match='--segment'):
+        export_csl_json(lib, hit['id'], locator={'type': 'page', 'value': '19', 'verified': False})
+
+    no_locator = export_csl_json(lib, hit['id'])
+    assert '[unverified]' in no_locator['items'][0]['title']
+    assert 'Matthew 5:1' in no_locator['items'][0]['title']
+    assert any(item['field'] == 'locator' for item in no_locator['unverified_fields'])
+
+    with_seg = export_csl_json(
+        lib,
+        hit['id'],
+        segment_id=seg_id,
+        locator={'type': 'page', 'value': '19', 'verified': False},
+    )
+    assert with_seg['target_scope'] == 'segment'
+    assert any(item['field'] == 'locator' for item in with_seg['unverified_fields'])

@@ -1705,6 +1705,8 @@ def export_csl_json(
                     id_suffix=suffix,
                 ))
         else:
+            if not segment_id and citation.get('metadata_scope') == 'segment' and locator is not None:
+                raise ValueError('A single locator override requires --segment for segmented passages. Choose a segment with --segment.')
             entries.append(_entry_from_citation(
                 lib,
                 citation,
