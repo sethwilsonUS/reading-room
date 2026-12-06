@@ -38,16 +38,27 @@ placed `path`. For a direct EPUB or DOCX, use `provenance.source_file` and optio
 Several unrelated books in one archive require deliberate source mappings;
 do not assign the entire archive independently to each book.
 
-After verified placement, prepare the `/absolute/context.json` file and hand
-off `library intake --path BOOK_FOLDER --context CONTEXT_JSON --json` for the
-author to run directly without `LIBRARY_AGENT_NAME` (or submit in the Reading
-Room UI), because `intake` mutations are author-only in agent mode. Once
-submitted, track progress with `library intake status INTAKE_ID --json`.
-`library` means the absolute skill launcher above. Intake
+After verified placement, prepare the `/absolute/context.json` file (using
+`provider: "bookshare"` and a mandatory positive numeric `provider_id` matching
+the Bookshare catalog ID, never an ISBN or URL) and hand off
+`library intake --path BOOK_FOLDER --context CONTEXT_JSON --run-exact --json`
+for the author to run directly without `LIBRARY_AGENT_NAME` (or submit in the
+Reading Room UI), because `intake` mutations are author-only in agent mode.
+Use `library intake provenance audit [--missing-only] --json` (read-only) and
+author-only `library intake provenance set WORK_ID --provider bookshare --provider-id ID --json`
+for existing works missing Bookshare provenance. Once submitted, track progress
+with `library intake status INTAKE_ID --json` (checking `worker_active`,
+`readiness`, `needs_ocr`, `skipped_local_only`, and `reason_code` such as
+`disk_space`). `library` means the absolute skill launcher above. Intake
 registers and publishes text, then performs only the paid stages authorized by
 library settings or explicit intake overrides. New libraries have AI off.
-`--local-only` skips both paid stages for that intake; it does not exclude the
-book from a later explicitly requested library-wide semantic build.
+`--local-only` skips both paid stages for that intake without marking the work
+permanently `local_only`; `--ai-permission local-only` (required for SMU
+Libraries / institutional licenses, and required explicitly on non-interactive
+PDFs unless licensed context is supplied) sets the durable per-source AI
+processing permission. Bookshare books default to `external_allowed` unless
+restricted, and `read.bookshare.org` URLs stay strictly out of scholarly
+citations and `bibliography.url`.
 
 Do not directly annotate generated profiles as a parallel intake path.
 Authorized automatic changes remain provisional assistant work with evidence

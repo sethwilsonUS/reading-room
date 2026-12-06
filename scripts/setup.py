@@ -129,7 +129,7 @@ def main():
             if sys.platform == 'darwin' else
             'Start the browser interface with bin/library serve (or try bin/library demo first).'
         )
-        print(f'\nReady. Project skills are linked for Codex discovery; restart Codex if needed.\n{launcher_hint}\nAI remains disabled for new libraries. Existing library permissions are preserved.')
+        print(f'\nReady. Project skills are linked under .agents/skills for Antigravity, Codex, and compatible agent hosts; restart discovery if needed.\n{launcher_hint}\nAI remains disabled for new libraries. Existing library permissions are preserved.')
         return 0
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         print(f'Setup stopped: {exc}', file=sys.stderr)

@@ -10,8 +10,10 @@ inspect the current interface rather than assuming labels or features persist.
   signed-in results reflect the member's country. A public listing is not proof
   that the current account can download it.
 - [Available formats](https://www.bookshare.org/help-and-learning-articles/what-format-are-bookshare-books-available-in):
-  text choices include EPUB, Word, and DAISY. Inspect the specific book's menu;
-  do not assume all listed formats are available for every title.
+  text choices include EPUB, Word, and DAISY. Inspect the specific book's menu
+  and accessibility/pagination details (preferring comparable EPUB editions with
+  explicit print page numbers for printed-page citations and Web Reader deep
+  links); do not assume all listed formats are available for every title.
 
 For an uncertain title, try distinctive title words plus author, then a verified
 print or ebook ISBN. Series titles can hide volume differences; verify the

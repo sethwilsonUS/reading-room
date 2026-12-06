@@ -16,8 +16,13 @@ from __future__ import annotations
 import contextlib
 import copy
 import datetime as dt
+import gzip
+import json
+from pathlib import Path
 import re
 from typing import Any
+import unicodedata
+import zlib
 
 from .ai_policy import (
     MAX_OVERRIDES_PER_PROJECT,
@@ -27,6 +32,7 @@ from .ai_policy import (
     assert_ordinary_path,
     new_override_record,
     read_strict_json_object,
+    reject_json_constant,
     resolve_effective_project_policy,
     validate_override_record,
     validate_restrictions,
@@ -602,9 +608,578 @@ def list_courses(lib, *, include_archived: bool = False) -> list[dict[str, Any]]
     return items
 
 
-def get_course(lib, course_id: str) -> dict[str, Any]:
+def get_course(lib, course_id: str, *, with_holdings: bool = False) -> dict[str, Any]:
     store = load_store(lib)
-    return _decorate_course(store, _require_course(store, course_id))
+    decorated = _decorate_course(store, _require_course(store, course_id))
+    if with_holdings:
+        decorated['holdings'] = course_reading_holdings(lib, course_id, _course=decorated)
+    return decorated
+
+
+def _norm_holding_phrase(value: str) -> str:
+    normalized = unicodedata.normalize('NFKC', value).casefold()
+    cleaned = re.sub(r'[^\w]+', ' ', normalized, flags=re.UNICODE).replace('_', ' ')
+    return ' '.join(cleaned.split())
+
+
+def _title_variants(value: str) -> set[str]:
+    full = _norm_holding_phrase(value)
+    if not full:
+        return set()
+    variants = {full}
+    head = re.split(r'\s*(?::|—|–|\s-\s)\s*', value, maxsplit=1)[0]
+    norm_head = _norm_holding_phrase(head)
+    if norm_head and norm_head != full and (len(norm_head.split()) >= 2 or len(norm_head) >= 8):
+        variants.add(norm_head)
+    return variants
+
+
+def _titles_match(entry_title: str, candidate_titles: list[str]) -> bool:
+    entry_full = _norm_holding_phrase(entry_title)
+    if not entry_full:
+        return False
+    entry_variants = _title_variants(entry_title)
+    for title in candidate_titles:
+        cand_full = _norm_holding_phrase(title)
+        if not cand_full:
+            continue
+        if cand_full == entry_full or cand_full in entry_variants or entry_full in _title_variants(title):
+            return True
+    return False
+
+
+def _split_author_names(raw: str) -> list[str]:
+    if not raw.strip():
+        return []
+    parts = re.split(r'\s*(?:;|&|\band\b)\s*', raw.strip(), flags=re.I)
+    return [part.strip() for part in parts if part.strip()]
+
+
+def _person_strings(value: Any) -> list[str]:
+    names: list[str] = []
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped and stripped.casefold() != 'unknown':
+            names.extend(_split_author_names(stripped))
+    elif isinstance(value, dict):
+        literal = value.get('literal')
+        if isinstance(literal, str) and literal.strip():
+            names.extend(_split_author_names(literal))
+        else:
+            given = str(value.get('given') or '').strip()
+            family = str(value.get('family') or '').strip()
+            combined = ' '.join(part for part in (given, family) if part)
+            if combined:
+                names.append(combined)
+        name = value.get('name')
+        if isinstance(name, str) and name.strip():
+            names.extend(_split_author_names(name))
+    elif isinstance(value, list):
+        for item in value:
+            names.extend(_person_strings(item))
+    return names
+
+
+def _author_name_parts(name: str) -> tuple[list[str], str]:
+    cleaned = unicodedata.normalize('NFKC', name).strip()
+    if ',' in cleaned:
+        before, after = cleaned.split(',', 1)
+        surname_tokens = _norm_holding_phrase(before).split()
+        given_tokens = _norm_holding_phrase(after).split()
+        if surname_tokens:
+            return given_tokens, surname_tokens[-1]
+    tokens = _norm_holding_phrase(cleaned).split()
+    if not tokens:
+        return [], ''
+    return tokens[:-1], tokens[-1]
+
+
+def _single_author_matches(left: str, right: str) -> bool:
+    left_full = _norm_holding_phrase(left)
+    right_full = _norm_holding_phrase(right)
+    if not left_full or not right_full:
+        return False
+    if left_full == right_full:
+        return True
+    left_given, left_surname = _author_name_parts(left)
+    right_given, right_surname = _author_name_parts(right)
+    if not left_surname or left_surname != right_surname:
+        return False
+    if not left_given or not right_given:
+        return True
+    lg = left_given[0]
+    rg = right_given[0]
+    if lg == rg:
+        return True
+    if (len(lg) == 1 and rg.startswith(lg)) or (len(rg) == 1 and lg.startswith(rg)):
+        return True
+    return False
+
+
+def _authors_match(entry_author: str, work_authors: list[str]) -> bool:
+    entry_names = _split_author_names(entry_author)
+    if not entry_names or not work_authors:
+        return False
+    return any(
+        _single_author_matches(entry_name, work_name)
+        for entry_name in entry_names
+        for work_name in work_authors
+    )
+
+
+_EDITION_WORDS = {
+    'first': '1',
+    '1st': '1',
+    'second': '2',
+    '2nd': '2',
+    'third': '3',
+    '3rd': '3',
+    'fourth': '4',
+    '4th': '4',
+    'fifth': '5',
+    '5th': '5',
+    'sixth': '6',
+    '6th': '6',
+    'seventh': '7',
+    '7th': '7',
+    'eighth': '8',
+    '8th': '8',
+    'ninth': '9',
+    '9th': '9',
+    'tenth': '10',
+    '10th': '10',
+}
+
+
+def _norm_edition(value: Any) -> str:
+    if not isinstance(value, str) or not value.strip():
+        return ''
+    tokens = []
+    for tok in _norm_holding_phrase(value).split():
+        if tok in {'ed', 'edition'}:
+            continue
+        tokens.append(_EDITION_WORDS.get(tok, tok))
+    return ' '.join(tokens)
+
+
+def _editions_conflict(entry_edition: str, work_edition: str | None) -> bool:
+    left = _norm_edition(entry_edition)
+    right = _norm_edition(work_edition)
+    return bool(left and right and left != right)
+
+
+def _contributor_names_by_role(value: Any) -> tuple[list[str], list[str]]:
+    """Split structured contributor entries into distinct (authors, editors) lists."""
+    authors: list[str] = []
+    editors: list[str] = []
+    if not isinstance(value, list):
+        return authors, editors
+    for item in value:
+        if isinstance(item, dict):
+            role = str(item.get('role') or '').strip().casefold()
+            names = _person_strings(item)
+            if role == 'editor':
+                editors.extend(names)
+            elif role in {'', 'author'}:
+                authors.extend(names)
+        elif isinstance(item, str):
+            authors.extend(_person_strings(item))
+    return authors, editors
+
+
+def _extraction_metadata_isbns(
+    lib,
+    available_files: list[dict[str, Any]],
+) -> set[str]:
+    from .review_assessments import extraction_metadata_isbns
+
+    found: set[str] = set()
+    state_dir = Path(lib.state)
+    for file_rec in available_files:
+        cache_name = file_rec.get('cache')
+        if not isinstance(cache_name, str) or not cache_name:
+            continue
+        cache_path = state_dir / 'extractions' / cache_name
+        try:
+            if cache_path.is_symlink() or not cache_path.is_file():
+                continue
+            with gzip.open(cache_path, 'rt', encoding='utf-8') as handle:
+                extraction = json.load(handle, parse_constant=reject_json_constant)
+        except (OSError, ValueError, TypeError, EOFError, RecursionError, zlib.error):
+            continue
+        found.update(extraction_metadata_isbns(extraction))
+    return found
+
+
+def _work_isbns(
+    base_work: dict[str, Any],
+    eff_work: dict[str, Any],
+    winning_acq: dict[str, Any] | None,
+    normalize_isbn,
+    *,
+    lib=None,
+    available_files: list[dict[str, Any]] | None = None,
+    catalog_extracted_isbns: dict[str, Any] | None = None,
+    include_extraction: bool = False,
+) -> set[str]:
+    bib = eff_work.get('bibliography') if isinstance(eff_work.get('bibliography'), dict) else {}
+    meta = eff_work.get('metadata') if isinstance(eff_work.get('metadata'), dict) else {}
+    base_meta = base_work.get('metadata') if isinstance(base_work.get('metadata'), dict) else {}
+    candidates: list[Any] = [
+        bib.get('isbn'),
+        meta.get('isbn'),
+        meta.get('catalog_isbn'),
+        base_meta.get('isbn'),
+        base_meta.get('catalog_isbn'),
+    ]
+    if winning_acq:
+        for container_key in ('metadata', 'record'):
+            container = winning_acq.get(container_key)
+            if isinstance(container, dict):
+                candidates.append(container.get('isbn'))
+                candidates.append(container.get('catalog_isbn'))
+    pkg_props = meta.get('package_properties')
+    if isinstance(pkg_props, dict) and pkg_props.get('identifier'):
+        candidates.append(pkg_props.get('identifier'))
+    for pkg in meta.get('packages') or ():
+        if isinstance(pkg, dict):
+            for prop in pkg.get('properties') or ():
+                if isinstance(prop, dict) and prop.get('name') == 'identifier':
+                    candidates.append(prop.get('value'))
+    found: set[str] = set()
+    for raw in candidates:
+        if isinstance(raw, (str, int)) and not isinstance(raw, bool):
+            parsed = normalize_isbn(str(raw))
+            if parsed:
+                found.add(parsed)
+    legacy_files: list[dict[str, Any]] = []
+    extracted_map = catalog_extracted_isbns if isinstance(catalog_extracted_isbns, dict) else {}
+    for file_rec in available_files or ():
+        fid = file_rec.get('id')
+        entry = extracted_map.get(fid) if isinstance(fid, str) else None
+        if (
+            isinstance(entry, dict)
+            and entry.get('sha256') == (file_rec.get('sha256') or '')
+            and isinstance(entry.get('isbns'), list)
+        ):
+            for raw in entry['isbns']:
+                if isinstance(raw, (str, int)) and not isinstance(raw, bool):
+                    parsed = normalize_isbn(str(raw))
+                    if parsed:
+                        found.add(parsed)
+        else:
+            legacy_files.append(file_rec)
+    if include_extraction and lib is not None and legacy_files:
+        found.update(_extraction_metadata_isbns(lib, legacy_files))
+    return found
+
+
+def course_reading_holdings(
+    lib,
+    course_id: str,
+    *,
+    _course: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Read-only comparison of a Course's reading list against local holdings."""
+    from .ai_permissions import list_work_permissions, unavailable_permission
+    from .bookshare_links import safe_bookshare_id
+    from .intake_provenance import (
+        _printed_page_status_by_work,
+        _read_canonical_acquisitions,
+        _work_acquisitions,
+    )
+    from .review_assessments import isbn as normalize_isbn
+
+    course = _course if _course is not None else get_course(lib, course_id)
+    reading_list = list(course.get('reading_list') or [])
+    if not reading_list:
+        return {
+            'read_only': True,
+            'readings': [],
+            'summary': {
+                'total_readings': 0,
+                'matched_readings': 0,
+                'unmatched_readings': 0,
+                'with_printed_pages': 0,
+                'local_only_matches': 0,
+            },
+        }
+
+    cat = lib._catalog()
+    works_map = cat.get('works') if isinstance(cat.get('works'), dict) else {}
+    files_map = cat.get('files') if isinstance(cat.get('files'), dict) else {}
+    effective_works, _ = lib._effective(cat)
+    canonical_records, record_errors = _read_canonical_acquisitions(lib)
+    any_entry_has_isbn = any(bool(normalize_isbn(entry.get('isbn') or '')) for entry in reading_list)
+
+    holdings_records: list[dict[str, Any]] = []
+    for work_id, base_work in works_map.items():
+        if not isinstance(base_work, dict):
+            continue
+        work_files = sorted(
+            [f for f in files_map.values() if isinstance(f, dict) and f.get('work_id') == work_id],
+            key=lambda f: (f.get('sequence', 0), str(f.get('path') or '')),
+        )
+        available_files = [
+            f for f in work_files
+            if f.get('available') is not False and f.get('state') != 'missing'
+        ]
+        if not available_files:
+            continue
+
+        eff_work = effective_works.get(work_id) if isinstance(effective_works.get(work_id), dict) else base_work
+        bib = eff_work.get('bibliography') if isinstance(eff_work.get('bibliography'), dict) else {}
+        meta = eff_work.get('metadata') if isinstance(eff_work.get('metadata'), dict) else {}
+        acqs = _work_acquisitions(work_id, cat, canonical_records)
+        winning = acqs[-1] if acqs else None
+
+        formats = list(dict.fromkeys(
+            Path(str(f.get('path') or '')).suffix.lower().lstrip('.')
+            for f in available_files
+            if f.get('path')
+        ))
+        provider = (
+            (winning.get('provider') if winning else None)
+            or meta.get('acquisition_provider')
+            or ('bookshare' if meta.get('bookshare_id') is not None else 'local')
+        )
+        raw_bid = (
+            meta.get('bookshare_id')
+            if meta.get('bookshare_id') is not None
+            else (winning.get('provider_id') if winning and provider == 'bookshare' else None)
+        )
+        bookshare_id = safe_bookshare_id(raw_bid) if provider == 'bookshare' or meta.get('bookshare_id') is not None else None
+
+        # Authoritative effective title only; do not match a superseded catalog title.
+        bib_title = bib.get('title')
+        eff_title = eff_work.get('title')
+        meta_title = meta.get('title')
+        if isinstance(bib_title, str) and bib_title.strip():
+            title_candidates = [bib_title.strip()]
+        elif isinstance(eff_title, str) and eff_title.strip():
+            title_candidates = [eff_title.strip()]
+        elif isinstance(meta_title, str) and meta_title.strip():
+            title_candidates = [meta_title.strip()]
+        else:
+            title_candidates = []
+
+        # Keep authors, editors, and translators distinct.
+        # Respect explicit curation presence (including None / []) rather than
+        # falling back to superseded catalog credits.
+        contrib_authors, contrib_editors = _contributor_names_by_role(eff_work.get('contributors'))
+        raw_author = str(eff_work.get('author') or '').strip()
+        if 'authors' in bib:
+            author_candidates = list(dict.fromkeys(_person_strings(bib.get('authors'))))
+        else:
+            author_candidates = list(dict.fromkeys([
+                *_person_strings(raw_author),
+                *contrib_authors,
+                *_person_strings(meta.get('authors')),
+                *_person_strings(winning.get('metadata', {}).get('authors') if winning and isinstance(winning.get('metadata'), dict) else None),
+            ]))
+        if 'editors' in bib:
+            editor_candidates = list(dict.fromkeys(_person_strings(bib.get('editors'))))
+        else:
+            editor_candidates = list(dict.fromkeys([
+                *contrib_editors,
+                *_person_strings(meta.get('editors')),
+                *_person_strings(winning.get('metadata', {}).get('editors') if winning and isinstance(winning.get('metadata'), dict) else None),
+            ]))
+
+        display_title = title_candidates[0] if title_candidates else str(work_id)
+        display_author = ', '.join(author_candidates)
+        edition = bib.get('edition') or meta.get('edition') or None
+        work_edition = str(edition).strip() if isinstance(edition, str) and edition.strip() else None
+
+        holdings_records.append({
+            'work_id': work_id,
+            'title': display_title,
+            'author': display_author,
+            'edition': work_edition,
+            'formats': formats,
+            'bookshare_id': bookshare_id,
+            '_isbns': _work_isbns(
+                base_work,
+                eff_work,
+                winning,
+                normalize_isbn,
+                lib=lib,
+                available_files=available_files,
+                catalog_extracted_isbns=cat.get('extracted_isbns'),
+                include_extraction=any_entry_has_isbn,
+            ),
+            '_titles': title_candidates,
+            '_authors': author_candidates,
+            '_editors': editor_candidates,
+        })
+
+    # First pass: lightweight candidate matching without scanning DB blocks or permissions.
+    provisional_readings: list[dict[str, Any]] = []
+    candidate_work_ids: set[str] = set()
+    for entry in reading_list:
+        entry_isbn = normalize_isbn(entry.get('isbn') or '')
+        entry_title = str(entry.get('title') or '')
+        entry_author = str(entry.get('author') or '')
+        entry_edition = str(entry.get('edition') or '')
+        matches: list[dict[str, Any]] = []
+        related_candidates: list[dict[str, Any]] = []
+
+        if entry_isbn:
+            for rec in holdings_records:
+                if entry_isbn not in rec['_isbns']:
+                    continue
+                candidate_work_ids.add(rec['work_id'])
+                if _editions_conflict(entry_edition, rec['edition']):
+                    related_candidates.append({
+                        'rec': rec,
+                        'match_basis': 'isbn',
+                        'matched_isbn': entry_isbn,
+                        'mismatch_reason': 'edition_mismatch',
+                    })
+                else:
+                    matches.append({
+                        'rec': rec,
+                        'match_basis': 'isbn',
+                        'matched_isbn': entry_isbn,
+                    })
+
+        if not matches:
+            for rec in holdings_records:
+                if not _titles_match(entry_title, rec['_titles']):
+                    continue
+                if _authors_match(entry_author, rec['_authors']):
+                    role_basis = 'title_author'
+                elif _authors_match(entry_author, rec['_editors']):
+                    role_basis = 'title_editor'
+                else:
+                    continue
+                if any(
+                    item['rec']['work_id'] == rec['work_id']
+                    for item in (*matches, *related_candidates)
+                ):
+                    continue
+                isbn_mismatch = bool(entry_isbn and rec['_isbns'] and entry_isbn not in rec['_isbns'])
+                edition_mismatch = _editions_conflict(entry_edition, rec['edition'])
+                candidate_work_ids.add(rec['work_id'])
+                if isbn_mismatch or edition_mismatch:
+                    mismatch = (
+                        'isbn_and_edition_mismatch'
+                        if (isbn_mismatch and edition_mismatch)
+                        else ('isbn_mismatch' if isbn_mismatch else 'edition_mismatch')
+                    )
+                    related_candidates.append({
+                        'rec': rec,
+                        'match_basis': role_basis,
+                        'matched_isbn': None,
+                        'mismatch_reason': mismatch,
+                    })
+                else:
+                    matches.append({
+                        'rec': rec,
+                        'match_basis': role_basis,
+                        'matched_isbn': None,
+                    })
+
+        provisional_readings.append({
+            'entry': entry,
+            'entry_isbn': entry_isbn,
+            'entry_title': entry_title,
+            'entry_author': entry_author,
+            'matches': matches,
+            'related_candidates': related_candidates,
+        })
+
+    # Second pass: batch permissions once and scan printed-page blocks ONLY for matched/candidate works.
+    perms_by_work: dict[str, str] = {}
+    markers_by_work: dict[str, bool] = {}
+    indexed_works: set[str] = set()
+    if candidate_work_ids:
+        try:
+            for perm_row in list_work_permissions(lib, catalog=cat):
+                wid = perm_row.get('work_id')
+                if isinstance(wid, str) and wid in candidate_work_ids:
+                    perms_by_work[wid] = (
+                        'unavailable'
+                        if perm_row.get('unavailable')
+                        else str(perm_row.get('permission') or 'local_only')
+                    )
+        except (OSError, ValueError):
+            unavail = unavailable_permission()
+            unavail_label = 'unavailable' if unavail.get('unavailable') else 'local_only'
+            perms_by_work = {wid: unavail_label for wid in candidate_work_ids}
+        markers_by_work, indexed_works = _printed_page_status_by_work(
+            lib,
+            cat,
+            work_ids=candidate_work_ids,
+        )
+
+    def _materialize(item: dict[str, Any], *, is_related: bool = False) -> dict[str, Any]:
+        rec = item['rec']
+        wid = rec['work_id']
+        payload = {
+            'work_id': wid,
+            'title': rec['title'],
+            'author': rec['author'],
+            'edition': rec['edition'],
+            'formats': rec['formats'],
+            'has_printed_pages': bool(markers_by_work.get(wid, False)),
+            'indexed': wid in indexed_works,
+            'bookshare_id': rec['bookshare_id'],
+            'ai_processing_permission': perms_by_work.get(wid, 'local_only'),
+            'match_basis': item['match_basis'],
+            'matched_isbn': item['matched_isbn'],
+        }
+        if is_related:
+            payload['mismatch_reason'] = item['mismatch_reason']
+            payload['held_isbns'] = sorted(rec['_isbns'])
+        return payload
+
+    reading_results: list[dict[str, Any]] = []
+    for item in provisional_readings:
+        entry = item['entry']
+        matches = [_materialize(m) for m in item['matches']]
+        matches.sort(
+            key=lambda m: (
+                0 if m['match_basis'] == 'isbn' else (1 if m['match_basis'] == 'title_author' else 2),
+                0 if m['has_printed_pages'] else 1,
+                0 if 'epub' in m['formats'] else 1,
+                m['title'].casefold(),
+                m['work_id'],
+            )
+        )
+        related = [_materialize(c, is_related=True) for c in item['related_candidates']]
+        related.sort(key=lambda c: (c['title'].casefold(), c['work_id']))
+        reading_entry: dict[str, Any] = {
+            'reading_id': entry['id'],
+            'title': item['entry_title'],
+            'author': item['entry_author'],
+            'edition': entry.get('edition', ''),
+            'isbn': entry.get('isbn', ''),
+            'normalized_isbn': item['entry_isbn'] or None,
+            'requirement': entry.get('requirement', 'required'),
+            'matched': bool(matches),
+            'match_count': len(matches),
+            'match_basis': matches[0]['match_basis'] if matches else None,
+            'matches': matches,
+        }
+        if related:
+            reading_entry['related_candidates'] = related
+        reading_results.append(reading_entry)
+
+    return {
+        'read_only': True,
+        'readings': reading_results,
+        'summary': {
+            'total_readings': len(reading_results),
+            'matched_readings': sum(1 for r in reading_results if r['matched']),
+            'unmatched_readings': sum(1 for r in reading_results if not r['matched']),
+            'with_printed_pages': sum(1 for r in reading_results if any(m['has_printed_pages'] for m in r['matches'])),
+            'local_only_matches': sum(
+                1 for r in reading_results if any(m['ai_processing_permission'] == 'local_only' for m in r['matches'])
+            ),
+        },
+        **({'acquisition_read_errors': record_errors} if record_errors else {}),
+    }
 
 
 def create_course(

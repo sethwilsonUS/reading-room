@@ -6,6 +6,7 @@ jobs, mutating original files, or starting paid processing.
 """
 from __future__ import annotations
 
+from collections.abc import Collection
 import copy
 import json
 from pathlib import Path
@@ -109,7 +110,12 @@ def _block_has_printed_page_marker(block: dict[str, Any], file_formats: dict[str
     return False
 
 
-def _printed_page_status_by_work(lib, cat: dict[str, Any]) -> tuple[dict[str, bool], set[str]]:
+def _printed_page_status_by_work(
+    lib,
+    cat: dict[str, Any],
+    *,
+    work_ids: Collection[str] | None = None,
+) -> tuple[dict[str, bool], set[str]]:
     has_markers: dict[str, bool] = {}
     indexed_works: set[str] = set()
     if not lib._active():
@@ -119,12 +125,14 @@ def _printed_page_status_by_work(lib, cat: dict[str, Any]) -> tuple[dict[str, bo
         for fid, f in (cat.get('files') or {}).items()
         if isinstance(f, dict)
     }
+    target_filter = set(work_ids) if work_ids is not None else None
     with lib._db() as db:
         if getattr(db, 'is_sharded', False):
             indexed_works = set(db.work_order)
         else:
             indexed_works = {row[0] for row in db.execute('SELECT id FROM works')}
-        for work_id in sorted(indexed_works):
+        scan_works = sorted(indexed_works & target_filter) if target_filter is not None else sorted(indexed_works)
+        for work_id in scan_works:
             found = False
             for block in block_records.iter_blocks_for_work(db, work_id):
                 if _block_has_printed_page_marker(block, file_formats):

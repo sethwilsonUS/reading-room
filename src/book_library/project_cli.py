@@ -97,6 +97,7 @@ def add_parsers(subparsers):
     course.add_argument('--isbn', default=None, help='Reading list entry ISBN')
     course.add_argument('--requirement', choices=list(REQUIREMENT_LEVELS), default=None, help='Whether a reading is required or recommended')
     course.add_argument('--include-archived', action='store_true', help='Include archived courses when listing')
+    course.add_argument('--with-holdings', action='store_true', help='With course show: match reading list entries against local holdings (read-only)')
 
     series = subparsers.add_parser(
         'series',
@@ -162,6 +163,8 @@ def _run_course(lib, args):
         raise ValueError('Use either --retain-until or --clear-retain-until, not both.')
     if getattr(args, 'clear_retain_until', False) and action != 'update':
         raise ValueError('--clear-retain-until can only be used with update.')
+    if getattr(args, 'with_holdings', False) and action != 'show':
+        raise ValueError('--with-holdings can only be used with show.')
     if action == 'list':
         return lib.list_courses(include_archived=args.include_archived)
     if action == 'create':
@@ -182,7 +185,7 @@ def _run_course(lib, args):
         )
     course_id = _require_id(args.id, 'course')
     if action == 'show':
-        course = lib.course(course_id)
+        course = lib.course(course_id, with_holdings=bool(getattr(args, 'with_holdings', False)))
         return {**course, 'projects': lib.list_projects(course_id=course_id, include_archived=True)}
     if action == 'rename':
         if args.title is None:
@@ -289,6 +292,8 @@ def _run_project(lib, args):
         raise ValueError('Use either --retain-until or --clear-retain-until, not both.')
     if getattr(args, 'clear_retain_until', False) and action != 'update':
         raise ValueError('--clear-retain-until can only be used with update.')
+    if getattr(args, 'with_holdings', False) and action != 'show':
+        raise ValueError('--with-holdings can only be used with show.')
     if action == 'list':
         return lib.list_projects(
             include_archived=args.include_archived,

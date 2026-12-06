@@ -4,8 +4,8 @@ Browse the complete skills here, including their reference guides and helper scr
 
 | Skill | What it does |
 | --- | --- |
-| [bookshare-find](bookshare-find/SKILL.md) | Finds and compares accessible Bookshare editions before downloading. |
-| [bookshare-download](bookshare-download/SKILL.md) | Guides authorized browser downloads, inspects the actual files, and prepares local intake. |
+| [bookshare-find](bookshare-find/SKILL.md) | Checks local holdings and read-only Course reading lists (`library course show COURSE_ID --with-holdings --json`), then compares Bookshare editions—strongly preferring print-page-bearing EPUBs—before downloading. |
+| [bookshare-download](bookshare-download/SKILL.md) | Guides authorized browser downloads, inspects EPUB page-list/deep-link readiness with `inspect_book.py`, requires numeric `provider_id` (`bookshare_reader_url` never enters citations), and hands off `--run-exact` / `--ai-permission` / `--local-only` intake before Agent CLI verification. |
 | [library-search](library-search/SKILL.md) | Runs the zero-dependency Agent CLI to inspect active-project policy, search exact text, read bounded or permitted passages, check attribution, and draft citations. |
 
 ## Agent CLI workflow (Antigravity, Codex, and Claude Code)

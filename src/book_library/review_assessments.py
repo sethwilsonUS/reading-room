@@ -36,6 +36,33 @@ def isbn(value):
     return ''
 
 
+def extraction_metadata_isbns(extraction):
+    """Return unique canonical ISBN-13 strings recorded inside extraction metadata."""
+    if not isinstance(extraction, dict):
+        return []
+    ext_meta = extraction.get('metadata')
+    if not isinstance(ext_meta, dict):
+        return []
+    raw_candidates = [ext_meta.get('isbn')]
+    pkg_props = ext_meta.get('package_properties')
+    if isinstance(pkg_props, dict) and pkg_props.get('identifier'):
+        raw_candidates.append(pkg_props.get('identifier'))
+    for pkg in ext_meta.get('packages') or ():
+        if isinstance(pkg, dict):
+            for prop in pkg.get('properties') or ():
+                if isinstance(prop, dict) and prop.get('name') == 'identifier':
+                    raw_candidates.append(prop.get('value'))
+    found = []
+    seen = set()
+    for raw in raw_candidates:
+        if isinstance(raw, (str, int)) and not isinstance(raw, bool):
+            parsed = isbn(str(raw))
+            if parsed and parsed not in seen:
+                seen.add(parsed)
+                found.append(parsed)
+    return found
+
+
 def local_isbns(evidence):
     found = []
     for source in evidence:

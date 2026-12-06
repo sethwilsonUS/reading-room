@@ -33,13 +33,16 @@ edition or existing file; keep distinct editions clearly labeled when requested.
 
 ## Select and obtain the format
 
-Read [format and acquisition guidance](references/formats.md). Prefer a usable
-text format that preserves useful structure, notes, and images. EPUB is the
-default when EPUB and Word appear comparable—preferring an EPUB edition that carries
-explicit print page markers when available and comparable; Word is equally valid when
-it better preserves the needed content or is the available usable option. Avoid
-conversion and duplicate-format downloads without a concrete benefit, and do not
-queue re-acquisitions solely to chase pagination.
+Read [format and acquisition guidance](references/formats.md). Strongly prefer
+**EPUB** over Word/DOCX whenever comparable—especially an EPUB edition carrying
+explicit print page markers—because EPUB uniquely supports both verified
+printed-page citation locators and exact chapter/page Bookshare Web Reader deep
+links (`read.bookshare.org/?bookshareId=<id>&href=...`), whereas Bookshare Word
+exports fall back to book-level Web Reader links and lack printed page markers.
+Word/DOCX remains valid when EPUB is unavailable or defective, or when Word
+materially better preserves needed tables or notes. Avoid conversion and
+duplicate-format downloads without a concrete benefit, and do not maintain a
+re-acquisition queue or DASS exporter (`docs/deferred.md`).
 
 Prefer a suitable available Bookshare connector; otherwise use supported
 browser tools and the user's signed-in session, honoring the chosen browser.
@@ -63,8 +66,14 @@ saved to a guessed filename. Retain the original package for verification.
 ## Verify and rename from the actual book
 
 Use the read-only [inspection helper](scripts/inspect_book.py), a suitable
-format reader, or both to inspect package integrity and relevant text. Run the
-helper's `--help` for bounded inspection and literal-query options. Read the
+format reader, or both to inspect package integrity, EPUB printed-page and
+Bookshare Web Reader deep-link readiness (`printed_pages` for `epub3_page_list` /
+`doc-pagelist`, `inline_pagebreaks` / `doc-pagebreak`, `ncx_page_list`, and
+OPF `<meta>` `printPageNumbers` / `pageBreakSource`; `deep_link_readiness` for
+`opf_relative_spine_hrefs` and anchor-ID coverage), and actual text. Run the
+helper's `--help` for bounded inspection and literal-query options; its
+`opening_paragraphs` automatically skips Bookshare's `NOTICE … Begin Content`
+wrapper. Read the
 publisher title/copyright pages and contents, not just the Bookshare wrapper or
 file properties. Verify actual author/editor, title, edition, volume, and
 coverage. Record any catalog mismatch separately. If the downloaded content
@@ -114,35 +123,57 @@ Complete shared-library intake as part of each authorized acquisition. Follow
 current context format, commands, automatic-review policy, and resume workflow.
 
 1. Preserve verified placement, file hashes, reading order, retained source
-   packages, and member-to-final-name mappings. Supply `provider: "bookshare"`,
-   the actual record ID, observed catalog metadata, and bounded inspection
-   evidence in the shared intake context. Keep catalog claims and actual-copy
-   observations separate. Do not relabel a print ISBN as an export identifier.
+   packages, and member-to-final-name mappings. Supply `provider: "bookshare"`
+   and a **mandatory positive numeric** `provider_id` (digits only, matching
+   `bookshare.org/browse/book/<id>`, never an ISBN or URL), observed catalog
+   metadata, and bounded inspection evidence in the shared intake context. Keep
+   catalog claims and actual-copy observations separate. Do not relabel a print
+   ISBN as an export identifier, and never promote `bookshare.org` or
+   `read.bookshare.org` links into scholarly citations or `bibliography.url`.
 2. Hand off the intake submission to the author: `intake` mutations (`add`,
-   `review`, `pause`, `resume`, `undo`) are author-only when
-   `LIBRARY_AGENT_NAME` is set (`code: "policy_refused"`). In an agent
-   session, prepare the verified book folder and `/absolute/context.json`,
-   present the exact command for the author to run directly without
-   `LIBRARY_AGENT_NAME` (or submit via the Reading Room UI):
-   `library intake --path /absolute/book/folder --context /absolute/context.json --json`
-   (adding `--review-metadata`, `--no-review-metadata`, `--local-only`, or
-   `--ai-permission local-only` when requested).
+   `review`, `pause`, `resume`, `undo`) and `intake provenance set` are
+   author-only when `LIBRARY_AGENT_NAME` is set (`code: "policy_refused"`). In
+   an agent session, prepare the verified book folder and
+   `/absolute/context.json`, and present the exact command for the author to
+   run directly without `LIBRARY_AGENT_NAME` (or submit via the Reading Room
+   UI):
+   `library intake --path /absolute/book/folder --context /absolute/context.json --run-exact --json`
+   (adding `--review-metadata`, `--no-review-metadata`, `--local-only` to skip
+   paid stages for this job only, or `--ai-permission local-only` /
+   `external-allowed` for durable per-source permission—required on
+   non-interactive PDFs unless acquisition context identifies an institutional
+   license such as SMU Libraries, which defaults to `local-only`).
+   `--run-exact` runs synchronous zero-paid exact indexing immediately without
+   waiting for a background worker.
    This registers durable intake using the library's already-approved settings.
-   New libraries have paid features off. A download request
-   does not authorize enabling paid features or changing spending limits. It returns a
-   stable intake ID and progress URL. Ordinary `sync` alone does not authorize
-   this review. Do not bypass intake with direct `annotate` enrichment.
+   New libraries have paid features off. A download request does not authorize
+   enabling paid features or changing spending limits. It returns a stable
+   intake ID and progress URL. Ordinary `sync` alone does not authorize this
+   review. Do not bypass intake with direct `annotate` enrichment.
 3. Once the author submits intake, use `library intake status INTAKE_ID --json`
-   (which works in agent mode) and share the returned progress page link
-   to check extraction, exact search, semantic indexing, and review separately.
+   (which works in agent mode; if `worker_active` is `false` and `--run-exact`
+   was not passed, the author can run `library intake run INTAKE_ID --exact-only --json`
+   or start `library serve` / `library app`) and share the returned progress
+   page link to check extraction, exact search, semantic indexing, and review
+   separately. Report `readiness.text` (including `needs_ocr` for image-only
+   scans), `readiness.semantic` / `readiness.metadata_review` (including
+   `skipped_local_only` on `local_only` sources), and `reason_code` (such as
+   `disk_space` when free space is below the safety floor).
    The local service reviews book details first and tracks every indexed
    heading. The book can be searchable while section review is still running.
    Do not require the foreground download conversation to remain open.
-4. When exact search is ready, verify a distinctive passage with exact search,
-   reading, and `cite`; report honest extraction, contributor, and locator gaps.
-   Add newly discovered evidence to a scoped review rather than overwriting
-   user edits. Intake preserves uncertainty and handles source-supported
-   corrections through its stricter automatic eligibility policy.
+4. When exact search is ready, run Agent CLI post-intake verification inside the
+   project session (`LIBRARY_PROJECT` + `LIBRARY_AGENT_NAME`, starting read-only
+   with `library agent context --project PROJECT_ID --agent-name HOST_NAME --json`):
+   inspect `library book WORK_ID --json` (confirming `ai_processing_permission`,
+   `sections`, and `bookshare_reader_url` when `bookshare_id` is set), verify a
+   distinctive passage with `library search QUERY --exact --with-context --json`,
+   `library read PASSAGE_ID --json`, and `library cite PASSAGE_ID --json`, and
+   report honest extraction, contributor, and locator gaps (never placing
+   `read.bookshare.org` into scholarly citations). Add newly discovered evidence
+   to a scoped review rather than overwriting user edits. Intake preserves
+   uncertainty and handles source-supported corrections through its stricter
+   automatic eligibility policy.
 5. Report saved file links, acquisition identity, text/semantic readiness,
    automatic changes and remaining questions, and the intake progress link.
    Say “review still running” when appropriate; do not claim that every section

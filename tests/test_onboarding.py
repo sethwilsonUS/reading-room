@@ -275,12 +275,8 @@ def test_autostart_busy_port_never_stops_existing_server(tmp_path, monkeypatch):
 
 
 def test_skill_bundle_preflight_idempotency_and_safe_uninstall(tmp_path):
-    manager = script('manage_skills')
+    manager = skill_checkout(tmp_path / 'source checkout')
     checkout = tmp_path / 'source checkout'
-    for name in manager.NAMES:
-        folder = checkout / 'skills' / name
-        folder.mkdir(parents=True)
-        (folder / 'SKILL.md').write_text(name)
     home = tmp_path / 'home'
     destination = home / '.agents' / 'skills'
     destination.mkdir(parents=True)
@@ -301,13 +297,9 @@ def test_skill_bundle_preflight_idempotency_and_safe_uninstall(tmp_path):
 
 
 def test_legacy_personal_skill_is_not_shadowed(tmp_path, monkeypatch):
-    manager = script('manage_skills')
     monkeypatch.delenv('CODEX_HOME', raising=False)
     checkout = tmp_path / 'checkout'
-    for name in manager.NAMES:
-        folder = checkout / 'skills' / name
-        folder.mkdir(parents=True)
-        (folder / 'SKILL.md').write_text(name)
+    manager = skill_checkout(checkout)
     home = tmp_path / 'home'
     (home / '.codex' / 'skills' / 'library-search').mkdir(parents=True)
     with pytest.raises(ValueError, match='library-search'):
@@ -340,7 +332,51 @@ def skill_checkout(folder):
         source = folder / 'skills' / name
         source.mkdir(parents=True)
         (source / 'SKILL.md').write_text(name)
+        for rel in manager.COMPANION_SCRIPTS.get(name, ()):
+            companion = source / rel
+            companion.parent.mkdir(parents=True, exist_ok=True)
+            companion.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+            if rel == 'scripts/library':
+                companion.chmod(0o755)
     return manager
+
+
+def test_skill_bundle_rejects_missing_or_non_executable_companion_scripts(tmp_path):
+    checkout = tmp_path / 'incomplete checkout'
+    manager = skill_checkout(checkout)
+    home = tmp_path / 'home'
+    inspect_script = checkout / 'skills' / 'bookshare-download' / 'scripts' / 'inspect_book.py'
+    inspect_script.unlink()
+    with pytest.raises(ValueError, match='inspect_book.py'):
+        manager.manage('check', checkout=checkout, home=home)
+    inspect_script.write_text('#!/usr/bin/env python3\n', encoding='utf-8')
+    launcher = checkout / 'skills' / 'library-search' / 'scripts' / 'library'
+    launcher.chmod(0o644)
+    with pytest.raises(ValueError, match='executable'):
+        manager.manage('check', checkout=checkout, home=home)
+    launcher.chmod(0o755)
+    assert manager.manage('check', checkout=checkout, home=home)['ready'] is True
+    assert manager.manage('install', checkout=checkout, home=home)['created'] == 3
+
+    # Missing or non-executable companion scripts must still let status report issues and uninstall clean up.
+    inspect_script.unlink()
+    status_missing = manager.manage('status', checkout=checkout, home=home)
+    bd_status = next(r for r in status_missing['skills'] if r['name'] == 'bookshare-download')
+    assert any('inspect_book.py' in issue for issue in bd_status['companion_issues'])
+    with pytest.raises(ValueError, match='inspect_book.py'):
+        manager.manage('install', checkout=checkout, home=home)
+    uninstalled = manager.manage('uninstall', checkout=checkout, home=home)
+    assert len(uninstalled['removed']) == 3
+
+    inspect_script.write_text('#!/usr/bin/env python3\n', encoding='utf-8')
+    # Re-create managed symlinks cleanly, then verify status/uninstall with non-executable companion.
+    launcher.chmod(0o755)
+    assert manager.manage('install', checkout=checkout, home=home)['created'] == 3
+    launcher.chmod(0o644)
+    status_non_exec = manager.manage('status', checkout=checkout, home=home)
+    ls_status = next(r for r in status_non_exec['skills'] if r['name'] == 'library-search')
+    assert any('executable' in issue for issue in ls_status['companion_issues'])
+    assert len(manager.manage('uninstall', checkout=checkout, home=home)['removed']) == 3
 
 
 def test_project_discovery_links_move_with_checkout_and_install_idempotently(tmp_path):

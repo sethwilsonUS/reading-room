@@ -147,6 +147,10 @@ def test_courses_series_projects_web_ui_lifecycle_and_csrf(project_client):
     # Read-only JSON APIs match.
     assert client.get('/api/courses').json()[0]['title'] == 'Systematic Theology'
     assert client.get(f'/api/courses/{course_id}').json()['projects'][0]['id'] == course_project['id']
+    assert 'holdings' not in client.get(f'/api/courses/{course_id}').json()
+    with_holdings_resp = client.get(f'/api/courses/{course_id}?with_holdings=true')
+    assert with_holdings_resp.status_code == 200
+    assert with_holdings_resp.json()['holdings']['read_only'] is True
     assert client.get('/api/series').json()[0]['id'] == series_id
     assert len(client.get('/api/projects').json()) == 3
     assert client.get('/api/courses/course_missing').status_code == 404

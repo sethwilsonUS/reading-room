@@ -533,9 +533,9 @@ def register_project_routes(app, library, page, form, call, identifier):
         return await call('list_courses', include_archived=include_archived)
 
     @app.get('/api/courses/{course_id}')
-    async def api_course(course_id: str) -> Any:
+    async def api_course(course_id: str, with_holdings: bool = False) -> Any:
         try:
-            course = await call('course', identifier(course_id))
+            course = await call('course', identifier(course_id), with_holdings=with_holdings)
         except ProjectNotFoundError as exc:
             raise HTTPException(404, str(exc)) from None
         return {**course, 'projects': await call('list_projects', course_id=course['id'], include_archived=True)}

@@ -3,16 +3,22 @@
 The goal is reliable local retrieval of passages with context and locators.
 Token savings come from focused reading, not from a file extension by itself.
 
-- **EPUB:** Default when the available text editions appear comparable, preferring an
-  EPUB edition carrying explicit print page markers when available and comparable
-  without downloading duplicate formats or queueing re-acquisitions solely for
-  pagination. Often a single package with structured XHTML, metadata, navigation,
-  chapter order, notes, and images. Inspect the actual text and spine; do not assume
-  every export has good structure or all illustrations. Keep the EPUB as received.
-- **Word/DOCX:** Strong choice when available and more useful for this title,
-  especially for usable paragraphs, headings, notes, or tables. Bookshare may
-  deliver a ZIP of numbered parts. Preserve every part, inspect boundaries,
-  and give each a descriptive name. A large part is not necessarily a chapter.
+- **EPUB:** Strongly preferred over Word/DOCX whenever comparable—especially
+  an EPUB edition carrying explicit print page markers—without downloading
+  duplicate formats or maintaining a re-acquisition queue / DASS exporter. EPUB
+  uniquely supports both verified printed-page citation locators and exact
+  chapter/page Bookshare Web Reader deep links
+  (`read.bookshare.org/?bookshareId=<id>&href=...`), and packages structured
+  XHTML/HTML, metadata, navigation, chapter order, notes, and images. Inspect
+  the actual text, spine, and `inspect_book.py` `printed_pages` /
+  `deep_link_readiness` output; do not assume every export has good structure or
+  all illustrations. Keep the EPUB as received.
+- **Word/DOCX:** Valid fallback when EPUB is missing or defective, or when Word
+  materially better preserves needed content, notes, or tables. Bookshare DOCX
+  exports receive only a book-level Web Reader link and lack printed page
+  markers. Bookshare may deliver a ZIP of numbered parts; preserve every part,
+  inspect boundaries, and give each a descriptive name. A large part is not
+  necessarily a chapter.
 - **DAISY text:** Fallback when EPUB/Word are missing or defective, or it
   preserves needed content better. Choose the image-bearing option when
   available and relevant. Inspect the actual XML/HTML and reading structure.
