@@ -19,11 +19,13 @@ from .work_record import (
     CATEGORIES,
     GLOBAL_EXPORT_SCOPE,
     WORK_NOTE_CATEGORIES,
+    parse_proofread_payload_json,
     validate_work_note_category,
 )
 from .work_records import CLI_PRODUCER, evaluate_work_record_retention
 
 MAX_TEXT_FILE_BYTES = 200_000
+MAX_EDITS_FILE_BYTES = 2 * 1024 * 1024
 _DARWIN_RENAME_EXCL = 0x00000004
 _LINUX_AT_FDCWD = -100
 _LINUX_RENAME_NOREPLACE = 1
@@ -64,6 +66,64 @@ def _atomic_rename_no_clobber(src: str, dst: Path) -> None:
 
 def _reject_json_constant(token: str) -> Any:
     raise ValueError(f'Invalid JSON constant {token!r}.')
+
+
+def _read_json_input(
+    *,
+    inline_value: str | None,
+    file_path: Path | None,
+    inline_flag: str,
+    file_flag: str,
+    label: str,
+    allow_stdin: bool = False,
+) -> Any:
+    if inline_value is not None and file_path is not None:
+        raise ValueError(f'Use either {inline_flag} or {file_flag}, not both.')
+    if file_path is not None:
+        raw = read_strict_text(file_path, label, max_bytes=MAX_EDITS_FILE_BYTES)
+        if raw is None:
+            raise ValueError(f'{label} must be an existing readable file.')
+        return parse_proofread_payload_json(raw, label=label)
+    if inline_value is None:
+        raise ValueError(f'Provide {inline_flag} or {file_flag}.')
+    if allow_stdin and inline_value.strip() == '-':
+        raw = sys.stdin.read(MAX_EDITS_FILE_BYTES + 1)
+        if len(raw.encode('utf-8', errors='replace')) > MAX_EDITS_FILE_BYTES:
+            raise ValueError(f'{label} from stdin exceeds {MAX_EDITS_FILE_BYTES:,} bytes.')
+        return parse_proofread_payload_json(raw, label=f'{label} (stdin)')
+    return parse_proofread_payload_json(inline_value, label=inline_flag)
+
+
+def _resolve_single_project_id(args, *, action_label: str = 'command') -> str | None:
+    positional = args.project_id
+    flagged = list(args.projects or [])
+    for item in flagged:
+        if not str(item).strip():
+            raise ValueError('Provide a valid project ID for --project.')
+    unique_flagged = list(dict.fromkeys(flagged))
+    if len(unique_flagged) > 1:
+        raise ValueError(f'Provide only one --project ID for work-record {action_label}.')
+    if positional and unique_flagged:
+        if positional != unique_flagged[0]:
+            raise ValueError(f'Conflicting project IDs between positional argument and --project on {action_label}.')
+        return positional
+    if unique_flagged:
+        return unique_flagged[0]
+    if positional:
+        return positional
+    env_project = os.environ.get('LIBRARY_PROJECT')
+    if env_project is not None and env_project != '':
+        if not env_project.strip():
+            raise ValueError('LIBRARY_PROJECT must be a valid project ID.')
+        return env_project
+    return None
+
+
+def _require_single_project_id(args, *, action_label: str) -> str:
+    resolved = _resolve_single_project_id(args, action_label=action_label)
+    if not resolved:
+        raise ValueError(f'Provide --project <id> (or project_id) for work-record {action_label}.')
+    return resolved
 
 
 def _read_text_file(path: Path, *, label: str) -> str:
@@ -150,6 +210,10 @@ def add_parsers(subparsers):
             'verify',
             'export',
             'delete',
+            'snapshot-draft',
+            'record-proofread',
+            'reconcile-proofread',
+            'confirm-proofread',
         ],
         help='Work-record action to run',
     )
@@ -161,10 +225,17 @@ def add_parsers(subparsers):
     wr.add_argument('--segment', dest='segment_id', default=None, help='Source component segment ID for multi-component passages (verify-quotation)')
     wr.add_argument('--evidence', default=None, help='Verification evidence (verify-quotation)')
     wr.add_argument('--locator', default=None, help='Optional JSON verified locator object (verify-quotation)')
-    wr.add_argument('--project', dest='projects', action='append', default=[], help='Project ID to link/unlink (repeatable for multi-project linking)')
+    wr.add_argument('--project', dest='projects', action='append', default=[], help='Project ID to link/unlink or scope proofreading actions (repeatable for multi-project linking)')
     wr.add_argument('--file', dest='conversation_file', type=Path, default=None, help='Path to transcript JSONL (import-conversation) or evidence file .md/.txt/.json/.html/.pdf (attach-evidence)')
-    wr.add_argument('--conversation', dest='conversation_id', default=None, help='Archived conversation ID (link-conversation / unlink-conversation / redact)')
-    wr.add_argument('--attachment', dest='attachment_id', default=None, help='Archived evidence attachment ID (unlink-evidence / redact)')
+    wr.add_argument('--conversation', '--conversation-id', dest='conversation_id', default=None, help='Archived conversation ID (link-conversation / unlink-conversation / redact / record-proofread)')
+    wr.add_argument('--attachment', '--attachment-id', dest='attachment_id', default=None, help='Archived evidence attachment ID (unlink-evidence / redact / record-proofread)')
+    wr.add_argument('--draft', dest='draft_path', type=Path, default=None, help='Path to exported .docx, .md, or .txt draft (snapshot-draft / record-proofread / reconcile-proofread)')
+    wr.add_argument('--snapshot', dest='snapshot_id', default=None, help='Baseline snapshot ID from snapshot-draft (record-proofread)')
+    wr.add_argument('--edits', default=None, help='Structured proofreading JSON payload or "-" to read from stdin (record-proofread)')
+    wr.add_argument('--edits-file', type=Path, default=None, help='UTF-8 JSON file of structured proofreading edits and comments (record-proofread)')
+    wr.add_argument('--pass', dest='pass_id', default=None, help='Target proofreading pass ID (reconcile-proofread / confirm-proofread)')
+    wr.add_argument('--decisions', default=None, help='JSON object mapping edit_id -> adopted|rejected|rewritten (confirm-proofread)')
+    wr.add_argument('--decisions-file', type=Path, default=None, help='UTF-8 JSON file mapping edit_id -> adopted|rejected|rewritten (confirm-proofread)')
     wr.add_argument('--entry', dest='entry_id', default=None, help='Target work-record entry ID (redact)')
     wr.add_argument('--turn', dest='turn_index', type=int, default=None, help='1-based conversation turn index (redact)')
     wr.add_argument('--field', default=None, help='Target field to redact (summary, details.<key>, text, thinking, tool_call.<n>.args, or content)')
@@ -222,25 +293,6 @@ def _collect_project_ids(args) -> list[str]:
         if pid not in ids:
             ids.append(pid)
     return ids
-
-
-def _resolve_single_project_id(args) -> str | None:
-    if args.project_id:
-        for extra in args.projects or []:
-            if extra != args.project_id:
-                raise ValueError('Conflicting project IDs provided via positional argument and --project.')
-        return args.project_id
-    unique_projects = list(dict.fromkeys(pid for pid in (args.projects or []) if pid))
-    if len(unique_projects) > 1:
-        raise ValueError('Provide a single project ID for this work-record command.')
-    if unique_projects:
-        return unique_projects[0]
-    env_project = os.environ.get('LIBRARY_PROJECT')
-    if env_project is not None and env_project != '':
-        if not env_project.strip():
-            raise ValueError('LIBRARY_PROJECT must be a valid project ID.')
-        return env_project
-    return None
 
 
 def run(lib, args) -> dict[str, Any]:
@@ -340,6 +392,115 @@ def run(lib, args) -> dict[str, Any]:
             checkpoint.enforce_project_policy('work-record list-conversations')
         return lib.list_work_record_conversations(
             project_id=target_project,
+        )
+
+    if action == 'snapshot-draft':
+        target_project = _require_single_project_id(args, action_label='snapshot-draft')
+        resolved_agent = explicit_agent if explicit_agent is not None else os.environ.get('LIBRARY_AGENT_NAME')
+        if resolved_agent is not None and not str(resolved_agent).strip():
+            raise ValueError('Agent name cannot be blank.')
+        if resolved_agent:
+            checkpoint = resolve_agent_cli_checkpoint(
+                lib,
+                project_id=target_project,
+                agent_name=str(resolved_agent),
+                command_name='snapshot-draft',
+            )
+            assert checkpoint is not None
+            checkpoint.enforce_project_policy('snapshot-draft')
+        if args.draft_path is None:
+            raise ValueError('Provide --draft with the path to a .docx, .md, or .txt draft file.')
+        return lib.snapshot_proofread_draft(
+            target_project,
+            draft_path=args.draft_path,
+            agent_name=str(resolved_agent) if resolved_agent else None,
+            producer=args.producer,
+        )
+
+    if action == 'record-proofread':
+        target_project = _require_single_project_id(args, action_label='record-proofread')
+        resolved_agent = explicit_agent if explicit_agent is not None else os.environ.get('LIBRARY_AGENT_NAME')
+        if not resolved_agent or not str(resolved_agent).strip():
+            raise ValueError('Provide --agent-name (or set LIBRARY_AGENT_NAME) naming the local agent for this proofreading pass.')
+        # Enforce Project AI policy BEFORE touching --draft or --edits-file on disk.
+        checkpoint = resolve_agent_cli_checkpoint(
+            lib,
+            project_id=target_project,
+            agent_name=str(resolved_agent),
+            command_name='record-proofread',
+        )
+        assert checkpoint is not None
+        checkpoint.enforce_project_policy('record-proofread')
+        if (args.draft_path is None) == (args.snapshot_id is None or not str(args.snapshot_id).strip()):
+            raise ValueError('Provide either --draft or --snapshot naming a baseline draft snapshot.')
+        edits_payload = _read_json_input(
+            inline_value=args.edits,
+            file_path=args.edits_file,
+            inline_flag='--edits',
+            file_flag='--edits-file',
+            label='Proofread edits JSON',
+            allow_stdin=True,
+        )
+        return lib.record_proofread_pass(
+            target_project,
+            agent_name=str(resolved_agent),
+            draft_path=args.draft_path,
+            snapshot_id=args.snapshot_id,
+            edits_payload=edits_payload,
+            conversation_id=args.conversation_id,
+            attachment_id=args.attachment_id,
+            producer=args.producer,
+        )
+
+    if action == 'reconcile-proofread':
+        target_project = _require_single_project_id(args, action_label='reconcile-proofread')
+        resolved_agent = explicit_agent if explicit_agent is not None else os.environ.get('LIBRARY_AGENT_NAME')
+        if resolved_agent is not None and not str(resolved_agent).strip():
+            raise ValueError('Agent name cannot be blank.')
+        if resolved_agent:
+            checkpoint = resolve_agent_cli_checkpoint(
+                lib,
+                project_id=target_project,
+                agent_name=str(resolved_agent),
+                command_name='reconcile-proofread',
+            )
+            assert checkpoint is not None
+            checkpoint.enforce_project_policy('reconcile-proofread')
+        if args.draft_path is None:
+            raise ValueError('Provide --draft with the path to the current .docx, .md, or .txt draft file.')
+        return lib.reconcile_proofread_pass(
+            target_project,
+            draft_path=args.draft_path,
+            pass_id=args.pass_id,
+            agent_name=str(resolved_agent) if resolved_agent else None,
+            producer=args.producer,
+        )
+
+    if action == 'confirm-proofread':
+        assert_author_only_cli(
+            'work-record confirm-proofread',
+            action_label='confirming author editorial decisions',
+            agent_name=explicit_agent,
+        )
+        target_project = _require_single_project_id(args, action_label='confirm-proofread')
+        if not args.pass_id:
+            raise ValueError('Provide --pass naming the proofreading pass ID to confirm.')
+        decisions_payload = _read_json_input(
+            inline_value=args.decisions,
+            file_path=args.decisions_file,
+            inline_flag='--decisions',
+            file_flag='--decisions-file',
+            label='Editorial decisions JSON',
+            allow_stdin=False,
+        )
+        if not isinstance(decisions_payload, dict):
+            raise ValueError('Editorial decisions must be a JSON object mapping edit_id to classification.')
+        return lib.confirm_proofread_decisions(
+            target_project,
+            pass_id=args.pass_id,
+            decisions=decisions_payload,
+            note=args.note or '',
+            producer=args.producer,
         )
 
     if action == 'redact':

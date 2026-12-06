@@ -48,6 +48,7 @@ BOOLEAN_RESTRICTION_KEYS: tuple[str, ...] = (
     'forbid_reading',
     'forbid_contents',
     'forbid_citation_drafting',
+    'forbid_proofreading',
     'forbid_record_use',
     'require_local_only',
 )
@@ -72,6 +73,7 @@ RESTRICTION_DESCRIPTIONS: dict[str, str] = {
     'forbid_reading': 'Forbids agent reading of source passages and units (`read`, `read-unit`, and `search --with-context`).',
     'forbid_contents': 'Forbids listing book outlines (`contents`) in agent mode for this project.',
     'forbid_citation_drafting': 'Forbids drafting citations (`cite`, `cite-unit`, `cite-selection`, and `search --with-context`) in agent mode for this project.',
+    'forbid_proofreading': 'Forbids BYO-agent proofreading passes (`work-record record-proofread`) for this project.',
     'forbid_record_use': 'Forbids recording research-use events (`usage record`) in agent mode for this project.',
     'require_local_only': 'Treats all sources in this project as local-only in agent mode (bounded excerpts only, no non-exact semantic search).',
     'max_excerpt_chars': 'Caps source excerpt characters returned per agent call for this project (can only narrow local-only bounds).',

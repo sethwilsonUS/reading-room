@@ -167,6 +167,20 @@ MAX_ATTACHMENT_NOTE = 2_000
 MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024
 MAX_ATTACHMENT_META_BYTES = 1 * 1024 * 1024
 
+PROOFREAD_CATEGORIES: tuple[str, ...] = ('spelling', 'grammar', 'punctuation', 'turabian')
+PROOFREAD_CLASSIFICATIONS: tuple[str, ...] = ('adopted', 'rejected', 'rewritten', 'ambiguous')
+DRAFT_FORMATS: tuple[str, ...] = ('docx', 'md', 'txt')
+SNAPSHOTS_DIRNAME = '_snapshots'
+MAX_DRAFT_BYTES = 50 * 1024 * 1024
+MAX_PROOFREAD_EDITS = 100
+MAX_PROOFREAD_COMMENTS = 100
+MAX_EDIT_TEXT = 4_000
+MAX_EDIT_ANCHOR = 400
+MAX_EDIT_CONTEXT = 1_000
+MAX_EDIT_NOTE = 1_000
+MAX_COMMENT_TEXT = 4_000
+MAX_JSON_DEPTH = 128
+
 _ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$')
 _PRODUCER_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.:-]{0,119}$')
 _ENTRY_TYPE_RE = re.compile(r'^[a-z][a-z0-9_.-]{1,80}$')
@@ -505,6 +519,15 @@ def validate_entry_semantics(
             raise ValueError("An evidence_unlinked entry must carry attestation 'user_attested'.")
         payload = details if isinstance(details, dict) else {}
         validate_attachment_id(payload.get('attachment_id'))
+    if strict_author_types and entry_type == 'ai_revision':
+        if category != 'ai_assistance':
+            raise ValueError("An AI revision entry must belong to category 'ai_assistance'.")
+    if strict_author_types and entry_type == 'draft_snapshot':
+        if category != 'author_work':
+            raise ValueError("A Draft snapshot entry must belong to category 'author_work'.")
+    if strict_author_types and entry_type == 'editorial_decision':
+        if category != 'author_work':
+            raise ValueError("An Editorial decision entry must belong to category 'author_work'.")
     if entry_type == 'redaction':
         payload = details if isinstance(details, dict) else {}
         if not strict_author_types and not (set(payload.keys()) & _STRUCTURED_REDACTION_KEYS):

@@ -3426,10 +3426,92 @@
     border-top: 1px solid var(--line);
   }
   .work-record-conversation-forms select,
-  .work-record-conversation-forms input {
+  .work-record-conversation-forms input,
+  .work-record-proofread-forms select,
+  .work-record-proofread-forms input,
+  .work-record-proofread-forms textarea,
+  .proofread-confirm-form select,
+  .proofread-confirm-form input,
+  .project-policy-restrictions select,
+  .project-policy-restrictions input {
     min-width: 0;
     max-width: 100%;
     width: 100%;
+  }
+  .work-record-proofreading {
+    margin: 1.5rem 0;
+  }
+  .work-record-proofreading h3:focus-visible,
+  .work-record-proofread-card h4:focus-visible,
+  .project-policy-restrictions h2:focus-visible {
+    outline: 3px solid var(--focus);
+    outline-offset: 3px;
+  }
+  .work-record-proofread-list,
+  .proofread-edits-list,
+  .proofread-comments-list,
+  .project-policy-rules-list,
+  .project-policy-overrides-list {
+    list-style: none;
+    padding-left: 0;
+  }
+  .work-record-proofread-card .project-card-header h4 {
+    font-size: 1.15rem;
+    margin: 0;
+  }
+  .proofread-subsection {
+    margin-top: 1rem;
+    padding-top: 0.75rem;
+    border-top: 1px solid var(--soft-line);
+  }
+  .proofread-subsection h5 {
+    margin: 0 0 0.5rem;
+    font-size: 1rem;
+  }
+  .proofread-edit-item,
+  .proofread-comment-item,
+  .project-policy-override-item {
+    margin-top: 0.65rem;
+    padding: 0.6rem 0.75rem;
+    border: 1px solid var(--soft-line);
+    background: var(--paper-light);
+    overflow-wrap: anywhere;
+  }
+  .proofread-edit-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.4rem;
+    margin-bottom: 0.35rem;
+  }
+  .proofread-diff-line {
+    margin: 0.25rem 0;
+    overflow-wrap: anywhere;
+  }
+  .proofread-diff-before,
+  .proofread-diff-after {
+    padding: 0.1rem 0.35rem;
+    border: 1px solid var(--line);
+    border-radius: 3px;
+    background: var(--wash);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .proofread-reconciliation-box {
+    margin-top: 0.9rem;
+    padding: 0.65rem 0.8rem;
+    border-left: 4px solid var(--teal);
+    background: var(--wash);
+  }
+  .proofread-confirm-row {
+    margin-top: 0.75rem;
+    padding-top: 0.65rem;
+    border-top: 1px solid var(--soft-line);
+  }
+  .work-record-proofread-forms {
+    margin-top: 1.25rem;
+    display: grid;
+    gap: 1rem;
   }
   .work-record-tamper-alert h3 {
     margin-top: 0;
@@ -3691,6 +3773,11 @@
     :root[data-theme='high-contrast'] .work-record-note,
     :root[data-theme='high-contrast'] .work-record-attachment,
     :root[data-theme='high-contrast'] .work-record-conversation,
+    :root[data-theme='high-contrast'] .work-record-proofread-card,
+    :root[data-theme='high-contrast'] .proofread-edit-item,
+    :root[data-theme='high-contrast'] .proofread-comment-item,
+    :root[data-theme='high-contrast'] .proofread-reconciliation-box,
+    :root[data-theme='high-contrast'] .project-policy-restrictions,
     :root[data-theme='high-contrast'] .project-activity-bar,
     :root[data-theme='high-contrast'] .work-record-redaction-card,
     :root[data-theme='high-contrast'] .work-record-preview-box,
@@ -3720,6 +3807,11 @@
     .work-record-note,
     .work-record-attachment,
     .work-record-conversation,
+    .work-record-proofread-card,
+    .proofread-edit-item,
+    .proofread-comment-item,
+    .proofread-reconciliation-box,
+    .project-policy-restrictions,
     .project-activity-bar,
     .work-record-redaction-card,
     .work-record-preview-box,
@@ -3752,6 +3844,10 @@
     .work-record-manual-form,
     .work-record-conversation-forms,
     .work-record-unlink-form,
+    .work-record-proofread-forms,
+    .proofread-confirm-form,
+    .project-policy-override-form,
+    .project-policy-override-item .inline-edit-form,
     .project-activity-bar,
     .review-project-picker,
     .work-record-redaction-form,
@@ -3785,6 +3881,7 @@
     .work-record-note,
     .work-record-attachment,
     .work-record-conversation,
+    .work-record-proofread-card,
     .work-record-redaction-card,
     .eval-query-card,
     .eval-candidate-item {

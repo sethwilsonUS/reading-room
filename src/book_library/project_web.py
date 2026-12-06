@@ -484,6 +484,46 @@ def register_project_routes(app, library, page, form, call, identifier):
             return await render_index(request, show_archived=show_archived, message=message)
         return await render_project(request, updated['id'], message=message)
 
+    @app.post('/projects/{project_id}/ai-policy/overrides')
+    async def add_project_ai_override(request: Request, project_id: str):
+        data = await form(request)
+        rule = clean(data.get('rule', ''), 120)
+        reason = clean(data.get('reason', ''), 2000)
+        actor_name = clean(data.get('actor_name', 'Author') or 'Author', 160) or 'Author'
+        result = await run_mutation(
+            'record_project_ai_override',
+            identifier(project_id),
+            rule=rule,
+            reason=reason,
+            actor_name=actor_name,
+            producer='reading_room_ui',
+        )
+        updated = result['project']
+        return await render_project(
+            request,
+            updated['id'],
+            message=f"Recorded author override for Project AI policy rule “{rule}”.",
+        )
+
+    @app.post('/projects/{project_id}/ai-policy/overrides/revoke')
+    async def revoke_project_ai_override(request: Request, project_id: str):
+        data = await form(request)
+        override_id = identifier(clean(data.get('override_id', ''), 160))
+        reason = clean(data.get('reason', ''), 2000)
+        result = await run_mutation(
+            'revoke_project_ai_override',
+            identifier(project_id),
+            override_id,
+            reason=reason,
+            producer='reading_room_ui',
+        )
+        updated = result['project']
+        return await render_project(
+            request,
+            updated['id'],
+            message=f'Revoked Project AI policy override {override_id}.',
+        )
+
     # ------------------------------------------------------------------
     # Read-only JSON APIs
     # ------------------------------------------------------------------
