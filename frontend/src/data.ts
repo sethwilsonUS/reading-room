@@ -46,6 +46,12 @@ function hasUnsafeControlChars(value: string): boolean {
   return false;
 }
 
+function decodeValidPercentSequences(value: string): string {
+  // Match Python urllib.parse.unquote(..., errors='strict'): decode contiguous
+  // valid %XX UTF-8 runs while leaving literal non-hex '%' (e.g. chapter%notes.xhtml) intact.
+  return value.replace(/(?:%[0-9A-Fa-f]{2})+/g, (seq) => decodeURIComponent(seq));
+}
+
 function isSafeRelativeEpubHref(rawHref: string): boolean {
   if (!rawHref || rawHref.length > 2048 || hasUnsafeControlChars(rawHref)) return false;
   if (rawHref !== rawHref.trim() || rawHref.startsWith('/') || rawHref.includes('\\')) return false;
@@ -67,7 +73,7 @@ function isSafeRelativeEpubHref(rawHref: string): boolean {
   let decoded = pathPart;
   for (let pass = 0; pass < 2; pass += 1) {
     try {
-      const next = decodeURIComponent(decoded);
+      const next = decodeValidPercentSequences(decoded);
       if (hasUnsafeControlChars(next) || next.startsWith('/') || next.includes('\\')) return false;
       if (DRIVE_PREFIX_RE.test(next) || /^[A-Za-z][A-Za-z0-9+.-]*:/.test(next)) return false;
       if (/[?#&=<>"'`;]/.test(next)) return false;

@@ -46,6 +46,14 @@ describe('Bookshare Reader link validation and component', () => {
         'https://read.bookshare.org/?bookshareId=12345&href=xhtml%2Fchapter004.xhtml%23p100',
       ),
     ).toBe('https://read.bookshare.org/?bookshareId=12345&href=xhtml%2Fchapter004.xhtml%23p100');
+    expect(
+      safeBookshareReaderHref(
+        'https://read.bookshare.org/?bookshareId=12345&href=chapter%25notes.xhtml',
+      ),
+    ).toBe('https://read.bookshare.org/?bookshareId=12345&href=chapter%25notes.xhtml');
+    expect(
+      safeBookshareReaderHref('https://read.bookshare.org/?bookshareId=12345&href=100%25.xhtml'),
+    ).toBe('https://read.bookshare.org/?bookshareId=12345&href=100%25.xhtml');
 
     for (const bad of [
       null,
@@ -58,7 +66,11 @@ describe('Bookshare Reader link validation and component', () => {
       'https://read.bookshare.org/?bookshareId=abc',
       'https://read.bookshare.org/?bookshareId=12345&extra=1',
       'https://read.bookshare.org/?bookshareId=12345&href=..%2Fsecret.xhtml',
+      'https://read.bookshare.org/?bookshareId=12345&href=%2e%2e%2fsecret.xhtml',
       'https://read.bookshare.org/?bookshareId=12345&href=%252e%252e%2Fsecret.xhtml',
+      'https://read.bookshare.org/?bookshareId=12345&href=%252e%252e%252fsecret.xhtml',
+      'https://read.bookshare.org/?bookshareId=12345&href=%25252e%25252e%25252fsecret.xhtml',
+      'https://read.bookshare.org/?bookshareId=12345&href=chapter%25FF.xhtml',
       'https://read.bookshare.org/?bookshareId=12345&href=javascript%3Aalert(1)',
       'https://read.bookshare.org/?bookshareId=12345&href=ch1.xhtml%23p1%26evil%3D1',
       'javascript:alert(1)',

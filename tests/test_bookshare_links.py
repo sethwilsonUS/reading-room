@@ -173,7 +173,14 @@ def test_validation_accepts_clean_ids_and_hrefs_and_rejects_injection() -> None:
         == "https://read.bookshare.org/?bookshareId=12345&href=xhtml%2Fchapter004.xhtml%23p100"
     )
     assert validate_epub_href("chapter01.xhtml") == "chapter01.xhtml"
+    assert validate_epub_href("chapter%notes.xhtml") == "chapter%notes.xhtml"
+    assert (
+        build_bookshare_reader_url("12345", "chapter%notes.xhtml")
+        == "https://read.bookshare.org/?bookshareId=12345&href=chapter%25notes.xhtml"
+    )
+    assert validate_epub_href("100%.xhtml") == "100%.xhtml"
     assert validate_epub_href("text/part 1/ch01.xhtml#sec_1.2") == "text/part 1/ch01.xhtml#sec_1.2"
+    assert opf_relative_member("OEBPS/content.opf", "OEBPS/chapter%notes.xhtml") == "chapter%notes.xhtml"
     assert opf_relative_member("OEBPS/content.opf", "OEBPS/xhtml/chapter004.xhtml") == "xhtml/chapter004.xhtml"
     assert opf_relative_member("content.opf", "xhtml/chapter004.xhtml") == "xhtml/chapter004.xhtml"
     assert opf_relative_member("OEBPS/content.opf", "other/chapter004.xhtml") is None
@@ -191,8 +198,11 @@ def test_validation_accepts_clean_ids_and_hrefs_and_rejects_injection() -> None:
         "./chapter.xhtml",
         "xhtml/./chapter.xhtml",
         "%2e%2e/secret.xhtml",
+        "%2e%2e%2fsecret.xhtml",
         "%252e%252e/secret.xhtml",
+        "%252e%252e%252fsecret.xhtml",
         "xhtml/%2e%2e/secret.xhtml",
+        "chapter%FF.xhtml",
         "/etc/passwd",
         "//evil.example/ch1.xhtml",
         "https://evil.example/ch1.xhtml",
