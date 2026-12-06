@@ -4689,8 +4689,14 @@ class AgentCheckpoint:
             structure[list_key] = scrubbed
         return result
 
-    def apply_witness_bounds(self, witnesses: list[dict[str, Any]]) -> dict[str, Any]:
-        """Enforce per-work policy and excerpt bounds on `library page-witness list`."""
+    def apply_witness_bounds(
+        self,
+        witnesses: list[dict[str, Any]],
+        *,
+        work_used_chars: dict[str, int] | None = None,
+    ) -> dict[str, Any]:
+        """Enforce per-work policy and cumulative per-work excerpt bounds on `library page-witness list`."""
+        budget = work_used_chars if work_used_chars is not None else {}
         bounded_list: list[dict[str, Any]] = []
         any_bounded = False
         bound_reasons: list[str] = []
@@ -4698,14 +4704,23 @@ class AgentCheckpoint:
             entry = copy.deepcopy(item)
             work_id = entry.get('work_id')
             if isinstance(work_id, str) and work_id.strip():
-                decision = self.resolve_source_policy(work_id.strip())
+                wid = work_id.strip()
+                decision = self.resolve_source_policy(wid)
             else:
                 raise PolicyStateError(
                     'Refused agent page-witness list because a witness record is missing its work_id.'
                 )
             if decision.excerpt_bounded:
-                max_chars = decision.max_excerpt_chars if decision.max_excerpt_chars is not None else 0
-                clipped, _ = _clip_text_fields_in_budget(entry, ('edition_evidence', 'notes'), max_chars)
+                if decision.max_excerpt_chars is not None:
+                    remaining = max(0, decision.max_excerpt_chars - budget.get(wid, 0))
+                    clipped, used = _clip_text_fields_in_budget(
+                        entry,
+                        ('edition_evidence', 'notes'),
+                        remaining,
+                    )
+                    budget[wid] = budget.get(wid, 0) + used
+                else:
+                    clipped = False
                 entry['bounded'] = True
                 entry['bound_reason'] = decision.bound_reason
                 entry['bound_scope'] = decision.bound_scope

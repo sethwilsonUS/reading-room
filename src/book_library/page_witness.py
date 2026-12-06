@@ -357,25 +357,46 @@ def _resolve_target(lib: Any, target_scope: str, target_id: str) -> dict[str, An
     }
 
 
-def _check_work_edition_compatibility(cleaned: dict[str, Any], target_info: dict[str, Any]) -> None:
+def _effective_work_edition_year(target_info: dict[str, Any]) -> tuple[str, str]:
     work = target_info['work']
-    edits = target_info['edits']
+    edits = target_info.get('edits') or {}
     meta = work.get('metadata') or {}
     wb = (edits.get((work['id'], 'bibliography')) or {}).get('value') or {}
-    work_edition = (wb.get('edition') if 'edition' in wb else meta.get('edition')) or ''
-    work_year = (wb.get('year') if 'year' in wb else (meta.get('publication_year') or meta.get('year'))) or ''
+    work_edition = str((wb.get('edition') if 'edition' in wb else meta.get('edition')) or '').strip()
+    work_year = str(
+        (wb.get('year') if 'year' in wb else (meta.get('publication_year') or meta.get('year'))) or ''
+    ).strip()
+    return work_edition, work_year
 
-    if cleaned.get('witness_edition') and str(work_edition).strip():
-        if _norm_edition(cleaned['witness_edition']) != _norm_edition(str(work_edition)):
+
+def _check_work_edition_compatibility(cleaned: dict[str, Any], target_info: dict[str, Any]) -> None:
+    work_edition, work_year = _effective_work_edition_year(target_info)
+
+    if cleaned.get('witness_edition') and work_edition:
+        if _norm_edition(cleaned['witness_edition']) != _norm_edition(work_edition):
             raise ValueError(
                 f"Witness edition '{cleaned['witness_edition']}' does not match this source copy’s edition "
                 f"'{work_edition}'; a different edition is rejected as a page witness."
             )
-    if cleaned.get('witness_year') and str(work_year).strip():
+    if cleaned.get('witness_year') and work_year:
         if _norm_year(cleaned['witness_year']) != _norm_year(work_year):
             raise ValueError(
                 f"Witness publication year '{cleaned['witness_year']}' does not match this source copy’s "
                 f"publication year '{work_year}'; a different edition is rejected as a page witness."
+            )
+    if 'source_edition' in cleaned:
+        snap_edition = str(cleaned.get('source_edition') or '').strip()
+        if (snap_edition or work_edition) and _norm_edition(snap_edition) != _norm_edition(work_edition):
+            raise ValueError(
+                f"Recorded page witness edition snapshot '{snap_edition}' no longer matches current source "
+                f"edition '{work_edition}'."
+            )
+    if 'source_year' in cleaned:
+        snap_year = str(cleaned.get('source_year') or '').strip()
+        if (snap_year or work_year) and _norm_year(snap_year) != _norm_year(work_year):
+            raise ValueError(
+                f"Recorded page witness year snapshot '{snap_year}' no longer matches current source "
+                f"publication year '{work_year}'."
             )
 
 
@@ -467,6 +488,7 @@ def record_page_witness(lib: Any, payload: dict[str, Any]) -> dict[str, Any]:
 
         target_info = _resolve_target(lib, cleaned['target_scope'], cleaned['target_id'])
         _check_work_edition_compatibility(cleaned, target_info)
+        source_edition, source_year = _effective_work_edition_year(target_info)
         if not cleaned.get('checked_at'):
             cleaned['checked_at'] = dt.datetime.now(dt.timezone.utc).date().isoformat()
 
@@ -475,6 +497,8 @@ def record_page_witness(lib: Any, payload: dict[str, Any]) -> dict[str, Any]:
             'action': 'record',
             'work_id': target_info['work_id'],
             'edition_id': target_info.get('edition_id'),
+            'source_edition': source_edition,
+            'source_year': source_year,
             'source_hashes': target_info['source_hashes'],
             'created_at': now(),
             'request_fingerprint': fingerprint,
@@ -628,6 +652,26 @@ def _hashes_match(witness_hashes: Any, current_hashes: dict[str, str] | list[str
     return bool(w_vals) and w_vals == c_vals
 
 
+def _hashes_subset_match(witness_hashes: Any, current_hashes: dict[str, str] | list[str] | None) -> bool:
+    if not current_hashes:
+        return False
+    if isinstance(witness_hashes, dict) and isinstance(current_hashes, dict):
+        return all(witness_hashes.get(fid) == sha for fid, sha in current_hashes.items())
+    w_vals = (
+        {str(v) for v in witness_hashes.values() if v}
+        if isinstance(witness_hashes, dict)
+        else {str(v) for v in witness_hashes if v}
+        if isinstance(witness_hashes, list)
+        else set()
+    )
+    c_vals = (
+        {str(v) for v in current_hashes.values() if v}
+        if isinstance(current_hashes, dict)
+        else {str(v) for v in current_hashes if v}
+    )
+    return bool(c_vals) and c_vals.issubset(w_vals)
+
+
 def resolve_target_witness(
     lib: Any,
     *,
@@ -654,6 +698,7 @@ def resolve_target_witness(
     saw_edition_mismatch = False
     effective_work = work
     effective_edits = edits
+    own_target_cache: dict[tuple[str, str], dict[str, Any] | None] = {}
     for scope, tid in targets:
         if not tid:
             continue
@@ -663,7 +708,25 @@ def resolve_target_witness(
         if edition_id and candidate.get('edition_id') and candidate.get('edition_id') != edition_id:
             saw_stale = True
             continue
-        if not _hashes_match(candidate.get('source_hashes'), source_hashes):
+        recorded_hashes = candidate.get('source_hashes')
+        if _hashes_match(recorded_hashes, source_hashes):
+            pass
+        elif _hashes_subset_match(recorded_hashes, source_hashes) and hasattr(lib, '_catalog'):
+            key = (scope, tid)
+            if key not in own_target_cache:
+                try:
+                    own_target_cache[key] = _resolve_target(lib, scope, tid)
+                except ValueError:
+                    own_target_cache[key] = None
+            own_info = own_target_cache[key]
+            if (
+                own_info is None
+                or (edition_id and own_info.get('edition_id') and own_info.get('edition_id') != edition_id)
+                or not _hashes_match(recorded_hashes, own_info.get('source_hashes'))
+            ):
+                saw_stale = True
+                continue
+        else:
             saw_stale = True
             continue
         if effective_work is None and hasattr(lib, '_effective') and hasattr(lib, '_catalog'):

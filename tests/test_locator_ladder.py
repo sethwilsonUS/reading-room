@@ -1076,3 +1076,166 @@ def test_audit_regressions_section_all_files_agent_bounds_and_redactions(tmp_pat
     wr_bounded = cli.run(wr_args)
     qv_entry = next(e for e in wr_bounded['entries'] if e['entry_id'] == eid)
     assert len(qv_entry['details']['page_witness_edition_evidence']) <= 100
+
+
+def test_pr35_regressions_cumulative_witness_budget_multifile_section_inheritance_and_edition_snapshot(tmp_path: Path):
+    # 1. Cumulative per-work budget on `page-witness list --include-revoked`
+    root_a = tmp_path / 'books_budget'
+    src_a = docx(
+        root_a / 'Budget' / 'book.docx',
+        [('Heading1', 'Chapter One'), 'Sentence one.', 'Sentence two.'],
+    )
+    lib_a = seed(root_a, [{'title': 'Budget Book', 'author': 'E. Author', 'paths': [src_a]}])
+    hit_1 = lib_a.search('Sentence one', engine='exact')['direct'][0]
+    hit_2 = lib_a.search('Sentence two', engine='exact')['direct'][0]
+    verified_book(lib_a, hit_1, title='Budget Book', edition='1st ed.', year='2024')
+    lib_a.set_ai_permission(hit_1['work_id'], 'local_only', reason='Local only fixture.')
+    w1 = lib_a.record_page_witness({
+        'target_scope': 'passage',
+        'target_id': hit_1['id'],
+        'page': '11',
+        'witness_identity': 'Logos Copy 1',
+        'witness_kind': 'logos',
+        'edition_evidence': 'EVIDENCE_1_' + ('A' * 300),
+        'notes': 'NOTES_1_' + ('B' * 300),
+        'same_edition': True,
+        'checked_by': 'Jordan Reviewer',
+        'checked_at': '2026-12-05',
+    })
+    lib_a.revoke_page_witness(w1['id'], reason='Revoked for multi-row budget test.')
+    lib_a.record_page_witness({
+        'target_scope': 'section',
+        'target_id': hit_1['section_id'],
+        'page': '12',
+        'witness_identity': 'Logos Copy 2',
+        'witness_kind': 'logos',
+        'edition_evidence': 'EVIDENCE_2_' + ('C' * 300),
+        'notes': 'NOTES_2_' + ('D' * 300),
+        'same_edition': True,
+        'checked_by': 'Jordan Reviewer',
+        'checked_at': '2026-12-05',
+    })
+    if hit_2['id'] != hit_1['id']:
+        lib_a.record_page_witness({
+            'target_scope': 'passage',
+            'target_id': hit_2['id'],
+            'page': '13',
+            'witness_identity': 'Logos Copy 3',
+            'witness_kind': 'logos',
+            'edition_evidence': 'EVIDENCE_3_' + ('E' * 300),
+            'same_edition': True,
+            'checked_by': 'Jordan Reviewer',
+            'checked_at': '2026-12-05',
+        })
+    proj_a = lib_a.create_project(
+        title='Cumulative Witness Budget',
+        ai_policy_restrictions={'max_excerpt_chars': 100},
+    )
+    list_args = cli.parser().parse_args([
+        '--root', str(root_a),
+        'page-witness', 'list',
+        '--work', hit_1['work_id'],
+        '--include-revoked',
+        '--project', proj_a['id'],
+        '--agent-name', 'budget-agent',
+        '--json',
+    ])
+    listed = cli.run(list_args)
+    assert listed['count'] >= 2
+    total_chars = sum(len(w.get('edition_evidence', '')) + len(w.get('notes', '')) for w in listed['witnesses'])
+    assert total_chars <= 100
+
+    # 2. Inherited multi-file section witness works for single-file passage, then turns stale if sibling file changes
+    root_b = tmp_path / 'books_split'
+    f1 = docx(
+        root_b / 'Split' / '01_part.docx',
+        [('Heading1', 'Chapter One'), 'Single file passage sentence inside split section.'],
+    )
+    f2 = docx(
+        root_b / 'Split' / '02_part.docx',
+        ['Second file continuation sentence inside same split section.'],
+    )
+    lib_b = seed(root_b, [{'title': 'Split Edition', 'author': 'F. Author', 'paths': [f1, f2]}])
+    hit_f1 = lib_b.search('Single file passage sentence', engine='exact')['direct'][0]
+    hit_f2 = lib_b.search('Second file continuation sentence', engine='exact')['direct'][0]
+    assert hit_f1['section_id'] == hit_f2['section_id']
+    verified_book(lib_b, hit_f1, title='Split Edition', edition='1st ed.', year='2024')
+    lib_b.record_page_witness({
+        'target_scope': 'section',
+        'target_id': hit_f1['section_id'],
+        'page': '210–211',
+        'witness_identity': 'Logos Split Edition',
+        'witness_kind': 'logos',
+        'edition_evidence': 'Verified matching two-file chapter.',
+        'same_edition': True,
+        'checked_by': 'Jordan Reviewer',
+        'checked_at': '2026-12-05',
+    })
+    cit_f1 = lib_b.cite(hit_f1['id'])
+    assert cit_f1['locator']['origin'] == 'page_witness'
+    assert cit_f1['locator']['value'] == '210–211'
+
+    # Modify ONLY f2 and sync: inherited section witness must become stale on hit_f1 too
+    docx(
+        f2,
+        ['Altered second file continuation sentence inside same split section.'],
+    )
+    lib_b.sync(semantic=False)
+    hit_f1_after = lib_b.search('Single file passage sentence', engine='exact')['direct'][0]
+    cit_f1_after = lib_b.cite(hit_f1_after['id'])
+    assert cit_f1_after['locator']['origin'] != 'page_witness'
+    assert any('does not match the current source file version' in w for w in cit_f1_after['warnings'])
+
+    # 3. Blank witness_edition / witness_year still snapshot source edition/year and invalidate on edition OR year change
+    root_c = tmp_path / 'books_snap'
+    src_c = docx(
+        root_c / 'Snap' / 'book.docx',
+        [('Heading1', 'Chapter One'), 'Edition snapshot verification sentence.'],
+    )
+    lib_c = seed(root_c, [{'title': 'Snapshot Book', 'author': 'G. Author', 'paths': [src_c]}])
+    hit_c = lib_c.search('Edition snapshot verification', engine='exact')['direct'][0]
+    verified_book(lib_c, hit_c, title='Snapshot Book', edition='1st ed.', year='2024')
+    snap_w = lib_c.record_page_witness({
+        'target_scope': 'passage',
+        'target_id': hit_c['id'],
+        'page': '99',
+        'witness_identity': 'Logos Copy Without Explicit Witness Edition Fields',
+        'witness_kind': 'logos',
+        'edition_evidence': 'Matched default 1st ed. 2024 copy.',
+        'same_edition': True,
+        'checked_by': 'Jordan Reviewer',
+        'checked_at': '2026-12-05',
+    })
+    assert snap_w['source_edition'] == '1st ed.'
+    assert snap_w['source_year'] == '2024'
+    assert lib_c.cite(hit_c['id'])['locator']['origin'] == 'page_witness'
+
+    # Changing edition -> 2nd ed. invalidates witness even with witness_edition left blank
+    lib_c.annotate(
+        hit_c['work_id'],
+        {
+            'field': 'bibliography',
+            'value': {'edition': '2nd ed.', 'year': '2024'},
+            'origin': 'user',
+            'status': 'confirmed',
+            'evidence': 'Edition corrected to 2nd ed.',
+        },
+    )
+    cit_ed_changed = lib_c.cite(hit_c['id'])
+    assert cit_ed_changed['locator']['origin'] != 'page_witness'
+    assert any('no longer matches the current edition metadata' in w for w in cit_ed_changed['warnings'])
+
+    # Restoring edition to 1st ed. but changing year -> 2025 also invalidates witness
+    lib_c.annotate(
+        hit_c['work_id'],
+        {
+            'field': 'bibliography',
+            'value': {'edition': '1st ed.', 'year': '2025'},
+            'origin': 'user',
+            'status': 'confirmed',
+            'evidence': 'Publication year corrected to 2025.',
+        },
+    )
+    cit_yr_changed = lib_c.cite(hit_c['id'])
+    assert cit_yr_changed['locator']['origin'] != 'page_witness'
+    assert any('no longer matches the current edition metadata' in w for w in cit_yr_changed['warnings'])
