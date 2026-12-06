@@ -12,6 +12,7 @@ import contextlib
 from dataclasses import dataclass, field
 import errno
 import fcntl
+import gc
 import hashlib
 import json
 import math
@@ -19,6 +20,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import sys
 import tempfile
 import time
 from typing import Any, Callable
@@ -2595,6 +2597,333 @@ def _run_hybrid_rerank_engine(lib, query: str, top_k: int, options: dict[str, An
     return _run_hybrid_search(lib, query, top_k, options, rerank=True)
 
 
+def _make_local_dense_runner(candidate_id: str) -> Callable[[Any, str, int, dict[str, Any]], RetrievalResponse]:
+    def _runner(lib, query: str, top_k: int, options: dict[str, Any]) -> RetrievalResponse:
+        from . import local_embeddings as le
+
+        spec = le.get_candidate(candidate_id)
+        started = time.perf_counter()
+        raw = le.search_local_candidate(
+            lib,
+            query,
+            candidate_id=spec.id,
+            limit=max(top_k, 10),
+            cache_dir=options.get('cache_dir'),
+        )
+        elapsed_ms = max(0.0, (time.perf_counter() - started) * 1000.0)
+        deduped_raw: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for item in raw:
+            pid = item.get('passage_id')
+            if not isinstance(pid, str) or pid in seen_ids:
+                continue
+            seen_ids.add(pid)
+            deduped_raw.append(item)
+            if len(deduped_raw) >= top_k:
+                break
+        work_hints = {
+            item['passage_id']: item['work_id']
+            for item in deduped_raw
+            if isinstance(item.get('work_id'), str) and item['work_id']
+        }
+        section_map = _passage_metadata(lib, [item['passage_id'] for item in deduped_raw], work_hints=work_hints)
+        hits: list[RetrievalHit] = []
+        for item in deduped_raw:
+            pid = item['passage_id']
+            meta = section_map.get(pid, {})
+            distance = item.get('distance')
+            hits.append(RetrievalHit(
+                passage_id=pid,
+                work_id=item.get('work_id') or meta.get('work_id'),
+                section_id=meta.get('section_id'),
+                score=(-float(distance)) if _is_finite_number(distance) else None,
+                match_kind='semantic',
+            ))
+        cov = le.local_candidate_coverage(lib, spec.id)
+        cov_warnings: list[str] = []
+        if cov.get('pending'):
+            cov_warnings.append(
+                f'Local embedding candidate "{spec.id}" has pending changes; '
+                f'coverage is {cov.get("coverage_books", 0)}/{cov.get("total_books", 0)} books.'
+            )
+        return RetrievalResponse(
+            hits=hits,
+            direct_count=len(hits),
+            latency_ms=elapsed_ms,
+            warnings=tuple(cov_warnings),
+            metadata={
+                'semantic_engine': 'local_candidate',
+                'candidate_id': spec.id,
+                'model_id': spec.model_id,
+                'revision': spec.revision,
+                'license': spec.license,
+                'dimensions': spec.dimensions,
+                'max_seq_length': spec.max_seq_length,
+                'local_only': True,
+                'coverage_books': cov.get('coverage_books'),
+                'total_books': cov.get('total_books'),
+                'pending': bool(cov.get('pending')),
+            },
+        )
+    return _runner
+
+
+def _make_local_hybrid_runner(candidate_id: str, *, rerank: bool) -> Callable[[Any, str, int, dict[str, Any]], RetrievalResponse]:
+    def _runner(lib, query: str, top_k: int, options: dict[str, Any]) -> RetrievalResponse:
+        from . import local_embeddings as le
+
+        spec = le.get_candidate(candidate_id)
+        st = le.local_candidate_coverage(lib, spec.id)
+        if st.get('state') not in ('ready', 'pending_update'):
+            raise ValueError(
+                f'Local embedding candidate "{spec.id}" is not built for this library. '
+                f'Run `library local-embed build {spec.id}` before running hybrid evaluation.'
+            )
+        if int(st.get('windows') or 0) <= 0:
+            raise ValueError(
+                f'Local embedding candidate "{spec.id}" has no indexed books; '
+                'hybrid evaluation requires active semantic coverage.'
+            )
+        limit = min(max(top_k, 12), 30)
+        connections = min(max(top_k, 5), 10)
+        search_kwargs: dict[str, Any] = {
+            'limit': limit,
+            'connections': connections,
+            'local_candidate': spec.id,
+            'hybrid': True,
+            'rerank': rerank,
+            '_require_semantic': True,
+        }
+        if options.get('cache_dir') is not None:
+            search_kwargs['local_candidate_cache_dir'] = options['cache_dir']
+        if options.get('rrf_k') is not None:
+            search_kwargs['rrf_k'] = options['rrf_k']
+        if rerank:
+            if options.get('reranker') is not None:
+                search_kwargs['reranker'] = options['reranker']
+            if options.get('reranker_model') is not None:
+                search_kwargs['reranker_model'] = options['reranker_model']
+            if options.get('rerank_top_n') is not None:
+                search_kwargs['rerank_top_n'] = options['rerank_top_n']
+        started = time.perf_counter()
+        result = lib.search(query, **search_kwargs)
+        elapsed_ms = max(0.0, (time.perf_counter() - started) * 1000.0)
+        warnings = [str(w) for w in result.get('warnings', [])]
+        for warning in warnings:
+            lower = warning.lower()
+            if 'semantic search unavailable' in lower:
+                raise RuntimeError(warning)
+        hybrid_info = result.get('hybrid') if isinstance(result.get('hybrid'), dict) else {}
+        if not hybrid_info.get('hybrid_fusion'):
+            raise ValueError('Hybrid evaluation requires active semantic fusion; exact-only fallback cannot be scored as hybrid.')
+        hits, direct_count = _hits_from_search_result(result, top_k)
+        fusion_info = hybrid_info.get('fusion') if isinstance(hybrid_info.get('fusion'), dict) else {}
+        rerank_info = hybrid_info.get('rerank') if isinstance(hybrid_info.get('rerank'), dict) else {}
+        cov = le.local_candidate_coverage(lib, spec.id)
+        return RetrievalResponse(
+            hits=hits,
+            direct_count=direct_count,
+            latency_ms=elapsed_ms,
+            warnings=tuple(warnings),
+            metadata={
+                'semantic_engine': 'local_candidate',
+                'candidate_id': spec.id,
+                'model_id': spec.model_id,
+                'revision': spec.revision,
+                'license': spec.license,
+                'dimensions': spec.dimensions,
+                'max_seq_length': spec.max_seq_length,
+                'local_only': True,
+                'coverage_books': cov.get('coverage_books'),
+                'total_books': cov.get('total_books'),
+                'pending': bool(cov.get('pending')),
+                'fusion_method': fusion_info.get('method', 'rrf'),
+                'rrf_k': fusion_info.get('rrf_k'),
+                'rerank_enabled': bool(rerank),
+                'reranker': rerank_info.get('backend'),
+                'reranker_model': rerank_info.get('model'),
+                'rerank_top_n': rerank_info.get('top_n'),
+            },
+            fusion_ms=float(fusion_info['latency_ms']) if _is_finite_number(fusion_info.get('latency_ms')) else None,
+            rerank_ms=float(rerank_info['latency_ms']) if _is_finite_number(rerank_info.get('latency_ms')) else None,
+        )
+    return _runner
+
+
+def _local_candidate_engine_specs() -> dict[str, EngineSpec]:
+    """Synthesize EngineSpecs for every registered on-device local embedding candidate."""
+    from . import local_embeddings as le
+
+    specs: dict[str, EngineSpec] = {}
+    for entry in le.candidate_registry()['candidates']:
+        cid = entry['id']
+        base_meta = {
+            'candidate_id': cid,
+            'model_id': entry['model_id'],
+            'revision': entry['revision'],
+            'license': entry['license'],
+            'dimensions': entry['dimensions'],
+            'max_seq_length': entry['max_seq_length'],
+        }
+        specs[f'local:{cid}'] = EngineSpec(
+            name=f'local:{cid}',
+            description=f'On-device dense local embedding candidate {entry["model_id"]} ({cid}).',
+            runner=_make_local_dense_runner(cid),
+            local_only=True,
+            max_k=200,
+            metadata={**base_meta, 'configuration_role': 'local_only'},
+        )
+        specs[f'local_hybrid:{cid}'] = EngineSpec(
+            name=f'local_hybrid:{cid}',
+            description=f'Exact + local {entry["model_id"]} ({cid}) Reciprocal Rank Fusion without reranking.',
+            runner=_make_local_hybrid_runner(cid, rerank=False),
+            local_only=True,
+            max_k=30,
+            metadata={**base_meta, 'configuration_role': 'local_hybrid'},
+        )
+        specs[f'local_hybrid_rerank:{cid}'] = EngineSpec(
+            name=f'local_hybrid_rerank:{cid}',
+            description=f'Local + fusion + rerank using {entry["model_id"]} ({cid}) strictly on-device.',
+            runner=_make_local_hybrid_runner(cid, rerank=True),
+            local_only=True,
+            max_k=30,
+            metadata={**base_meta, 'configuration_role': 'local_hybrid_rerank'},
+        )
+    return specs
+
+
+def _collect_engine_index_metrics(lib, spec: EngineSpec) -> dict[str, Any] | None:
+    """Strictly read-only index size, indexing time, and build peak memory for one engine."""
+    if not hasattr(lib, 'state'):
+        return None
+    name = spec.name
+    if name.startswith(('local:', 'local_hybrid:', 'local_hybrid_rerank:')):
+        from . import local_embeddings as le
+
+        cid = name.split(':', 1)[1]
+        try:
+            st = le.local_candidate_status(lib, cid, include_disk_estimate=False, check_download=False)
+        except (OSError, ValueError):
+            return None
+        metrics = st.get('metrics') if isinstance(st.get('metrics'), dict) else {}
+        return {
+            'engine_kind': 'local_candidate',
+            'candidate_id': st['candidate_id'],
+            'model_id': st['model_id'],
+            'revision': st['revision'],
+            'license': st['license'],
+            'dimensions': st['dimensions'],
+            'max_seq_length': st['max_seq_length'],
+            'local_only': True,
+            'storage_layout': le.LOCAL_GENERATION_FORMAT,
+            'state': st['state'],
+            'scope': st['scope'],
+            'scoped_work_ids': st['scoped_work_ids'],
+            'coverage_books': st['coverage_books'],
+            'total_books': st['total_books'],
+            'windows': st['windows'],
+            'shard_count': st['shard_count'],
+            'indexing_seconds': metrics.get('indexing_seconds'),
+            'windowing_seconds': metrics.get('windowing_seconds'),
+            'embedding_seconds': metrics.get('embedding_seconds'),
+            'shard_build_seconds': metrics.get('shard_build_seconds'),
+            'index_size_bytes': metrics.get('index_size_bytes'),
+            'shard_index_bytes': metrics.get('shard_index_bytes'),
+            'shard_windows_bytes': metrics.get('shard_windows_bytes'),
+            'cache_size_bytes': st['cache_bytes'],
+            'total_storage_bytes': st['storage_bytes'],
+            'peak_rss_bytes': metrics.get('peak_rss_bytes'),
+            'peak_rss_delta_bytes': metrics.get('peak_rss_delta_bytes'),
+            'tracemalloc_peak_bytes': metrics.get('tracemalloc_peak_bytes'),
+            'mps_driver_allocated_bytes': metrics.get('mps_driver_allocated_bytes'),
+            'estimated_model_memory_bytes': metrics.get('estimated_model_memory_bytes'),
+            'device': metrics.get('device'),
+        }
+
+    if name in ('semantic', 'combined', 'hybrid', 'hybrid_rerank'):
+        from . import local_embeddings as le
+
+        sem_root = Path(lib.state) / 'semantic'
+        if not sem_root.is_dir() or sem_root.is_symlink():
+            return None
+        try:
+            current = le._read_json_strict_dict(sem_root / 'current.json')
+        except (OSError, ValueError):
+            return None
+        if not current:
+            return None
+        cfg = current.get('config') if isinstance(current.get('config'), dict) else {}
+        index_bytes = 0
+        storage_layout = str(current.get('format') or 'monolithic')
+        if isinstance(current.get('works'), dict):
+            for entry in current['works'].values():
+                if isinstance(entry, dict):
+                    ib = entry.get('index_bytes')
+                    wb = entry.get('windows_bytes')
+                    if type(ib) is int and ib > 0:
+                        index_bytes += ib
+                    elif isinstance(entry.get('index_file'), str) and entry['index_file']:
+                        try:
+                            index_bytes += le._plain_file_size(le._safe_rel_path(sem_root, entry['index_file']))
+                        except ValueError:
+                            pass
+                    if type(wb) is int and wb > 0:
+                        index_bytes += wb
+                    elif isinstance(entry.get('windows_file'), str) and entry['windows_file']:
+                        try:
+                            index_bytes += le._plain_file_size(le._safe_rel_path(sem_root, entry['windows_file']))
+                        except ValueError:
+                            pass
+        else:
+            for key in ('index_file', 'windows_file'):
+                rel = current.get(key)
+                if isinstance(rel, str) and rel:
+                    try:
+                        p = le._safe_rel_path(sem_root, rel)
+                        index_bytes += le._plain_file_size(p)
+                    except ValueError:
+                        pass
+        cache_bytes = 0
+        if cfg:
+            cache_dir = sem_root / 'cache' / provider.canonical_hash(cfg)
+            cache_bytes = le._dir_logical_bytes(cache_dir)
+        return {
+            'engine_kind': 'provider_semantic',
+            'engine': current.get('engine'),
+            'model_id': cfg.get('model'),
+            'revision': cfg.get('model_revision'),
+            'dimensions': cfg.get('dimensions'),
+            'local_only': current.get('engine') == 'local',
+            'storage_layout': storage_layout,
+            'coverage_books': current.get('coverage_books'),
+            'total_books': current.get('total_books'),
+            'windows': current.get('windows'),
+            'indexing_seconds': round(float(current['seconds']), 4) if _is_finite_number(current.get('seconds')) else None,
+            'index_size_bytes': index_bytes,
+            'cache_size_bytes': cache_bytes,
+        }
+
+    if name == 'exact':
+        from . import disk_guard, exact_index
+
+        try:
+            size_bytes, active = disk_guard._current_exact_generation_bytes(lib)
+        except (OSError, ValueError):
+            active = lib._active() if hasattr(lib, '_active') else {}
+            size_bytes = 0
+        if not isinstance(active, dict):
+            active = {}
+        storage_layout = exact_index.GENERATION_FORMAT if exact_index.is_sharded_active(active) else 'monolithic'
+        return {
+            'engine_kind': 'exact',
+            'local_only': True,
+            'storage_layout': storage_layout,
+            'index_size_bytes': size_bytes,
+            'exact_generation': active.get('generation'),
+        }
+    return None
+
+
 _BUILTIN_ENGINES: dict[str, EngineSpec] = {
     'exact': EngineSpec(
         name='exact',
@@ -2653,7 +2982,8 @@ def unregister_engine(name: str) -> None:
 
 
 def list_engines() -> list[dict[str, Any]]:
-    """Return metadata for all currently registered evaluation engines."""
+    """Return metadata for all currently registered evaluation engines (including local candidates)."""
+    combined = {**_REGISTERED_ENGINES, **_local_candidate_engine_specs()}
     return [
         {
             'name': spec.name,
@@ -2662,7 +2992,7 @@ def list_engines() -> list[dict[str, Any]]:
             'max_k': spec.max_k,
             'metadata': dict(spec.metadata),
         }
-        for spec in _REGISTERED_ENGINES.values()
+        for spec in combined.values()
     ]
 
 
@@ -2765,7 +3095,7 @@ def _resolve_engines(
     engines: list[str] | tuple[str, ...] | None,
     custom_engines: dict[str, EngineSpec | Callable[..., Any]] | None,
 ) -> list[EngineSpec]:
-    pool: dict[str, EngineSpec] = dict(_REGISTERED_ENGINES)
+    pool: dict[str, EngineSpec] = {**_REGISTERED_ENGINES, **_local_candidate_engine_specs()}
     for name, entry in (custom_engines or {}).items():
         _validate_identifier(name, 'engine name')
         if isinstance(entry, EngineSpec):
@@ -2947,9 +3277,11 @@ def evaluate_golden_set(
     reranker_model: str | None = None,
     rrf_k: int | None = None,
     rerank_top_n: int | None = None,
+    cache_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Run retrieval evaluation across registered engines and save the report privately."""
     from . import hybrid as hybrid_mod
+    from . import local_embeddings as le
     from . import rerank as rerank_mod
 
     if not ks or any(not _is_real_int(k) or k <= 0 or k > 200 for k in ks):
@@ -2970,6 +3302,7 @@ def evaluate_golden_set(
     validated_rrf_k = hybrid_mod.validate_rrf_k(rrf_k) if rrf_k is not None else None
     validated_rerank_top_n = hybrid_mod.validate_rerank_top_n(rerank_top_n) if rerank_top_n is not None else None
     validated_reranker_model = rerank_mod._validate_model_name(reranker_model) if reranker_model is not None else None
+    validated_cache_dir = le._validate_cache_dir(cache_dir) if cache_dir is not None else None
     validated_reranker_label: str | None = None
     effective_reranker_opt = reranker
     if reranker is not None or validated_reranker_model is not None:
@@ -3022,6 +3355,8 @@ def evaluate_golden_set(
         runner_options['rrf_k'] = validated_rrf_k
     if validated_rerank_top_n is not None:
         runner_options['rerank_top_n'] = validated_rerank_top_n
+    if validated_cache_dir is not None:
+        runner_options['cache_dir'] = validated_cache_dir
 
     engine_reports: dict[str, Any] = {}
     answerable_by_engine: dict[str, dict[str, dict[str, Any]]] = {}
@@ -3035,120 +3370,205 @@ def evaluate_golden_set(
             if isinstance(gen, str) and gen and gen not in observed_generations:
                 observed_generations.append(gen)
 
+    from . import local_embeddings as le
+
+    query_memory_scope_note = (
+        'Cumulative process high-water RSS across sequential engines in one process; '
+        'not an isolated per-engine memory measurement (run each candidate in a separate process for isolated RSS).'
+    )
+
     with track_requests() as paid_counter:
+        prev_local_cid: str | None = None
         for spec in specs:
+            raw_cid = (
+                spec.metadata.get('candidate_id') or spec.metadata.get('local_candidate')
+                if isinstance(spec.metadata, dict)
+                else None
+            )
+            cur_local_cid = raw_cid if isinstance(raw_cid, str) and raw_cid else None
+            if prev_local_cid is not None and cur_local_cid != prev_local_cid:
+                le.clear_encoder_cache()
+                gc.collect()
+                torch_mod = sys.modules.get('torch')
+                mps_mod = getattr(torch_mod, 'mps', None) if torch_mod is not None else None
+                if mps_mod is not None and callable(getattr(mps_mod, 'empty_cache', None)):
+                    try:
+                        mps_mod.empty_cache()
+                    except Exception:
+                        pass
+                prev_local_cid = None
+
             answerable_rows: list[dict[str, Any]] = []
             no_support_rows: list[dict[str, Any]] = []
             engine_metadata: dict[str, Any] = _ensure_finite_json_value(dict(spec.metadata), f'engine.{spec.name}.metadata')
             engine_warnings: list[str] = []
 
-            for q in selected:
-                gold_passages = set(q['relevant_passage_ids'])
-                gold_sections = set(q['relevant_section_ids'])
-                if q['query_type'] != 'no_support' and not gold_passages and not gold_sections:
-                    err = 'Answerable query has no relevant passage or section judgments.'
-                    if strict:
-                        raise ValueError(err)
-                    row = {
-                        'engine': spec.name,
-                        'query_id': q['id'],
-                        'query_type': q['query_type'],
-                        'status': 'error',
-                        'error': err,
-                        'latency_ms': 0.0,
-                        'fusion_ms': None,
-                        'rerank_ms': None,
-                        'first_relevant_rank': None,
-                        'first_relevant_section_rank': None,
-                        'hits_at': {str(k): 0.0 for k in cleaned_ks},
-                        'recall_at': {str(k): 0.0 for k in cleaned_ks},
-                        'ndcg_at': {str(k): 0.0 for k in cleaned_ks},
-                        'section_hits_at': None,
-                        'reciprocal_rank': 0.0,
-                        'direct_count': 0,
-                        'returned_count': 0,
-                        'top_passage_ids': [],
-                        'top_match_kinds': [],
+            with le.measure_memory() as query_mem:
+                for q in selected:
+                    gold_passages = set(q['relevant_passage_ids'])
+                    gold_sections = set(q['relevant_section_ids'])
+                    if q['query_type'] != 'no_support' and not gold_passages and not gold_sections:
+                        err = 'Answerable query has no relevant passage or section judgments.'
+                        if strict:
+                            raise ValueError(err)
+                        row = {
+                            'engine': spec.name,
+                            'query_id': q['id'],
+                            'query_type': q['query_type'],
+                            'status': 'error',
+                            'error': err,
+                            'latency_ms': 0.0,
+                            'fusion_ms': None,
+                            'rerank_ms': None,
+                            'first_relevant_rank': None,
+                            'first_relevant_section_rank': None,
+                            'hits_at': {str(k): 0.0 for k in cleaned_ks},
+                            'recall_at': {str(k): 0.0 for k in cleaned_ks},
+                            'ndcg_at': {str(k): 0.0 for k in cleaned_ks},
+                            'section_hits_at': None,
+                            'reciprocal_rank': 0.0,
+                            'direct_count': 0,
+                            'returned_count': 0,
+                            'top_passage_ids': [],
+                            'top_match_kinds': [],
+                        }
+                        answerable_rows.append(row)
+                        all_details.append(row)
+                        continue
+
+                    observe_generation()
+                    started = time.perf_counter()
+                    status_code = 'ok'
+                    error_msg = None
+                    response: RetrievalResponse | None = None
+                    try:
+                        with semantic_library.paid_queries_allowed(effective_allow_paid):
+                            raw_response = spec.runner(lib, q['query'], max_k, dict(runner_options))
+                        response = _coerce_response(raw_response, max_k)
+                    except semantic_library.CachedQueryMissing as exc:
+                        status_code = 'uncached'
+                        error_msg = str(exc)
+                        if strict:
+                            raise
+                    except Exception as exc:
+                        status_code = 'error'
+                        if isinstance(exc, OSError):
+                            error_msg = _safe_exc_message(exc)
+                        elif isinstance(exc, (ValueError, RuntimeError)):
+                            error_msg = str(exc) or type(exc).__name__
+                        else:
+                            error_msg = type(exc).__name__
+                        if strict:
+                            raise
+                    observe_generation()
+                    measured_ms = max(0.0, (time.perf_counter() - started) * 1000.0)
+                    elapsed_ms = (
+                        float(response.latency_ms)
+                        if (response and response.latency_ms is not None and _is_finite_number(response.latency_ms) and float(response.latency_ms) >= 0.0)
+                        else measured_ms
+                    )
+                    fusion_ms = (
+                        round(float(response.fusion_ms), 3)
+                        if (status_code == 'ok' and response and _is_finite_number(response.fusion_ms) and float(response.fusion_ms) >= 0.0)
+                        else None
+                    )
+                    rerank_ms = (
+                        round(float(response.rerank_ms), 3)
+                        if (status_code == 'ok' and response and _is_finite_number(response.rerank_ms) and float(response.rerank_ms) >= 0.0)
+                        else None
+                    )
+                    if response and response.metadata:
+                        engine_metadata.update(response.metadata)
+                    row_warnings: list[str] = []
+                    if response and response.warnings:
+                        for raw_w in response.warnings:
+                            cleaned_w = str(raw_w).strip()
+                            if cleaned_w and cleaned_w not in row_warnings:
+                                row_warnings.append(cleaned_w)
+                            if cleaned_w and cleaned_w not in engine_warnings:
+                                engine_warnings.append(cleaned_w)
+
+                    ranked_passages: list[str] = []
+                    ranked_sections: list[str | None] = []
+                    ranked_match_kinds: list[str] = []
+                    seen_p: set[str] = set()
+                    if response:
+                        for hit in response.hits:
+                            if hit.passage_id in seen_p:
+                                continue
+                            seen_p.add(hit.passage_id)
+                            ranked_passages.append(hit.passage_id)
+                            ranked_sections.append(hit.section_id or None)
+                            ranked_match_kinds.append(str(hit.match_kind or 'direct'))
+                            if len(ranked_passages) >= max_k:
+                                break
+
+                    resolved_direct_count = (
+                        int(response.direct_count)
+                        if (status_code == 'ok' and response and response.direct_count is not None)
+                        else (len(ranked_passages) if status_code == 'ok' else 0)
+                    )
+
+                    if q['query_type'] == 'no_support':
+                        abstained = (resolved_direct_count == 0) if status_code == 'ok' else None
+                        row = {
+                            'engine': spec.name,
+                            'query_id': q['id'],
+                            'query_type': q['query_type'],
+                            'status': status_code,
+                            'error': error_msg,
+                            'latency_ms': round(elapsed_ms, 3),
+                            'fusion_ms': fusion_ms,
+                            'rerank_ms': rerank_ms,
+                            'direct_count': resolved_direct_count,
+                            'returned_count': len(ranked_passages) if status_code == 'ok' else 0,
+                            'abstained': abstained,
+                            'top_passage_ids': ranked_passages[:max_k] if status_code == 'ok' else [],
+                            'top_match_kinds': ranked_match_kinds[:max_k] if status_code == 'ok' else [],
+                            **({'warnings': row_warnings} if row_warnings else {}),
+                        }
+                        no_support_rows.append(row)
+                        all_details.append(row)
+                        continue
+
+                    first_rank: int | None = None
+                    if status_code == 'ok':
+                        if gold_passages:
+                            for idx, pid in enumerate(ranked_passages, start=1):
+                                if pid in gold_passages:
+                                    first_rank = idx
+                                    break
+                        elif gold_sections:
+                            for idx, sid in enumerate(ranked_sections, start=1):
+                                if sid is not None and sid in gold_sections:
+                                    first_rank = idx
+                                    break
+
+                    first_section_rank: int | None = None
+                    section_hits_at: dict[str, float] | None = None
+                    if status_code == 'ok' and gold_sections:
+                        for idx, sid in enumerate(ranked_sections, start=1):
+                            if sid is not None and sid in gold_sections:
+                                first_section_rank = idx
+                                break
+                        section_hits_at = {
+                            str(k): 1.0 if (first_section_rank is not None and first_section_rank <= k) else 0.0
+                            for k in cleaned_ks
+                        }
+
+                    hits_at = {
+                        str(k): 1.0 if (status_code == 'ok' and first_rank is not None and first_rank <= k) else 0.0
+                        for k in cleaned_ks
                     }
-                    answerable_rows.append(row)
-                    all_details.append(row)
-                    continue
-
-                observe_generation()
-                started = time.perf_counter()
-                status_code = 'ok'
-                error_msg = None
-                response: RetrievalResponse | None = None
-                try:
-                    with semantic_library.paid_queries_allowed(effective_allow_paid):
-                        raw_response = spec.runner(lib, q['query'], max_k, dict(runner_options))
-                    response = _coerce_response(raw_response, max_k)
-                except semantic_library.CachedQueryMissing as exc:
-                    status_code = 'uncached'
-                    error_msg = str(exc)
-                    if strict:
-                        raise
-                except Exception as exc:
-                    status_code = 'error'
-                    if isinstance(exc, OSError):
-                        error_msg = _safe_exc_message(exc)
-                    elif isinstance(exc, (ValueError, RuntimeError)):
-                        error_msg = str(exc) or type(exc).__name__
+                    if status_code == 'ok':
+                        if gold_passages:
+                            recall_at, ndcg_at = _recall_and_ndcg(ranked_passages, gold_passages, cleaned_ks)
+                        else:
+                            recall_at, ndcg_at = _recall_and_ndcg(ranked_sections, gold_sections, cleaned_ks)
                     else:
-                        error_msg = type(exc).__name__
-                    if strict:
-                        raise
-                observe_generation()
-                measured_ms = max(0.0, (time.perf_counter() - started) * 1000.0)
-                elapsed_ms = (
-                    float(response.latency_ms)
-                    if (response and response.latency_ms is not None and _is_finite_number(response.latency_ms) and float(response.latency_ms) >= 0.0)
-                    else measured_ms
-                )
-                fusion_ms = (
-                    round(float(response.fusion_ms), 3)
-                    if (status_code == 'ok' and response and _is_finite_number(response.fusion_ms) and float(response.fusion_ms) >= 0.0)
-                    else None
-                )
-                rerank_ms = (
-                    round(float(response.rerank_ms), 3)
-                    if (status_code == 'ok' and response and _is_finite_number(response.rerank_ms) and float(response.rerank_ms) >= 0.0)
-                    else None
-                )
-                if response and response.metadata:
-                    engine_metadata.update(response.metadata)
-                row_warnings: list[str] = []
-                if response and response.warnings:
-                    for raw_w in response.warnings:
-                        cleaned_w = str(raw_w).strip()
-                        if cleaned_w and cleaned_w not in row_warnings:
-                            row_warnings.append(cleaned_w)
-                        if cleaned_w and cleaned_w not in engine_warnings:
-                            engine_warnings.append(cleaned_w)
-
-                ranked_passages: list[str] = []
-                ranked_sections: list[str | None] = []
-                ranked_match_kinds: list[str] = []
-                seen_p: set[str] = set()
-                if response:
-                    for hit in response.hits:
-                        if hit.passage_id in seen_p:
-                            continue
-                        seen_p.add(hit.passage_id)
-                        ranked_passages.append(hit.passage_id)
-                        ranked_sections.append(hit.section_id or None)
-                        ranked_match_kinds.append(str(hit.match_kind or 'direct'))
-                        if len(ranked_passages) >= max_k:
-                            break
-
-                resolved_direct_count = (
-                    int(response.direct_count)
-                    if (status_code == 'ok' and response and response.direct_count is not None)
-                    else (len(ranked_passages) if status_code == 'ok' else 0)
-                )
-
-                if q['query_type'] == 'no_support':
-                    abstained = (resolved_direct_count == 0) if status_code == 'ok' else None
+                        recall_at = {str(k): 0.0 for k in cleaned_ks}
+                        ndcg_at = {str(k): 0.0 for k in cleaned_ks}
+                    rr = (1.0 / first_rank) if (status_code == 'ok' and first_rank is not None and first_rank <= max_k) else 0.0
                     row = {
                         'engine': spec.name,
                         'query_id': q['id'],
@@ -3158,79 +3578,21 @@ def evaluate_golden_set(
                         'latency_ms': round(elapsed_ms, 3),
                         'fusion_ms': fusion_ms,
                         'rerank_ms': rerank_ms,
+                        'first_relevant_rank': first_rank,
+                        'first_relevant_section_rank': first_section_rank,
+                        'hits_at': hits_at,
+                        'recall_at': recall_at,
+                        'ndcg_at': ndcg_at,
+                        'section_hits_at': section_hits_at,
+                        'reciprocal_rank': round(rr, 6),
                         'direct_count': resolved_direct_count,
                         'returned_count': len(ranked_passages) if status_code == 'ok' else 0,
-                        'abstained': abstained,
                         'top_passage_ids': ranked_passages[:max_k] if status_code == 'ok' else [],
                         'top_match_kinds': ranked_match_kinds[:max_k] if status_code == 'ok' else [],
                         **({'warnings': row_warnings} if row_warnings else {}),
                     }
-                    no_support_rows.append(row)
+                    answerable_rows.append(row)
                     all_details.append(row)
-                    continue
-
-                first_rank: int | None = None
-                if status_code == 'ok':
-                    if gold_passages:
-                        for idx, pid in enumerate(ranked_passages, start=1):
-                            if pid in gold_passages:
-                                first_rank = idx
-                                break
-                    elif gold_sections:
-                        for idx, sid in enumerate(ranked_sections, start=1):
-                            if sid is not None and sid in gold_sections:
-                                first_rank = idx
-                                break
-
-                first_section_rank: int | None = None
-                section_hits_at: dict[str, float] | None = None
-                if status_code == 'ok' and gold_sections:
-                    for idx, sid in enumerate(ranked_sections, start=1):
-                        if sid is not None and sid in gold_sections:
-                            first_section_rank = idx
-                            break
-                    section_hits_at = {
-                        str(k): 1.0 if (first_section_rank is not None and first_section_rank <= k) else 0.0
-                        for k in cleaned_ks
-                    }
-
-                hits_at = {
-                    str(k): 1.0 if (status_code == 'ok' and first_rank is not None and first_rank <= k) else 0.0
-                    for k in cleaned_ks
-                }
-                if status_code == 'ok':
-                    if gold_passages:
-                        recall_at, ndcg_at = _recall_and_ndcg(ranked_passages, gold_passages, cleaned_ks)
-                    else:
-                        recall_at, ndcg_at = _recall_and_ndcg(ranked_sections, gold_sections, cleaned_ks)
-                else:
-                    recall_at = {str(k): 0.0 for k in cleaned_ks}
-                    ndcg_at = {str(k): 0.0 for k in cleaned_ks}
-                rr = (1.0 / first_rank) if (status_code == 'ok' and first_rank is not None and first_rank <= max_k) else 0.0
-                row = {
-                    'engine': spec.name,
-                    'query_id': q['id'],
-                    'query_type': q['query_type'],
-                    'status': status_code,
-                    'error': error_msg,
-                    'latency_ms': round(elapsed_ms, 3),
-                    'fusion_ms': fusion_ms,
-                    'rerank_ms': rerank_ms,
-                    'first_relevant_rank': first_rank,
-                    'first_relevant_section_rank': first_section_rank,
-                    'hits_at': hits_at,
-                    'recall_at': recall_at,
-                    'ndcg_at': ndcg_at,
-                    'section_hits_at': section_hits_at,
-                    'reciprocal_rank': round(rr, 6),
-                    'direct_count': resolved_direct_count,
-                    'returned_count': len(ranked_passages) if status_code == 'ok' else 0,
-                    'top_passage_ids': ranked_passages[:max_k] if status_code == 'ok' else [],
-                    'top_match_kinds': ranked_match_kinds[:max_k] if status_code == 'ok' else [],
-                    **({'warnings': row_warnings} if row_warnings else {}),
-                }
-                answerable_rows.append(row)
-                all_details.append(row)
 
             overall = _summarize_answerable_rows(
                 answerable_rows,
@@ -3279,6 +3641,16 @@ def evaluate_golden_set(
                     f'Engine "{spec.name}" could not evaluate {overall["errored_queries"]} answerable '
                     f'{"query" if overall["errored_queries"] == 1 else "queries"}.'
                 )
+            if no_support_summary['uncached_queries']:
+                warnings.append(
+                    f'Engine "{spec.name}" skipped {no_support_summary["uncached_queries"]} uncached no_support '
+                    f'{"query" if no_support_summary["uncached_queries"] == 1 else "queries"} in cached-only mode; no paid requests were sent.'
+                )
+            if no_support_summary['errored_queries']:
+                warnings.append(
+                    f'Engine "{spec.name}" could not evaluate {no_support_summary["errored_queries"]} no_support '
+                    f'{"query" if no_support_summary["errored_queries"] == 1 else "queries"}.'
+                )
             for engine_warning in engine_warnings:
                 formatted_w = f'Engine "{spec.name}": {engine_warning}'
                 if formatted_w not in warnings:
@@ -3291,6 +3663,15 @@ def evaluate_golden_set(
                 'local_only': spec.local_only,
                 'metadata': engine_metadata,
                 'warnings': engine_warnings,
+                'index_metrics': _collect_engine_index_metrics(lib, spec),
+                'query_memory': {
+                    'measurement_scope': 'cumulative_process_rss',
+                    'note': query_memory_scope_note,
+                    'peak_rss_bytes': query_mem['peak_rss_bytes'],
+                    'peak_rss_delta_bytes': query_mem['peak_rss_delta_bytes'],
+                    'tracemalloc_peak_bytes': query_mem['tracemalloc_peak_bytes'],
+                    'mps_driver_allocated_bytes': query_mem['mps_driver_allocated_bytes'],
+                },
                 'overall': overall,
                 'by_query_type': by_type,
                 'no_support': no_support_summary,
@@ -3298,21 +3679,43 @@ def evaluate_golden_set(
                 'fusion_latency_ms': _latency_summary([float(r['fusion_ms']) for r in all_ok_rows if r.get('fusion_ms') is not None]),
             }
             answerable_by_engine[spec.name] = {r['query_id']: r for r in answerable_rows}
+            if cur_local_cid is not None:
+                prev_local_cid = cur_local_cid
 
     comparisons: list[dict[str, Any]] = []
+    seen_pairs: set[tuple[str, str]] = set()
     if len(specs) >= 2:
         ref_name = specs[0].name
         for candidate in specs[1:]:
-            comparisons.append(_paired_comparison(
-                ref_name,
-                candidate.name,
-                answerable_by_engine[ref_name],
-                answerable_by_engine[candidate.name],
-                ks=cleaned_ks,
-                resamples=resamples,
-                confidence_level=confidence_level,
-                seed=seed,
-            ))
+            pair = (ref_name, candidate.name)
+            if pair not in seen_pairs:
+                seen_pairs.add(pair)
+                comparisons.append(_paired_comparison(
+                    ref_name,
+                    candidate.name,
+                    answerable_by_engine[ref_name],
+                    answerable_by_engine[candidate.name],
+                    ks=cleaned_ks,
+                    resamples=resamples,
+                    confidence_level=confidence_level,
+                    seed=seed,
+                ))
+        if 'hybrid_rerank' in answerable_by_engine:
+            for spec in specs:
+                if spec.name.startswith('local_hybrid_rerank:'):
+                    pair = ('hybrid_rerank', spec.name)
+                    if pair not in seen_pairs:
+                        seen_pairs.add(pair)
+                        comparisons.append(_paired_comparison(
+                            'hybrid_rerank',
+                            spec.name,
+                            answerable_by_engine['hybrid_rerank'],
+                            answerable_by_engine[spec.name],
+                            ks=cleaned_ks,
+                            resamples=resamples,
+                            confidence_level=confidence_level,
+                            seed=seed,
+                        ))
 
     paid_requests_made = paid_counter['requests']
     if len(observed_generations) > 1:
@@ -3322,6 +3725,241 @@ def evaluate_golden_set(
             + '); results span multiple generations.'
         )
     exact_generation = observed_generations[0] if len(observed_generations) == 1 else None
+
+    answerable_total = sum(1 for q in selected if q['query_type'] != 'no_support')
+    no_support_total = sum(1 for q in selected if q['query_type'] == 'no_support')
+    total_selected = len(selected)
+
+    def _engine_eval_outcome(eng_name: str, *, require_openai: bool = False) -> dict[str, Any]:
+        rep = engine_reports.get(eng_name)
+        if not isinstance(rep, dict):
+            return {
+                'included': False,
+                'status': 'not_included',
+                'complete': False,
+                'partial': False,
+                'evaluated_queries': 0,
+                'total_queries': total_selected,
+                'uncached_queries': 0,
+                'errored_queries': 0,
+                'answerable_evaluated': 0,
+                'answerable_total': answerable_total,
+                'no_support_evaluated': 0,
+                'no_support_total': no_support_total,
+            }
+        overall_rep = rep.get('overall') if isinstance(rep.get('overall'), dict) else {}
+        ns_rep = rep.get('no_support') if isinstance(rep.get('no_support'), dict) else {}
+        ans_eval = int(overall_rep.get('evaluated_queries') or 0)
+        ans_uncached = int(overall_rep.get('uncached_queries') or 0)
+        ans_errored = int(overall_rep.get('errored_queries') or 0)
+        ns_eval = int(ns_rep.get('evaluated_queries') or 0)
+        ns_uncached = int(ns_rep.get('uncached_queries') or 0)
+        ns_errored = int(ns_rep.get('errored_queries') or 0)
+        evaluated_total = ans_eval + ns_eval
+        uncached_total = ans_uncached + ns_uncached
+        errored_total = ans_errored + ns_errored
+        provider_ok = True
+        if require_openai:
+            sem_eng = rep.get('metadata', {}).get('semantic_engine')
+            idx_eng = (rep.get('index_metrics') or {}).get('engine')
+            provider_ok = (sem_eng or idx_eng) == 'openai'
+        if not provider_ok:
+            status = 'failed'
+            is_complete = False
+            is_partial = False
+        elif (
+            total_selected > 0
+            and evaluated_total == total_selected
+            and ans_eval == answerable_total
+            and ns_eval == no_support_total
+            and uncached_total == 0
+            and errored_total == 0
+        ):
+            status = 'complete'
+            is_complete = True
+            is_partial = False
+        elif evaluated_total > 0:
+            status = 'partial'
+            is_complete = False
+            is_partial = True
+        else:
+            status = 'failed'
+            is_complete = False
+            is_partial = False
+        return {
+            'included': True,
+            'status': status,
+            'complete': is_complete,
+            'partial': is_partial,
+            'evaluated_queries': evaluated_total,
+            'total_queries': total_selected,
+            'uncached_queries': uncached_total,
+            'errored_queries': errored_total,
+            'answerable_evaluated': ans_eval,
+            'answerable_total': answerable_total,
+            'no_support_evaluated': ns_eval,
+            'no_support_total': no_support_total,
+        }
+
+    all_local_engines = [s.name for s in specs if s.name.startswith(('local:', 'local_hybrid:', 'local_hybrid_rerank:'))]
+    local_hr_engines = [n for n in all_local_engines if n.startswith('local_hybrid_rerank:')]
+    local_hr_outcomes = {n: _engine_eval_outcome(n) for n in local_hr_engines}
+    local_hr_succeeded = [n for n in local_hr_engines if local_hr_outcomes[n]['complete']]
+    local_hr_partial = [n for n in local_hr_engines if local_hr_outcomes[n]['partial']]
+    local_hr_failed = [n for n in local_hr_engines if local_hr_outcomes[n]['status'] == 'failed']
+    if not local_hr_engines:
+        local_hr_status = 'not_included'
+        local_hr_ok = False
+        local_hr_is_partial = False
+    elif len(local_hr_succeeded) == len(local_hr_engines):
+        local_hr_status = 'complete'
+        local_hr_ok = True
+        local_hr_is_partial = False
+    elif local_hr_succeeded or local_hr_partial:
+        local_hr_status = 'partial'
+        local_hr_ok = False
+        local_hr_is_partial = True
+    else:
+        local_hr_status = 'failed'
+        local_hr_ok = False
+        local_hr_is_partial = False
+
+    openai_only_out = _engine_eval_outcome('semantic', require_openai=True)
+    openai_hr_out = _engine_eval_outcome('hybrid_rerank', require_openai=True)
+
+    # Warn honestly whenever any partial --work-id local subset engine is evaluated, describing
+    # the observed comparison engine and its actual indexed/eligible coverage (never assuming OpenAI
+    # covers the whole library when disabled, pending, historical local, or excluding local-only works).
+    comparison_provider_notes: list[str] = []
+    for prov_name in ('semantic', 'hybrid_rerank'):
+        if prov_name not in engine_reports:
+            continue
+        prov_rep = engine_reports[prov_name]
+        prov_out = _engine_eval_outcome(prov_name)
+        prov_meta = prov_rep.get('metadata') if isinstance(prov_rep.get('metadata'), dict) else {}
+        prov_idx = prov_rep.get('index_metrics') if isinstance(prov_rep.get('index_metrics'), dict) else {}
+        prov_engine = prov_meta.get('semantic_engine') or prov_idx.get('engine')
+        prov_cov = prov_meta.get('coverage_books') if _is_real_int(prov_meta.get('coverage_books')) else prov_idx.get('coverage_books')
+        prov_tot = prov_meta.get('total_books') if _is_real_int(prov_meta.get('total_books')) else prov_idx.get('total_books')
+        prov_local_only = prov_meta.get('local_only_skipped_books')
+        prov_pending = bool(prov_meta.get('pending'))
+        eng_label = str(prov_engine) if prov_engine else 'configured semantic'
+        qualifiers: list[str] = []
+        if _is_real_int(prov_local_only) and prov_local_only > 0:
+            qualifiers.append(f'{prov_local_only} local-only excluded')
+        if prov_pending:
+            qualifiers.append('pending update')
+        q_str = f' ({", ".join(qualifiers)})' if qualifiers else ''
+        if prov_out['complete'] and _is_real_int(prov_cov) and _is_real_int(prov_tot):
+            comparison_provider_notes.append(f'"{prov_name}" ({eng_label}) covers {prov_cov}/{prov_tot} books{q_str}')
+        elif prov_out['complete']:
+            comparison_provider_notes.append(f'"{prov_name}" ({eng_label}) evaluated with unreported book coverage')
+        elif prov_out['partial'] and _is_real_int(prov_cov) and _is_real_int(prov_tot):
+            comparison_provider_notes.append(
+                f'"{prov_name}" ({eng_label}) partially evaluated '
+                f'({prov_out["evaluated_queries"]}/{prov_out["total_queries"]} queries; '
+                f'covers {prov_cov}/{prov_tot} books{q_str})'
+            )
+        elif prov_out['partial']:
+            comparison_provider_notes.append(
+                f'"{prov_name}" ({eng_label}) partially evaluated '
+                f'({prov_out["evaluated_queries"]}/{prov_out["total_queries"]} queries)'
+            )
+        else:
+            comparison_provider_notes.append(f'"{prov_name}" did not complete evaluation')
+
+    for eng_name in all_local_engines:
+        idx_m = engine_reports[eng_name].get('index_metrics') or {}
+        if idx_m.get('scoped_work_ids') is not None:
+            subset_count = len(idx_m['scoped_work_ids'])
+            cov_total = idx_m.get('total_books')
+            scope_desc = (
+                f'{subset_count} of {cov_total} library books'
+                if _is_real_int(cov_total) and cov_total > 0
+                else f'{subset_count} selected works'
+            )
+            if comparison_provider_notes:
+                prov_summary = '; '.join(comparison_provider_notes)
+                warnings.append(
+                    f'Engine "{eng_name}" covers only a work subset ({scope_desc}), whereas {prov_summary}; '
+                    'rebuild without --work-id for a full-library comparison.'
+                )
+            else:
+                warnings.append(
+                    f'Engine "{eng_name}" covers only a work subset ({scope_desc}); '
+                    'rebuild without --work-id for a full-library comparison.'
+                )
+
+    all_plans_included = openai_only_out['included'] and openai_hr_out['included'] and bool(local_hr_engines)
+    all_plans_complete = openai_only_out['complete'] and openai_hr_out['complete'] and local_hr_ok
+    any_plan_progress = (
+        openai_only_out['complete']
+        or openai_only_out['partial']
+        or openai_hr_out['complete']
+        or openai_hr_out['partial']
+        or bool(local_hr_succeeded)
+        or bool(local_hr_partial)
+    )
+    if all_plans_complete:
+        plan_status = 'complete'
+    elif not all_plans_included:
+        plan_status = 'incomplete'
+    elif any_plan_progress:
+        plan_status = 'partial'
+    else:
+        plan_status = 'failed'
+
+    plan_configurations = {
+        'openai_only': {
+            'label': 'OpenAI-only',
+            'engine': 'semantic' if 'semantic' in engine_reports else None,
+            'included': openai_only_out['included'],
+            'status': openai_only_out['status'],
+            'succeeded': openai_only_out['complete'],
+            'partial': openai_only_out['partial'],
+            'evaluated_queries': openai_only_out['evaluated_queries'],
+            'total_queries': openai_only_out['total_queries'],
+            'uncached_queries': openai_only_out['uncached_queries'],
+            'errored_queries': openai_only_out['errored_queries'],
+        },
+        'openai_hybrid_rerank': {
+            'label': 'OpenAI + fusion + rerank',
+            'engine': 'hybrid_rerank' if 'hybrid_rerank' in engine_reports else None,
+            'included': openai_hr_out['included'],
+            'status': openai_hr_out['status'],
+            'succeeded': openai_hr_out['complete'],
+            'partial': openai_hr_out['partial'],
+            'evaluated_queries': openai_hr_out['evaluated_queries'],
+            'total_queries': openai_hr_out['total_queries'],
+            'uncached_queries': openai_hr_out['uncached_queries'],
+            'errored_queries': openai_hr_out['errored_queries'],
+        },
+        'local_hybrid_rerank': {
+            'label': 'Local + fusion + rerank',
+            'engines': local_hr_engines,
+            'succeeded_engines': local_hr_succeeded,
+            'partial_engines': local_hr_partial,
+            'failed_engines': local_hr_failed,
+            'included': bool(local_hr_engines),
+            'status': local_hr_status,
+            'succeeded': local_hr_ok,
+            'partial': local_hr_is_partial,
+            'total_queries': total_selected,
+            'engine_counts': {
+                n: {
+                    'status': local_hr_outcomes[n]['status'],
+                    'evaluated_queries': local_hr_outcomes[n]['evaluated_queries'],
+                    'total_queries': local_hr_outcomes[n]['total_queries'],
+                    'uncached_queries': local_hr_outcomes[n]['uncached_queries'],
+                    'errored_queries': local_hr_outcomes[n]['errored_queries'],
+                }
+                for n in local_hr_engines
+            },
+        },
+        'status': plan_status,
+        'complete': all_plans_complete,
+        'partial': plan_status == 'partial',
+    }
 
     baseline_ref = None
     if include_baseline:
@@ -3359,6 +3997,7 @@ def evaluate_golden_set(
             'rrf_k': validated_rrf_k,
             'rerank_top_n': validated_rerank_top_n,
         },
+        'plan_configurations': plan_configurations,
         'paid_requests_made': paid_requests_made,
         'warnings': warnings,
         'engines': engine_reports,
@@ -3375,6 +4014,97 @@ def evaluate_golden_set(
             _atomic_json_strict(latest_path, report, label='Latest evaluation report')
         report['report_path'] = str(report_path)
     return report
+
+
+def compare_plan_configurations(
+    lib,
+    *,
+    local_candidates: list[str] | tuple[str, ...] | None = None,
+    statuses: tuple[str, ...] = ('approved',),
+    query_types: tuple[str, ...] | None = None,
+    ks: tuple[int, ...] = DEFAULT_KS,
+    resamples: int = DEFAULT_BOOTSTRAP_RESAMPLES,
+    confidence_level: float = DEFAULT_CONFIDENCE_LEVEL,
+    seed: int = DEFAULT_SEED,
+    allow_paid: bool = False,
+    strict: bool = False,
+    save: bool = True,
+    include_baseline: bool = True,
+    golden_set: dict[str, Any] | None = None,
+    reranker: Any = None,
+    reranker_model: str | None = None,
+    rrf_k: int | None = None,
+    rerank_top_n: int | None = None,
+    cache_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Run the three-configuration plan comparison (OpenAI-only, OpenAI + fusion + rerank, Local + fusion + rerank).
+
+    Defaults to cached-only (`allow_paid=False`) so zero new paid requests occur.
+    """
+    from . import local_embeddings as le
+
+    if local_candidates is not None:
+        if isinstance(local_candidates, (str, bytes, bytearray)) or not isinstance(local_candidates, (list, tuple, set, frozenset)):
+            raise ValueError('local_candidates must be a sequence of local candidate ID strings, not a single string.')
+        cleaned_cids: list[str] = []
+        for cid in local_candidates:
+            if not isinstance(cid, str) or not cid.strip():
+                raise ValueError('Each local candidate ID must be a non-empty string.')
+            _ensure_utf8_text(cid, 'local candidate ID')
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in cid):
+                raise ValueError('Local candidate ID cannot contain control characters.')
+            cleaned_cids.append(cid.strip())
+        resolved = [le.get_candidate(cid).id for cid in dict.fromkeys(cleaned_cids)]
+        if not resolved:
+            raise ValueError('Choose at least one local embedding candidate for the three-configuration comparison.')
+    else:
+        resolved = []
+        subset_only: list[str] = []
+        for item in le.candidate_registry()['candidates']:
+            cov = le.local_candidate_coverage(lib, item['id'])
+            if cov.get('state') in ('ready', 'pending_update'):
+                if cov.get('scoped_work_ids') is None:
+                    resolved.append(item['id'])
+                else:
+                    subset_only.append(item['id'])
+        if not resolved:
+            available = ', '.join(item['id'] for item in le.candidate_registry()['candidates'])
+            if subset_only:
+                raise ValueError(
+                    f'Only work-subset local candidate indexes are built ({", ".join(subset_only)}). '
+                    'Rebuild a whole-library index (`library local-embed build <candidate_id>`) '
+                    'or pass `--local-candidate` explicitly.'
+                )
+            raise ValueError(
+                'No local embedding candidate index is built for this library yet. '
+                f'Build one first (e.g. `library local-embed build <candidate_id>` from: {available}).'
+            )
+
+    engines = [
+        'semantic',
+        'hybrid_rerank',
+        *(f'local_hybrid_rerank:{cid}' for cid in resolved),
+    ]
+    return evaluate_golden_set(
+        lib,
+        engines=engines,
+        statuses=statuses,
+        query_types=query_types,
+        ks=ks,
+        resamples=resamples,
+        confidence_level=confidence_level,
+        seed=seed,
+        allow_paid=allow_paid,
+        strict=strict,
+        save=save,
+        include_baseline=include_baseline,
+        golden_set=golden_set,
+        reranker=reranker,
+        reranker_model=reranker_model,
+        rrf_k=rrf_k,
+        rerank_top_n=rerank_top_n,
+        cache_dir=cache_dir,
+    )
 
 
 def list_reports(lib, *, limit: int = 25) -> list[dict[str, Any]]:

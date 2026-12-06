@@ -6,12 +6,12 @@ This is a source-installed macOS technical preview, maintained as a personal pro
 
 - Python 3.12–3.15 and Node.js 22.22.2+ within 22.x, 24.15.0+ within 24.x, or 26.0.0+ for source setup/builds; 24.x is recommended. Normal use runs the Python server.
 - Local EPUB, DOCX (including supported split Word exports), and PDF sources (text-layer PDFs on all supported platforms, plus strictly on-device macOS Vision OCR for image-only PDF scans on macOS).
-- Exact-text retrieval and optional OpenAI `text-embedding-3-large` semantic retrieval.
+- Exact-text retrieval and optional OpenAI `text-embedding-3-large` semantic retrieval (still the supported full-library default), plus optional pinned on-device local embedding candidates (`library local-embed`, requiring optional extra `.[local-embeddings]` on Python <3.15 and explicit `--confirm-download`) for local indexing and private three-configuration evaluation comparisons without altering paid caches.
 - Optional evidence-backed metadata review, with provisional corrections and manual verification.
 - Native macOS window (`library app` / Reading Room.app), browser UI, and zero-dependency Agent CLI with bundled skills for Antigravity (Gemini), Codex, and Claude Code.
 - The window runs under the Python runtime, so its Dock icon and menu-bar name are Python's rather than the Reading Room's. A packaged, signed application is not part of this preview.
 
-Other operating systems are experimental. Native Windows is not supported: the current locking and launchers use Unix facilities. The older local embedding/pilot paths remain internal compatibility functionality, not a second supported setup route.
+Other operating systems are experimental. Native Windows is not supported: the current locking and launchers use Unix facilities. The older local embedding/pilot paths remain internal compatibility functionality, not a second supported setup route. Public repository tests verify local embedding candidate indexing and harness comparisons on synthetic fixtures only; real-library measurements run privately on the user's own hardware.
 
 ## Accessibility
 

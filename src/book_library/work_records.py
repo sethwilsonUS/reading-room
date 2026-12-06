@@ -3478,7 +3478,13 @@ def record_cli_project_activity(
         direct = result.get('direct') or []
         connections = result.get('connections') or []
         exact = bool(ctx.get('exact', False))
-        engine_label = 'exact' if exact else _clip_line(ctx.get('engine') or 'default', 40)
+        local_candidate = _clip_line(ctx.get('local_candidate'), 80) or None
+        if exact:
+            engine_label = 'exact'
+        elif local_candidate:
+            engine_label = f'local:{local_candidate}'
+        else:
+            engine_label = _clip_line(ctx.get('engine') or 'default', 40)
         with_context = bool(ctx.get('with_context', False))
         hybrid_raw = result.get('hybrid') if isinstance(result.get('hybrid'), dict) else None
         hybrid_enabled = bool(hybrid_raw and hybrid_raw.get('enabled') is True)
@@ -3525,6 +3531,7 @@ def record_cli_project_activity(
             'filters': clean_filters,
             'exact': exact,
             'engine': _clip_line(ctx.get('engine'), 40) or None,
+            **({'local_candidate': local_candidate} if local_candidate else {}),
             'with_context': with_context,
             'direct_count': len(direct),
             'connections_count': len(connections),

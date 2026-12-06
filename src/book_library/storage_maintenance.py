@@ -95,6 +95,23 @@ def _check_state(lib):
     semantic = lib.state / 'semantic'
     if semantic.is_symlink() or semantic.exists() and not semantic.is_dir():
         raise ValueError('Storage maintenance requires an ordinary semantic directory.')
+    local_candidates = semantic / 'local-candidates'
+    if local_candidates.is_symlink() or local_candidates.exists() and not local_candidates.is_dir():
+        raise ValueError('Storage maintenance requires an ordinary local-candidates directory.')
+
+
+def _local_candidates_plan(lib, *, apply=False):
+    from .local_embeddings import compact_local_candidates, local_candidates_storage_report
+    try:
+        maintenance = compact_local_candidates(lib, apply=apply)
+    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
+        maintenance = {'applied': False, 'deferred': f'Local candidate maintenance could not safely complete ({type(exc).__name__}).'}
+    try:
+        report = local_candidates_storage_report(lib)
+    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
+        report = {'initialized': False, 'total_bytes': 0, 'candidates': [],
+                  'report_error': f'Local candidate storage inspection deferred ({type(exc).__name__}).'}
+    return {**report, 'retention': maintenance}
 
 
 def storage(lib, *, compact=False):
@@ -107,9 +124,11 @@ def storage(lib, *, compact=False):
     _check_state(lib)
     if compact and lib.state.exists():
         semantic = lib.state / 'semantic'
+        local_candidates_dir = semantic / 'local-candidates'
         # Match semantic publication's lock order, including the reader check
         # inside prune_locked. Do not create a semantic store for exact users.
         semantic_locked = semantic.exists()
+        local_candidates_present = local_candidates_dir.exists()
         with writer(semantic) if semantic_locked else nullcontext():
             with writer(lib.state):
                 _check_state(lib)
@@ -121,6 +140,12 @@ def storage(lib, *, compact=False):
                 semantic_result = _semantic_plan(lib, apply=semantic_locked)
                 if not semantic_locked and semantic.exists():
                     semantic_result['deferred'] = 'Semantic storage was initialized concurrently; retry compaction.'
+        # Compact local candidates outside writer(lib.state) to preserve the global
+        # lock hierarchy (cand_root -> lib.state) and prevent lock inversion.
+        local_candidates_result = _local_candidates_plan(lib, apply=local_candidates_present)
+        if not local_candidates_present and local_candidates_dir.exists() and not local_candidates_dir.is_symlink():
+            if 'deferred' not in local_candidates_result['retention']:
+                local_candidates_result['retention']['deferred'] = 'Local candidate storage was initialized concurrently; retry compaction.'
     else:
         exact_result = _exact_plan(lib)
         try:
@@ -128,10 +153,12 @@ def storage(lib, *, compact=False):
         except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
             structure = {'applied': False, 'deferred': f'Structure cache inspection could not safely complete ({type(exc).__name__}).'}
         semantic_result = _semantic_plan(lib)
+        local_candidates_result = _local_candidates_plan(lib, apply=False)
 
     from .disk_guard import disk_space_report
     parts = ('generations', 'structure-analysis', 'extractions', 'ocr', 'semantic/generations',
-             'semantic/shards', 'semantic/snapshots', 'semantic/cache', 'semantic/queries', 'pilot', 'work-records')
+             'semantic/shards', 'semantic/snapshots', 'semantic/cache', 'semantic/queries',
+             'semantic/local-candidates', 'pilot', 'work-records')
     return {'root': str(lib.root), 'state': str(lib.state),
             'mode': 'compact' if compact else 'report',
             'usage': _usage(lib.state),
@@ -139,4 +166,5 @@ def storage(lib, *, compact=False):
             'components': {name: _usage(lib.state / name) for name in parts},
             'exact': exact_result,
             'structure': structure, 'semantic': semantic_result,
+            'local_candidates': local_candidates_result,
             'note': 'Usage is a point-in-time measurement. Paid caches, original books, and durable records are preserved. No indexing or paid requests are performed.'}
