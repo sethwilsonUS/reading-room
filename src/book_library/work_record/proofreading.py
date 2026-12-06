@@ -1054,7 +1054,7 @@ def reconcile_proofread_edits(
     inserted_fragments = [
         current_text[op.c_start:op.c_end]
         for op in opcodes
-        if op.tag in ('insert', 'replace') and not op.oversized
+        if op.tag in ('insert', 'replace')
     ]
 
     located_spans: list[tuple[int, int] | None] = []

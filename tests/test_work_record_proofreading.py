@@ -1349,3 +1349,32 @@ def test_proofreading_review_regressions_recovery_toctou_diff_depth_and_cli(
     monkeypatch.setenv('LIBRARY_PROJECT', proj['id'])
     snap_env = _run_cli(root, 'work-record', 'snapshot-draft', '--draft', str(snap_draft))
     assert snap_env['project_id'] == proj['id']
+
+    # P1 #7: Moved passage pasted into an oversized fallback replacement still triggers ambiguous move detection.
+    moved_sentence = 'An early paragraph contains teh target wording that moves cleanly into revision.'
+    unchanged_anchor = 'Middle section remains completely unchanged between opening and closing.'
+    filler_before = ' '.join(f'origword{i}' for i in range(1_600))
+    filler_after = ' '.join(f'newword{i}' for i in range(1_600))
+    snap_moved = extract_draft_text(
+        f'{moved_sentence}\n\n{unchanged_anchor}\n\n{filler_before}\n'.encode('utf-8'),
+        'md',
+    )
+    curr_moved = extract_draft_text(
+        f'{unchanged_anchor}\n\n{filler_after} {moved_sentence}\n'.encode('utf-8'),
+        'md',
+    )
+    moved_rec = reconcile_proofread_edits(
+        snapshot_extracted=snap_moved,
+        current_extracted=curr_moved,
+        edits=[
+            {
+                'edit_id': 'ed_moved_oversized',
+                'category': 'spelling',
+                'before': 'teh',
+                'after': 'the',
+                'anchor': moved_sentence,
+            }
+        ],
+    )
+    assert moved_rec['outcomes'][0]['classification'] == 'ambiguous'
+    assert moved_rec['outcomes'][0]['reason'] == 'passage_moved_or_recast_elsewhere'
