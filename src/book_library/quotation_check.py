@@ -2889,29 +2889,186 @@ def _work_matches_citation(work: dict[str, Any], cited_author: str, cited_title:
     return score
 
 
+def _display_people_names(people: Any) -> list[str]:
+    names: list[str] = []
+    if not isinstance(people, list):
+        return names
+    for person in people:
+        if isinstance(person, str) and person.strip():
+            names.append(person.strip())
+        elif isinstance(person, dict):
+            disp = str(citations._display(person) or '').strip()
+            if not disp:
+                disp = str(person.get('name') or person.get('literal') or '').strip()
+            if disp:
+                names.append(disp)
+    return names
+
+
+def _resolve_scoped_writers(
+    *,
+    work: dict[str, Any],
+    section: dict[str, Any],
+    passage_row: Any | None = None,
+    passage_blocks: Sequence[dict[str, Any]] = (),
+    matched_blocks: Sequence[dict[str, Any]] = (),
+    edits: dict[tuple[str, str], dict[str, Any]] | None = None,
+) -> tuple[list[str], str]:
+    """Resolve the narrowest valid writer credit(s) (`segment -> passage -> section -> work`).
+
+    Keeps authors distinct from volume editors, translators, and quoted people so
+    anthology contents are never silently attributed to volume editors or other contributors.
+    """
+    eff_edits = edits or {}
+    passage_id = str(passage_row['id']) if passage_row is not None else ''
+    matched_ids = {b.get('id') for b in matched_blocks if b.get('id')}
+
+    # 1. Non-quotation, non-scripture segment credit scoped to the matched blocks
+    if passage_id and passage_blocks:
+        segments = segments_for_passage(passage_id, eff_edits, passage_blocks)
+        overlapping = [
+            seg
+            for seg in segments
+            if not matched_ids or ({b.get('id') for b in seg.get('blocks', [])} & matched_ids)
+        ]
+        non_quote_segs = [
+            seg
+            for seg in overlapping
+            if str(seg.get('text_type') or '') not in ('quotation', 'scripture')
+        ]
+        if non_quote_segs:
+            seg_writers: list[str] = []
+            for seg in non_quote_segs:
+                seg_bib = seg.get('bibliography') if isinstance(seg.get('bibliography'), dict) else {}
+                seg_authors = _display_people_names(seg_bib.get('authors'))
+                if seg_authors:
+                    seg_writers.extend(seg_authors)
+                else:
+                    s_attr = str(seg.get('attribution') or '').strip()
+                    if s_attr and 'unverified' not in s_attr.casefold():
+                        seg_writers.append(s_attr)
+            if seg_writers:
+                return list(dict.fromkeys(seg_writers)), 'segment credit'
+
+    # 2. Passage-level explicit attribution or bibliography credit
+    if passage_id:
+        p_attr_ev = eff_edits.get((passage_id, 'attribution'))
+        if isinstance(p_attr_ev, dict):
+            pattr = str(p_attr_ev.get('value') or '').strip()
+            if pattr and 'unverified' not in pattr.casefold():
+                return [pattr], 'passage attribution'
+        p_bib_ev = eff_edits.get((passage_id, 'bibliography'))
+        if isinstance(p_bib_ev, dict):
+            p_bib_val = p_bib_ev.get('value') if isinstance(p_bib_ev.get('value'), dict) else {}
+            if 'authors' in p_bib_val and p_bib_val.get('type') != 'scripture':
+                return _display_people_names(p_bib_val.get('authors')), 'passage bibliography'
+
+    # 3. Section-level contribution bibliography or non-volume attribution
+    sec_id = str(section.get('id') or '')
+    work_author = str(work.get('author') or '').strip()
+    if sec_id:
+        _sec_ev, sb = citations._annotation(eff_edits, sec_id, section.get('source_bibliography'))
+        citation_type = str(sb.get('type') or 'book')
+        sec_attr_ev = eff_edits.get((sec_id, 'attribution'))
+        sec_attr = (
+            str(sec_attr_ev.get('value') or '').strip()
+            if isinstance(sec_attr_ev, dict)
+            else str(section.get('attribution') or '').strip()
+        )
+        if citation_type != 'book':
+            s_authors = _display_people_names(sb.get('authors'))
+            if s_authors:
+                return s_authors, 'section contribution credit'
+            if sec_attr and 'unverified' not in sec_attr.casefold() and sec_attr.casefold() != work_author.casefold():
+                return [sec_attr], 'section attribution'
+            return [], 'section contribution credit'
+        if sec_attr and 'unverified' not in sec_attr.casefold() and sec_attr.casefold() != work_author.casefold():
+            return [sec_attr], 'section attribution'
+
+    # 4. Work-level authors (keeping editors, translators, and non-author contributors distinct)
+    _work_ev, wb = citations._annotation(eff_edits, work['id']) if work.get('id') else ({}, {})
+    if 'authors' in wb:
+        w_authors = _display_people_names(wb.get('authors'))
+        if w_authors:
+            return w_authors, 'work authors'
+        w_editors = _display_people_names(wb.get('editors'))
+        return w_editors, 'work editors'
+
+    non_author_roles = {
+        str(c.get('name') or '').strip().casefold()
+        for c in work.get('contributors', [])
+        if isinstance(c, dict)
+        and str(c.get('name') or '').strip()
+        and str(c.get('role') or '').strip().casefold() not in ('', 'author')
+    }
+    explicit_author_names = {
+        str(c.get('name') or '').strip().casefold()
+        for c in work.get('contributors', [])
+        if isinstance(c, dict)
+        and str(c.get('name') or '').strip()
+        and str(c.get('role') or '').strip().casefold() == 'author'
+    }
+    author_role_writers: list[str] = []
+    if work_author and (work_author.casefold() in explicit_author_names or work_author.casefold() not in non_author_roles):
+        author_role_writers.append(work_author)
+    for contrib in work.get('contributors', []):
+        if not isinstance(contrib, dict):
+            continue
+        role = str(contrib.get('role') or '').strip().casefold()
+        name = str(contrib.get('name') or '').strip()
+        if name and role in ('', 'author') and name not in author_role_writers:
+            author_role_writers.append(name)
+    if author_role_writers:
+        return author_role_writers, 'work authors'
+
+    editor_only: list[str] = []
+    for contrib in work.get('contributors', []):
+        if not isinstance(contrib, dict):
+            continue
+        role = str(contrib.get('role') or '').strip().casefold()
+        name = str(contrib.get('name') or '').strip()
+        if name and role == 'editor' and name not in editor_only:
+            editor_only.append(name)
+    return editor_only, 'work editors'
+
+
 def _citation_attribution_conflicts(
     work: dict[str, Any],
     section: dict[str, Any],
     cited_author: str,
     cited_title: str,
-) -> bool:
-    """Return True when the draft's cited author or title conflicts with the matched source."""
+    *,
+    passage_row: Any | None = None,
+    passage_blocks: Sequence[dict[str, Any]] = (),
+    matched_blocks: Sequence[dict[str, Any]] = (),
+    edits: dict[tuple[str, str], dict[str, Any]] | None = None,
+) -> tuple[bool, list[str]]:
+    """Return `(conflicts, scoped_writers)` comparing cited author/title against resolved source scope."""
+    scoped_writers, _scope_kind = _resolve_scoped_writers(
+        work=work,
+        section=section,
+        passage_row=passage_row,
+        passage_blocks=passage_blocks,
+        matched_blocks=matched_blocks,
+        edits=edits,
+    )
     if cited_author:
-        w_author = str(work.get('author') or '')
-        contrib_names = ' '.join(str(c.get('name') or '') for c in work.get('contributors', []))
-        sec_attr = str(section.get('attribution') or '')
-        if not (
-            _author_matches_text(cited_author, w_author)
-            or _author_matches_text(cited_author, contrib_names)
-            or _author_matches_text(cited_author, sec_attr)
-        ):
-            return True
+        if not scoped_writers or not any(_author_matches_text(cited_author, writer) for writer in scoped_writers):
+            return True, scoped_writers
     if cited_title:
         w_title = str(work.get('title') or '')
         sec_title = str(section.get('title') or '')
-        if not (_title_matches_text(cited_title, w_title) or _title_matches_text(cited_title, sec_title)):
-            return True
-    return False
+        sb_title = ''
+        if section.get('id') and edits is not None:
+            _sec_ev, sb = citations._annotation(edits, str(section['id']), section.get('source_bibliography'))
+            sb_title = str(sb.get('title') or '')
+        if not (
+            _title_matches_text(cited_title, w_title)
+            or _title_matches_text(cited_title, sec_title)
+            or _title_matches_text(cited_title, sb_title)
+        ):
+            return True, scoped_writers
+    return False, scoped_writers
 
 
 def _search_and_match_quotation(
@@ -3116,9 +3273,17 @@ def _search_and_match_quotation(
                 edits=edits,
                 draft_locator=draft_q.cited_locator,
             )
-            c_attr_ok = 0 if _citation_attribution_conflicts(
-                cand['work'], c_sec, draft_q.cited_author, draft_q.cited_title
-            ) else 1
+            c_conflict, _ = _citation_attribution_conflicts(
+                cand['work'],
+                c_sec,
+                draft_q.cited_author,
+                draft_q.cited_title,
+                passage_row=cand['row'],
+                passage_blocks=cand['passage_blocks'],
+                matched_blocks=cand['matched_blocks'],
+                edits=edits,
+            )
+            c_attr_ok = 0 if c_conflict else 1
             c_rank = (c_attr_ok, 1 if c_loc['matched'] else 0)
             if c_rank > best_tie_rank:
                 best_tie_rank = c_rank
@@ -3157,16 +3322,27 @@ def _search_and_match_quotation(
             draft_locator=draft_q.cited_locator,
         )
 
-    # Reject attribution mismatch whenever cited author or title conflicts with the matched work,
-    # even when the cited book is absent from the catalog (cited_work_ids empty).
-    if _citation_attribution_conflicts(work, section, draft_q.cited_author, draft_q.cited_title):
+    # Reject attribution mismatch whenever cited author or title conflicts with the resolved
+    # scoped writer (`segment -> passage -> section -> work`), even if cited book is absent from catalog.
+    has_conflict, scoped_writers = _citation_attribution_conflicts(
+        work,
+        section,
+        draft_q.cited_author,
+        draft_q.cited_title,
+        passage_row=row,
+        passage_blocks=passage_blocks,
+        matched_blocks=matched_blocks,
+        edits=edits,
+    )
+    if has_conflict:
         cited_desc = ', '.join(p for p in (draft_q.cited_author, draft_q.cited_title) if p)
+        actual_writer_desc = '; '.join(scoped_writers) if scoped_writers else (str(work.get('author') or '') or 'unverified attribution')
         locator_check = {
             **locator_check,
             'matched': False,
             'reason': (
                 f'Draft citation names “{cited_desc}”, '
-                f'but this wording was matched in “{work["title"]}” ({work["author"]}).'
+                f'but this wording was matched in “{work["title"]}” ({actual_writer_desc}).'
             ),
         }
 

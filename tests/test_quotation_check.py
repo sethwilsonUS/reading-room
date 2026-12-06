@@ -1203,15 +1203,24 @@ def test_anthology_credit_note_collision_pagebreak_tiebreak_and_ack_durability(t
     )
 
     # #9 & #12: Anthology prose segment attributed to Chapter Author is NOT flagged as "quoted in",
-    # and pagebreak "43" between blocks is skipped in wording alignment while covering 42-43!
+    # pagebreak "43" between blocks is skipped in wording alignment while covering 42-43,
+    # and Volume Editor CANNOT pass for prose credited to Chapter Author!
     draft_anth = (
-        'Span: "Lanterns warm the winter cabin before dusk. And chimneys lift blue smoke into frost." (Volume Editor, pp. 42–43).\n\n'
+        'Span: "Lanterns warm the winter cabin before dusk. And chimneys lift blue smoke into frost." (Chapter Author, pp. 42–43).\n\n'
         'Tie: "Repeated line echoes across quiet valleys." (Volume Editor, 90).\n'
     )
     rep = lib.check_quotations(text=draft_anth, fmt='txt')
     assert rep['items'][0]['status'] == 'verified'
     assert rep['items'][0]['quoted_in'] is None
     assert rep['items'][1]['status'] == 'verified'
+
+    # Citing Volume Editor for the Chapter Author passage must fail as locator_mismatch!
+    rep_wrong_editor = lib.check_quotations(
+        text='Wrong attr: "Lanterns warm the winter cabin before dusk. And chimneys lift blue smoke into frost." (Volume Editor, pp. 42–43).\n',
+        fmt='txt',
+    )
+    assert rep_wrong_editor['items'][0]['status'] == 'locator_mismatch'
+    assert 'Chapter Author' in rep_wrong_editor['items'][0]['locator_check']['reason']
 
     # #10: Source note collision across ch1.xhtml vs ch2.xhtml resolves strictly by (file_id, member, anchor)
     with lib._db() as db:
@@ -1333,3 +1342,168 @@ def test_anthology_credit_note_collision_pagebreak_tiebreak_and_ack_durability(t
             issue_status='wording_drift',
             reason='Too big for store.',
         )
+
+
+def test_pr36_both_limits_diff_nested_acks_and_scoped_anthology_attribution(tmp_path: Path, capsys, monkeypatch):
+    # Multi-block anthology EPUB with distinct chapter/section contributors and a work-level editor
+    anth_epub = _write_epub(
+        tmp_path / 'books' / 'AnthologyScoped.epub',
+        {
+            'nav.xhtml': (
+                '<nav epub:type="page-list"><ol>'
+                '<li><a href="ch1.xhtml#p42">42</a></li>'
+                '<li><a href="ch1.xhtml#p43">43</a></li>'
+                '<li><a href="ch2.xhtml#p70">70</a></li>'
+                '</ol></nav>'
+            ),
+            'ch1.xhtml': (
+                '<h1>Essay One</h1>'
+                '<p><span id="p42"/>First block discusses winter harbors with calm precision.</p>'
+                '<p><span id="p43"/>Second block introduces secretlanterns beyond the frozen pier.</p>'
+            ),
+            'ch2.xhtml': (
+                '<h1>Essay Two</h1>'
+                '<p><span id="p70"/>Distinct chapter prose about autumn orchards in Vermont.</p>'
+            ),
+        },
+        ['ch1.xhtml', 'ch2.xhtml'],
+        title='Critical Anthology',
+        author='Volume Editor',
+    )
+    lib = seed(tmp_path, [{'title': 'Critical Anthology', 'author': 'Volume Editor', 'paths': [anth_epub]}])
+    lib.sync(semantic=False)
+
+    # Mark Volume Editor as role='editor' alongside chapter contributors in catalog, and curate Essay One section as Alice Writer
+    hits_ch1 = lib.search('First block discusses winter harbors', engine='exact')['direct']
+    hits_ch2 = lib.search('Distinct chapter prose', engine='exact')['direct']
+    assert hits_ch1 and hits_ch2
+    wid = hits_ch1[0]['work_id']
+    sec1_id = hits_ch1[0]['section_id']
+    sec2_id = hits_ch2[0]['section_id']
+
+    lib.annotate(
+        sec1_id,
+        {
+            'field': 'bibliography',
+            'value': {
+                'type': 'chapter',
+                'title': 'Essay One',
+                'authors': [{'given': 'Alice', 'family': 'Writer'}],
+            },
+            'origin': 'user',
+            'status': 'confirmed',
+            'evidence': 'Chapter One byline.',
+        },
+    )
+    lib.annotate(
+        sec2_id,
+        {
+            'field': 'bibliography',
+            'value': {
+                'type': 'chapter',
+                'title': 'Essay Two',
+                'authors': [{'given': 'Bob', 'family': 'Contributor'}],
+            },
+            'origin': 'user',
+            'status': 'confirmed',
+            'evidence': 'Chapter Two byline.',
+        },
+    )
+
+    # 3) Scoped anthology attribution:
+    # - Alice Writer for Essay One -> verified
+    # - Volume Editor or Bob Contributor for Essay One -> locator_mismatch!
+    rep_alice = lib.check_quotations(
+        text='"First block discusses winter harbors with calm precision." (Alice Writer, 42).\n',
+        fmt='txt',
+    )
+    assert rep_alice['items'][0]['status'] == 'verified'
+    rep_vol = lib.check_quotations(
+        text='"First block discusses winter harbors with calm precision." (Volume Editor, 42).\n',
+        fmt='txt',
+    )
+    assert rep_vol['items'][0]['status'] == 'locator_mismatch'
+    rep_bob = lib.check_quotations(
+        text='"First block discusses winter harbors with calm precision." (Bob Contributor, 42).\n',
+        fmt='txt',
+    )
+    assert rep_bob['items'][0]['status'] == 'locator_mismatch'
+
+    # 1) & 2) Both max_excerpt_blocks=1 AND max_excerpt_chars=250 active:
+    # A 2-block quote with drifted word in block 2 ("secretlanterns" -> "brightbeacons"):
+    # block 2 is excluded by block cap, so diff['source'] and diff_summary MUST NOT leak "secretlanterns"!
+    # AND nested acknowledgment / expired_acknowledgment quote_excerpt MUST obey shared char & block limits!
+    course = lib.create_course(term='Spring 2027', title='Bounds Course')
+    proj = lib.create_project(
+        title='Combined Limits',
+        course_id=course['id'],
+        ai_policy='Max 1 block and 250 chars per call.',
+        ai_policy_restrictions={'max_excerpt_blocks': 1, 'max_excerpt_chars': 250},
+    )
+    pid = proj['id']
+
+    # Record an active acknowledgment on exact quote+locator AND an expired prior acknowledgment
+    drifted_quote = 'First block discusses winter harbors with calm precision. Second block introduces brightbeacons beyond the frozen pier.'
+    lib.acknowledge_quotation_discrepancy(
+        pid,
+        quote_text=drifted_quote,
+        cited_locator='pp. 42–43',
+        issue_status='wording_drift',
+        reason='Kept for comparison.',
+        source_work_id=wid,
+        source_passage_id=hits_ch1[0]['id'],
+    )
+    # Also verify expired_acknowledgment is bounded when quote_excerpt comes from an earlier locator
+    lib.acknowledge_quotation_discrepancy(
+        pid,
+        quote_text='First block discusses winter harbors with calm precision.',
+        cited_locator='999',
+        issue_status='wording_drift',
+        reason='Old locator ack.',
+        source_work_id=wid,
+        source_passage_id=hits_ch1[0]['id'],
+    )
+
+    draft_both = (
+        f'1. "{drifted_quote}" (Alice Writer, pp. 42–43).\n\n'
+        '2. "First block discusses winter harbors with calm precision." (Alice Writer, 42).\n'
+    )
+    monkeypatch.setattr(
+        'sys.argv',
+        ['library', '--root', str(tmp_path), 'quotation-check', 'check', '--text', draft_both, '--project', pid, '--agent-name', 'codex', '--json'],
+    )
+    assert cli.main() == 0
+    out = json.loads(capsys.readouterr().out)
+    item0 = out['items'][0]
+    w0 = item0['wording_check']
+    assert 'secretlanterns' not in w0['matched_source_text']
+    assert all('secretlanterns' not in d.get('source', '') for d in w0['differences'])
+    assert 'secretlanterns' not in w0['diff_summary']
+    # Block cap (1) was exhausted by matched_source_text on item0, so nested acknowledgment quote_excerpt MUST be cleared!
+    assert item0['acknowledgment']['quote_excerpt'] == ''
+    assert item0['acknowledgment']['bounded'] is True
+
+    # Also verify expired_acknowledgment is bounded when block budget is exhausted by matched_source_text
+    draft_expired = '2. "First block discusses winter harbors with calm precision." (Alice Writer, 42).\n'
+    # Temporarily attach wording drift on second check by altering one word so status is wording_drift while locator changed
+    draft_expired_drift = '2. "First block examines winter harbors with calm precision." (Alice Writer, 42).\n'
+    # Acknowledge exact draft_expired_drift text on locator 888, then check on locator 42 -> triggers expired_acknowledgment
+    lib.acknowledge_quotation_discrepancy(
+        pid,
+        quote_text='First block examines winter harbors with calm precision.',
+        cited_locator='888',
+        issue_status='wording_drift',
+        reason='Old expired locator.',
+        source_work_id=wid,
+        source_passage_id=hits_ch1[0]['id'],
+    )
+    monkeypatch.setattr(
+        'sys.argv',
+        ['library', '--root', str(tmp_path), 'quotation-check', 'check', '--text', draft_expired_drift, '--project', pid, '--agent-name', 'codex', '--json'],
+    )
+    assert cli.main() == 0
+    out_exp = json.loads(capsys.readouterr().out)
+    exp_item = out_exp['items'][0]
+    assert exp_item['expired_acknowledgment'] is not None
+    assert exp_item['expired_acknowledgment']['quote_excerpt'] == ''
+    assert exp_item['expired_acknowledgment']['bounded'] is True
