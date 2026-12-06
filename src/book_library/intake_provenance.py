@@ -401,6 +401,11 @@ def set_work_provenance(
             else:
                 preserved_validation = {'files_hashed': True, 'retained_source_checked': False}
 
+            work_file_paths = {
+                str(Path(str(item.get('path') or '')).expanduser().resolve())
+                for item in work_files
+                if isinstance(item, dict) and item.get('path')
+            }
             replaces_acq_ids: list[str] = []
             seen_replaces: set[str] = set()
             for cand_id in [
@@ -417,10 +422,17 @@ def set_work_provenance(
                 *[
                     old_aid
                     for old_aid, old_rec in canonical_records.items()
-                    if old_rec.get('identity') == identity
-                    and (
-                        old_rec.get('existing_work_ids') == [work_id]
+                    if (
+                        (isinstance(old_rec.get('existing_work_ids'), list) and work_id in old_rec['existing_work_ids'])
                         or (cat.get('acquisitions') or {}).get(old_aid, {}).get('work_id') == work_id
+                        or (
+                            bool(work_file_paths)
+                            and {
+                                str(Path(str(item.get('path') or '')).expanduser().resolve())
+                                for item in (old_rec.get('files') or [])
+                                if isinstance(item, dict) and item.get('path')
+                            } == work_file_paths
+                        )
                     )
                 ],
             ]:
@@ -642,11 +654,19 @@ def set_work_provenance(
                     if old_aid == record_id:
                         continue
                     old_cat_entry = (cat.get('acquisitions') or {}).get(old_aid)
+                    old_existing_wids = old_rec.get('existing_work_ids')
+                    old_rec_paths = {
+                        str(Path(str(item.get('path') or '')).expanduser().resolve())
+                        for item in (old_rec.get('files') or [])
+                        if isinstance(item, dict) and item.get('path')
+                    }
                     belongs_to_work = (
                         (isinstance(old_cat_entry, dict) and old_cat_entry.get('work_id') == work_id)
-                        or old_rec.get('existing_work_ids') == [work_id]
+                        or (isinstance(old_existing_wids, list) and work_id in old_existing_wids)
+                        or (old_aid in seen_replaces)
+                        or (bool(work_file_paths) and old_rec_paths == work_file_paths)
                     )
-                    if belongs_to_work and old_rec.get('identity') == identity:
+                    if belongs_to_work:
                         old_path = acquisitions_dir / f'{old_aid}.json'
                         _assert_not_symlink(old_path, 'Acquisition record', require_regular=True)
                         updated_old = copy.deepcopy(old_rec)

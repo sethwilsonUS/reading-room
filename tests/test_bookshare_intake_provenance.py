@@ -1002,3 +1002,64 @@ def test_audit_regressions_url_conflicts_isbn_run_exact_and_multi_worker(tmp_pat
     assert repeat_leg['changed'] is False
     # Original .catalog/library.json was never edited.
     assert json.loads((legacy_root / '.catalog' / 'library.json').read_text(encoding='utf-8')) == legacy_manifest
+
+    # Superseding canonical acquisition with replace=True works even after source bytes change + sync().
+    changed_root = tmp_path / 'changed_replace'
+    changed_ep = _make_epub(changed_root / 'ModBook' / 'ModBook.epub', 'Initial Bookshare Text')
+    changed_lib = Library(changed_root)
+    old_bs = register_intake(
+        changed_lib,
+        changed_ep,
+        {
+            'provider': 'bookshare',
+            'provider_id': '314159',
+            'metadata': {'title': 'Initial Bookshare Text', 'source_url': 'https://www.bookshare.org/browse/book/314159'},
+        },
+    )
+    changed_lib.sync(semantic=False)
+    changed_wid = changed_lib.books()[0]['id']
+    assert changed_lib.book(changed_wid)['metadata']['bookshare_id'] == '314159'
+    # Modify source bytes in place and sync (identity hash now differs from old_bs['identity']).
+    _make_epub(changed_ep, 'Updated Publisher Edition Text')
+    changed_lib.sync(semantic=False)
+    changed_lib.set_work_provenance(
+        changed_wid,
+        provider='publisher',
+        provider_id='pub-2026',
+        source_label='Publisher edition',
+        replace=True,
+    )
+    assert read_json(changed_lib.state / 'acquisitions' / f"{old_bs['id']}.json").get('superseded_by')
+    changed_lib.sync(semantic=False)
+    mod_meta = changed_lib.book(changed_wid)['metadata']
+    assert mod_meta['acquisition_provider'] == 'publisher'
+    assert mod_meta.get('bookshare_id') is None
+    assert mod_meta.get('source_url') is None
+
+    # Metadata-refresh exact path refuses cache repair when source bytes changed on disk,
+    # preventing old-hash extraction cache poisoning.
+    poison_root = tmp_path / 'no_cache_poison'
+    poison_ep = _make_epub(poison_root / 'Poison' / 'Poison.epub', 'Original Safe Title')
+    poison_lib = Library(poison_root)
+    poison_lib.sync(semantic=False)
+    poison_wid = poison_lib.books()[0]['id']
+    old_file_rec = next(iter(poison_lib._catalog()['files'].values()))
+    old_sha = old_file_rec['sha256']
+    old_cache = poison_lib.state / 'extractions' / old_file_rec['cache']
+    assert old_cache.is_file()
+    old_cache.unlink()
+    _make_epub(poison_ep, 'Mutated Unsynced Poison Text')
+    with pytest.raises(ValueError, match='changed on disk'):
+        poison_lib.set_work_provenance(poison_wid, provider='bookshare', provider_id='424242')
+    # Old-hash cache was NOT recreated with mutated bytes, and source hash + active shard stay preserved.
+    assert not old_cache.exists()
+    assert poison_lib._catalog()['files'][old_file_rec['id']]['sha256'] == old_sha
+    with poison_lib._db() as db:
+        assert 'harbor lanterns' in db.execute('SELECT text FROM passages WHERE work_id=?', (poison_wid,)).fetchone()['text']
+    # Normal sync updates sha256 cleanly and then repeat backfill succeeds.
+    poison_lib.sync(semantic=False)
+    repaired_poison = poison_lib.set_work_provenance(poison_wid, provider='bookshare', provider_id='424242')
+    assert repaired_poison['changed'] is True
+    assert poison_lib.book(poison_wid)['metadata']['bookshare_id'] == '424242'
+    assert poison_lib.search('harbor lanterns', engine='exact')['direct'][0]['work_id'] == poison_wid
+    assert digest(poison_ep) != old_sha

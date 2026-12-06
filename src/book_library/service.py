@@ -821,6 +821,7 @@ class Library:
             work_file_fingerprints_fn=lambda _c: {},
             check_exact_space_fn=lambda *, post_init=False: check_build_space(self, 'exact'),
             checked_exact=checked_exact,
+            verify_source_hashes_on_repair=True,
         )
 
     def _publish_exact_generation_locked(
@@ -839,6 +840,7 @@ class Library:
         work_file_fingerprints_fn,
         check_exact_space_fn,
         checked_exact,
+        verify_source_hashes_on_repair=False,
     ):
             from .extract import extract_file
             import zlib
@@ -910,6 +912,17 @@ class Library:
                             if any(not isinstance(b,dict) or b.get('ordinal')!=i or not isinstance(b.get('kind'),str) or not isinstance(b.get('text'),str) or not isinstance(b.get('locator'),dict) for i,b in enumerate(cached['blocks'])):
                                 raise ValueError('Invalid extraction cache block')
                         except (OSError,EOFError,ValueError,TypeError,zlib.error):
+                            if verify_source_hashes_on_repair:
+                                src_path=Path(f['path'])
+                                try:
+                                    src_st=src_path.lstat()
+                                except OSError as exc:
+                                    raise ValueError('Source file is missing or unreadable since indexing; run library sync before refreshing exact-index metadata.') from exc
+                                if not stat_mod.S_ISREG(src_st.st_mode):
+                                    raise ValueError('Source file must be an ordinary regular file; run library sync before refreshing exact-index metadata.')
+                                expected_sha=f.get('sha256')
+                                if not expected_sha or digest(src_path)!=expected_sha:
+                                    raise ValueError('Source file bytes changed on disk since indexing; run library sync before refreshing exact-index metadata.')
                             try:
                                 cached=extract_file(Path(f['path']),ocr_backend=self._ocr_backend,ocr_cache_dir=self.state/'ocr',pdf_sha256=f.get('sha256'));tmp=cache.with_suffix('.repair.tmp')
                                 with gzip.open(tmp,'wt',encoding='utf-8') as out: json.dump(cached,out,ensure_ascii=False)
