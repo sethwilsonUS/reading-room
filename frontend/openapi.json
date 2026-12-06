@@ -40970,6 +40970,9 @@
                           "$ref": "#/components/schemas/SelectionPage"
                         },
                         {
+                          "$ref": "#/components/schemas/SelectionResolvePage"
+                        },
+                        {
                           "$ref": "#/components/schemas/CitationPage"
                         },
                         {
@@ -41024,6 +41027,9 @@
                           "$ref": "#/components/schemas/ProjectPage"
                         },
                         {
+                          "$ref": "#/components/schemas/QuotationCheckPage"
+                        },
+                        {
                           "$ref": "#/components/schemas/StatusPage"
                         },
                         {
@@ -41045,6 +41051,7 @@
                           "read": "#/components/schemas/ReadPage",
                           "unit": "#/components/schemas/UnitPage",
                           "selection": "#/components/schemas/SelectionPage",
+                          "selection_resolve": "#/components/schemas/SelectionResolvePage",
                           "citation": "#/components/schemas/CitationPage",
                           "unit_citation": "#/components/schemas/UnitCitationPage",
                           "bibliography": "#/components/schemas/BibliographyPage",
@@ -41063,6 +41070,7 @@
                           "course": "#/components/schemas/CoursePage",
                           "series": "#/components/schemas/SeriesPage",
                           "project": "#/components/schemas/ProjectPage",
+                          "quotation_check": "#/components/schemas/QuotationCheckPage",
                           "status": "#/components/schemas/StatusPage",
                           "evaluation": "#/components/schemas/EvaluationPage",
                           "illustration": "#/components/schemas/IllustrationPage",
@@ -41135,6 +41143,9 @@
                           "$ref": "#/components/schemas/SelectionPage"
                         },
                         {
+                          "$ref": "#/components/schemas/SelectionResolvePage"
+                        },
+                        {
                           "$ref": "#/components/schemas/CitationPage"
                         },
                         {
@@ -41189,6 +41200,9 @@
                           "$ref": "#/components/schemas/ProjectPage"
                         },
                         {
+                          "$ref": "#/components/schemas/QuotationCheckPage"
+                        },
+                        {
                           "$ref": "#/components/schemas/StatusPage"
                         },
                         {
@@ -41210,6 +41224,7 @@
                           "read": "#/components/schemas/ReadPage",
                           "unit": "#/components/schemas/UnitPage",
                           "selection": "#/components/schemas/SelectionPage",
+                          "selection_resolve": "#/components/schemas/SelectionResolvePage",
                           "citation": "#/components/schemas/CitationPage",
                           "unit_citation": "#/components/schemas/UnitCitationPage",
                           "bibliography": "#/components/schemas/BibliographyPage",
@@ -41228,6 +41243,7 @@
                           "course": "#/components/schemas/CoursePage",
                           "series": "#/components/schemas/SeriesPage",
                           "project": "#/components/schemas/ProjectPage",
+                          "quotation_check": "#/components/schemas/QuotationCheckPage",
                           "status": "#/components/schemas/StatusPage",
                           "evaluation": "#/components/schemas/EvaluationPage",
                           "illustration": "#/components/schemas/IllustrationPage",
@@ -41427,6 +41443,9 @@
                           "$ref": "#/components/schemas/SelectionPage"
                         },
                         {
+                          "$ref": "#/components/schemas/SelectionResolvePage"
+                        },
+                        {
                           "$ref": "#/components/schemas/CitationPage"
                         },
                         {
@@ -41481,6 +41500,9 @@
                           "$ref": "#/components/schemas/ProjectPage"
                         },
                         {
+                          "$ref": "#/components/schemas/QuotationCheckPage"
+                        },
+                        {
                           "$ref": "#/components/schemas/StatusPage"
                         },
                         {
@@ -41502,6 +41524,7 @@
                           "read": "#/components/schemas/ReadPage",
                           "unit": "#/components/schemas/UnitPage",
                           "selection": "#/components/schemas/SelectionPage",
+                          "selection_resolve": "#/components/schemas/SelectionResolvePage",
                           "citation": "#/components/schemas/CitationPage",
                           "unit_citation": "#/components/schemas/UnitCitationPage",
                           "bibliography": "#/components/schemas/BibliographyPage",
@@ -41520,6 +41543,7 @@
                           "course": "#/components/schemas/CoursePage",
                           "series": "#/components/schemas/SeriesPage",
                           "project": "#/components/schemas/ProjectPage",
+                          "quotation_check": "#/components/schemas/QuotationCheckPage",
                           "status": "#/components/schemas/StatusPage",
                           "evaluation": "#/components/schemas/EvaluationPage",
                           "illustration": "#/components/schemas/IllustrationPage",
@@ -41592,6 +41616,9 @@
                           "$ref": "#/components/schemas/SelectionPage"
                         },
                         {
+                          "$ref": "#/components/schemas/SelectionResolvePage"
+                        },
+                        {
                           "$ref": "#/components/schemas/CitationPage"
                         },
                         {
@@ -41646,6 +41673,9 @@
                           "$ref": "#/components/schemas/ProjectPage"
                         },
                         {
+                          "$ref": "#/components/schemas/QuotationCheckPage"
+                        },
+                        {
                           "$ref": "#/components/schemas/StatusPage"
                         },
                         {
@@ -41667,6 +41697,7 @@
                           "read": "#/components/schemas/ReadPage",
                           "unit": "#/components/schemas/UnitPage",
                           "selection": "#/components/schemas/SelectionPage",
+                          "selection_resolve": "#/components/schemas/SelectionResolvePage",
                           "citation": "#/components/schemas/CitationPage",
                           "unit_citation": "#/components/schemas/UnitCitationPage",
                           "bibliography": "#/components/schemas/BibliographyPage",
@@ -41685,6 +41716,7 @@
                           "course": "#/components/schemas/CoursePage",
                           "series": "#/components/schemas/SeriesPage",
                           "project": "#/components/schemas/ProjectPage",
+                          "quotation_check": "#/components/schemas/QuotationCheckPage",
                           "status": "#/components/schemas/StatusPage",
                           "evaluation": "#/components/schemas/EvaluationPage",
                           "illustration": "#/components/schemas/IllustrationPage",
@@ -41849,6 +41881,9 @@
                           "$ref": "#/components/schemas/SelectionPage"
                         },
                         {
+                          "$ref": "#/components/schemas/SelectionResolvePage"
+                        },
+                        {
                           "$ref": "#/components/schemas/CitationPage"
                         },
                         {
@@ -41903,6 +41938,9 @@
                           "$ref": "#/components/schemas/ProjectPage"
                         },
                         {
+                          "$ref": "#/components/schemas/QuotationCheckPage"
+                        },
+                        {
                           "$ref": "#/components/schemas/StatusPage"
                         },
                         {
@@ -41924,6 +41962,7 @@
                           "read": "#/components/schemas/ReadPage",
                           "unit": "#/components/schemas/UnitPage",
                           "selection": "#/components/schemas/SelectionPage",
+                          "selection_resolve": "#/components/schemas/SelectionResolvePage",
                           "citation": "#/components/schemas/CitationPage",
                           "unit_citation": "#/components/schemas/UnitCitationPage",
                           "bibliography": "#/components/schemas/BibliographyPage",
@@ -41942,6 +41981,7 @@
                           "course": "#/components/schemas/CoursePage",
                           "series": "#/components/schemas/SeriesPage",
                           "project": "#/components/schemas/ProjectPage",
+                          "quotation_check": "#/components/schemas/QuotationCheckPage",
                           "status": "#/components/schemas/StatusPage",
                           "evaluation": "#/components/schemas/EvaluationPage",
                           "illustration": "#/components/schemas/IllustrationPage",
@@ -42014,6 +42054,9 @@
                           "$ref": "#/components/schemas/SelectionPage"
                         },
                         {
+                          "$ref": "#/components/schemas/SelectionResolvePage"
+                        },
+                        {
                           "$ref": "#/components/schemas/CitationPage"
                         },
                         {
@@ -42068,6 +42111,9 @@
                           "$ref": "#/components/schemas/ProjectPage"
                         },
                         {
+                          "$ref": "#/components/schemas/QuotationCheckPage"
+                        },
+                        {
                           "$ref": "#/components/schemas/StatusPage"
                         },
                         {
@@ -42089,6 +42135,7 @@
                           "read": "#/components/schemas/ReadPage",
                           "unit": "#/components/schemas/UnitPage",
                           "selection": "#/components/schemas/SelectionPage",
+                          "selection_resolve": "#/components/schemas/SelectionResolvePage",
                           "citation": "#/components/schemas/CitationPage",
                           "unit_citation": "#/components/schemas/UnitCitationPage",
                           "bibliography": "#/components/schemas/BibliographyPage",
@@ -42107,6 +42154,7 @@
                           "course": "#/components/schemas/CoursePage",
                           "series": "#/components/schemas/SeriesPage",
                           "project": "#/components/schemas/ProjectPage",
+                          "quotation_check": "#/components/schemas/QuotationCheckPage",
                           "status": "#/components/schemas/StatusPage",
                           "evaluation": "#/components/schemas/EvaluationPage",
                           "illustration": "#/components/schemas/IllustrationPage",
@@ -42347,6 +42395,9 @@
                           "$ref": "#/components/schemas/SelectionPage"
                         },
                         {
+                          "$ref": "#/components/schemas/SelectionResolvePage"
+                        },
+                        {
                           "$ref": "#/components/schemas/CitationPage"
                         },
                         {
@@ -42401,6 +42452,9 @@
                           "$ref": "#/components/schemas/ProjectPage"
                         },
                         {
+                          "$ref": "#/components/schemas/QuotationCheckPage"
+                        },
+                        {
                           "$ref": "#/components/schemas/StatusPage"
                         },
                         {
@@ -42422,6 +42476,7 @@
                           "read": "#/components/schemas/ReadPage",
                           "unit": "#/components/schemas/UnitPage",
                           "selection": "#/components/schemas/SelectionPage",
+                          "selection_resolve": "#/components/schemas/SelectionResolvePage",
                           "citation": "#/components/schemas/CitationPage",
                           "unit_citation": "#/components/schemas/UnitCitationPage",
                           "bibliography": "#/components/schemas/BibliographyPage",
@@ -42440,6 +42495,7 @@
                           "course": "#/components/schemas/CoursePage",
                           "series": "#/components/schemas/SeriesPage",
                           "project": "#/components/schemas/ProjectPage",
+                          "quotation_check": "#/components/schemas/QuotationCheckPage",
                           "status": "#/components/schemas/StatusPage",
                           "evaluation": "#/components/schemas/EvaluationPage",
                           "illustration": "#/components/schemas/IllustrationPage",
@@ -42512,6 +42568,9 @@
                           "$ref": "#/components/schemas/SelectionPage"
                         },
                         {
+                          "$ref": "#/components/schemas/SelectionResolvePage"
+                        },
+                        {
                           "$ref": "#/components/schemas/CitationPage"
                         },
                         {
@@ -42566,6 +42625,9 @@
                           "$ref": "#/components/schemas/ProjectPage"
                         },
                         {
+                          "$ref": "#/components/schemas/QuotationCheckPage"
+                        },
+                        {
                           "$ref": "#/components/schemas/StatusPage"
                         },
                         {
@@ -42587,6 +42649,7 @@
                           "read": "#/components/schemas/ReadPage",
                           "unit": "#/components/schemas/UnitPage",
                           "selection": "#/components/schemas/SelectionPage",
+                          "selection_resolve": "#/components/schemas/SelectionResolvePage",
                           "citation": "#/components/schemas/CitationPage",
                           "unit_citation": "#/components/schemas/UnitCitationPage",
                           "bibliography": "#/components/schemas/BibliographyPage",
@@ -42605,6 +42668,7 @@
                           "course": "#/components/schemas/CoursePage",
                           "series": "#/components/schemas/SeriesPage",
                           "project": "#/components/schemas/ProjectPage",
+                          "quotation_check": "#/components/schemas/QuotationCheckPage",
                           "status": "#/components/schemas/StatusPage",
                           "evaluation": "#/components/schemas/EvaluationPage",
                           "illustration": "#/components/schemas/IllustrationPage",
@@ -42769,6 +42833,9 @@
                           "$ref": "#/components/schemas/SelectionPage"
                         },
                         {
+                          "$ref": "#/components/schemas/SelectionResolvePage"
+                        },
+                        {
                           "$ref": "#/components/schemas/CitationPage"
                         },
                         {
@@ -42823,6 +42890,9 @@
                           "$ref": "#/components/schemas/ProjectPage"
                         },
                         {
+                          "$ref": "#/components/schemas/QuotationCheckPage"
+                        },
+                        {
                           "$ref": "#/components/schemas/StatusPage"
                         },
                         {
@@ -42844,6 +42914,7 @@
                           "read": "#/components/schemas/ReadPage",
                           "unit": "#/components/schemas/UnitPage",
                           "selection": "#/components/schemas/SelectionPage",
+                          "selection_resolve": "#/components/schemas/SelectionResolvePage",
                           "citation": "#/components/schemas/CitationPage",
                           "unit_citation": "#/components/schemas/UnitCitationPage",
                           "bibliography": "#/components/schemas/BibliographyPage",
@@ -42862,6 +42933,7 @@
                           "course": "#/components/schemas/CoursePage",
                           "series": "#/components/schemas/SeriesPage",
                           "project": "#/components/schemas/ProjectPage",
+                          "quotation_check": "#/components/schemas/QuotationCheckPage",
                           "status": "#/components/schemas/StatusPage",
                           "evaluation": "#/components/schemas/EvaluationPage",
                           "illustration": "#/components/schemas/IllustrationPage",
@@ -42934,6 +43006,9 @@
                           "$ref": "#/components/schemas/SelectionPage"
                         },
                         {
+                          "$ref": "#/components/schemas/SelectionResolvePage"
+                        },
+                        {
                           "$ref": "#/components/schemas/CitationPage"
                         },
                         {
@@ -42988,6 +43063,9 @@
                           "$ref": "#/components/schemas/ProjectPage"
                         },
                         {
+                          "$ref": "#/components/schemas/QuotationCheckPage"
+                        },
+                        {
                           "$ref": "#/components/schemas/StatusPage"
                         },
                         {
@@ -43009,6 +43087,7 @@
                           "read": "#/components/schemas/ReadPage",
                           "unit": "#/components/schemas/UnitPage",
                           "selection": "#/components/schemas/SelectionPage",
+                          "selection_resolve": "#/components/schemas/SelectionResolvePage",
                           "citation": "#/components/schemas/CitationPage",
                           "unit_citation": "#/components/schemas/UnitCitationPage",
                           "bibliography": "#/components/schemas/BibliographyPage",
@@ -43027,6 +43106,7 @@
                           "course": "#/components/schemas/CoursePage",
                           "series": "#/components/schemas/SeriesPage",
                           "project": "#/components/schemas/ProjectPage",
+                          "quotation_check": "#/components/schemas/QuotationCheckPage",
                           "status": "#/components/schemas/StatusPage",
                           "evaluation": "#/components/schemas/EvaluationPage",
                           "illustration": "#/components/schemas/IllustrationPage",
@@ -43241,6 +43321,9 @@
                           "$ref": "#/components/schemas/SelectionPage"
                         },
                         {
+                          "$ref": "#/components/schemas/SelectionResolvePage"
+                        },
+                        {
                           "$ref": "#/components/schemas/CitationPage"
                         },
                         {
@@ -43295,6 +43378,9 @@
                           "$ref": "#/components/schemas/ProjectPage"
                         },
                         {
+                          "$ref": "#/components/schemas/QuotationCheckPage"
+                        },
+                        {
                           "$ref": "#/components/schemas/StatusPage"
                         },
                         {
@@ -43316,6 +43402,7 @@
                           "read": "#/components/schemas/ReadPage",
                           "unit": "#/components/schemas/UnitPage",
                           "selection": "#/components/schemas/SelectionPage",
+                          "selection_resolve": "#/components/schemas/SelectionResolvePage",
                           "citation": "#/components/schemas/CitationPage",
                           "unit_citation": "#/components/schemas/UnitCitationPage",
                           "bibliography": "#/components/schemas/BibliographyPage",
@@ -43334,6 +43421,7 @@
                           "course": "#/components/schemas/CoursePage",
                           "series": "#/components/schemas/SeriesPage",
                           "project": "#/components/schemas/ProjectPage",
+                          "quotation_check": "#/components/schemas/QuotationCheckPage",
                           "status": "#/components/schemas/StatusPage",
                           "evaluation": "#/components/schemas/EvaluationPage",
                           "illustration": "#/components/schemas/IllustrationPage",
@@ -43406,6 +43494,9 @@
                           "$ref": "#/components/schemas/SelectionPage"
                         },
                         {
+                          "$ref": "#/components/schemas/SelectionResolvePage"
+                        },
+                        {
                           "$ref": "#/components/schemas/CitationPage"
                         },
                         {
@@ -43460,6 +43551,9 @@
                           "$ref": "#/components/schemas/ProjectPage"
                         },
                         {
+                          "$ref": "#/components/schemas/QuotationCheckPage"
+                        },
+                        {
                           "$ref": "#/components/schemas/StatusPage"
                         },
                         {
@@ -43481,6 +43575,7 @@
                           "read": "#/components/schemas/ReadPage",
                           "unit": "#/components/schemas/UnitPage",
                           "selection": "#/components/schemas/SelectionPage",
+                          "selection_resolve": "#/components/schemas/SelectionResolvePage",
                           "citation": "#/components/schemas/CitationPage",
                           "unit_citation": "#/components/schemas/UnitCitationPage",
                           "bibliography": "#/components/schemas/BibliographyPage",
@@ -43499,6 +43594,7 @@
                           "course": "#/components/schemas/CoursePage",
                           "series": "#/components/schemas/SeriesPage",
                           "project": "#/components/schemas/ProjectPage",
+                          "quotation_check": "#/components/schemas/QuotationCheckPage",
                           "status": "#/components/schemas/StatusPage",
                           "evaluation": "#/components/schemas/EvaluationPage",
                           "illustration": "#/components/schemas/IllustrationPage",
