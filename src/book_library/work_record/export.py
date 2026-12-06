@@ -220,6 +220,11 @@ ARCHIVE_ONLY_ISSUE_CODES: frozenset[str] = frozenset({
     'missing_snapshot_archive',
     'snapshot_hash_mismatch',
     'snapshot_size_mismatch',
+    'submission_archive_corrupt',
+    'missing_submission_archive',
+    'submission_hash_mismatch',
+    'submission_size_mismatch',
+    'submission_meta_mismatch',
 })
 
 _TAMPERED_ENTRY_WITHHELD_NOTICE = (
@@ -401,6 +406,14 @@ def _detail_pairs(entry: WorkRecordEntry) -> list[tuple[str, str, str]]:
         'target_key': 'Finding target key',
         'target_sha256': 'Finding target SHA-256',
         'finding_label': 'Finding label',
+        'submission_id': 'Submission seal ID',
+        'sealed_head_seq': 'Sealed pre-seal head sequence',
+        'sealed_head_hash': 'Sealed pre-seal head SHA-256',
+        'has_submitted_file': 'Submitted file attached',
+        'submission_mode': 'Submission mode',
+        'file_sha256': 'Submitted file SHA-256',
+        'disclosure_text': 'Finalized AI disclosure statement',
+        'seal_seq': 'Submission seal sequence',
     }
     is_conv_entry = entry.entry_type in ('conversation_linked', 'conversation_unlinked')
     ordered_keys = [
@@ -2098,12 +2111,39 @@ def _append_md_source_path(
     fallback: str = 'Not recorded',
 ) -> None:
     """Append a Markdown metadata line preserving exact leading, trailing, and internal whitespace."""
+    safe_label = _md_inline(label)
     if not value or not value.strip():
-        out.append(f'- **{label}:** {fallback}')
+        out.append(f'- **{safe_label}:** {fallback}')
     elif '\n' in value or '\r' in value:
-        out.extend([f'- **{label}:**', '', _md_verbatim_block(value)])
+        out.extend([f'- **{safe_label}:**', '', _md_verbatim_block(value)])
     else:
-        out.append(f'- **{label}:** {_md_literal_code_span(value)}')
+        out.append(f'- **{safe_label}:** {_md_literal_code_span(value)}')
+
+
+def _append_md_entry_details(
+    out: list[str],
+    entry: WorkRecordEntry,
+    entry_redactions: dict[tuple[str, str], list[ActiveRedaction]],
+    *,
+    is_conv_entry: bool = False,
+    escape_multiline: bool = False,
+) -> None:
+    """Render redacted, Markdown-escaped entry detail key/value bullets."""
+    for key, label, val in _detail_pairs(entry):
+        safe_label = _md_inline(label)
+        rendered_val = _segments_to_text(_entry_detail_segments(entry, key, val, entry_redactions))
+        if key == 'source_path' and is_conv_entry:
+            _append_md_source_path(out, label, rendered_val)
+        elif '\n' in rendered_val:
+            if is_conv_entry:
+                block = _md_verbatim_block(rendered_val)
+            elif escape_multiline:
+                block = _md_escaped_blockquote(rendered_val)
+            else:
+                block = _md_blockquote(rendered_val)
+            out.extend([f'- **{safe_label}:**', '', block])
+        else:
+            out.append(f'- **{safe_label}:** {_md_inline(rendered_val)}')
 
 
 def _md_verbatim_block(value: str, *, info: str = 'text') -> str:
@@ -2584,14 +2624,7 @@ def render_markdown(
                 f'- **Producer:** {_md_code_span(entry.producer)}',
                 f'- **Summary:** {_md_inline(rendered_summary)}',
             ])
-            for key, label, val in _detail_pairs(entry):
-                rendered_val = _segments_to_text(_entry_detail_segments(entry, key, val, entry_redactions))
-                if '\n' in rendered_val:
-                    out.append(f'- **{label}:**')
-                    out.append('')
-                    out.append(_md_blockquote(rendered_val))
-                else:
-                    out.append(f'- **{label}:** {_md_inline(rendered_val)}')
+            _append_md_entry_details(out, entry, entry_redactions)
             out.append('')
     elif not confirmed_work_notes and not process_attachments:
         out.extend([
@@ -2731,14 +2764,7 @@ def render_markdown(
                 f'- **Attestation:** {ATTESTATION_LABELS[entry.attestation]}',
                 f'- **Summary:** {_md_inline(rendered_summary)}',
             ])
-            for key, label, val in _detail_pairs(entry):
-                rendered_val = _segments_to_text(_entry_detail_segments(entry, key, val, entry_redactions))
-                if '\n' in rendered_val:
-                    out.append(f'- **{label}:**')
-                    out.append('')
-                    out.append(_md_blockquote(rendered_val))
-                else:
-                    out.append(f'- **{label}:** {_md_inline(rendered_val)}')
+            _append_md_entry_details(out, entry, entry_redactions)
             out.append('')
 
     if conversation_events:
@@ -2763,16 +2789,7 @@ def render_markdown(
                 f'- **Producer:** {_md_code_span(entry.producer)}',
                 f'- **Summary:** {_md_inline(rendered_summary)}',
             ])
-            for key, label, val in _detail_pairs(entry):
-                rendered_val = _segments_to_text(_entry_detail_segments(entry, key, val, entry_redactions))
-                if key == 'source_path':
-                    _append_md_source_path(out, label, rendered_val)
-                elif '\n' in rendered_val:
-                    out.append(f'- **{label}:**')
-                    out.append('')
-                    out.append(_md_verbatim_block(rendered_val))
-                else:
-                    out.append(f'- **{label}:** {_md_inline(rendered_val)}')
+            _append_md_entry_details(out, entry, entry_redactions, is_conv_entry=True)
             out.append('')
 
     if not ai_entries:
@@ -3004,16 +3021,7 @@ def render_markdown(
                 f'- **Summary:** {_md_inline(rendered_summary)}',
             ])
             is_conv_entry = entry.entry_type in ('conversation_linked', 'conversation_unlinked')
-            for key, label, val in _detail_pairs(entry):
-                rendered_val = _segments_to_text(_entry_detail_segments(entry, key, val, entry_redactions))
-                if key == 'source_path' and is_conv_entry:
-                    _append_md_source_path(out, label, rendered_val)
-                elif '\n' in rendered_val:
-                    out.append(f'- **{label}:**')
-                    out.append('')
-                    out.append(_md_verbatim_block(rendered_val) if is_conv_entry else _md_blockquote(rendered_val))
-                else:
-                    out.append(f'- **{label}:** {_md_inline(rendered_val)}')
+            _append_md_entry_details(out, entry, entry_redactions, is_conv_entry=is_conv_entry)
             out.extend([
                 f'- **Previous hash:** {_md_code_span(entry.prev_hash)}',
                 f'- **Content hash:** {_md_code_span(entry.content_hash)}',

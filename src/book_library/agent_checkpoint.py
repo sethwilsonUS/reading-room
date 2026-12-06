@@ -738,6 +738,7 @@ _WORK_RECORD_DETAIL_PROSE_FIELDS: tuple[str, ...] = (
     'quote_excerpt',
     'evidence',
     'note',
+    'disclosure_text',
     'evidence_preview',
     'description',
     'excerpt',
@@ -4171,6 +4172,47 @@ class AgentCheckpoint:
             )
             if att_bounded:
                 any_bounded = True
+            sub_bounded, remaining_proj = self._bound_attachment_lists_in_budget(
+                result,
+                (('submissions', ('disclosure_text', 'note')),),
+                remaining_proj,
+            )
+            if sub_bounded:
+                any_bounded = True
+            latest_sub = result.get('latest_submission')
+            if isinstance(latest_sub, dict):
+                sub_items = result.get('submissions')
+                sub_id = latest_sub.get('submission_id')
+                sub_seq = latest_sub.get('seq')
+                matched_sub = next(
+                    (
+                        item
+                        for item in (sub_items if isinstance(sub_items, list) else ())
+                        if isinstance(item, dict)
+                        and (
+                            (isinstance(sub_id, str) and sub_id and item.get('submission_id') == sub_id)
+                            or (sub_seq is not None and item.get('seq') == sub_seq)
+                        )
+                    ),
+                    None,
+                )
+                if matched_sub is not None:
+                    for field in ('disclosure_text', 'note'):
+                        if isinstance(matched_sub.get(field), str):
+                            latest_sub[field] = matched_sub[field]
+                else:
+                    has_sub_prose = any(
+                        isinstance(latest_sub.get(f), str) and bool(latest_sub.get(f))
+                        for f in ('disclosure_text', 'note')
+                    )
+                    clipped_sub, used_sub = _clip_text_fields_in_budget(
+                        latest_sub,
+                        ('disclosure_text', 'note'),
+                        remaining_proj,
+                    )
+                    remaining_proj = max(0, remaining_proj - used_sub)
+                    if clipped_sub or has_sub_prose:
+                        any_bounded = True
             if any_bounded:
                 proj_reason = f'Bounded excerpt enforced by Project AI policy: at most {proj_cap} characters per agent call.'
                 if proj_reason not in bound_reasons:

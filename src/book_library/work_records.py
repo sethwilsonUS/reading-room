@@ -49,6 +49,7 @@ from .work_record import (
     ExportContext,
     GLOBAL_EXPORT_SCOPE,
     MAX_FINGERPRINT_NOTE,
+    MAX_SUBMISSION_NOTE,
     MAX_SUMMARY,
     PROOFREAD_CLASSIFICATIONS,
     SNAPSHOTS_DIRNAME,
@@ -61,6 +62,7 @@ from .work_record import (
     parse_record_fingerprint,
     parse_strict_json,
     read_draft_source_file,
+    read_submission_source_file,
     reconcile_proofread_edits,
     validate_attestation,
     validate_attachment_id,
@@ -68,6 +70,7 @@ from .work_record import (
     validate_conversation_format,
     validate_conversation_id,
     validate_details,
+    validate_disclosure_text,
     validate_entry_semantics,
     validate_entry_type,
     validate_identifier,
@@ -75,6 +78,7 @@ from .work_record import (
     validate_multiline,
     validate_producer,
     validate_proofread_payload,
+    validate_submitted_upload,
     validate_timestamp,
 )
 from .work_record.conversations import validate_conversation_title, validate_link_note
@@ -145,6 +149,9 @@ def build_export_context(project: dict[str, Any]) -> ExportContext:
         project_title=str(project.get('title') or ''),
         parent_label=_parent_label(project),
         ai_policy=_combined_ai_policy(project),
+        include_assistive_technology_disclosure=bool(
+            project.get('include_assistive_technology_disclosure', False)
+        ),
     )
 
 
@@ -1348,6 +1355,19 @@ def recover_project_work_record(lib, project_id: str) -> dict[str, Any]:
             _flush_pending_governance_locked(lib, store, project, wr_store)
         recovered_entries = _flush_pending_activities_locked(lib, wr_store, project_id=cleaned_id)
         verification = wr_store.recover(cleaned_id)
+        if verification.valid and not project.get('work_record_pending_delete'):
+            inspected = wr_store.inspect(cleaned_id)
+            latest_sub = inspected.get('latest_submission') if isinstance(inspected, dict) else None
+            if isinstance(latest_sub, dict) and latest_sub.get('submission_id'):
+                sealed_id = str(latest_sub['submission_id'])
+                sealed_ts = str(latest_sub.get('timestamp') or '')
+                if not project.get('submitted') or project.get('latest_submission_id') != sealed_id:
+                    project['submitted'] = True
+                    if sealed_ts:
+                        project['submitted_at'] = sealed_ts
+                        project['updated_at'] = sealed_ts
+                    project['latest_submission_id'] = sealed_id
+                    _save_store(lib, store)
         decorated = _decorate_project(store, project)
         return {
             **verification.to_dict(),
@@ -4899,6 +4919,219 @@ def export_project_work_record(
     """Export a project's work record as screen-reader-friendly HTML or Markdown."""
     project = get_project(lib, project_id)
     exported = work_record_store(lib).export(
+        project['id'],
+        fmt=fmt,
+        context=build_export_context(project),
+        export_scope=export_scope,
+    )
+    return {
+        **exported,
+        'project_id': project['id'],
+        'project_title': project['title'],
+        'enabled': bool(project.get('work_record_enabled')),
+    }
+
+
+def _build_reconciled_seal_result(
+    wr_store: WorkRecordStore,
+    project: dict[str, Any],
+    *,
+    disclosure_text: str,
+    source_path: Path | str | None,
+    file_bytes: bytes | None,
+    filename: str | None,
+    note: str,
+    max_bytes: int | None,
+    raw_project: dict[str, Any],
+    store: dict[str, Any],
+    lib,
+) -> dict[str, Any] | None:
+    inspected = wr_store.inspect(project['id'])
+    verification = inspected.get('verification') if isinstance(inspected, dict) else None
+    latest_sub = inspected.get('latest_submission') if isinstance(inspected, dict) else None
+    if not isinstance(verification, dict) or not verification.get('valid') or not isinstance(latest_sub, dict):
+        return None
+    sealed_id = str(latest_sub.get('submission_id') or '')
+    if not sealed_id:
+        return None
+    if raw_project.get('submitted') and raw_project.get('latest_submission_id') == sealed_id:
+        return None
+
+    sealed_ts = str(latest_sub.get('timestamp') or '')
+    raw_project['submitted'] = True
+    if sealed_ts:
+        raw_project['submitted_at'] = sealed_ts
+        raw_project['updated_at'] = sealed_ts
+    raw_project['latest_submission_id'] = sealed_id
+    _save_store(lib, store)
+
+    cleaned_disclosure = validate_disclosure_text(disclosure_text)
+    cleaned_note = validate_multiline(
+        '' if note is None else note,
+        'Submission note',
+        maximum=MAX_SUBMISSION_NOTE,
+        required=False,
+    )
+    if source_path is not None and file_bytes is not None:
+        raise ValueError('Provide either a local file path or uploaded file bytes, not both.')
+    incoming_has_file = source_path is not None or file_bytes is not None
+    incoming_sha256: str | None = None
+    incoming_size: int | None = None
+    if file_bytes is not None:
+        _, incoming_sha256, _, _ = validate_submitted_upload(
+            file_bytes,
+            filename or '',
+            max_bytes=max_bytes,
+        )
+        incoming_size = len(file_bytes)
+    elif source_path is not None:
+        raw_b, incoming_sha256, _, _, _ = read_submission_source_file(source_path, max_bytes=max_bytes)
+        incoming_size = len(raw_b)
+
+    if (
+        cleaned_disclosure != str(latest_sub.get('disclosure_text') or '')
+        or cleaned_note != str(latest_sub.get('note') or '')
+        or incoming_has_file != bool(latest_sub.get('has_submitted_file'))
+    ):
+        return None
+    if incoming_has_file and (
+        incoming_sha256 != latest_sub.get('file_sha256')
+        or incoming_size != latest_sub.get('byte_size')
+    ):
+        return None
+
+    fp_info = latest_sub.get('post_seal_fingerprint')
+    if not isinstance(fp_info, dict):
+        return None
+    entries = inspected.get('entries') or []
+    seal_entry = next((e for e in entries if isinstance(e, dict) and e.get('entry_id') == latest_sub.get('entry_id')), None)
+    fp_entry = next((e for e in entries if isinstance(e, dict) and e.get('entry_id') == fp_info.get('entry_id')), None)
+    if seal_entry is None or fp_entry is None:
+        return None
+
+    archived_meta: dict[str, Any] | None = None
+    if incoming_has_file:
+        try:
+            archived_obj, _ = wr_store.read_submission_bytes(project['id'], sealed_id)
+            archived_meta = archived_obj.to_dict()
+        except Exception:
+            return None
+
+    return {
+        'record_id': project['id'],
+        'submission_id': sealed_id,
+        'submission': dict(latest_sub),
+        'archived_submission': archived_meta,
+        'seal_entry': seal_entry,
+        'fingerprint_entry': fp_entry,
+        'fingerprint': fp_info.get('fingerprint'),
+        'spoken_summary': fp_info.get('spoken_summary'),
+        'fingerprinted_seq': latest_sub.get('seq'),
+        'fingerprinted_hash': latest_sub.get('seal_hash'),
+        'sealed_head_seq': latest_sub.get('sealed_head_seq'),
+        'sealed_head_hash': latest_sub.get('sealed_head_hash'),
+    }
+
+
+def seal_project_submission(
+    lib,
+    project_id: str,
+    *,
+    disclosure_text: str,
+    source_path: Path | str | None = None,
+    file_bytes: bytes | None = None,
+    filename: str | None = None,
+    note: str = '',
+    actor: Actor | dict[str, Any] | None = None,
+    producer: str = 'reading_room',
+    timestamp: str | None = None,
+    max_bytes: int | None = None,
+) -> dict[str, Any]:
+    """Mark an active project submitted, archive the optional file, seal the chain, and mint a post-seal fingerprint."""
+    resolved_actor = Actor.from_dict(actor) if actor is not None else Actor.user()
+    if resolved_actor.kind != 'user':
+        raise ValueError('Marking a project submitted and sealing it requires a user actor, not an agent.')
+    cleaned_producer = validate_producer(producer)
+    if timestamp is not None:
+        validate_timestamp(timestamp, 'Submission seal timestamp')
+    wr_store = work_record_store(lib)
+    with _work_records_writer(lib):
+        project = _prepare_writable_work_record_locked(lib, project_id, wr_store)
+        wr_store.recover(project['id'])
+        store = load_store(lib)
+        raw_project = store['projects'].get(project['id'])
+        reconciled_result: dict[str, Any] | None = None
+        if raw_project is not None:
+            reconciled_result = _build_reconciled_seal_result(
+                wr_store,
+                project,
+                disclosure_text=disclosure_text,
+                source_path=source_path,
+                file_bytes=file_bytes,
+                filename=filename,
+                note=note,
+                max_bytes=max_bytes,
+                raw_project=raw_project,
+                store=store,
+                lib=lib,
+            )
+        if reconciled_result is not None:
+            result = reconciled_result
+        else:
+            result = wr_store.seal_submission(
+                project['id'],
+                disclosure_text=disclosure_text,
+                source_path=source_path,
+                file_bytes=file_bytes,
+                filename=filename,
+                note=note,
+                actor=resolved_actor,
+                producer=cleaned_producer,
+                timestamp=timestamp,
+                max_bytes=max_bytes,
+            )
+            store = load_store(lib)
+            raw_project = store['projects'].get(project['id'])
+            if raw_project is not None:
+                sealed_ts = str(result['seal_entry']['timestamp'])
+                raw_project['submitted'] = True
+                raw_project['submitted_at'] = sealed_ts
+                raw_project['latest_submission_id'] = result['submission_id']
+                raw_project['updated_at'] = sealed_ts
+                _save_store(lib, store)
+
+    sub = result['submission']
+    if sub.get('has_submitted_file'):
+        msg = (
+            f"Marked “{project['title']}” submitted and sealed {sub.get('raw_filename')} "
+            f"(SHA-256 {str(sub.get('file_sha256') or '')[:12]}…) with post-seal Record fingerprint."
+        )
+    else:
+        msg = (
+            f"Marked “{project['title']}” submitted without an attached file "
+            "and sealed the work record with post-seal Record fingerprint."
+        )
+    return {
+        **result,
+        'project_id': project['id'],
+        'project_title': project['title'],
+        'enabled': True,
+        'submitted': True,
+        'submitted_at': result['seal_entry']['timestamp'],
+        'message': msg,
+    }
+
+
+def export_project_submission_bundle(
+    lib,
+    project_id: str,
+    *,
+    fmt: str = 'zip',
+    export_scope: str | None = None,
+) -> dict[str, Any]:
+    """Export a self-contained offline submission bundle (.zip or directory files)."""
+    project = get_project(lib, project_id)
+    exported = work_record_store(lib).export_bundle(
         project['id'],
         fmt=fmt,
         context=build_export_context(project),

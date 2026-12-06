@@ -3383,6 +3383,39 @@ class Library:
         from .work_records import export_project_work_record
         return export_project_work_record(self, project_id, fmt=fmt, export_scope=export_scope)
 
+    def seal_work_record_submission(
+        self,
+        project_id,
+        *,
+        disclosure_text,
+        source_path=None,
+        file_bytes=None,
+        filename=None,
+        note='',
+        actor=None,
+        producer='reading_room',
+        timestamp=None,
+        max_bytes=None,
+    ):
+        from .work_records import seal_project_submission
+        return seal_project_submission(
+            self,
+            project_id,
+            disclosure_text=disclosure_text,
+            source_path=source_path,
+            file_bytes=file_bytes,
+            filename=filename,
+            note=note,
+            actor=actor,
+            producer=producer,
+            timestamp=timestamp,
+            max_bytes=max_bytes,
+        )
+
+    def export_submission_bundle(self, project_id, *, fmt='zip', export_scope=None):
+        from .work_records import export_project_submission_bundle
+        return export_project_submission_bundle(self, project_id, fmt=fmt, export_scope=export_scope)
+
     def redact_work_record_entry(
         self,
         project_id,

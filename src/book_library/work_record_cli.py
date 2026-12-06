@@ -1,14 +1,17 @@
 """CLI commands for Project work records (`library work-record`)."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 import ctypes
 import errno
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 from typing import Any
+import uuid
 
 from .agent_checkpoint import assert_author_only_cli, resolve_agent_cli_checkpoint
 from .ai_policy import read_strict_text, validate_json_depth
@@ -133,7 +136,7 @@ def _read_text_file(path: Path, *, label: str) -> str:
     return content
 
 
-def _write_export_file(path: Path, content: str) -> int:
+def _write_export_bytes(path: Path, raw: bytes) -> int:
     resolved = path.expanduser()
     if resolved.is_symlink() or resolved.is_dir():
         raise ValueError('Export --output must point to a new ordinary file path, not a directory or link.')
@@ -142,7 +145,6 @@ def _write_export_file(path: Path, content: str) -> int:
             f'Export destination already exists ({resolved}). Choose a new file path instead of overwriting an existing file.'
         )
     resolved.parent.mkdir(parents=True, exist_ok=True)
-    raw = content.encode('utf-8')
     fd, temp_name = tempfile.mkstemp(prefix='.' + resolved.name + '.', dir=resolved.parent)
     try:
         with os.fdopen(fd, 'wb') as stream:
@@ -165,7 +167,7 @@ def _write_export_file(path: Path, content: str) -> int:
                     f'Export destination already exists ({resolved}). Choose a new file path instead of overwriting an existing file.'
                 ) from None
             except OSError as rename_exc:
-                if rename_exc.errno in (errno.EPERM, errno.EOPNOTSUPP, errno.EXDEV, errno.EINVAL, errno.ENOSYS):
+                if rename_exc.errno in (errno.EPERM, errno.EOPNOTSUPP, errno.ENOTSUP, errno.EXDEV, errno.EINVAL, errno.ENOSYS):
                     raise ValueError(
                         f'Cannot atomically write export without overwriting on this filesystem ({resolved}). '
                         'Choose a local filesystem path or omit --output to write to stdout.'
@@ -175,6 +177,57 @@ def _write_export_file(path: Path, content: str) -> int:
         if os.path.exists(temp_name):
             os.unlink(temp_name)
     return len(raw)
+
+
+def _write_export_file(path: Path, content: str) -> int:
+    return _write_export_bytes(path, content.encode('utf-8'))
+
+
+def _write_export_directory(dir_path: Path, files: Mapping[str, bytes]) -> int:
+    """Atomically write all bundle files into a fresh directory without overwriting existing paths."""
+    resolved = dir_path.expanduser()
+    if resolved.is_symlink() or resolved.exists():
+        raise ValueError(
+            f'Bundle output directory already exists ({resolved}). Choose a new directory path instead of overwriting an existing directory.'
+        )
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    staging = resolved.parent / f'.{resolved.name}.staging-{uuid.uuid4().hex[:8]}'
+    staging.mkdir(mode=0o700)
+    os.chmod(staging, 0o700)
+    total_bytes = 0
+    try:
+        for relpath in sorted(files):
+            parts = [p for p in relpath.split('/') if p]
+            if not parts or any(p in ('.', '..') for p in parts):
+                raise ValueError(f'Unsafe relative bundle path: {relpath!r}')
+            curr_dir = staging
+            for part in parts[:-1]:
+                curr_dir = curr_dir / part
+                if not curr_dir.exists():
+                    curr_dir.mkdir(mode=0o700)
+                    os.chmod(curr_dir, 0o700)
+            target = curr_dir / parts[-1]
+            fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            with os.fdopen(fd, 'wb') as stream:
+                os.fchmod(stream.fileno(), 0o600)
+                raw = files[relpath]
+                stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
+                total_bytes += len(raw)
+        try:
+            _atomic_rename_no_clobber(str(staging), resolved)
+        except OSError as exc:
+            if exc.errno in (errno.EPERM, errno.EOPNOTSUPP, errno.ENOTSUP, errno.EXDEV, errno.EINVAL, errno.ENOSYS):
+                raise ValueError(
+                    f'Cannot atomically write export directory without overwriting on this filesystem ({resolved}). '
+                    'Choose a local filesystem path.'
+                ) from None
+            raise
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+    return total_bytes
 
 
 def add_parsers(subparsers):
@@ -217,6 +270,8 @@ def add_parsers(subparsers):
             'pre-submission-check',
             'acknowledge-pre-submission',
             'unacknowledge-pre-submission',
+            'seal-submission',
+            'export-bundle',
         ],
         help='Work-record action to run',
     )
@@ -290,8 +345,12 @@ def add_parsers(subparsers):
     wr.add_argument('--producer', default='reading_room_cli', help='Producer identifier')
     wr.add_argument('--details', default=None, help='Optional JSON object of structured entry details (add-entry)')
     wr.add_argument('--details-file', type=Path, default=None, help='Optional JSON file of structured entry details (add-entry)')
+    wr.add_argument('--disclosure', default=None, help='Finalized AI disclosure statement (seal-submission)')
+    wr.add_argument('--disclosure-file', type=Path, default=None, help='UTF-8 text file containing finalized AI disclosure statement (seal-submission)')
+    wr.add_argument('--no-file', action='store_true', help='Explicitly seal submission without attaching a .docx/.pdf file (seal-submission)')
     wr.add_argument('--format', dest='format_arg', default=None, help='Export format (html|markdown|md) or transcript format (auto|antigravity|codex)')
-    wr.add_argument('--output', type=Path, default=None, help='Write exported HTML or Markdown to this file path (export)')
+    wr.add_argument('--output', type=Path, default=None, help='Write exported HTML/Markdown or submission bundle .zip to this file path (export / export-bundle)')
+    wr.add_argument('--output-dir', dest='output_dir', type=Path, default=None, help='Write unpacked submission bundle directory to this path (export-bundle)')
     wr.add_argument('--confirm-delete', dest='confirm_delete', default=None, help='Explicit project ID confirmation required for non-interactive deletion (delete)')
     wr.add_argument('--acknowledge-retention-risk', dest='acknowledge_retention_risk', action='store_true', help='Explicitly acknowledge Course or retention-window risk when deleting a work record (delete)')
     return wr
@@ -1110,5 +1169,73 @@ def run(lib, args) -> dict[str, Any]:
                 'verification': exported['verification'],
             }
         return exported
+
+    if action == 'seal-submission':
+        assert_author_only_cli(
+            'work-record seal-submission',
+            action_label='marking a project submitted and sealing its work record',
+            agent_name=explicit_agent,
+        )
+        target_project = _require_single_project_id(args, action_label='seal-submission')
+        if args.disclosure is not None and args.disclosure_file is not None:
+            raise ValueError('Provide either --disclosure or --disclosure-file, not both.')
+        if args.disclosure_file is not None:
+            disclosure_text = _read_text_file(args.disclosure_file, label='Finalized AI disclosure statement')
+        elif args.disclosure is not None:
+            disclosure_text = args.disclosure
+        else:
+            raise ValueError('Provide --disclosure or --disclosure-file with your finalized AI disclosure statement.')
+        if args.conversation_file is not None and args.draft_path is not None:
+            raise ValueError('Use either --file or --draft for the submitted file path, not both.')
+        submitted_file = args.conversation_file if args.conversation_file is not None else args.draft_path
+        if args.no_file and submitted_file is not None:
+            raise ValueError('Cannot combine --no-file with --file or --draft.')
+        actor = _resolve_actor(args)
+        if actor.kind != 'user':
+            raise ValueError('Marking a project submitted requires --actor-kind user.')
+        return lib.seal_work_record_submission(
+            target_project,
+            disclosure_text=disclosure_text,
+            source_path=None if args.no_file else submitted_file,
+            note=args.note or '',
+            actor=actor,
+            producer=args.producer,
+        )
+
+    if action == 'export-bundle':
+        assert_author_only_cli(
+            'work-record export-bundle',
+            action_label='exporting a submission evidence bundle',
+            agent_name=explicit_agent,
+        )
+        target_project = _require_single_project_id(args, action_label='export-bundle')
+        if args.output is None and args.output_dir is None:
+            raise ValueError('Provide --output <bundle.zip> and/or --output-dir <bundle_dir> for export-bundle.')
+        fmt = 'zip' if args.output is not None else 'dir'
+        exported = lib.export_submission_bundle(
+            target_project,
+            fmt=fmt,
+            export_scope=args.export_scope,
+        )
+        out_summary: dict[str, Any] = {
+            'project_id': exported['project_id'],
+            'project_title': exported['project_title'],
+            'export_scope': exported['export_scope'],
+            'active_redaction_count': exported['active_redaction_count'],
+            'redacted_entry_count': exported['redacted_entry_count'],
+            'redacted_attachment_count': exported['redacted_attachment_count'],
+            'content_withheld': exported['content_withheld'],
+            'file_count': len(exported['files']),
+            'verification': exported['verification'],
+        }
+        if args.output is not None:
+            zip_bytes_written = _write_export_bytes(args.output, exported['zip_bytes'])
+            out_summary['output_zip'] = str(args.output)
+            out_summary['zip_bytes_written'] = zip_bytes_written
+        if args.output_dir is not None:
+            dir_bytes_written = _write_export_directory(args.output_dir, exported['files'])
+            out_summary['output_dir'] = str(args.output_dir)
+            out_summary['dir_bytes_written'] = dir_bytes_written
+        return out_summary
 
     raise ValueError('Unknown work-record action.')

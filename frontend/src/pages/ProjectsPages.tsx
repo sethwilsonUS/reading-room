@@ -13,6 +13,7 @@ import {
 } from '../api';
 import { DefinitionList, humanize, number, object, records, text } from './AdminShared';
 import { PreSubmissionCheckSection } from './PreSubmissionCheckSection';
+import { SubmissionSealSection } from './SubmissionSealSection';
 import { WorkRecordSection } from './WorkRecordSection';
 
 function LiveRegions({ status, error }: { status: string; error: string }) {
@@ -2134,6 +2135,13 @@ function ProjectDetailContent({
 }) {
   const projectId = text(project.id);
   const archived = project.archived === true;
+  const submitted =
+    project.submitted === true ||
+    Boolean(
+      workRecord.latest_submission &&
+      typeof workRecord.latest_submission === 'object' &&
+      !Array.isArray(workRecord.latest_submission),
+    );
   const parentType = text(project.parent_type);
   const parentId = text(project.parent_id);
   const parentTitle = text(project.parent_title);
@@ -2191,6 +2199,7 @@ function ProjectDetailContent({
           )}
         </p>
         {archived && <p className="status-badge">Archived</p>}
+        {submitted && <p className="status-badge">Submitted</p>}
       </section>
 
       <LiveRegions status={s.statusMessage} error={s.errorMessage} />
@@ -2325,6 +2334,19 @@ function ProjectDetailContent({
         initialReport={preSubmissionReport}
         busy={s.busy}
         runAction={s.runAction}
+        announceStatus={s.announceStatus}
+        announceError={s.announceError}
+      />
+
+      <SubmissionSealSection
+        key={`seal-${projectId}`}
+        project={project}
+        workRecord={workRecord}
+        initialReport={preSubmissionReport}
+        producedFingerprint={producedFingerprint}
+        busy={s.busy}
+        runAction={s.runAction}
+        runDownload={s.runDownload}
         announceStatus={s.announceStatus}
         announceError={s.announceError}
       />

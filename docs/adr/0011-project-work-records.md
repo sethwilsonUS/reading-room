@@ -39,11 +39,13 @@ format.
   visible chained export redactions (on entries, conversation turns, and `.md`/`.txt`
   attachments, global or export-scoped), paste-ready **Record fingerprints** with offline
   verification of append-only growth, and screen-reader-friendly HTML and Markdown
-  timeline exports presenting the author's work first.
-- **Planned (not yet implemented in this release):** local `.docx`/`.md` snapshot-and-diff
-  proofreading reconciliation ([ADR 0015](0015-local-snapshot-diff-proofreading-byo-agent.md)),
-  lean pre-submission checks, and local offline **Submission seals** on `.docx`/`.pdf`
-  submission exports.
+  timeline exports presenting the author's work first, local `.docx`/`.md`
+  snapshot-and-diff proofreading reconciliation
+  ([ADR 0015](0015-local-snapshot-diff-proofreading-byo-agent.md)), lean
+  pre-submission checks, local offline **Submission seals** on optional
+  `.docx`/`.pdf` exports with paired post-seal **Record fingerprints**, and
+  self-contained script-free submission bundles with data-only `manifest.json`
+  honoring redactions as hash-only gaps.
 
 ## Decision
 

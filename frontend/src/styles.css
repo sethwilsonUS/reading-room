@@ -4391,8 +4391,49 @@
   @media (forced-colors: active) {
     .pre-submission-assistive-pref,
     .pre-submission-gate-banner,
-    .pre-submission-finding {
+    .pre-submission-finding,
+    .submission-seal-card,
+    .submission-seal-fingerprint-box,
+    .submission-bundle-export-box {
       border: 2px solid ButtonText;
+    }
+  }
+  .submission-seal-card,
+  .submission-seal-fingerprint-box,
+  .submission-bundle-export-box {
+    margin-top: 1rem;
+    padding: 0.9rem 1.05rem;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+  }
+  .submission-seal-form {
+    margin-top: 1rem;
+  }
+  .submission-seal-nofile {
+    display: flex;
+    align-items: flex-start;
+    gap: 0.5rem;
+    margin: 0.65rem 0 0.85rem;
+  }
+  .submission-seal-nofile input[type='checkbox'] {
+    width: auto;
+    margin-top: 0.25rem;
+    flex: 0 0 auto;
+  }
+  .submission-seal-form input[type='text'],
+  .submission-seal-form textarea,
+  .submission-seal-fingerprint-box input {
+    width: 100%;
+    max-width: 100%;
+    box-sizing: border-box;
+  }
+  @media screen {
+    :root[data-theme='high-contrast'] .submission-seal-card,
+    :root[data-theme='high-contrast'] .submission-seal-fingerprint-box,
+    :root[data-theme='high-contrast'] .submission-bundle-export-box {
+      border: 2px solid var(--control-border);
+      box-shadow: none;
     }
   }
 }

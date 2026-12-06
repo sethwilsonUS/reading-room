@@ -8,7 +8,7 @@ import {
   type FormEvent,
 } from 'react';
 import { apiQuotationAck, type Fields, type JsonObject, type UiPage } from '../api';
-import { number, object, records, text } from './AdminShared';
+import { encodeBase64, number, object, records, text } from './AdminShared';
 
 const MAX_DOCX_BYTES = 20 * 1024 * 1024;
 const MAX_TEXT_BYTES = 5 * 1024 * 1024;
@@ -33,16 +33,6 @@ const SEVERITY_BADGE_LABELS: Record<string, string> = {
   warning: 'Warning',
   info: 'Info',
 };
-
-function encodeBase64(bytes: Uint8Array): string {
-  const chunkSize = 0x8000;
-  const parts: string[] = [];
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    const slice = bytes.subarray(i, i + chunkSize);
-    parts.push(String.fromCharCode(...slice));
-  }
-  return btoa(parts.join(''));
-}
 
 function makeClientRequestId(prefix: string): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
