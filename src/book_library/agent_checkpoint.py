@@ -5190,6 +5190,10 @@ class AgentCheckpoint:
                     if blocks_exhausted or chars_exhausted:
                         match['raw_text'] = ''
                         match['section_title'] = ''
+                        if 'inferred_from_heading' in match and isinstance(match['inferred_from_heading'], str):
+                            match['inferred_from_heading'] = ''
+                        if 'bookshare_reader_label' in match and isinstance(match['bookshare_reader_label'], str):
+                            match['bookshare_reader_label'] = 'Open in Bookshare Reader'
                         loc = match.get('locator')
                         if isinstance(loc, dict):
                             if 'evidence' in loc and isinstance(loc['evidence'], str):
@@ -5212,11 +5216,21 @@ class AgentCheckpoint:
                         if remaining_chars is not None:
                             _, used_a = _clip_text_fields_in_budget(
                                 match,
-                                ('raw_text', 'section_title'),
+                                ('raw_text', 'section_title', 'inferred_from_heading'),
                                 remaining_chars,
                             )
                             used_chars += used_a
                             rem_after = max(0, decision.max_excerpt_chars - used_chars)
+                            if 'bookshare_reader_label' in match and isinstance(match['bookshare_reader_label'], str):
+                                _, used_lbl = _clip_text_fields_in_budget(
+                                    match,
+                                    ('bookshare_reader_label',),
+                                    rem_after,
+                                )
+                                used_chars += used_lbl
+                                if not match['bookshare_reader_label']:
+                                    match['bookshare_reader_label'] = 'Open in Bookshare Reader'
+                                rem_after = max(0, decision.max_excerpt_chars - used_chars)
                             loc = match.get('locator')
                             if isinstance(loc, dict):
                                 loc_rung = str(loc.get('rung') or '').strip()
@@ -5244,6 +5258,10 @@ class AgentCheckpoint:
                     match['bounded'] = False
                 bounded_matches.append(match)
             book_entry['matches'] = bounded_matches
+            if 'text_type_groups' in book_entry:
+                from .exact_index import _group_matches_by_text_type
+
+                book_entry['text_type_groups'] = _group_matches_by_text_type(bounded_matches)
             bounded_books.append(book_entry)
 
         result['books'] = bounded_books

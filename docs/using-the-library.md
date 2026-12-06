@@ -25,17 +25,19 @@ In agent mode (`--agent-name` or `LIBRARY_AGENT_NAME`), `search` defaults to who
 
 Status checks file size and modification time without rereading every original. Synchronize after adding, changing, or removing files. Stale candidate passages are hidden rather than presented as current evidence.
 
-### Query explicit Scripture readings
+### Query Scripture passages and contextual references
 
-During exact indexing, the library extracts and normalizes explicit Scripture references from headings and paragraphs (covering the 66 Protestant canonical books and standard Episcopal/NRSV Apocrypha/Deuterocanonical books across full names, SBL, Chicago, and traditional abbreviations, ranges, lists, single-chapter books, and Roman numerals). Query covering references grouped by book with their citation locators:
+During exact indexing, the library extracts and normalizes explicit Scripture references from headings and paragraphs (covering the 66 Protestant canonical books and standard Episcopal/NRSV Apocrypha/Deuterocanonical books across full names, SBL, Chicago, and traditional abbreviations, ranges, lists, single-chapter books, and Roman numerals), as well as contextual references (`v. 25`, `vv. 19–31`, `verse 12`, `verses 4–8`, `ch. 5`, `chap. 8:1–4`) resolved from the nearest preceding unambiguous heading or chapter/book anchor within the same section or reading unit. Open **Scripture** (`/scripture`) in the Reading Room interface or query via CLI:
 
 ```sh
 ./bin/library scripture passage "John 3:16" --json
 ./bin/library scripture passage "Rom 8:28-30" --book WORK_ID --limit 50 --json
+./bin/library scripture passage "Rom 8:25" --text-type commentary --resolution-kind inferred --json
 ./bin/library scripture passage "Isa 40" --source-kind heading --json
+./bin/library scripture passage "Rom 8:25" --project PROJECT_ID --agent-name codex --json
 ```
 
-Queries use **English** Bible chapter and verse numbering (`versification: "english"`) and state that Hebrew and Septuagint versification mapping remains deferred. Only explicit references are indexed here; contextual references (`"v. 25"`) and unmarked allusions are separate. Each match returns its honest citation locator (printed page, standard reference, or chapter/section heading—never a raw extraction ordinal).
+Queries use **English** Bible chapter and verse numbering (`versification: "english"`) and state that Hebrew and Septuagint versification mapping remains deferred. Explicit references (`resolution_kind: "explicit"`) and contextual references (`resolution_kind: "inferred"`, carrying `inferred_from_ref`, `inferred_from_block_id`, and `inferred_from_heading` provenance) stay distinct; unmarked Scripture allusions remain deferred. Results group matches by book and source/text type (`scripture`, `commentary`, etc.), and each match returns its honest citation locator (printed page, standard reference, or chapter/section heading—never a raw extraction ordinal), a local Reading Room spot-check link, and—for Bookshare titles with a valid numeric `bookshare_id`—a separate `bookshare_reader_url` convenience link (never placed inside scholarly citation fields). Automated browser accessibility checks supplement, rather than replace, manual screen-reader and keyboard verification.
 
 Search submission is explicit. Returning to a prior search restores available results without repeating a paid request. If the browser cannot retain that state, submit the search again intentionally.
 

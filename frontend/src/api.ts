@@ -447,3 +447,361 @@ export function formFields(form: HTMLFormElement, submitter?: HTMLElement | null
   }
   return fields;
 }
+
+export interface ScriptureLocatorData {
+  type: string | null;
+  value: string | null;
+  display: string;
+  verified: boolean;
+  status: string;
+  origin: string;
+  origin_label: string;
+  rung: string;
+  ladder_reason: string;
+  evidence: string;
+}
+
+export interface ScriptureMatchData {
+  id: string;
+  work_id: string;
+  section_id: string;
+  section_title: string;
+  block_id: string;
+  passage_id: string | null;
+  unit_id: string | null;
+  source_kind: string;
+  resolution_kind: 'explicit' | 'inferred';
+  raw_text: string;
+  normalized_ref: string;
+  book_code: string;
+  start_chapter: number;
+  start_verse: number | null;
+  end_chapter: number;
+  end_verse: number | null;
+  open_ended: boolean;
+  text_type: string;
+  text_type_label: string;
+  text_type_status: string;
+  inferred_from_ref: string | null;
+  inferred_from_block_id: string | null;
+  inferred_from_heading: string | null;
+  spot_check_url: string;
+  bookshare_reader_url: string | null;
+  bookshare_reader_href: string | null;
+  bookshare_reader_scope: string | null;
+  bookshare_reader_label: string | null;
+  locator: ScriptureLocatorData;
+}
+
+export interface ScriptureTextTypeGroupData {
+  text_type: string;
+  text_type_label: string;
+  match_count: number;
+  explicit_count: number;
+  inferred_count: number;
+  matches: ScriptureMatchData[];
+}
+
+export interface ScriptureBookMatchesData {
+  work_id: string;
+  title: string;
+  author: string;
+  edition: string | null;
+  match_count: number;
+  explicit_count: number;
+  inferred_count: number;
+  bookshare_reader_url: string | null;
+  matches: ScriptureMatchData[];
+  text_type_groups: ScriptureTextTypeGroupData[];
+}
+
+export interface ScripturePassageData {
+  query: {
+    raw_text: string;
+    normalized_ref: string;
+    versification: string;
+    versification_note: string;
+  };
+  versification: string;
+  versification_note: string;
+  resolution_kinds: string[];
+  resolution_kind_filter: string;
+  text_type_filter: string | null;
+  source_kind_filter: string | null;
+  index_available: boolean;
+  total_matches: number;
+  explicit_matches: number;
+  inferred_matches: number;
+  total_books: number;
+  truncated: boolean;
+  books: ScriptureBookMatchesData[];
+  warnings: string[];
+}
+
+export interface ScripturePassageQueryParams {
+  ref: string;
+  book?: string;
+  work_id?: string;
+  source_kind?: string;
+  text_type?: string;
+  resolution_kind?: string;
+  limit?: number;
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+function optionalString(value: unknown): string | null | undefined {
+  if (value === undefined || value === null) return null;
+  return typeof value === 'string' ? value : undefined;
+}
+
+function optionalFiniteNumber(value: unknown): number | null | undefined {
+  if (value === undefined || value === null) return null;
+  return isFiniteNumber(value) ? value : undefined;
+}
+
+function parseScriptureLocator(value: unknown, status: number): ScriptureLocatorData {
+  if (!isObjectRecord(value)) {
+    throw new ApiError('The Scripture passage locator could not be read.', status);
+  }
+  const typeVal = optionalString(value.type);
+  const valStr = optionalString(value.value);
+  if (
+    typeVal === undefined ||
+    valStr === undefined ||
+    typeof value.rung !== 'string' ||
+    typeof value.display !== 'string' ||
+    typeof value.verified !== 'boolean'
+  ) {
+    throw new ApiError('The Scripture passage locator could not be read.', status);
+  }
+  return {
+    type: typeVal,
+    value: valStr,
+    display: value.display,
+    verified: value.verified,
+    status:
+      typeof value.status === 'string' ? value.status : value.verified ? 'verified' : 'unverified',
+    origin: typeof value.origin === 'string' ? value.origin : '',
+    origin_label: typeof value.origin_label === 'string' ? value.origin_label : '',
+    rung: value.rung,
+    ladder_reason: typeof value.ladder_reason === 'string' ? value.ladder_reason : '',
+    evidence: typeof value.evidence === 'string' ? value.evidence : '',
+  };
+}
+
+function parseScriptureMatch(value: unknown, status: number): ScriptureMatchData {
+  if (!isObjectRecord(value)) {
+    throw new ApiError('A Scripture match entry could not be read.', status);
+  }
+  const passageId = optionalString(value.passage_id);
+  const unitId = optionalString(value.unit_id);
+  const startVerse = optionalFiniteNumber(value.start_verse);
+  const endVerse = optionalFiniteNumber(value.end_verse);
+  const infRef = optionalString(value.inferred_from_ref);
+  const infBlock = optionalString(value.inferred_from_block_id);
+  const infHeading = optionalString(value.inferred_from_heading);
+  const bksUrl = optionalString(value.bookshare_reader_url);
+  const bksHref = optionalString(value.bookshare_reader_href);
+  const bksScope = optionalString(value.bookshare_reader_scope);
+  const bksLabel = optionalString(value.bookshare_reader_label);
+  const resKind = value.resolution_kind;
+  if (
+    typeof value.id !== 'string' ||
+    typeof value.work_id !== 'string' ||
+    typeof value.section_id !== 'string' ||
+    typeof value.block_id !== 'string' ||
+    typeof value.source_kind !== 'string' ||
+    (resKind !== 'explicit' && resKind !== 'inferred') ||
+    typeof value.raw_text !== 'string' ||
+    typeof value.normalized_ref !== 'string' ||
+    typeof value.book_code !== 'string' ||
+    !isFiniteNumber(value.start_chapter) ||
+    !isFiniteNumber(value.end_chapter) ||
+    typeof value.open_ended !== 'boolean' ||
+    typeof value.text_type !== 'string' ||
+    typeof value.text_type_label !== 'string' ||
+    passageId === undefined ||
+    unitId === undefined ||
+    startVerse === undefined ||
+    endVerse === undefined ||
+    infRef === undefined ||
+    infBlock === undefined ||
+    infHeading === undefined ||
+    bksUrl === undefined ||
+    bksHref === undefined ||
+    bksScope === undefined ||
+    bksLabel === undefined
+  ) {
+    throw new ApiError('A Scripture match entry could not be read.', status);
+  }
+  return {
+    id: value.id,
+    work_id: value.work_id,
+    section_id: value.section_id,
+    section_title: typeof value.section_title === 'string' ? value.section_title : '',
+    block_id: value.block_id,
+    passage_id: passageId,
+    unit_id: unitId,
+    source_kind: value.source_kind,
+    resolution_kind: resKind,
+    raw_text: value.raw_text,
+    normalized_ref: value.normalized_ref,
+    book_code: value.book_code,
+    start_chapter: value.start_chapter,
+    start_verse: startVerse,
+    end_chapter: value.end_chapter,
+    end_verse: endVerse,
+    open_ended: value.open_ended,
+    text_type: value.text_type,
+    text_type_label: value.text_type_label,
+    text_type_status:
+      typeof value.text_type_status === 'string' ? value.text_type_status : 'unknown',
+    inferred_from_ref: infRef,
+    inferred_from_block_id: infBlock,
+    inferred_from_heading: infHeading,
+    spot_check_url: typeof value.spot_check_url === 'string' ? value.spot_check_url : '',
+    bookshare_reader_url: bksUrl,
+    bookshare_reader_href: bksHref,
+    bookshare_reader_scope: bksScope,
+    bookshare_reader_label: bksLabel,
+    locator: parseScriptureLocator(value.locator, status),
+  };
+}
+
+function parseScriptureTextTypeGroup(value: unknown, status: number): ScriptureTextTypeGroupData {
+  if (!isObjectRecord(value) || !Array.isArray(value.matches)) {
+    throw new ApiError('A Scripture text-type group could not be read.', status);
+  }
+  if (
+    typeof value.text_type !== 'string' ||
+    typeof value.text_type_label !== 'string' ||
+    !isFiniteNumber(value.match_count) ||
+    !isFiniteNumber(value.explicit_count) ||
+    !isFiniteNumber(value.inferred_count)
+  ) {
+    throw new ApiError('A Scripture text-type group could not be read.', status);
+  }
+  return {
+    text_type: value.text_type,
+    text_type_label: value.text_type_label,
+    match_count: value.match_count,
+    explicit_count: value.explicit_count,
+    inferred_count: value.inferred_count,
+    matches: value.matches.map((item) => parseScriptureMatch(item, status)),
+  };
+}
+
+function parseScriptureBookMatches(value: unknown, status: number): ScriptureBookMatchesData {
+  if (
+    !isObjectRecord(value) ||
+    !Array.isArray(value.matches) ||
+    !Array.isArray(value.text_type_groups)
+  ) {
+    throw new ApiError('A Scripture book result could not be read.', status);
+  }
+  const edition = optionalString(value.edition);
+  const bksUrl = optionalString(value.bookshare_reader_url);
+  if (
+    typeof value.work_id !== 'string' ||
+    typeof value.title !== 'string' ||
+    typeof value.author !== 'string' ||
+    edition === undefined ||
+    bksUrl === undefined ||
+    !isFiniteNumber(value.match_count) ||
+    !isFiniteNumber(value.explicit_count) ||
+    !isFiniteNumber(value.inferred_count)
+  ) {
+    throw new ApiError('A Scripture book result could not be read.', status);
+  }
+  return {
+    work_id: value.work_id,
+    title: value.title,
+    author: value.author,
+    edition,
+    match_count: value.match_count,
+    explicit_count: value.explicit_count,
+    inferred_count: value.inferred_count,
+    bookshare_reader_url: bksUrl,
+    matches: value.matches.map((item) => parseScriptureMatch(item, status)),
+    text_type_groups: value.text_type_groups.map((grp) => parseScriptureTextTypeGroup(grp, status)),
+  };
+}
+
+export function parseScripturePassageResponse(value: unknown, status = 500): ScripturePassageData {
+  if (!isObjectRecord(value) || !isObjectRecord(value.query) || !Array.isArray(value.books)) {
+    throw new ApiError('The Scripture passage response could not be read.', status);
+  }
+  const resKinds = stringArray(value.resolution_kinds);
+  const warnings = stringArray(value.warnings);
+  const ttFilter = optionalString(value.text_type_filter);
+  const skFilter = optionalString(value.source_kind_filter);
+  if (
+    typeof value.query.raw_text !== 'string' ||
+    typeof value.query.normalized_ref !== 'string' ||
+    typeof value.query.versification !== 'string' ||
+    typeof value.query.versification_note !== 'string' ||
+    typeof value.versification !== 'string' ||
+    typeof value.versification_note !== 'string' ||
+    typeof value.resolution_kind_filter !== 'string' ||
+    typeof value.index_available !== 'boolean' ||
+    !isFiniteNumber(value.total_matches) ||
+    !isFiniteNumber(value.explicit_matches) ||
+    !isFiniteNumber(value.inferred_matches) ||
+    !isFiniteNumber(value.total_books) ||
+    typeof value.truncated !== 'boolean' ||
+    !resKinds ||
+    !warnings ||
+    ttFilter === undefined ||
+    skFilter === undefined
+  ) {
+    throw new ApiError('The Scripture passage response could not be read.', status);
+  }
+  return {
+    query: {
+      raw_text: value.query.raw_text,
+      normalized_ref: value.query.normalized_ref,
+      versification: value.query.versification,
+      versification_note: value.query.versification_note,
+    },
+    versification: value.versification,
+    versification_note: value.versification_note,
+    resolution_kinds: resKinds,
+    resolution_kind_filter: value.resolution_kind_filter,
+    text_type_filter: ttFilter,
+    source_kind_filter: skFilter,
+    index_available: value.index_available,
+    total_matches: value.total_matches,
+    explicit_matches: value.explicit_matches,
+    inferred_matches: value.inferred_matches,
+    total_books: value.total_books,
+    truncated: value.truncated,
+    books: value.books.map((book) => parseScriptureBookMatches(book, status)),
+    warnings,
+  };
+}
+
+export async function apiScripturePassage(
+  params: ScripturePassageQueryParams,
+  signal?: AbortSignal,
+): Promise<ScripturePassageData> {
+  const search = new URLSearchParams();
+  search.set('ref', params.ref);
+  if (params.book) search.set('book', params.book);
+  if (params.work_id) search.set('work_id', params.work_id);
+  if (params.source_kind) search.set('source_kind', params.source_kind);
+  if (params.text_type) search.set('text_type', params.text_type);
+  if (params.resolution_kind) search.set('resolution_kind', params.resolution_kind);
+  if (params.limit !== undefined) search.set('limit', String(params.limit));
+  const response = await fetch(`/api/scripture/passage?${search.toString()}`, {
+    signal,
+    credentials: 'same-origin',
+    headers: { Accept: 'application/json' },
+  });
+  if (!response.ok) return failure(response);
+  const payload: unknown = await response.json().catch(() => null);
+  if (signal?.aborted) throw new DOMException('The request was aborted.', 'AbortError');
+  return parseScripturePassageResponse(payload, 500);
+}

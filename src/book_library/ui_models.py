@@ -531,6 +531,116 @@ class QuotationCheckPage(Page):
     data: QuotationCheckData
 
 
+class ScriptureLocator(Record):
+    type: str | None = None
+    value: str | None = None
+    display: str = ""
+    verified: bool = False
+    status: str | None = None
+    origin: str = ""
+    origin_label: str = ""
+    rung: str = "unavailable"
+    ladder_reason: str = ""
+    evidence: str = ""
+
+
+class ScriptureMatch(Record):
+    id: str
+    work_id: str
+    section_id: str
+    section_title: str = ""
+    block_id: str
+    passage_id: str | None = None
+    unit_id: str | None = None
+    source_kind: Literal["heading", "paragraph"]
+    resolution_kind: Literal["explicit", "inferred"]
+    raw_text: str
+    normalized_ref: str
+    book_code: str
+    start_chapter: int
+    start_verse: int | None = None
+    end_chapter: int
+    end_verse: int | None = None
+    open_ended: bool = False
+    text_type: str = "unknown"
+    text_type_label: str = "Unknown"
+    text_type_status: str = "unknown"
+    inferred_from_ref: str | None = None
+    inferred_from_block_id: str | None = None
+    inferred_from_heading: str | None = None
+    spot_check_url: str = ""
+    bookshare_reader_url: str | None = None
+    bookshare_reader_href: str | None = None
+    bookshare_reader_scope: str | None = None
+    bookshare_reader_label: str | None = None
+    locator: ScriptureLocator
+
+
+class ScriptureTextTypeGroup(Record):
+    text_type: str
+    text_type_label: str
+    match_count: int = 0
+    explicit_count: int = 0
+    inferred_count: int = 0
+    matches: list[ScriptureMatch] = Field(default_factory=list)
+
+
+class ScriptureBookMatches(Record):
+    work_id: str
+    title: str = ""
+    author: str = ""
+    edition: str | None = None
+    match_count: int = 0
+    explicit_count: int = 0
+    inferred_count: int = 0
+    bookshare_reader_url: str | None = None
+    matches: list[ScriptureMatch] = Field(default_factory=list)
+    text_type_groups: list[ScriptureTextTypeGroup] = Field(default_factory=list)
+
+
+class ScripturePassageQueryInfo(Record):
+    raw_text: str = ""
+    normalized_ref: str = ""
+    spans: list[dict[str, JsonValue]] = Field(default_factory=list)
+    versification: str = "english"
+    versification_note: str = ""
+
+
+class ScripturePassageResponse(Record):
+    query: ScripturePassageQueryInfo
+    versification: str = "english"
+    versification_note: str = ""
+    resolution_kinds: list[str] = Field(default_factory=list)
+    resolution_kind_filter: str = "all"
+    text_type_filter: str | None = None
+    source_kind_filter: str | None = None
+    index_available: bool = True
+    total_matches: int = 0
+    explicit_matches: int = 0
+    inferred_matches: int = 0
+    total_books: int = 0
+    truncated: bool = False
+    books: list[ScriptureBookMatches] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+
+class ScriptureData(Record):
+    ref: str = ""
+    book: str = ""
+    work_id: str = ""
+    source_kind: str = ""
+    text_type: str = ""
+    resolution_kind: str = "all"
+    versification: str = "english"
+    versification_note: str = ""
+    text_types: list[dict[str, str]] = Field(default_factory=list)
+
+
+class ScripturePage(Page):
+    page: Literal["scripture"]
+    data: ScriptureData
+
+
 class StatusPage(Page):
     page: Literal["status"]
     data: StatusData
@@ -558,7 +668,7 @@ UiPage = Annotated[Union[
     IntakeListPage, IntakeDetailPage, TaxonomyPage, TaxonomyBooksPage,
     TaxonomyTermPage, FocusesPage, FocusPage, FocusBooksPage, MetadataPage,
     HistoryPage, ProjectsPage, CoursePage, SeriesPage, ProjectPage,
-    QuotationCheckPage,
+    QuotationCheckPage, ScripturePage,
     StatusPage, EvaluationPage, IllustrationPage, ErrorPage,
 ], Field(discriminator="page")]
 PAGE_ADAPTER = TypeAdapter(UiPage)
