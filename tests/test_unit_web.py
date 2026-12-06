@@ -223,3 +223,53 @@ def test_structural_review_preserves_all_findings_for_bounded_frontend_groups(un
     assert ui_page(client, '/books/work-1')['outline']['report']['issues'] == issues
     assert ui_page(client, '/status')['status']['structure']['review_books'][0]['issues'] == issues
     assert client.get('/api/contents/work-1').json()['report']['issues'] == issues
+
+
+def test_real_service_receipt_resolves_and_reports_unresolved_via_api_and_ui(tmp_path):
+    from test_unit_reading import unit_book
+
+    lib, work_id, units = unit_book(tmp_path)
+    unit_id = next(unit['id'] for unit in units if unit['title'] == 'Chapter 1')
+    reading = lib.read_unit(unit_id)
+    block = next(block for block in reading['blocks'] if 'naïve café' in block['text'])
+    start = block['text'].index('naïve')
+    end = start + len('naïve café')
+    created = lib.create_selection(unit_id, [{'block_id': block['id'], 'start': start, 'end': end}])
+    receipt_id = created['receipt_id']
+
+    with TestClient(create_app(lib, enable_intake_worker=False), base_url=ORIGIN) as client:
+        api_res = client.get('/api/selections/resolve/' + receipt_id)
+        assert api_res.status_code == 200
+        assert api_res.json()['resolved'] is True
+        assert api_res.json()['receipt_id'] == receipt_id
+
+        ui_res = ui_page(client, '/selections/resolve?receipt=' + receipt_id)
+        assert ui_res['resolution']['resolved'] is True
+        assert ui_res['resolution']['quotation'] == 'naïve café'
+
+        post_res = action(client, '/selections/resolve', {'receipt': json.dumps(created['quotation_receipt'])})
+        assert post_res.status_code == 200
+        assert post_res.json()['data']['resolution']['resolved'] is True
+
+        by_receipt_page = ui_page(client, '/selections/' + receipt_id)
+        assert by_receipt_page['selection']['id'] == created['id']
+
+        # Mutate live source block text so receipt becomes explicitly unresolved.
+        from book_library.exact_index import work_shard_path
+        from book_library.storage import open_sqlite
+
+        with open_sqlite(work_shard_path(lib, work_id)) as db:
+            db.execute(
+                'UPDATE blocks SET text=? WHERE id=?',
+                ('Changed prose.', block['id']),
+            )
+
+        unresolved_api = client.get('/api/selections/resolve/' + receipt_id)
+        assert unresolved_api.status_code == 200
+        assert unresolved_api.json()['resolved'] is False
+        assert unresolved_api.json()['status'] == 'unresolved'
+        assert unresolved_api.json()['quotation'] == 'naïve café'
+
+        unresolved_ui = ui_page(client, '/selections/resolve?receipt=' + receipt_id)
+        assert unresolved_ui['resolution']['resolved'] is False
+        assert unresolved_ui['resolution']['unresolved_reason'] in {'anchors_changed', 'coordinates_invalid'}

@@ -4881,3 +4881,255 @@ def test_correction_show_and_preview_bound_saved_notes_drafts_items_recommendati
     assert bounded_blk['target']['headings'] == []
     assert bounded_blk['items'][0]['evidence'][0]['quote'] == 'First block'
     assert bounded_blk['items'][0]['evidence'][1]['quote'] == ''
+
+
+def test_agent_quotation_receipt_resolve_enforces_local_only_bounds_policy_and_unresolved_change(
+    synth_library, monkeypatch, capsys
+):
+    from book_library.exact_index import work_shard_path
+    from book_library.storage import open_sqlite
+
+    root = synth_library['root']
+    lib = synth_library['lib']
+    tail = synth_library['local_tail']
+    course = lib.create_course(term='Spring 2027', title='Receipt Policy Seminar')
+    proj = lib.create_project(title='Receipt Policy Essay', course_id=course['id'])
+    pid = proj['id']
+    agent_env = {'LIBRARY_AGENT_NAME': 'codex', 'LIBRARY_PROJECT': pid}
+
+    # 1. Resolving a pre-existing long local_only selection by receipt_id bounds returned prose & receipt.
+    local_human = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['selection', synth_library['local_selection_id']],
+    )
+    local_receipt_id = local_human['receipt_id']
+    assert local_receipt_id.startswith('receipt_')
+    assert len(local_human['quotation']) > DEFAULT_LOCAL_ONLY_MAX_EXCERPT_CHARS
+    omitted_suffix = local_human['quotation'][DEFAULT_LOCAL_ONLY_MAX_EXCERPT_CHARS + 20:]
+    assert omitted_suffix
+
+    resolved_agent = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['selection', 'resolve', local_receipt_id],
+        env=agent_env,
+    )
+    assert resolved_agent['bounded'] is True
+    assert resolved_agent['resolved'] is True
+    assert resolved_agent['receipt_id'] == local_receipt_id
+    assert resolved_agent['quotation_sha256'] == local_human['quotation_sha256']
+    assert len(resolved_agent['quotation']) <= DEFAULT_LOCAL_ONLY_MAX_EXCERPT_CHARS
+    assert omitted_suffix not in json.dumps(resolved_agent)
+
+    # 2. Project AI policy `forbid_reading` refuses `selection resolve`.
+    forbidden_course = lib.create_course(
+        term='Spring 2027',
+        title='No Reading Policy',
+        ai_policy_restrictions={'forbid_reading': True},
+    )
+    forbidden_proj = lib.create_project(title='Locked Paper', course_id=forbidden_course['id'])
+    refused = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['selection', 'resolve', local_receipt_id],
+        env={'LIBRARY_AGENT_NAME': 'codex', 'LIBRARY_PROJECT': forbidden_proj['id']},
+        expect_code=1,
+    )
+    assert refused['code'] == 'policy_refused'
+    assert refused['policy_refusal']['rule'] == 'forbid_reading'
+
+    # 3. Source change leaves receipt explicitly unresolved in agent mode while still bounding prose.
+    with open_sqlite(work_shard_path(lib, synth_library['local_work_id'])) as db:
+        first_bid = local_human['source_ranges'][0]['block_id']
+        changed_text = 'Modified text replacing original paragraph.'
+        db.execute('UPDATE blocks SET text=? WHERE id=?', (changed_text, first_bid))
+
+    unresolved_agent = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['selection', 'resolve', local_receipt_id],
+        env=agent_env,
+    )
+    assert unresolved_agent['bounded'] is True
+    assert unresolved_agent['resolved'] is False
+    assert unresolved_agent['status'] == 'unresolved'
+    assert unresolved_agent['unresolved_reason'] in {'anchors_changed', 'coordinates_invalid'}
+    assert tail not in json.dumps(unresolved_agent)
+
+
+def test_agent_selection_resolve_canonical_policy_lookup_and_all_bounded_evidence_copies(
+    synth_library, monkeypatch, capsys
+):
+    import copy
+    from book_library.agent_checkpoint import Actor, AgentCheckpoint, lookup_receipt_work_id
+
+    root = synth_library['root']
+    lib = synth_library['lib']
+    ext_sel_id = synth_library['ext_selection_id']
+    local_sel_id = synth_library['local_selection_id']
+    local_wid = synth_library['local_work_id']
+
+    course = lib.create_course(term='Spring 2027', title='Receipt Bounds Audit')
+    proj = lib.create_project(title='Receipt Bounds Essay', course_id=course['id'])
+    agent_env = {'LIBRARY_AGENT_NAME': 'codex', 'LIBRARY_PROJECT': proj['id']}
+
+    # 1. Bounded CLI `selection` payload round-trips cleanly through `selection resolve --file`.
+    bounded_sel = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['selection', local_sel_id],
+        env=agent_env,
+    )
+    assert bounded_sel['bounded'] is True
+    bounded_file = root / 'bounded_sel.json'
+    bounded_file.write_text(json.dumps(bounded_sel), encoding='utf-8')
+    resolved_from_bounded = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['selection', 'resolve', '--file', str(bounded_file)],
+        env=agent_env,
+    )
+    assert resolved_from_bounded['resolved'] is True
+    assert resolved_from_bounded['bounded'] is True
+
+    # 2. Precedence on wrapped payload matches resolver: nested `selection_id` wins over outer `id` / `receipt_id`.
+    local_human = _run_json(monkeypatch, capsys, root, ['selection', local_sel_id])
+    mixed_payload = {
+        'id': ext_sel_id,
+        'work_id': synth_library['ext_work_id'],
+        'quotation_receipt': {
+            **copy.deepcopy(local_human['quotation_receipt']),
+        },
+    }
+    assert lookup_receipt_work_id(lib, mixed_payload) == local_wid
+    mixed_file = root / 'mixed_sel.json'
+    mixed_file.write_text(json.dumps(mixed_payload), encoding='utf-8')
+    resolved_mixed = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['selection', 'resolve', '--file', str(mixed_file)],
+        env=agent_env,
+    )
+    assert resolved_mixed['bounded'] is True
+    assert resolved_mixed['work_id'] == local_wid
+    assert resolved_mixed['resolved'] is False
+    assert resolved_mixed['unresolved_reason'] == 'receipt_mismatch'
+
+    # Preliminary/returned work_id disagreement fails closed in agent mode.
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            'book_library.agent_checkpoint.lookup_receipt_work_id',
+            lambda _lib, _receipt: synth_library['ext_work_id'],
+        )
+        disagreed = _run_json(
+            monkeypatch,
+            capsys,
+            root,
+            ['selection', 'resolve', local_sel_id],
+            env=agent_env,
+            expect_code=1,
+        )
+    assert disagreed['code'] == 'policy_state_error'
+
+    # 3. `apply_selection_bounds` clips top-level `citation_locator`, `component_locators`,
+    #    `locator_warnings`, and non-static `warnings` alongside `locator` and `quotation_receipt`.
+    cp = AgentCheckpoint(lib, actor=Actor.agent('codex'), project=lib.project(proj['id']))
+    local_policy = cp.resolve_source_policy(local_wid)
+    secret_ev = 'Curated secret folio note ' + ('z' * 500)
+    secret_warn = 'Segment notes on chapter 1: ' + ('w' * 500)
+    synthetic_raw = {
+        **copy.deepcopy(local_human),
+        'locator': {'type': 'page', 'value': '12', 'verified': True, 'evidence': secret_ev},
+        'citation_locator': {'type': 'page', 'value': '12', 'verified': True, 'evidence': secret_ev},
+        'component_locators': [
+            {
+                'metadata_scope': 'segment',
+                'text_type': 'prose',
+                'attribution': 'Author',
+                'locator_verified': True,
+                'locator': {'type': 'page', 'value': '12', 'verified': True, 'evidence': secret_ev},
+                'source_ranges': copy.deepcopy(local_human['source_ranges']),
+            }
+        ],
+        'locator_warnings': [secret_warn],
+        'warnings': [secret_warn],
+        'quotation_receipt': {
+            **copy.deepcopy(local_human['quotation_receipt']),
+            'locator': {'type': 'page', 'value': '12', 'verified': True, 'evidence': secret_ev},
+            'component_locators': [
+                {
+                    'metadata_scope': 'segment',
+                    'text_type': 'prose',
+                    'attribution': 'Author',
+                    'locator_verified': True,
+                    'locator': {'type': 'page', 'value': '12', 'verified': True, 'evidence': secret_ev},
+                    'source_ranges': copy.deepcopy(local_human['source_ranges']),
+                }
+            ],
+            'locator_warnings': [secret_warn],
+        },
+    }
+    bounded_all = cp.apply_selection_bounds(synthetic_raw, local_policy)
+    dumped = json.dumps(bounded_all)
+    assert 'z' * 80 not in dumped
+    assert 'w' * 80 not in dumped
+    assert bounded_all['citation_locator']['evidence'] == bounded_all['locator']['evidence']
+    assert bounded_all['component_locators'] == bounded_all['quotation_receipt']['component_locators']
+    assert bounded_all['locator_warnings'] == bounded_all['quotation_receipt']['locator_warnings']
+    assert bounded_all['quotation_receipt']['bounded'] is True
+
+    # 4. Tight char budget that exhausts `remaining` mid-way through `locator.evidence` keeps
+    #    `locator`, `citation_locator`, and `quotation_receipt.locator` identical and round-trips.
+    short_human = lib.create_selection(
+        local_human['unit_id'],
+        [
+            {
+                'block_id': local_human['source_ranges'][0]['block_id'],
+                'start': 0,
+                'end': 85,
+            }
+        ],
+    )
+    assert len(short_human['locator']['evidence']) > 25
+    tight_budget = 100
+    tight_course = lib.create_course(
+        term='Spring 2027',
+        title='Tight Locator Budget',
+        ai_policy_restrictions={'max_excerpt_chars': tight_budget},
+    )
+    tight_proj = lib.create_project(title='Tight Budget Essay', course_id=tight_course['id'])
+    tight_env = {'LIBRARY_AGENT_NAME': 'codex', 'LIBRARY_PROJECT': tight_proj['id']}
+
+    tight_sel = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['selection', short_human['id']],
+        env=tight_env,
+    )
+    assert tight_sel['bounded'] is True
+    assert tight_sel['locator']['evidence']
+    assert tight_sel['citation_locator']['evidence'] == tight_sel['locator']['evidence']
+    assert tight_sel['quotation_receipt']['locator']['evidence'] == tight_sel['locator']['evidence']
+
+    tight_file = root / 'tight_sel.json'
+    tight_file.write_text(json.dumps(tight_sel), encoding='utf-8')
+    tight_resolved = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['selection', 'resolve', '--file', str(tight_file)],
+        env=tight_env,
+    )
+    assert tight_resolved['resolved'] is True
+    assert tight_resolved['bounded'] is True
+    assert tight_resolved['citation_locator']['evidence'] == tight_resolved['locator']['evidence']
+    assert tight_resolved['quotation_receipt']['locator']['evidence'] == tight_resolved['locator']['evidence']

@@ -83,7 +83,7 @@ Read the warnings. Unknown contributors, provisional publication facts, and miss
 
 Verify the edition you used. Where an edition has no printed page markers, use a supported chapter or section locator rather than inventing a page. The [contributor guide](../skills/library-search/references/contributors.md) explains scoped credits; the [glossary](../GLOSSARY.md) distinguishes a reading unit, indexed passage, and contribution.
 
-Exact quotation selection currently uses mouse highlighting. Select contiguous source text, choose **Cite selected text**, and confirm the reconstructed quotation. Saved selections use source coordinates and fingerprints; a changed source makes the old selection unavailable for review instead of moving it to similar wording. A dedicated keyboard/screen-reader range-selection workflow is not part of this preview. Passage and whole-unit citations remain separate routes.
+Exact quotation selection currently uses mouse highlighting in the interface (or `create-selection` in the CLI). Select contiguous source text, choose **Cite selected text**, and confirm the reconstructed quotation and its **quotation receipt** (`receipt_id`, content fingerprint, source coordinates, and citation locator). Saved selections preserve source coordinates and fingerprints; a changed source leaves the selection and receipt explicitly **unresolved** (verify via `selection resolve RECEIPT` or `/selections/resolve` in the interface) instead of silently moving it to similar wording. A dedicated keyboard/screen-reader range-selection workflow is not part of this preview. Passage and whole-unit citations remain separate routes.
 
 ## Correct information and verify evidence
 

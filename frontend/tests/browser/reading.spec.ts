@@ -192,3 +192,68 @@ test('returning from a reading unit restores the originating contents link', asy
   await page.reload();
   await expect(page.getByRole('link', { name: 'A gathering', exact: true })).toBeVisible();
 });
+
+test('selection exposes a quotation receipt and resolves deterministically in the UI', async ({
+  page,
+  request,
+}) => {
+  const initial = await source(request);
+  const readingRes = await request.get(`/api/units/${initial.node.unit_id}`);
+  expect(readingRes.ok()).toBe(true);
+  const readingData = (await readingRes.json()) as {
+    blocks: { id: string; text: string; kind: string }[];
+  };
+  const block = readingData.blocks.find((b) =>
+    b.text.includes('Copper birds gather beside the river.'),
+  );
+  expect(block).toBeDefined();
+  const bootstrap = (await (await request.get('/api/ui/bootstrap')).json()) as { csrf: string };
+  const createRes = await request.post('/api/selections', {
+    headers: {
+      Origin: 'http://127.0.0.1:18767',
+      'X-CSRF-Token': bootstrap.csrf,
+      'Content-Type': 'application/json',
+    },
+    data: {
+      fields: {
+        unit_id: initial.node.unit_id!,
+        action: 'cite',
+        source_ranges: JSON.stringify([{ block_id: block!.id, start: 0, end: 12 }]),
+      },
+    },
+  });
+  expect(createRes.ok()).toBe(true);
+  const created = (await createRes.json()) as {
+    id: string;
+    receipt_id: string;
+    quotation_sha256: string;
+    quotation_receipt: Record<string, unknown>;
+  };
+  expect(created.receipt_id).toMatch(/^receipt_/);
+  await page.goto(`/selections/${created.id}`);
+  await expect(page.getByRole('heading', { level: 2, name: 'Quotation receipt' })).toBeVisible();
+  await expect(page.getByText(created.receipt_id)).toBeVisible();
+  await expect(page.getByText(created.quotation_sha256)).toBeVisible();
+
+  await page.getByRole('link', { name: 'Verify or resolve a quotation receipt' }).click();
+  await expect(
+    page.getByRole('heading', { level: 1, name: 'Resolve quotation receipt.' }),
+  ).toBeVisible();
+  await expect(page.getByRole('heading', { level: 2, name: 'Receipt resolved' })).toBeVisible();
+  await expect(page.locator('blockquote.selection-quotation')).toHaveText('Copper birds');
+
+  const accessibility = await new AxeBuilder({ page })
+    .withTags(['wcag2a', 'wcag2aa', 'wcag21aa'])
+    .analyze();
+  expect(accessibility.violations.map((v) => `${v.id}: ${v.description}`)).toEqual([]);
+  const mainAccessibility = await new AxeBuilder({ page }).include('#main').analyze();
+  expect(mainAccessibility.violations.map((v) => `${v.id}: ${v.description}`)).toEqual([]);
+
+  // Resolving an unknown receipt via the form updates the live region and shows unresolved state.
+  await page
+    .getByLabel('Quotation receipt ID, selection ID, or JSON receipt')
+    .fill('receipt_' + '0'.repeat(24));
+  await page.getByRole('button', { name: 'Resolve receipt' }).click();
+  await expect(page.getByRole('heading', { level: 2, name: 'Receipt unresolved' })).toBeVisible();
+  await expect(page.getByRole('status').first()).toContainText('unresolved');
+});

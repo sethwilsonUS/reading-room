@@ -158,6 +158,12 @@ class SelectionData(Record):
     projects_error: str = ""
 
 
+class SelectionResolveData(Record):
+    query: str = ""
+    resolution: dict[str, JsonValue] | None = None
+    error: str = ""
+
+
 class CitationData(Record):
     citation: Citation
     passage: dict[str, JsonValue]
@@ -405,6 +411,11 @@ class SelectionPage(Page):
     data: SelectionData
 
 
+class SelectionResolvePage(Page):
+    page: Literal["selection_resolve"]
+    data: SelectionResolveData
+
+
 class CitationPage(Page):
     page: Literal["citation"]
     data: CitationData
@@ -517,6 +528,7 @@ class ErrorPage(Page):
 
 UiPage = Annotated[Union[
     SearchPage, BooksPage, BookPage, ReadPage, UnitPage, SelectionPage,
+    SelectionResolvePage,
     CitationPage, UnitCitationPage, BibliographyPage, ReviewPage,
     IntakeListPage, IntakeDetailPage, TaxonomyPage, TaxonomyBooksPage,
     TaxonomyTermPage, FocusesPage, FocusPage, FocusBooksPage, MetadataPage,

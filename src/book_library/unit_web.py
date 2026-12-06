@@ -104,6 +104,83 @@ def register_unit_routes(app, library, page, form, call, identifier, reading_tab
             params['project_id'] = project_id
         return {**result, 'preview_url': '/selections/' + quote(result['id'], safe='') + '?' + urlencode(params)}
 
+    async def _resolve_receipt(raw_receipt: str):
+        cleaned = raw_receipt.strip()
+        if not cleaned:
+            raise ValueError('Enter a quotation receipt ID, selection ID, or JSON receipt.')
+        if not cleaned.startswith('{'):
+            cleaned = identifier(cleaned)
+        if hasattr(library, 'resolve_selection_receipt'):
+            return await call('resolve_selection_receipt', cleaned)
+        if cleaned.startswith('{'):
+            raise ValueError('Quotation receipt JSON resolution requires the library service.')
+        try:
+            return await call('selection', cleaned)
+        except ValueError as exc:
+            return {
+                'resolved': False,
+                'status': 'unresolved',
+                'available': False,
+                'unresolved_reason': 'unknown_receipt',
+                'error': str(exc),
+                'receipt_id': cleaned if cleaned.startswith('receipt_') else None,
+                'selection_id': None if cleaned.startswith('receipt_') else cleaned,
+                'target_scope': 'selection',
+            }
+
+    @app.get('/selections/resolve')
+    async def resolve_selection_page(request: Request, receipt: str = Query('', max_length=20000)):
+        cleaned = receipt.strip()
+        resolution = None
+        if cleaned:
+            try:
+                resolution = await _resolve_receipt(cleaned)
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from None
+        return page(
+            request,
+            'selection_resolve.html',
+            title='Resolve quotation receipt',
+            nav='books',
+            query=cleaned,
+            resolution=resolution,
+            error='',
+        )
+
+    @app.post('/selections/resolve')
+    async def resolve_selection_submit(request: Request):
+        data = await form(request)
+        raw_receipt = clean(data.get('receipt', ''), 50000)
+        try:
+            resolution = await _resolve_receipt(raw_receipt)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        return page(
+            request,
+            'selection_resolve.html',
+            title='Resolve quotation receipt',
+            nav='books',
+            query=raw_receipt,
+            resolution=resolution,
+            error='',
+        )
+
+    @app.get('/api/selections/resolve/{receipt_id}')
+    async def api_resolve_selection_get(receipt_id: str):
+        try:
+            return await _resolve_receipt(identifier(receipt_id))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+
+    @app.post('/api/selections/resolve')
+    async def api_resolve_selection_post(request: Request):
+        data = await form(request)
+        raw_receipt = clean(data.get('receipt', ''), 50000)
+        try:
+            return await _resolve_receipt(raw_receipt)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+
     @app.get('/api/selections/{selection_id}')
     async def api_selection(selection_id: str):
         return await call('selection', identifier(selection_id))

@@ -364,6 +364,7 @@ function LocalForm({
   requestIdPrefix,
   onStart,
   onSaved,
+  onError,
 }: {
   action: string;
   children: ReactNode;
@@ -371,6 +372,7 @@ function LocalForm({
   requestIdPrefix?: string;
   onStart?: () => void;
   onSaved?: (page?: UiPage) => void;
+  onError?: () => void;
 }) {
   const navigate = useNavigate();
   const location = useLocation();
@@ -383,6 +385,9 @@ function LocalForm({
     networkMode: 'always',
     onSettled: () => {
       pending.current = false;
+    },
+    onError: () => {
+      onError?.();
     },
     onSuccess: async (result) => {
       lastAttempt.current = null;
@@ -1490,6 +1495,155 @@ export function UnitPage() {
   return <Resource>{(data) => <UnitContent data={data} />}</Resource>;
 }
 
+const UNRESOLVED_REASON_LABELS: Record<string, string> = {
+  unknown_receipt: 'No matching selection receipt in this library',
+  receipt_mismatch: 'Receipt claims do not match the saved selection',
+  source_changed: 'Source file changed or is unavailable',
+  anchors_changed: 'Source block anchors or locators changed',
+  fingerprint_mismatch: 'Source text no longer matches the saved fingerprint',
+  coordinates_invalid: 'Saved source block coordinates are no longer valid',
+  unit_unavailable: 'Reading unit is no longer available',
+};
+
+function formatRangeSummary(ranges: unknown): string {
+  const items = array(ranges).map(record);
+  if (!items.length) return '';
+  return items
+    .map((item) => `${text(item.block_id)} [${number(item.start)}–${number(item.end)}]`)
+    .join(', ');
+}
+
+function QuotationReceiptDetails({
+  data,
+  headingId = 'receipt-heading',
+  headingLevel = 'h2',
+  showResolveLink = false,
+  showErrorDiagnostic = true,
+}: {
+  data: DataRecord;
+  headingId?: string;
+  headingLevel?: 'h2' | 'h3';
+  showResolveLink?: boolean;
+  showErrorDiagnostic?: boolean;
+}) {
+  const receipt = record(data.quotation_receipt);
+  const fingerprint = record(receipt.content_fingerprint);
+  const coords = record(receipt.source_coordinates);
+  const receiptId = text(receipt.receipt_id) || text(data.receipt_id);
+  const selectionId = text(receipt.selection_id) || text(data.selection_id) || text(data.id);
+  const sha256 = text(fingerprint.quotation_sha256) || text(data.quotation_sha256);
+  const resolvedValue =
+    typeof receipt.resolved === 'boolean'
+      ? receipt.resolved
+      : typeof data.resolved === 'boolean'
+        ? data.resolved
+        : data.available !== false;
+  const unresolvedReason = text(receipt.unresolved_reason) || text(data.unresolved_reason);
+  const diagnostics = record(receipt.diagnostics ?? data.diagnostics);
+  const locator = record(receipt.locator ?? data.locator);
+  const locatorDisplay = text(locator.display) || text(locator.value);
+  const locatorVerified =
+    receipt.locator_verified === true ||
+    data.locator_verified === true ||
+    locator.verified === true;
+  const workId = text(coords.work_id) || text(receipt.work_id) || text(data.work_id);
+  const unitId = text(coords.unit_id) || text(receipt.unit_id) || text(data.unit_id);
+  const rangeSummary = formatRangeSummary(coords.source_ranges ?? data.source_ranges);
+  const offsetUnit = text(coords.offset_unit) || text(data.offset_unit);
+  if (!receiptId && !selectionId && !sha256) return null;
+  const heading = createElement(headingLevel, { id: headingId }, 'Quotation receipt');
+  return (
+    <section className="quotation-receipt" aria-labelledby={headingId}>
+      {heading}
+      <dl className="details-list">
+        <div>
+          <dt>Resolution status</dt>
+          <dd>
+            {resolvedValue
+              ? 'Resolved — matches exact source coordinates and content fingerprint'
+              : `Unresolved — ${UNRESOLVED_REASON_LABELS[unresolvedReason] ?? (humanize(unresolvedReason) || 'needs source review')}`}
+          </dd>
+        </div>
+        {Boolean(receiptId) && (
+          <div>
+            <dt>Receipt ID</dt>
+            <dd>
+              <code>{receiptId}</code>
+            </dd>
+          </div>
+        )}
+        {Boolean(selectionId) && (
+          <div>
+            <dt>Selection ID</dt>
+            <dd>
+              <code>{selectionId}</code>
+            </dd>
+          </div>
+        )}
+        {Boolean(sha256) && (
+          <div>
+            <dt>Content fingerprint (SHA-256)</dt>
+            <dd>
+              <code>{sha256}</code>
+            </dd>
+          </div>
+        )}
+        {(Boolean(workId) || Boolean(unitId) || Boolean(rangeSummary)) && (
+          <div>
+            <dt>Source coordinates</dt>
+            <dd>
+              {[
+                workId ? `Work ${workId}` : '',
+                unitId ? `Unit ${unitId}` : '',
+                rangeSummary ? `Ranges: ${rangeSummary}` : '',
+                offsetUnit ? `(${offsetUnit})` : '',
+              ]
+                .filter(Boolean)
+                .join(' · ')}
+            </dd>
+          </div>
+        )}
+        {Boolean(locatorDisplay) && (
+          <div>
+            <dt>Citation locator</dt>
+            <dd>
+              {locatorDisplay}{' '}
+              <span className="hint">
+                ({locatorVerified ? 'verified source locator' : 'pending verification'})
+              </span>
+            </dd>
+          </div>
+        )}
+        {!resolvedValue &&
+          Boolean(
+            array(diagnostics.mismatches).length || (showErrorDiagnostic && text(data.error)),
+          ) && (
+            <div>
+              <dt>Diagnostics</dt>
+              <dd>
+                {(showErrorDiagnostic ? text(data.error) : '') ||
+                  array(diagnostics.mismatches)
+                    .map((v) => text(v))
+                    .join(' ')}
+              </dd>
+            </div>
+          )}
+      </dl>
+      {showResolveLink && (
+        <p>
+          <Link
+            to={
+              receiptId ? `/selections/resolve?receipt=${encode(receiptId)}` : '/selections/resolve'
+            }
+          >
+            Verify or resolve a quotation receipt
+          </Link>
+        </p>
+      )}
+    </section>
+  );
+}
+
 function SelectionContent({ data }: { data: DataRecord }) {
   const selection = record(data.selection);
   const available = selection.available !== false;
@@ -1530,6 +1684,7 @@ function SelectionContent({ data }: { data: DataRecord }) {
       </blockquote>
       {Boolean(selection.location) && <p>{text(selection.location)}</p>}
       <Limitations value={selection.warnings} />
+      <QuotationReceiptDetails data={selection} showResolveLink showErrorDiagnostic={false} />
       {!available ? (
         <p className="notice">
           <strong>This saved selection needs source review.</strong> {text(selection.error)} Its
@@ -1578,6 +1733,134 @@ function SelectionContent({ data }: { data: DataRecord }) {
 
 export function SelectionPage() {
   return <Resource>{(data) => <SelectionContent data={data} />}</Resource>;
+}
+
+function SelectionResolveContent({ data }: { data: DataRecord }) {
+  const initialQuery = text(data.query);
+  const initialResolution = data.resolution ? record(data.resolution) : null;
+  const [receiptInput, setReceiptInput] = useState(initialQuery);
+  const [announcement, setAnnouncement] = useState('');
+  const [hidePriorResolution, setHidePriorResolution] = useState(false);
+  const resolution = !hidePriorResolution ? initialResolution : null;
+  const receiptObj =
+    resolution && resolution.quotation_receipt ? record(resolution.quotation_receipt) : null;
+  const combinedWarnings = resolution
+    ? (() => {
+        const base = array(resolution.warnings);
+        const seen = new Set(base.map((item) => text(item)).filter(Boolean));
+        const extra = array(receiptObj?.locator_warnings ?? resolution.locator_warnings).filter(
+          (item) => {
+            const label = text(item);
+            if (!label || seen.has(label)) return false;
+            seen.add(label);
+            return true;
+          },
+        );
+        return [...base, ...extra];
+      })()
+    : [];
+  const isResolved =
+    resolution !== null && resolution.resolved !== false && resolution.available !== false;
+  const selectionId = resolution ? text(resolution.selection_id) || text(resolution.id) : '';
+  const unitId = resolution ? text(resolution.unit_id) : '';
+  const workId = resolution ? text(resolution.work_id) : '';
+  return (
+    <>
+      <p className="breadcrumb">
+        <Link to="/books">The shelves</Link> / Resolve quotation receipt
+      </p>
+      <section className="page-intro">
+        <p className="eyebrow">Quotation verification</p>
+        <h1>Resolve quotation receipt.</h1>
+        <p className="lede">
+          Verify a quotation receipt ID, selection ID, or JSON receipt against current source
+          coordinates and content fingerprints.
+        </p>
+      </section>
+      <div className="live-region" role="status" aria-live="polite" aria-atomic="true">
+        {announcement ? <p className="notice">{announcement}</p> : null}
+      </div>
+      <LocalForm
+        action="/selections/resolve"
+        onStart={() => {
+          setHidePriorResolution(true);
+          setAnnouncement('Resolving quotation receipt…');
+        }}
+        onError={() => {
+          setHidePriorResolution(true);
+          setAnnouncement('');
+        }}
+        onSaved={(page) => {
+          setHidePriorResolution(false);
+          const nextData = page ? record(page.data) : {};
+          const nextRes = nextData.resolution ? record(nextData.resolution) : null;
+          if (!nextRes) {
+            setAnnouncement('Could not resolve that quotation receipt.');
+            return;
+          }
+          const ok = nextRes.resolved !== false && nextRes.available !== false;
+          setAnnouncement(
+            ok
+              ? 'Quotation receipt resolved against exact source coordinates and fingerprint.'
+              : `Quotation receipt is unresolved: ${text(nextRes.error, 'source review needed')}`,
+          );
+        }}
+      >
+        <label htmlFor="receipt-input">Quotation receipt ID, selection ID, or JSON receipt</label>
+        <textarea
+          id="receipt-input"
+          name="receipt"
+          rows={4}
+          value={receiptInput}
+          onChange={(event) => setReceiptInput(event.currentTarget.value)}
+          aria-describedby="receipt-input-help"
+        />
+        <p id="receipt-input-help" className="hint">
+          Paste a receipt ID (<code>receipt_…</code>), selection ID (<code>selection_…</code>), or
+          full JSON receipt.
+        </p>
+        <button type="submit">Resolve receipt</button>
+      </LocalForm>
+      {resolution && (
+        <section aria-labelledby="resolved-status-heading">
+          <h2 id="resolved-status-heading">
+            {isResolved ? 'Receipt resolved' : 'Receipt unresolved'}
+          </h2>
+          <p className={isResolved ? 'notice' : 'notice error'}>
+            {isResolved
+              ? 'This quotation receipt matches the current source coordinates and content fingerprint.'
+              : `${text(resolution.error, 'This quotation receipt could not be resolved against the current source.')} Original coordinates and fingerprint are preserved without moving to different text.`}
+          </p>
+          {Boolean(resolution.quotation) && (
+            <blockquote className="selection-quotation">{text(resolution.quotation)}</blockquote>
+          )}
+          <Limitations value={combinedWarnings} />
+          <QuotationReceiptDetails data={resolution} headingId="resolved-receipt-heading" />
+          {isResolved && selectionId ? (
+            <div className="reading-toolbar">
+              <Link className="button" to={`/selections/${encode(selectionId)}`}>
+                Review selection
+              </Link>
+              <Link to={`/cite/selection/${encode(selectionId)}`}>Cite this selection</Link>
+              {Boolean(unitId) && (
+                <Link to={`/units/${encode(unitId)}?selection=${encode(selectionId)}`}>
+                  Open in reading unit
+                </Link>
+              )}
+            </div>
+          ) : workId ? (
+            <p>
+              <Link to={`/books/${encode(workId)}`}>View current book contents</Link>
+            </p>
+          ) : null}
+        </section>
+      )}
+    </>
+  );
+}
+
+export function SelectionResolvePage() {
+  return <Resource>{(data) => <SelectionResolveContent data={data} />}</Resource>;
 }
 
 function decodeCitationText(value: string): string {
@@ -1876,6 +2159,13 @@ function CitationContent({ data }: { data: DataRecord }) {
       />
       {Boolean(citation.quotation) && (
         <blockquote className="selection-quotation">{text(citation.quotation)}</blockquote>
+      )}
+      {citationScope === 'selection' && (
+        <QuotationReceiptDetails
+          data={citation}
+          headingId="citation-receipt-heading"
+          headingLevel="h3"
+        />
       )}
       {Boolean(citation.needs_review) && (!passageScope || !components.length) && (
         <aside className="notice" aria-labelledby="citation-review">

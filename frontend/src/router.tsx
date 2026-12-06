@@ -188,6 +188,7 @@ const reading =
       | 'PassagePage'
       | 'UnitPage'
       | 'SelectionPage'
+      | 'SelectionResolvePage'
       | 'CitationPage'
       | 'IllustrationPage',
   ) =>
@@ -230,6 +231,7 @@ export const router = createBrowserRouter([
       { path: '/books/:workId', lazy: reading('BookPage') },
       { path: '/read/:passageId', lazy: reading('PassagePage') },
       { path: '/units/:unitId', lazy: reading('UnitPage') },
+      { path: '/selections/resolve', lazy: reading('SelectionResolvePage') },
       { path: '/selections/:selectionId', lazy: reading('SelectionPage') },
       { path: '/cite/unit/:unitId', lazy: reading('CitationPage') },
       { path: '/cite/selection/:selectionId', lazy: reading('CitationPage') },

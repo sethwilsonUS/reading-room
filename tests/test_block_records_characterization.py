@@ -22,16 +22,18 @@ from book_library.service import Library
 
 # Per-surface (utf8_byte_length, sha256) captured on the canonical synthetic library.
 # Updated for per-source `ai_processing_permission` (including `inferred_pdf_default`)
-# on read/review payloads and per-source local/provider engine coverage fields on
-# search semantic coverage; all underlying block records, passages, citations, and
-# evidence spans remain byte-identical.
+# on read/review payloads, per-source local/provider engine coverage fields on
+# search semantic coverage, and structured quotation receipts (`quotation_receipt`,
+# `receipt_id`, `quotation_sha256`, `locator`, `locator_verified`) on selection
+# payloads; all underlying block records, passages, citations, and evidence spans
+# remain byte-identical.
 EXPECTED_SURFACE_DIGESTS: dict[str, tuple[int, str]] = {
     'cite_epub_passage': (5401, 'be42678e4f3c511ecb54cee87e3e07269462acc9ee7c8b9143bb6d43726af6ed'),
     'cite_psalm_commentary': (7047, 'f03a422a392b937910612cd257b453c838e3d29c97e5d85164f3682fb13fc68e'),
     'cite_psalm_mixed': (15335, '9f75ed195a37c508193cbc0fb6f2551b2e23fed0753496b60b984e0d60b2aeac'),
     'cite_psalm_scripture': (4574, 'dcaac37bcd9de2d2699e18ace66569a39ac96db416b964a81873eb4fda117a6e'),
-    'cite_selection_narrow': (5937, '28782e28d936a2e7e7ef9d30b6a6f43ba88334ab66994db9633c20188564fc48'),
-    'cite_selection_span': (7515, '8847fe129d16d8fa28e817f8854acef86fabf7d395b8176b0935c75befc55046'),
+    'cite_selection_narrow': (7492, 'af173405d84125bf4c53da2b7b3e5605fa4e25361a80c838b96ab463e0b7cf5d'),
+    'cite_selection_span': (10029, '178d57031e4abd82de3a5c7eb2383b44934e7f136fb3728d0370918508a3a72f'),
     'cite_unit_ch1': (5767, '97a5a881b5c6c86c496df72258e2f4ad4e390afb221ddb183f093b52c900e705'),
     'contents_epub': (15502, 'dea4ca56c315d1d5460c01ad0e8c44fa45677b597425468299f915dae7c2f81c'),
     'historical_cite': (5570, 'b410de54daeea5840c5a479305f38315707c967a3e574def58eb63825f5c3e79'),
@@ -56,7 +58,7 @@ EXPECTED_SURFACE_DIGESTS: dict[str, tuple[int, str]] = {
     'search_scripture': (2644, '8b7aae5fa39ad84e4c6dbc30c0b7399157573c389d857f9d171f972f61924c05'),
     'search_split': (4028, '735a06eabcddf9b9902fb43129e4d4e7d46d6f35f39306da830f297b33706d71'),
     'search_table': (4758, '910cab019396fb7f88b552637dfbdbd92364ad879a1a2fc49d4d61c8c2999230'),
-    'selection_span': (2971, '76e9422884b07ec3666f52eff02bd40540378f2ece96c68f44a57ff7b34077de'),
+    'selection_span': (6582, 'b9ac55b691b627c38dd5145c6ffd7cede83ab016d9e9326a0fecbd67c39c1c7b'),
 }
 
 W = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
@@ -80,6 +82,7 @@ _ID_PREFIXES = (
     'unit',
     'outline',
     'selection',
+    'receipt',
     'citation',
     'extent',
 )

@@ -2559,6 +2559,13 @@ def prepare_selection_activity(
     unit_title = _clip_line(selection_record.get('title') or unit_id or 'section', 300)
     quotation = _clip_multiline(selection_record.get('quotation', ''), MAX_QUOTATION_EXCERPT)
     locator_display, loc_type, loc_origin, printed_page = _extract_locator_info(citation)
+    receipt_id, bad_receipt = _preserve_valid_id(selection_record.get('receipt_id'))
+    raw_sha = selection_record.get('quotation_sha256')
+    quotation_sha256 = raw_sha.strip()[:128] if isinstance(raw_sha, str) and raw_sha.strip() else ''
+    loc_obj = citation.get('locator') if isinstance(citation, dict) and isinstance(citation.get('locator'), dict) else {}
+    locator_verified = bool(
+        selection_record.get('locator_verified') is True or loc_obj.get('verified') is True
+    )
     details: dict[str, Any] = {
         'scope': 'selection',
         'unit_title': unit_title,
@@ -2566,7 +2573,12 @@ def prepare_selection_activity(
         'char_count': len(str(selection_record.get('quotation', ''))),
         'quotation': quotation,
         'verified_by_library': not unresolved_target,
+        'locator_verified': locator_verified,
     }
+    if receipt_id and not bad_receipt:
+        details['receipt_id'] = receipt_id
+    if quotation_sha256:
+        details['quotation_sha256'] = quotation_sha256
     if selection_id:
         details['selection_id'] = selection_id
     if unit_id:
@@ -3660,20 +3672,35 @@ def record_cli_project_activity(
         }
         if 'bounded' in result:
             details['bounded'] = bool(result['bounded'])
-    elif action in {'create-selection', 'selection'}:
+    elif action in {'create-selection', 'selection', 'selection-resolve'}:
         entry_type = ('agent_selection' if action == 'create-selection' else 'agent_read') if is_agent else 'author_action'
-        sel_id = _clip_line(result.get('id') or ctx.get('selection_id') or '', 160)
+        sel_id = _clip_line(result.get('id') or result.get('selection_id') or ctx.get('selection_id') or '', 160)
+        receipt_id = _clip_line(result.get('receipt_id') or ctx.get('receipt_id') or '', 160)
+        raw_sha = result.get('quotation_sha256')
+        quotation_sha256 = _clip_line(raw_sha, 128) if isinstance(raw_sha, str) and raw_sha.strip() else ''
         work_id = _clip_line(result.get('work_id') or '', 160)
         unit_id = _clip_line(result.get('unit_id') or ctx.get('unit_id') or '', 160)
-        verb = 'created selection' if action == 'create-selection' else 'inspected selection'
-        summary = f'CLI {verb} {sel_id} in unit {unit_id}.'
+        resolved = bool(result.get('resolved', result.get('available', True)))
+        status = 'resolved' if resolved else 'unresolved'
+        if action == 'selection-resolve':
+            ref_label = receipt_id or sel_id or 'receipt'
+            summary = f'CLI resolved quotation receipt {ref_label} ({status}).'
+        else:
+            verb = 'created selection' if action == 'create-selection' else 'inspected selection'
+            summary = f'CLI {verb} {sel_id} in unit {unit_id}.'
         details = {
             'cli_command': action,
             'selection_id': sel_id,
+            'receipt_id': receipt_id or None,
+            'quotation_sha256': quotation_sha256 or None,
             'unit_id': unit_id,
             'work_id': work_id,
             'range_count': len(result.get('source_ranges') or []),
             'available': bool(result.get('available', True)),
+            'resolved': resolved,
+            'status': status,
+            'unresolved_reason': _clip_line(result.get('unresolved_reason'), 80) or None,
+            'locator_verified': bool(result.get('locator_verified', False)),
         }
         if 'bounded' in result:
             details['bounded'] = bool(result['bounded'])

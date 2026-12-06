@@ -55,9 +55,9 @@ local agent host:
    `LIBRARY_PROJECT` enforcing `forbid_all_ai` cannot be bypassed by passing a
    different `--project`.
    - `search`, `read`, `contents`, `read-unit`, `cite`, `cite-unit`,
-     `cite-selection`, `create-selection`, `selection`, `annotate`
-     (`--origin codex --status provisional`), and `usage record` automatically
-     append attributed `ai_assistance` entries (and checkpoint
+     `cite-selection`, `create-selection`, `selection`, `selection resolve`,
+     `annotate` (`--origin codex --status provisional`), and `usage record`
+     automatically append attributed `ai_assistance` entries (and checkpoint
      `agent_policy_refusal` entries) when the project's work record is enabled.
    - Exporting `LIBRARY_PROJECT` and `LIBRARY_AGENT_NAME` also binds `status`,
      `books`, `browse`, `book`, `project show`, `work-record show`,
@@ -208,13 +208,29 @@ commentary, poems, captions, or editorial material need distinct labels or
 credits within one result. Classification is partial: unknown material stays
 searchable, and a text-type filter can exclude unclassified relevant material.
 
-Use `library cite-unit UNIT_ID --json` for a whole reading unit. For exact
-wording, create a selection using source block IDs and Unicode code-point ranges,
-confirm its reconstructed quotation, and use `library cite-selection SELECTION_ID
---json`. Browser highlighting provides explicit citation and recording actions.
+Use `library cite-unit UNIT_ID --json` for a whole reading unit. **Every
+verbatim quotation placed by an agent requires a quotation receipt created
+through an explicit selection—never quote from raw search snippets, memory, or
+unverified text, and always label paraphrase explicitly as paraphrase.**
+Create a selection using source block IDs and Unicode code-point ranges via
+`library create-selection UNIT_ID --ranges ... --project PROJECT_ID --agent-name HOST_NAME --json`
+(or `--file`), confirm its reconstructed `quotation` and returned
+`quotation_receipt` (`receipt_id`, `selection_id`, `content_fingerprint.quotation_sha256`,
+`source_coordinates`, and `locator`), and cite it with
+`library cite-selection SELECTION_ID --project PROJECT_ID --agent-name HOST_NAME --json`.
+Attach or record the `quotation_receipt` (`receipt_id` and `selection_id`)
+alongside every verbatim quotation placed in notes or drafts, and verify/re-check
+receipts deterministically with
+`library selection resolve RECEIPT_OR_JSON --project PROJECT_ID --agent-name HOST_NAME --json`
+(or in the Reading Room UI). If resolving a receipt reports
+`resolved: false` / `status: "unresolved"`, the source or target changed—do
+not silently relocate the selection or treat the quotation as verified.
+Paraphrased summaries or syntheses must be explicitly labelled as paraphrase
+and must never carry a verbatim quotation receipt as though they were exact
+source wording. Browser highlighting provides explicit citation and recording actions.
 Never locate a saved quotation by matching text or reuse the first retrieval
 chunk’s credit as the whole chapter’s credit. See [commands and curation](references/commands.md)
-for selection examples. Existing passage references remain supported through
+for selection and receipt examples. Existing passage references remain supported through
 `library cite PASSAGE_ID --json`. Each citation operation returns a
 Chicago notes/bibliography full note, shortened note, and bibliography entry,
 with missing-field and locator warnings. Resolve those warnings from the actual
