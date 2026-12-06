@@ -15,7 +15,7 @@ import httpx
 import pytest
 
 from book_library.service import Library
-from book_library.storage import atomic_json, open_sqlite
+from book_library.storage import append_jsonl, atomic_json, open_sqlite
 from book_library.unit_citations import create_selection
 from book_library.web import create_app
 from book_library.zotero_export import (
@@ -1005,8 +1005,31 @@ def test_personal_bookshare_urls_and_null_config_are_handled_safely(tmp_path):
     verified_book(
         lib,
         hit,
-        url='https://read.bookshare.org/?bookshareId=1234567&href=ch01.xhtml',
         format='Bookshare Word edition',
+    )
+    with pytest.raises(ValueError, match='Bookshare'):
+        lib.annotate(
+            hit['work_id'],
+            {
+                'field': 'bibliography',
+                'value': {'url': 'https://read.bookshare.org/?bookshareId=1234567&href=ch01.xhtml'},
+                'origin': 'user',
+                'status': 'confirmed',
+                'evidence': 'Must reject saving Bookshare URL into bibliography.url.',
+            },
+        )
+    # Historical annotation containing a legacy Bookshare URL still exports safely while omitting URL.
+    append_jsonl(
+        lib.state / 'curation.jsonl',
+        {
+            'id': 'edit_legacy_zotero_bs_url',
+            'target_id': hit['work_id'],
+            'field': 'bibliography',
+            'value': {'url': 'https://read.bookshare.org/?bookshareId=1234567&href=ch01.xhtml'},
+            'origin': 'user',
+            'status': 'confirmed',
+            'evidence': 'Historical legacy bibliography record fixture.',
+        },
     )
     exported = export_csl_json(lib, hit['work_id'])
     csl = exported['items'][0]
