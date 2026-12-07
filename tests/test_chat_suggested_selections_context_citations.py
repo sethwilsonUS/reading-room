@@ -2072,3 +2072,258 @@ def test_chat_load_reuses_source_file_verification_cache_while_confirm_hashes_fr
     confirmed = confirm_project_chat_selection_suggestion(lib, project['id'], pchat['id'], s1['id'])
     assert confirmed['status'] == 'confirmed'
     assert len(digest_calls) >= 1
+
+
+def test_confirming_suggestion_reusing_existing_selection_persists_provenance_on_reload(
+    tmp_path: Path,
+) -> None:
+    """When an identical Selection already exists without provenance, accepting a chat
+    suggestion must persist the accepted provenance into selections.jsonl without duplicating
+    rows or corrupting existing fields, so reload and receipt verification retain it."""
+    from book_library.storage import jsonl
+
+    lib, keychain, meta = _setup_research_library(tmp_path)
+    project = lib.create_project(title='Reuse Selection Provenance Study', work_record_enabled=True)
+    pchat = create_project_chat(lib, project['id'], title='Reuse provenance')
+
+    # Pre-create an unrelated selection AND an identical selection (with no suggestion provenance).
+    ext_coords = unit_citations.resolve_passage_selection_coordinates(
+        lib, passage_id=meta['ext_passage_id']
+    )
+    local_coords = unit_citations.resolve_passage_selection_coordinates(
+        lib, passage_id=meta['local_passage_id']
+    )
+    unrelated_sel = lib.create_selection(
+        ext_coords['unit_id'], ext_coords['source_ranges'], project_id=project['id']
+    )
+    existing_sel = lib.create_selection(
+        local_coords['unit_id'], local_coords['source_ranges'], project_id=project['id']
+    )
+    assert existing_sel.get('provenance') is None
+    raw_before = list(jsonl(lib.state / 'selections.jsonl'))
+    assert len(raw_before) == 2
+    orig_existing_row = next(r for r in raw_before if r['id'] == existing_sel['id'])
+    orig_unrelated_row = next(r for r in raw_before if r['id'] == unrelated_sel['id'])
+
+    # Suggest the exact same passage twice in chat.
+    provider = _ScriptedToolProvider(
+        [
+            lambda req: CompletionResponse(
+                provider='openai',
+                model=req.model,
+                requested_model=req.model,
+                text='',
+                finish_reason='tool_calls',
+                usage=TokenUsage(input_tokens=50, output_tokens=20),
+                tool_calls=(
+                    ToolCall(id='rp_1', name=TOOL_SUGGEST_SELECTION, arguments={'passage_id': meta['local_passage_id']}),
+                    ToolCall(id='rp_2', name=TOOL_SUGGEST_SELECTION, arguments={'passage_id': meta['local_passage_id']}),
+                ),
+            ),
+            lambda req: CompletionResponse(
+                provider='openai',
+                model=req.model,
+                requested_model=req.model,
+                text='Two suggestions for the passage.',
+                finish_reason='stop',
+                usage=TokenUsage(input_tokens=80, output_tokens=20),
+            ),
+        ],
+        provider_id='openai',
+        available_models={'gpt-6.2-sol'},
+    )
+    out = send_project_chat_message(
+        lib, project['id'], pchat['id'], 'Suggest the local passage.', keychain=keychain, adapter=provider
+    )
+    s1, s2 = out['assistant_turn']['suggested_selections']
+
+    confirmed_1 = confirm_project_chat_selection_suggestion(lib, project['id'], pchat['id'], s1['id'])
+    assert confirmed_1['status'] == 'confirmed'
+    assert confirmed_1['suggestion']['selection_id'] == existing_sel['id']
+
+    # selections.jsonl must still have exactly 2 rows (no duplicates) with untouched sibling row
+    # and preserved original fields plus persisted provenance on the reused selection.
+    raw_after_1 = list(jsonl(lib.state / 'selections.jsonl'))
+    assert len(raw_after_1) == 2
+    reloaded_unrelated_row = next(r for r in raw_after_1 if r['id'] == unrelated_sel['id'])
+    assert reloaded_unrelated_row == orig_unrelated_row
+    reloaded_existing_row = next(r for r in raw_after_1 if r['id'] == existing_sel['id'])
+    for preserved_key in ('id', 'receipt_id', 'created_at', 'source_ranges', 'quotation_sha256'):
+        assert reloaded_existing_row[preserved_key] == orig_existing_row[preserved_key]
+    if 'selection_operation_id' in orig_existing_row:
+        assert reloaded_existing_row.get('selection_operation_id') == orig_existing_row['selection_operation_id']
+    assert reloaded_existing_row['provenance']['label'] == SELECTION_SUGGESTED_ACCEPTED_PROVENANCE
+    assert reloaded_existing_row['provenance']['suggestion_id'] == s1['id']
+
+    # Fresh reload from disk and receipt resolution must retain the accepted provenance!
+    reloaded_sel = unit_citations.selection(lib, existing_sel['id'])
+    assert reloaded_sel['provenance']['label'] == SELECTION_SUGGESTED_ACCEPTED_PROVENANCE
+    assert reloaded_sel['provenance']['suggestion_id'] == s1['id']
+    assert reloaded_sel['quotation_receipt']['provenance']['label'] == SELECTION_SUGGESTED_ACCEPTED_PROVENANCE
+    resolved_rcpt = unit_citations.resolve_selection_receipt(lib, reloaded_sel['quotation_receipt'])
+    assert resolved_rcpt['resolved'] is True
+    assert resolved_rcpt['quotation_receipt']['provenance']['label'] == SELECTION_SUGGESTED_ACCEPTED_PROVENANCE
+
+    # Confirming a second suggestion for the same selection must NOT overwrite or duplicate
+    # the already-persisted provenance row.
+    confirmed_2 = confirm_project_chat_selection_suggestion(lib, project['id'], pchat['id'], s2['id'])
+    assert confirmed_2['status'] == 'confirmed'
+    assert confirmed_2['suggestion']['selection_id'] == existing_sel['id']
+    raw_after_2 = list(jsonl(lib.state / 'selections.jsonl'))
+    assert len(raw_after_2) == 2
+    reloaded_after_2 = unit_citations.selection(lib, existing_sel['id'])
+    assert reloaded_after_2['provenance']['suggestion_id'] == s1['id']
+
+
+def test_draft_citation_strips_nested_locator_evidence_and_witness_notes_under_forbid_reading(
+    tmp_path: Path,
+) -> None:
+    """Under forbid_reading=True on an External AI allowed selection with a recorded page
+    witness, draft_citation must strip evidence, edition_evidence, notes, and wording fields
+    recursively across locator, metadata.locator, source_identity.locator, quotation_receipt,
+    and witness payloads."""
+    from test_chat_research_tools import _make_rich_epub
+
+    lib, keychain, _meta = _setup_research_library(tmp_path)
+    # Add an unpaginated External AI allowed EPUB so the recorded page witness is the active
+    # Rung 1 locator embedded across locator, metadata.locator, source_identity.locator, and receipt.
+    unpaginated_epub = lib.root / 'Unpaginated Essays' / 'UnpaginatedEssays.epub'
+    _make_rich_epub(
+        unpaginated_epub,
+        title='Unpaginated Essays',
+        author='Clara Reed',
+        chapters=[
+            {
+                'heading': 'Chapter 1: Civic Bridges',
+                'paragraphs': [
+                    f'Archivists documented the {EXTERNAL_PHRASE} in an unpaginated trade edition.',
+                ],
+            }
+        ],
+    )
+    cat_path = lib.root / '.catalog' / 'library.json'
+    cat_data = json.loads(cat_path.read_text(encoding='utf-8'))
+    cat_data['books'].append(
+        {
+            'title': 'Unpaginated Essays',
+            'author': 'Clara Reed',
+            'folder': str(unpaginated_epub.parent),
+            'files': [{'path': str(unpaginated_epub), 'name': unpaginated_epub.name, 'format': 'epub'}],
+        }
+    )
+    cat_path.write_text(json.dumps(cat_data), encoding='utf-8')
+    lib.sync(semantic=False)
+    unpaginated_work = next(b for b in lib.books() if b['title'] == 'Unpaginated Essays')
+    ai_permissions.set_work_permission(
+        lib,
+        unpaginated_work['id'],
+        permission='external_allowed',
+        origin='user_choice',
+        reason='Synthetic External AI allowed unpaginated copy.',
+    )
+    unpaginated_passage_id = lib.search('Archivists documented', engine='exact')['direct'][0]['id']
+
+    project = lib.create_project(
+        title='Nested Citation Evidence Study',
+        work_record_enabled=True,
+        ai_policy_restrictions={'forbid_reading': True},
+    )
+    ext_coords = unit_citations.resolve_passage_selection_coordinates(
+        lib, passage_id=unpaginated_passage_id
+    )
+    sel = lib.create_selection(
+        ext_coords['unit_id'], ext_coords['source_ranges'], project_id=project['id']
+    )
+    witness_ev_canary = f'WITNESS_ED_CANARY {EXTERNAL_PHRASE} verified on print page'
+    witness_note_canary = 'WITNESS_NOTE_CANARY_PRIVATE_PROSE'
+    lib.record_page_witness(
+        {
+            'target_scope': 'selection',
+            'target_id': sel['id'],
+            'page': '42',
+            'witness_identity': 'Synthetic Print Copy',
+            'witness_kind': 'print_copy',
+            'edition_evidence': witness_ev_canary,
+            'notes': witness_note_canary,
+            'same_edition': True,
+            'checked_by': 'Author',
+            'checked_at': '2026-12-07',
+        }
+    )
+
+    # Confirm the raw drafter indeed embeds nested witness/locator evidence before sanitization.
+    raw_citation = lib.cite_selection(sel['id'])
+    raw_dump = json.dumps(raw_citation, ensure_ascii=False)
+    assert witness_ev_canary in raw_dump
+    assert witness_note_canary in raw_dump
+
+    pchat = create_project_chat(lib, project['id'], title='Witness forbid reading')
+    observed_payload: dict[str, Any] = {}
+
+    def step_1(req: CompletionRequest) -> CompletionResponse:
+        return CompletionResponse(
+            provider='openai',
+            model=req.model,
+            requested_model=req.model,
+            text='',
+            finish_reason='tool_calls',
+            usage=TokenUsage(input_tokens=50, output_tokens=20),
+            tool_calls=(
+                ToolCall(
+                    id='cite_witness_no_read',
+                    name=TOOL_DRAFT_CITATION,
+                    arguments={'selection_id': sel['id']},
+                ),
+            ),
+        )
+
+    def step_2(req: CompletionRequest) -> CompletionResponse:
+        observed_payload.update(_last_tool_payload(req))
+        return CompletionResponse(
+            provider='openai',
+            model=req.model,
+            requested_model=req.model,
+            text='Drafted citation without leaking witness evidence or notes.',
+            finish_reason='stop',
+            usage=TokenUsage(input_tokens=90, output_tokens=20),
+        )
+
+    provider = _ScriptedToolProvider([step_1, step_2], provider_id='openai', available_models={'gpt-6.2-sol'})
+    out = send_project_chat_message(
+        lib, project['id'], pchat['id'], 'Cite my witnessed selection.', keychain=keychain, adapter=provider
+    )
+    assert out['assistant_turn']['tool_calls'][0]['status'] == 'completed'
+    assert len(out['assistant_turn']['citation_drafts']) == 1
+
+    # Neither the provider request stream nor any nested dict in observed_payload may contain
+    # witness evidence, witness notes, locator evidence, or source wording.
+    serialized = _serialize_requests(provider.received_requests)
+    assert EXTERNAL_PHRASE not in serialized
+    assert witness_ev_canary not in serialized
+    assert witness_note_canary not in serialized
+
+    forbidden_keys = {
+        'quotation',
+        'excerpt',
+        'segment_notes',
+        '_segment_warning_notes',
+        'text',
+        'content',
+        'snippet',
+        'blocks',
+        'evidence',
+        'edition_evidence',
+        'notes',
+    }
+
+    def _assert_no_forbidden_keys(node: Any, path: str = 'root') -> None:
+        if isinstance(node, list):
+            for idx, item in enumerate(node):
+                _assert_no_forbidden_keys(item, f'{path}[{idx}]')
+            return
+        if isinstance(node, dict):
+            for k, v in node.items():
+                assert k not in forbidden_keys, f'Found forbidden key {k!r} at {path}.{k}'
+                _assert_no_forbidden_keys(v, f'{path}.{k}')
+
+    _assert_no_forbidden_keys(observed_payload)

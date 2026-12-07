@@ -24,6 +24,7 @@ import {
   apiStreamContinueProjectChat,
   apiStreamProjectChatMessage,
   apiStreamProjectChatRegenerate,
+  mergeSuggestionDecisionIntoProjectChat,
   type ChatContinueAction,
   type ChatLevelOptionKind,
   type ChatOutgoingPrompt,
@@ -207,6 +208,27 @@ function mergeProjectChatIntoList(
   return [summary, ...filtered].sort((a, b) => b.updated_at.localeCompare(a.updated_at));
 }
 
+function mergeProjectSuggestionChatIntoList(
+  list: ProjectChatSummary[],
+  updated: ProjectChatDetail,
+): ProjectChatSummary[] {
+  const existing = list.find((item) => item.id === updated.id);
+  if (!existing) return mergeProjectChatIntoList(list, updated);
+  const nextBelongs = existing.belongs_to_work_record || updated.belongs_to_work_record;
+  const nextDeletable = existing.deletable && updated.deletable;
+  const nextSummary: ProjectChatSummary = {
+    ...existing,
+    belongs_to_work_record: nextBelongs,
+    deletable: nextDeletable,
+    delete_blocked_reason: nextDeletable
+      ? ''
+      : existing.delete_blocked_reason || updated.delete_blocked_reason,
+    updated_at: updated.updated_at > existing.updated_at ? updated.updated_at : existing.updated_at,
+  };
+  const filtered = list.filter((item) => item.id !== updated.id);
+  return [nextSummary, ...filtered].sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+}
+
 function chatLabelDisambiguator(chat: ProjectChatSummary, allChats: ProjectChatSummary[]): string {
   const duplicateCount = allChats.filter((item) => item.title === chat.title).length;
   if (duplicateCount <= 1) return chat.title;
@@ -382,11 +404,23 @@ export function ProjectChatPage() {
                   work_record_status: nextCount > 0 ? 'verified' : prev.project.work_record_status,
                 }
               : prev.project,
-            chats: mergeProjectChatIntoList(prev.chats, result.chat),
+            chats: mergeProjectSuggestionChatIntoList(prev.chats, result.chat),
+            active_chat:
+              prev.active_chat && prev.active_chat.id === targetChatId
+                ? mergeSuggestionDecisionIntoProjectChat(
+                    prev.active_chat,
+                    result.suggestion,
+                    result.chat,
+                  )
+                : prev.active_chat,
           };
         });
         if (isStillViewingTarget()) {
-          setActiveChat(result.chat);
+          setActiveChat((prev) =>
+            prev && prev.id === targetChatId
+              ? mergeSuggestionDecisionIntoProjectChat(prev, result.suggestion, result.chat)
+              : prev,
+          );
           announceStatus(
             result.message ||
               'Saved Selection as yours (suggested by the assistant, accepted by the author).',
@@ -445,11 +479,23 @@ export function ProjectChatPage() {
                   work_record_status: nextCount > 0 ? 'verified' : prev.project.work_record_status,
                 }
               : prev.project,
-            chats: mergeProjectChatIntoList(prev.chats, result.chat),
+            chats: mergeProjectSuggestionChatIntoList(prev.chats, result.chat),
+            active_chat:
+              prev.active_chat && prev.active_chat.id === targetChatId
+                ? mergeSuggestionDecisionIntoProjectChat(
+                    prev.active_chat,
+                    result.suggestion,
+                    result.chat,
+                  )
+                : prev.active_chat,
           };
         });
         if (isStillViewingTarget()) {
-          setActiveChat(result.chat);
+          setActiveChat((prev) =>
+            prev && prev.id === targetChatId
+              ? mergeSuggestionDecisionIntoProjectChat(prev, result.suggestion, result.chat)
+              : prev,
+          );
           announceStatus(result.message || 'Dismissed suggested selection.');
         }
       } catch (err) {

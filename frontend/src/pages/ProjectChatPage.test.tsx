@@ -1841,4 +1841,233 @@ describe('ProjectChatPage', () => {
     expect(screen.queryByText(/Chat A transient failure/i)).not.toBeInTheDocument();
     expect(screen.getByText('Chat B distinct reply text.')).toBeInTheDocument();
   });
+
+  it('merges out-of-order concurrent project suggestion decisions and preserves concurrent new replies', async () => {
+    const user = userEvent.setup();
+    const chatId = 'chat_cccc1111222233334444';
+
+    const pendingSugg1: chatApi.ChatSelectionSuggestion = {
+      id: 'sugg_proj_conc_1',
+      chat_id: chatId,
+      turn_id: 'turn_proj_conc_asst_1',
+      home_kind: 'project',
+      project_id: 'proj_seminar_01',
+      status: 'pending',
+      work_id: 'work_canal',
+      work_title: 'Quiet Canal Notes',
+      unit_id: 'unit_canal',
+      unit_title: 'Chapter One',
+      passage_id: 'pass_canal',
+      pointer_handle: 'pp_111111111111111111111111',
+      ai_permission: 'local_only',
+      pointer_only: true,
+      reason: 'First passage.',
+      available_locally: true,
+      unavailable_reason: null,
+      preview_text: 'First project preview.',
+      char_count: 22,
+      block_count: 1,
+      locator: { kind: 'page', display: 'p. 14', value: '14' },
+      attribution: 'Mira Vance',
+      warnings: [],
+      read_url: '/read/pass_canal',
+      bookshare_reader_url: null,
+      bookshare_id: null,
+      selection_id: null,
+      receipt_id: null,
+      selection_url: null,
+      citation_url: null,
+      provenance: null,
+      dismiss_reason: null,
+      suggestion_work_record_entry_id: 'wr_sugg_1',
+      suggestion_work_record_seq: 3,
+      decision_work_record_entry_id: null,
+      decision_work_record_seq: null,
+      work_record_entry_id: 'wr_sugg_1',
+      work_record_seq: 3,
+      created_at: '2026-12-07T15:00:00Z',
+      decided_at: null,
+    };
+    const pendingSugg2: chatApi.ChatSelectionSuggestion = {
+      ...pendingSugg1,
+      id: 'sugg_proj_conc_2',
+      work_id: 'work_cedar',
+      work_title: 'Cedar Bridge',
+      preview_text: 'Second project preview.',
+    };
+    const confirmedSugg1: chatApi.ChatSelectionSuggestion = {
+      ...pendingSugg1,
+      status: 'confirmed',
+      decided_at: '2026-12-07T15:01:00Z',
+      selection_id: 'sel_proj_conc_01',
+      selection_url: '/selections/sel_proj_conc_01',
+      provenance: 'suggested by the assistant, accepted by the author',
+      decision_work_record_entry_id: 'wr_conf_conc_1',
+      decision_work_record_seq: 5,
+      work_record_entry_id: 'wr_conf_conc_1',
+      work_record_seq: 5,
+    };
+    const dismissedSugg2: chatApi.ChatSelectionSuggestion = {
+      ...pendingSugg2,
+      status: 'dismissed',
+      decided_at: '2026-12-07T15:01:30Z',
+      decision_work_record_entry_id: 'wr_dis_conc_2',
+      decision_work_record_seq: 6,
+      work_record_entry_id: 'wr_dis_conc_2',
+      work_record_seq: 6,
+    };
+
+    const tUser1 = makeTurn({
+      id: 'turn_proj_conc_user_1',
+      chat_id: chatId,
+      turn_index: 1,
+      role: 'user',
+      content: 'Suggest two passages.',
+      work_record_seq: 2,
+    });
+    const tAsst1 = makeTurn({
+      id: 'turn_proj_conc_asst_1',
+      chat_id: chatId,
+      turn_index: 2,
+      role: 'assistant',
+      parent_turn_id: tUser1.id,
+      content: 'Two project suggestions ready.',
+      work_record_seq: 4,
+      suggested_selections: [pendingSugg1, pendingSugg2],
+    });
+    const initialChat = makeChatDetail({
+      id: chatId,
+      title: 'Concurrent Project Chat',
+      turns: [tUser1, tAsst1],
+      all_turns: [tUser1, tAsst1],
+      latest_path_turn_ids: [tUser1.id, tAsst1.id],
+      turn_count: 2,
+      latest_path_turn_count: 2,
+      recorded_turn_count: 2,
+      updated_at: '2026-12-07T15:00:00Z',
+    });
+
+    // Deliberately stale chat snapshot for Card 1 confirm (Card 2 still pending, Turns 3-4 missing).
+    const staleConfirmChat = makeChatDetail({
+      ...initialChat,
+      turns: [tUser1, { ...tAsst1, suggested_selections: [confirmedSugg1, pendingSugg2] }],
+      all_turns: [tUser1, { ...tAsst1, suggested_selections: [confirmedSugg1, pendingSugg2] }],
+      updated_at: '2026-12-07T15:01:00Z',
+    });
+    const dismissChat = makeChatDetail({
+      ...initialChat,
+      turns: [tUser1, { ...tAsst1, suggested_selections: [pendingSugg1, dismissedSugg2] }],
+      all_turns: [tUser1, { ...tAsst1, suggested_selections: [pendingSugg1, dismissedSugg2] }],
+      updated_at: '2026-12-07T15:01:30Z',
+    });
+
+    const tUser2 = makeTurn({
+      id: 'turn_proj_conc_user_2',
+      chat_id: chatId,
+      turn_index: 3,
+      role: 'user',
+      parent_turn_id: tAsst1.id,
+      content: 'Follow-up in project chat.',
+      work_record_seq: 7,
+    });
+    const tAsst2 = makeTurn({
+      id: 'turn_proj_conc_asst_2',
+      chat_id: chatId,
+      turn_index: 4,
+      role: 'assistant',
+      parent_turn_id: tUser2.id,
+      content: 'Project follow-up reply that must remain visible.',
+      work_record_seq: 8,
+    });
+    const afterFollowUpChat = makeChatDetail({
+      ...initialChat,
+      turns: [
+        tUser1,
+        { ...tAsst1, suggested_selections: [pendingSugg1, dismissedSugg2] },
+        tUser2,
+        tAsst2,
+      ],
+      all_turns: [
+        tUser1,
+        { ...tAsst1, suggested_selections: [pendingSugg1, dismissedSugg2] },
+        tUser2,
+        tAsst2,
+      ],
+      latest_path_turn_ids: [tUser1.id, tAsst1.id, tUser2.id, tAsst2.id],
+      turn_count: 4,
+      latest_path_turn_count: 4,
+      recorded_turn_count: 4,
+      updated_at: '2026-12-07T15:02:00Z',
+    });
+
+    const ws = makeWorkspace({ active_chat: initialChat, chats: [initialChat] });
+    let resolveConfirm!: (value: chatApi.ProjectChatSuggestionDecisionResult) => void;
+    const deferredConfirm = new Promise<chatApi.ProjectChatSuggestionDecisionResult>((res) => {
+      resolveConfirm = res;
+    });
+
+    vi.spyOn(chatApi, 'apiGetProjectChatWorkspace').mockResolvedValue(ws);
+    vi.spyOn(chatApi, 'apiGetProjectChat').mockResolvedValue(initialChat);
+    vi.spyOn(chatApi, 'apiConfirmProjectChatSuggestion').mockReturnValueOnce(deferredConfirm);
+    vi.spyOn(chatApi, 'apiDismissProjectChatSuggestion').mockResolvedValueOnce({
+      ok: true,
+      status: 'dismissed',
+      already_decided: false,
+      message: 'Dismissed suggested selection.',
+      suggestion: dismissedSugg2,
+      selection: null,
+      chat: dismissChat,
+    });
+    vi.spyOn(chatApi, 'apiStreamProjectChatMessage').mockImplementationOnce(
+      async (_pid, _cid, _opts, onEvent) => {
+        onEvent({
+          type: 'done',
+          request_id: 'req_proj_conc_follow',
+          chat: afterFollowUpChat,
+          user_turn: tUser2,
+          assistant_turn: tAsst2,
+          budget: ws.budget,
+        });
+      },
+    );
+
+    renderProjectChat(`/projects/proj_seminar_01/chat/${chatId}`);
+    await screen.findByText('Two project suggestions ready.');
+
+    // 1. Confirm Card 1 (stays in flight).
+    await user.click(screen.getByRole('button', { name: /Confirm selection: Quiet Canal Notes/i }));
+
+    // 2. Dismiss Card 2 (resolves first).
+    await user.click(
+      screen.getByRole('button', { name: /Dismiss suggested selection: Cedar Bridge/i }),
+    );
+    await screen.findByText(/Recorded in project work record \(#6\)\./i);
+
+    // 3. Send a new turn while Card 1's confirm is still in flight.
+    const composer = screen.getByLabelText('Message');
+    await user.type(composer, 'Follow-up in project chat.');
+    await user.click(screen.getByRole('button', { name: 'Send' }));
+    await screen.findByText('Project follow-up reply that must remain visible.');
+
+    // 4. Resolve Card 1's older snapshot — Card 1 becomes confirmed, Card 2 STAYS dismissed,
+    //    AND Turns 3-4 STAY visible!
+    resolveConfirm({
+      ok: true,
+      status: 'confirmed',
+      already_decided: false,
+      message: 'Saved Selection as yours.',
+      suggestion: confirmedSugg1,
+      selection: { id: 'sel_proj_conc_01' },
+      chat: staleConfirmChat,
+    });
+
+    await screen.findByRole('link', { name: /Open saved selection: Quiet Canal Notes/i });
+    expect(screen.getByText(/Recorded in project work record \(#6\)\./i)).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: /Dismiss suggested selection: Cedar Bridge/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByText('Project follow-up reply that must remain visible.'),
+    ).toBeInTheDocument();
+  });
 });

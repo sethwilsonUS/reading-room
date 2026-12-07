@@ -615,6 +615,100 @@ export function parseChatSelectionSuggestions(raw: unknown): ChatSelectionSugges
   return out;
 }
 
+function replaceSuggestionInList(
+  suggestions: ChatSelectionSuggestion[] | undefined,
+  updated: ChatSelectionSuggestion,
+): ChatSelectionSuggestion[] | undefined {
+  if (!suggestions || suggestions.length === 0) return suggestions;
+  let changed = false;
+  const next = suggestions.map((item) => {
+    if (item.id !== updated.id) return item;
+    if (item.status !== 'pending' && updated.status === 'pending') return item;
+    changed = true;
+    return updated;
+  });
+  return changed ? next : suggestions;
+}
+
+export function mergeSuggestionDecisionIntoPrivateChat(
+  prev: PrivateChatDetail,
+  updatedSuggestion: ChatSelectionSuggestion,
+  incomingChat: PrivateChatDetail,
+): PrivateChatDetail {
+  if (prev.id !== incomingChat.id) return prev;
+  const nextTurns = prev.turns.map((turn) => {
+    const nextSuggs = replaceSuggestionInList(turn.suggested_selections, updatedSuggestion);
+    return nextSuggs === turn.suggested_selections
+      ? turn
+      : { ...turn, suggested_selections: nextSuggs };
+  });
+  const nextPending = prev.pending_continuation
+    ? (() => {
+        const nextSuggs = replaceSuggestionInList(
+          prev.pending_continuation.suggested_selections,
+          updatedSuggestion,
+        );
+        return nextSuggs === prev.pending_continuation.suggested_selections
+          ? prev.pending_continuation
+          : { ...prev.pending_continuation, suggested_selections: nextSuggs };
+      })()
+    : prev.pending_continuation;
+  const nextUpdatedAt =
+    incomingChat.updated_at > prev.updated_at ? incomingChat.updated_at : prev.updated_at;
+  return {
+    ...prev,
+    updated_at: nextUpdatedAt,
+    turns: nextTurns,
+    pending_continuation: nextPending,
+  };
+}
+
+export function mergeSuggestionDecisionIntoProjectChat(
+  prev: ProjectChatDetail,
+  updatedSuggestion: ChatSelectionSuggestion,
+  incomingChat: ProjectChatDetail,
+): ProjectChatDetail {
+  if (prev.id !== incomingChat.id) return prev;
+  const updateTurnList = (turns: ProjectChatTurn[]) =>
+    turns.map((turn) => {
+      const nextSuggs = replaceSuggestionInList(turn.suggested_selections, updatedSuggestion);
+      return nextSuggs === turn.suggested_selections
+        ? turn
+        : { ...turn, suggested_selections: nextSuggs };
+    });
+  const nextTurns = updateTurnList(prev.turns);
+  const nextAllTurns = updateTurnList(prev.all_turns);
+  const nextPending = prev.pending_continuation
+    ? (() => {
+        const nextSuggs = replaceSuggestionInList(
+          prev.pending_continuation.suggested_selections,
+          updatedSuggestion,
+        );
+        return nextSuggs === prev.pending_continuation.suggested_selections
+          ? prev.pending_continuation
+          : { ...prev.pending_continuation, suggested_selections: nextSuggs };
+      })()
+    : prev.pending_continuation;
+  const nextUpdatedAt =
+    incomingChat.updated_at > prev.updated_at ? incomingChat.updated_at : prev.updated_at;
+  const nextBelongsToWorkRecord =
+    prev.belongs_to_work_record || incomingChat.belongs_to_work_record;
+  const nextDeletable = prev.deletable && incomingChat.deletable;
+  const nextDeleteBlockedReason = nextDeletable
+    ? ''
+    : prev.delete_blocked_reason || incomingChat.delete_blocked_reason;
+  return {
+    ...prev,
+    updated_at: nextUpdatedAt,
+    belongs_to_work_record: nextBelongsToWorkRecord,
+    deletable: nextDeletable,
+    delete_blocked_reason: nextDeleteBlockedReason,
+    turns: nextTurns,
+    all_turns: nextAllTurns,
+    pending_continuation: nextPending,
+  };
+}
+
 function parseChatCitationDraftComponent(raw: unknown): ChatCitationDraftComponent | null {
   if (!isRecord(raw)) return null;
   return {

@@ -11,15 +11,17 @@ import contextlib
 import copy
 import hashlib
 import json
+import os
 import re
 import sqlite3
+import tempfile
 from pathlib import Path
 from typing import Any
 
 from . import block_records, citations
 from .ai_policy import reject_json_constant, validate_json_depth
 from .local_server import local_base_url
-from .storage import append_jsonl, digest, jsonl, now, open_sqlite, stable, uid, writer
+from .storage import append_jsonl, digest, fsync_dir, jsonl, now, open_sqlite, stable, uid, writer
 
 from .work_record.models import SELECTION_SUGGESTED_ACCEPTED_PROVENANCE
 
@@ -418,6 +420,57 @@ def _selection_links(lib, unit_id, selection_id):
             'local_citation': base + '/cite/selection/' + selection_id}
 
 
+def _persist_selection_provenance_locked(
+    lib,
+    selection_id: str,
+    provenance: dict[str, Any],
+) -> bool:
+    """Persist ``provenance`` onto an existing selection row in ``selections.jsonl`` atomically.
+
+    Caller must hold ``writer(lib.state)``. Existing fields on the matching row and all other
+    rows in ``selections.jsonl`` are preserved intact; if the matching row already carries a
+    recorded ``provenance`` mapping, it is left unchanged and ``False`` is returned.
+    """
+    sel_path = lib.state / 'selections.jsonl'
+    if sel_path.is_symlink() or not sel_path.is_file():
+        return False
+    raw_lines = sel_path.read_text(encoding='utf-8').splitlines()
+    out_lines: list[str] = []
+    updated = False
+    for raw_line in raw_lines:
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        try:
+            row = json.loads(stripped)
+        except json.JSONDecodeError:
+            out_lines.append(raw_line)
+            continue
+        if isinstance(row, dict) and row.get('id') == selection_id:
+            if isinstance(row.get('provenance'), dict):
+                return False
+            patched = {**row, 'provenance': copy.deepcopy(provenance)}
+            out_lines.append(json.dumps(patched, ensure_ascii=False))
+            updated = True
+        else:
+            out_lines.append(raw_line)
+    if not updated:
+        return False
+    sel_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix='.' + sel_path.name, dir=sel_path.parent)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            f.write('\n'.join(out_lines) + '\n')
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, sel_path)
+        fsync_dir(sel_path.parent)
+    finally:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+    return True
+
+
 def create_selection(
     lib,
     unit_id,
@@ -460,12 +513,15 @@ def create_selection(
             if not result['available']:
                 raise ValueError(result['error'])
             if cleaned_provenance is not None and not isinstance(result.get('provenance'), dict):
-                result = {**result, 'provenance': copy.deepcopy(cleaned_provenance)}
-                if isinstance(result.get('quotation_receipt'), dict):
-                    result['quotation_receipt'] = {
-                        **result['quotation_receipt'],
-                        'provenance': copy.deepcopy(cleaned_provenance),
-                    }
+                if _persist_selection_provenance_locked(lib, selection_id, cleaned_provenance):
+                    result = selection(lib, selection_id)
+                else:
+                    result = {**result, 'provenance': copy.deepcopy(cleaned_provenance)}
+                    if isinstance(result.get('quotation_receipt'), dict):
+                        result['quotation_receipt'] = {
+                            **result['quotation_receipt'],
+                            'provenance': copy.deepcopy(cleaned_provenance),
+                        }
             recovered = work_records.recover_pending_selection_activity_locked(
                 lib,
                 project_id,

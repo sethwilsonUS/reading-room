@@ -23,6 +23,7 @@ import {
   apiSetPrivateChatLevel,
   apiStreamChatMessage,
   apiStreamContinueChat,
+  mergeSuggestionDecisionIntoPrivateChat,
   type ChatContinueAction,
   type ChatLevelOptionKind,
   type ChatOutgoingPrompt,
@@ -183,6 +184,20 @@ function mergeChatIntoList(
   return [summary, ...filtered].sort((a, b) => b.updated_at.localeCompare(a.updated_at));
 }
 
+function mergeSuggestionChatIntoList(
+  list: PrivateChatSummary[],
+  updated: PrivateChatDetail,
+): PrivateChatSummary[] {
+  const existing = list.find((item) => item.id === updated.id);
+  if (!existing) return mergeChatIntoList(list, updated);
+  const nextSummary: PrivateChatSummary = {
+    ...existing,
+    updated_at: updated.updated_at > existing.updated_at ? updated.updated_at : existing.updated_at,
+  };
+  const filtered = list.filter((item) => item.id !== updated.id);
+  return [nextSummary, ...filtered].sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+}
+
 function chatLabelDisambiguator(chat: PrivateChatSummary, allChats: PrivateChatSummary[]): string {
   const duplicateCount = allChats.filter((item) => item.title === chat.title).length;
   if (duplicateCount <= 1) return chat.title;
@@ -311,10 +326,27 @@ export function ChatPage() {
         const result = await apiConfirmPrivateChatSuggestion(targetChatId, sugg.id);
         if (!mountedRef.current) return;
         setWorkspace((prev) =>
-          prev ? { ...prev, chats: mergeChatIntoList(prev.chats, result.chat) } : prev,
+          prev
+            ? {
+                ...prev,
+                chats: mergeSuggestionChatIntoList(prev.chats, result.chat),
+                active_chat:
+                  prev.active_chat && prev.active_chat.id === targetChatId
+                    ? mergeSuggestionDecisionIntoPrivateChat(
+                        prev.active_chat,
+                        result.suggestion,
+                        result.chat,
+                      )
+                    : prev.active_chat,
+              }
+            : prev,
         );
         if (isStillViewingTarget()) {
-          setActiveChat(result.chat);
+          setActiveChat((prev) =>
+            prev && prev.id === targetChatId
+              ? mergeSuggestionDecisionIntoPrivateChat(prev, result.suggestion, result.chat)
+              : prev,
+          );
           announceStatus(
             result.message ||
               'Saved Selection as yours (suggested by the assistant, accepted by the author).',
@@ -351,10 +383,27 @@ export function ChatPage() {
         const result = await apiDismissPrivateChatSuggestion(targetChatId, sugg.id);
         if (!mountedRef.current) return;
         setWorkspace((prev) =>
-          prev ? { ...prev, chats: mergeChatIntoList(prev.chats, result.chat) } : prev,
+          prev
+            ? {
+                ...prev,
+                chats: mergeSuggestionChatIntoList(prev.chats, result.chat),
+                active_chat:
+                  prev.active_chat && prev.active_chat.id === targetChatId
+                    ? mergeSuggestionDecisionIntoPrivateChat(
+                        prev.active_chat,
+                        result.suggestion,
+                        result.chat,
+                      )
+                    : prev.active_chat,
+              }
+            : prev,
         );
         if (isStillViewingTarget()) {
-          setActiveChat(result.chat);
+          setActiveChat((prev) =>
+            prev && prev.id === targetChatId
+              ? mergeSuggestionDecisionIntoPrivateChat(prev, result.suggestion, result.chat)
+              : prev,
+          );
           announceStatus(result.message || 'Dismissed suggested selection.');
         }
       } catch (err) {

@@ -1073,48 +1073,40 @@ _CITATION_WORDING_KEYS: frozenset[str] = frozenset({
     'quotation',
     'excerpt',
     'segment_notes',
+    '_segment_warning_notes',
     'text',
     'content',
     'snippet',
     'blocks',
 })
 
+_CITATION_PROSE_EVIDENCE_KEYS: frozenset[str] = frozenset({
+    'evidence',
+    'edition_evidence',
+    'notes',
+})
+
 
 def _strip_source_wording_from_citation_tool_output(payload: Mapping[str, Any]) -> dict[str, Any]:
-    """Strip source-prose fields from ``draft_citation`` tool output so citation drafting
-    cannot leak reading prose (for example under ``forbid_reading=True``)."""
+    """Recursively strip source-prose, evidence, and witness-note fields from
+    ``draft_citation`` tool output so citation drafting cannot leak reading prose at any
+    nesting depth (for example under ``forbid_reading=True``)."""
     cleaned = copy.deepcopy(dict(payload))
 
-    def _clean_obj(obj: dict[str, Any]) -> None:
-        for key in list(obj.keys()):
-            if key in _CITATION_WORDING_KEYS:
-                obj.pop(key, None)
+    def _clean_node(node: Any) -> None:
+        if isinstance(node, list):
+            for item in node:
+                _clean_node(item)
+            return
+        if not isinstance(node, dict):
+            return
+        for key in list(node.keys()):
+            if key in _CITATION_WORDING_KEYS or key in _CITATION_PROSE_EVIDENCE_KEYS:
+                node.pop(key, None)
+        for val in node.values():
+            _clean_node(val)
 
-        prov = obj.get('provenance')
-        if isinstance(prov, dict):
-            for pval in prov.values():
-                if isinstance(pval, dict):
-                    pval.pop('evidence', None)
-
-        loc = obj.get('locator')
-        if isinstance(loc, dict):
-            loc.pop('evidence', None)
-
-        rcpt = obj.get('quotation_receipt')
-        if isinstance(rcpt, dict):
-            for rkey in ('quotation', 'excerpt', 'text', 'snippet'):
-                rcpt.pop(rkey, None)
-            rcpt_cite = rcpt.get('citation')
-            if isinstance(rcpt_cite, dict):
-                _clean_obj(rcpt_cite)
-
-        comps = obj.get('component_citations')
-        if isinstance(comps, list):
-            for comp in comps:
-                if isinstance(comp, dict):
-                    _clean_obj(comp)
-
-    _clean_obj(cleaned)
+    _clean_node(cleaned)
     return cleaned
 
 
@@ -2898,17 +2890,10 @@ def execute_research_tool(
                 else None
             )
 
-            def _strip_selection_side_wording(obj: Any, *, keep_quotation: bool) -> Any:
+            def _strip_selection_side_wording(obj: Any) -> Any:
                 if not isinstance(obj, Mapping):
                     return obj
-                out = copy.deepcopy(dict(obj))
-                loc_val = out.get('locator')
-                if isinstance(loc_val, dict):
-                    loc_val.pop('evidence', None)
-                if not keep_quotation:
-                    for rk in ('quotation', 'excerpt', 'text', 'snippet'):
-                        out.pop(rk, None)
-                return out
+                return _strip_source_wording_from_citation_tool_output(obj)
 
             sanitized_items: list[dict[str, Any]] = []
             for raw_sel in raw_selections:
@@ -2973,12 +2958,9 @@ def execute_research_tool(
                         remaining_total_blocks = max(0, remaining_total_blocks - used_blocks)
 
                 raw_loc = bounded_sel.get('locator') or bounded_sel.get('citation_locator')
-                safe_loc = copy.deepcopy(dict(raw_loc)) if isinstance(raw_loc, Mapping) else raw_loc
-                if isinstance(safe_loc, dict):
-                    safe_loc.pop('evidence', None)
+                safe_loc = _strip_selection_side_wording(raw_loc)
                 safe_receipt = _strip_selection_side_wording(
                     bounded_sel.get('quotation_receipt'),
-                    keep_quotation=False,
                 )
 
                 item_out: dict[str, Any] = {
