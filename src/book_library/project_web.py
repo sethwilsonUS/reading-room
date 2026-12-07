@@ -75,6 +75,16 @@ def register_project_routes(app, library, page, form, call, identifier):
 
     def parse_activity_rules(data: dict[str, str]) -> tuple[dict[str, Any] | None, dict[str, bool] | None]:
         has_json = 'ai_activity_rules' in data
+        allowed_fields = {f'activity_{key}' for key in ACTIVITY_RULE_KEYS}
+        unknown_fields = sorted(
+            field for field in data if field.startswith('activity_') and field not in allowed_fields
+        )
+        if unknown_fields:
+            raise HTTPException(
+                400,
+                f"Unsupported activity rule field(s): {', '.join(unknown_fields)}. "
+                f"Supported fields: {', '.join(sorted(allowed_fields))}.",
+            )
         individual: dict[str, bool] = {}
         for key in ACTIVITY_RULE_KEYS:
             field_name = f'activity_{key}'

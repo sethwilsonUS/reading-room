@@ -670,3 +670,10 @@ def test_cli_activity_rules_citation_style_syllabus_statement_and_agent_guard(tm
     ):
         with pytest.raises(PolicyRefusalError):
             _cmd(root, *bad_args)
+
+    # CLI help explicitly distinguishes JSON replacement from partial individual flags on both course and project.
+    subparsers_action = next(a for a in parser()._actions if hasattr(a, 'choices') and isinstance(a.choices, dict) and 'project' in a.choices)
+    for cmd_name in ('course', 'project'):
+        help_text = ' '.join(subparsers_action.choices[cmd_name].format_help().split())
+        assert 'replaces stored' in help_text
+        assert 'reverts omitted keys to defaults' in help_text

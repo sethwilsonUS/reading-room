@@ -512,6 +512,34 @@ def test_web_routes_for_activity_rules_citation_style_syllabus_and_overrides(pro
     assert action(client, f'/courses/{cid}/update', {'ai_activity_rules': ''}).status_code == 400
     assert action(client, f'/courses/{cid}/update', {'activity_outlining': 'maybe'}).status_code == 400
     assert action(client, f'/courses/{cid}/update', {'activity_outlining': 'allow\n'}).status_code == 400
+    # Unknown individual activity_* field typos must fail closed with HTTP 400 (never silently ignored).
+    bad_course_typo = action(client, f'/courses/{cid}/update', {'activity_writing_paper_txt': 'disallow'})
+    assert bad_course_typo.status_code == 400
+    assert 'Unsupported activity rule field' in bad_course_typo.text
+    bad_proj_typo = action(client, f"/projects/{cproj['id']}/update", {'activity_writing_paper_txt': 'disallow'})
+    assert bad_proj_typo.status_code == 400
+    assert 'Unsupported activity rule field' in bad_proj_typo.text
+    assert action(client, '/courses', {
+        'term': 'Fall 2027',
+        'title': 'Typo Course',
+        'activity_unknown_rule': 'disallow',
+    }).status_code == 400
+    assert action(client, '/projects', {
+        'title': 'Typo Project',
+        'parent': 'standalone',
+        'activity_unknown_rule': 'disallow',
+    }).status_code == 400
+    # Partial update without activity_* fields preserves existing activity rules.
+    renamed_course = page_data(
+        action(client, f'/courses/{cid}/update', {'title': 'Ethics Seminar Renamed'}),
+        'course',
+    )['course']
+    assert renamed_course['ai_activity_rules'] == {
+        'brainstorming_and_qa': True,
+        'outlining': False,
+        'draft_feedback': True,
+        'writing_paper_text': False,
+    }
     assert action(client, f'/courses/{cid}/update', {
         'ai_activity_rules': '{"outlining": true}',
         'activity_outlining': 'disallow',

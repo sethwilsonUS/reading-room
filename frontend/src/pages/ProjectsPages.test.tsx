@@ -1012,10 +1012,22 @@ describe('Courses and Projects pages', () => {
               syllabus_ai_statement: String(fields.syllabus_ai_statement ?? ''),
               ai_policy: String(fields.syllabus_ai_statement ?? ''),
               ai_activity_rules: {
-                brainstorming_and_qa: fields.activity_brainstorming_and_qa === 'allow',
-                outlining: fields.activity_outlining === 'allow',
-                draft_feedback: fields.activity_draft_feedback === 'allow',
-                writing_paper_text: fields.activity_writing_paper_text === 'allow',
+                brainstorming_and_qa:
+                  fields.activity_brainstorming_and_qa !== undefined
+                    ? fields.activity_brainstorming_and_qa === 'allow'
+                    : true,
+                outlining:
+                  fields.activity_outlining !== undefined
+                    ? fields.activity_outlining === 'allow'
+                    : false,
+                draft_feedback:
+                  fields.activity_draft_feedback !== undefined
+                    ? fields.activity_draft_feedback === 'allow'
+                    : true,
+                writing_paper_text:
+                  fields.activity_writing_paper_text !== undefined
+                    ? fields.activity_writing_paper_text === 'allow'
+                    : false,
               },
             },
             message: 'Saved course “Ethics Seminar”.',
@@ -1051,11 +1063,223 @@ describe('Courses and Projects pages', () => {
       syllabus_ai_statement:
         'Brainstorming and outlining are allowed; writing text is not allowed.',
       citation_style: 'chicago_18',
-      activity_brainstorming_and_qa: 'allow',
       activity_outlining: 'allow',
-      activity_draft_feedback: 'allow',
-      activity_writing_paper_text: 'disallow',
     });
+    // Unchanged activity rules are omitted so concurrent edits to sibling rules are never clobbered.
+    expect(requests[0].fields).not.toHaveProperty('activity_brainstorming_and_qa');
+    expect(requests[0].fields).not.toHaveProperty('activity_draft_feedback');
+    expect(requests[0].fields).not.toHaveProperty('activity_writing_paper_text');
+  });
+
+  it('surfaces Course forbid_all_ai and forbid_proofreading on the Course detail form and omits unchanged activity rules on title-only saves', async () => {
+    const coursePage: UiPage = {
+      page: 'course',
+      title: 'Strict Seminar (Spring 2027)',
+      nav: 'projects',
+      data: {
+        course: {
+          id: 'course_strict',
+          term: 'Spring 2027',
+          title: 'Strict Seminar',
+          ai_policy: 'All AI is prohibited.',
+          syllabus_ai_statement: 'All AI is prohibited.',
+          ai_policy_restrictions: {
+            forbid_all_ai: true,
+            forbid_proofreading: true,
+          },
+          citation_style: 'chicago_18',
+          citation_style_label: 'Chicago 18 notes-bibliography',
+          ai_activity_rules: {
+            brainstorming_and_qa: true,
+            outlining: false,
+            draft_feedback: true,
+            writing_paper_text: false,
+          },
+          archived: false,
+          reading_list: [],
+        },
+        projects: [],
+        message: '',
+        error: '',
+      },
+    };
+    const { requests } = renderPage(
+      <CourseDetailPage />,
+      coursePage,
+      '/courses/course_strict',
+      (_path, fields) =>
+        Response.json({
+          ...coursePage,
+          data: {
+            ...coursePage.data,
+            course: {
+              ...(coursePage.data.course as Record<string, unknown>),
+              title: String(fields.title ?? 'Strict Seminar'),
+            },
+            message: `Saved course “${String(fields.title ?? 'Strict Seminar')}”.`,
+          },
+        }),
+    );
+
+    const activityGroup = screen.getByRole('group', { name: 'Chat-activity rules' });
+    expect(within(activityGroup).getByText(/All AI disabled in code/i)).toBeInTheDocument();
+    expect(within(activityGroup).getAllByText('Effective: Not allowed')).toHaveLength(4);
+    expect(within(activityGroup).queryByText('Allowed', { selector: '.policy-badge' })).toBeNull();
+
+    // Underlying Course radio choices remain distinct and editable.
+    const brainstormingGroup = within(activityGroup).getByRole('group', {
+      name: 'Brainstorming and Q&A',
+    });
+    expect(within(brainstormingGroup).getByRole('radio', { name: 'Allowed' })).toBeChecked();
+
+    // Saving a title-only change sends zero activity_* fields.
+    fireEvent.change(screen.getByLabelText('Course title'), {
+      target: { value: 'Strict Seminar Updated' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Save course details' }));
+    await waitFor(() =>
+      expect(screen.getByRole('status')).toHaveTextContent(
+        'Saved course “Strict Seminar Updated”.',
+      ),
+    );
+    expect(requests).toHaveLength(1);
+    expect(requests[0].fields.title).toBe('Strict Seminar Updated');
+    expect(Object.keys(requests[0].fields).filter((key) => key.startsWith('activity_'))).toEqual(
+      [],
+    );
+  });
+
+  it('keeps Project narrowing radios mounted with preserved focus on Course-disallowed rules and sends only changed activity rules', async () => {
+    const projectPage: UiPage = {
+      page: 'project',
+      title: 'Seminar Paper',
+      nav: 'projects',
+      data: {
+        project: {
+          id: 'project_narrow',
+          title: 'Seminar Paper',
+          description: '',
+          parent_type: 'course',
+          parent_id: 'course_1',
+          parent_title: 'Ethics Seminar',
+          parent_term: 'Spring 2027',
+          course_ai_policy: 'No outlining or drafting.',
+          syllabus_ai_statement: 'No outlining or drafting.',
+          ai_policy: '',
+          course_ai_activity_rules: {
+            brainstorming_and_qa: true,
+            outlining: false,
+            draft_feedback: true,
+            writing_paper_text: false,
+          },
+          ai_activity_rules: {
+            brainstorming_and_qa: true,
+            outlining: true,
+            draft_feedback: true,
+            writing_paper_text: false,
+          },
+          inherited_ai_activity_rules: {
+            brainstorming_and_qa: true,
+            outlining: false,
+            draft_feedback: true,
+            writing_paper_text: false,
+          },
+          effective_ai_activity_rules: {
+            brainstorming_and_qa: true,
+            outlining: false,
+            draft_feedback: true,
+            writing_paper_text: false,
+          },
+          ai_activity_rule_sources: {
+            brainstorming_and_qa: 'course',
+            outlining: 'course',
+            draft_feedback: 'course',
+            writing_paper_text: 'course_and_project',
+          },
+          effective_ai_policy_restrictions: {},
+          ai_policy_restriction_sources: {},
+          active_ai_policy_overrides: [],
+          effective_citation_style: 'chicago_18',
+          effective_citation_style_label: 'Chicago 18 notes-bibliography',
+          citation_style_source: 'course',
+          archived: false,
+        },
+        usage_entries: [],
+        work_record: {},
+        quotation_acknowledgments: [],
+        pre_submission_report: null,
+        produced_fingerprint: null,
+        fingerprint_verification: null,
+        message: '',
+        error: '',
+      },
+    };
+    const { requests } = renderPage(
+      <ProjectDetailPage />,
+      projectPage,
+      '/projects/project_narrow',
+      (_path, fields) =>
+        Response.json({
+          ...projectPage,
+          data: {
+            ...projectPage.data,
+            project: {
+              ...(projectPage.data.project as Record<string, unknown>),
+              title: String(fields.title ?? 'Seminar Paper'),
+            },
+            message: `Saved project “${String(fields.title ?? 'Seminar Paper')}”.`,
+          },
+        }),
+    );
+
+    const activityGroup = screen.getByRole('group', { name: 'Chat-activity rules' });
+    const writingGroup = within(activityGroup).getByRole('group', {
+      name: 'Writing text for your paper',
+    });
+    const followCourseRadio = within(writingGroup).getByRole('radio', {
+      name: 'Follow Course (Not allowed)',
+    });
+    const projectDisallowRadio = within(writingGroup).getByRole('radio', {
+      name: 'Not allowed in this project',
+    });
+    expect(projectDisallowRadio).toBeChecked();
+
+    // Selecting "Follow Course (Not allowed)" keeps both radios mounted and preserves keyboard focus.
+    followCourseRadio.focus();
+    fireEvent.click(followCourseRadio);
+    expect(followCourseRadio).toBeChecked();
+    expect(document.activeElement).toBe(followCourseRadio);
+    expect(projectDisallowRadio).toBeInTheDocument();
+
+    // Toggling back before saving restores the original choice; a title-only save sends zero activity_* fields.
+    fireEvent.click(projectDisallowRadio);
+    expect(projectDisallowRadio).toBeChecked();
+    fireEvent.change(screen.getByLabelText('Project title'), {
+      target: { value: 'Seminar Paper Revised' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Save project details' }));
+    await waitFor(() =>
+      expect(screen.getByRole('status')).toHaveTextContent(
+        'Saved project “Seminar Paper Revised”.',
+      ),
+    );
+    expect(requests).toHaveLength(1);
+    expect(Object.keys(requests[0].fields).filter((key) => key.startsWith('activity_'))).toEqual(
+      [],
+    );
+
+    // Author currently following Course on Outlining can record an independent project-level prohibition.
+    const outliningGroup = within(activityGroup).getByRole('group', { name: 'Outlining' });
+    const outliningDisallow = within(outliningGroup).getByRole('radio', {
+      name: 'Not allowed in this project',
+    });
+    fireEvent.click(outliningDisallow);
+    fireEvent.click(screen.getByRole('button', { name: 'Save project details' }));
+    await waitFor(() => expect(requests).toHaveLength(2));
+    expect(requests[1].fields).toMatchObject({ activity_outlining: 'disallow' });
+    expect(requests[1].fields).not.toHaveProperty('activity_brainstorming_and_qa');
+    expect(requests[1].fields).not.toHaveProperty('activity_draft_feedback');
+    expect(requests[1].fields).not.toHaveProperty('activity_writing_paper_text');
   });
 
   it('displays Course/Project/override levels on Project page, prevents broadening, and supports activity-rule overrides', async () => {

@@ -434,6 +434,19 @@ function activityRuleFormFields(rules: ActivityRuleMap): Record<string, string> 
   };
 }
 
+function changedActivityRuleFormFields(
+  draft: ActivityRuleMap,
+  saved: ActivityRuleMap,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const def of ACTIVITY_RULE_DEFS) {
+    if (draft[def.key] !== saved[def.key]) {
+      out[`activity_${def.key}`] = draft[def.key] ? 'allow' : 'disallow';
+    }
+  }
+  return out;
+}
+
 function policyLevelLabel(source: string): string {
   if (source === 'course') return 'Course';
   if (source === 'project') return 'Project';
@@ -505,10 +518,11 @@ function ActivityRulesFieldset({
           const shownSource = effectiveSources ? effectiveSources[rule.key] : defaultSource;
           const descId = `${idPrefix}-${rule.key}-desc`;
           const metaId = `${idPrefix}-${rule.key}-meta`;
-          const lockedByCourse =
-            mode === 'course_project' && !courseAllowed && draftAllowed === true;
-          const redundantProjectNarrowing =
-            mode === 'course_project' && !courseAllowed && draftAllowed === false;
+          const courseLockNoteId = `${idPrefix}-${rule.key}-lock-note`;
+          const courseDisallowed = mode === 'course_project' && !courseAllowed;
+          const radioDescribedBy = courseDisallowed
+            ? `${metaId} ${descId} ${courseLockNoteId}`
+            : `${metaId} ${descId}`;
 
           return (
             <fieldset key={rule.key} className="policy-rule-card">
@@ -517,7 +531,7 @@ function ActivityRulesFieldset({
                 <span
                   className={`policy-badge ${shownEffective ? 'policy-badge-allowed' : 'policy-badge-disallowed'}`}
                 >
-                  {mode === 'course'
+                  {mode === 'course' && !blockedByForbidAllAi
                     ? shownEffective
                       ? 'Allowed'
                       : 'Not allowed'
@@ -535,50 +549,45 @@ function ActivityRulesFieldset({
               <p id={descId} className="hint policy-rule-desc">
                 {rule.description}
               </p>
-              {lockedByCourse ? (
-                <p className="hint policy-course-lock-note">
+              {courseDisallowed && (
+                <p id={courseLockNoteId} className="hint policy-course-lock-note">
                   {shownSource === 'overridden' && !blockedByForbidAllAi
-                    ? 'Disallowed by Course policy, currently allowed by an active author override. Project policy cannot broaden a Course rule without a recorded override.'
-                    : 'Disallowed by Course policy. Project policy can narrow a Course rule, never broaden it; record an author override above if an exception is approved.'}
+                    ? 'Disallowed by Course policy, currently allowed by an active author override. Neither project choice below broadens a Course rule without a recorded override.'
+                    : 'Disallowed by Course policy. Project policy can narrow a Course rule, never broaden it; neither choice below broadens this rule without a recorded author override above.'}
                 </p>
-              ) : (
-                <div className="policy-radio-group">
-                  <label className="eval-radio-label policy-radio-label">
-                    <input
-                      type="radio"
-                      name={`${idPrefix}-activity-${rule.key}`}
-                      value="allow"
-                      checked={draftAllowed === true}
-                      aria-describedby={`${metaId} ${descId}`}
-                      onChange={() => onChangeRule(rule.key, true)}
-                    />
-                    <span>
-                      {mode === 'course_project'
-                        ? redundantProjectNarrowing
-                          ? 'Follow Course only (still Not allowed)'
-                          : 'Follow Course (Allowed)'
-                        : 'Allowed'}
-                    </span>
-                  </label>
-                  <label className="eval-radio-label policy-radio-label">
-                    <input
-                      type="radio"
-                      name={`${idPrefix}-activity-${rule.key}`}
-                      value="disallow"
-                      checked={draftAllowed === false}
-                      aria-describedby={`${metaId} ${descId}`}
-                      onChange={() => onChangeRule(rule.key, false)}
-                    />
-                    <span>
-                      {mode === 'course_project'
-                        ? redundantProjectNarrowing
-                          ? 'Also disallow in this project (Course & Project)'
-                          : 'Not allowed in this project'
-                        : 'Not allowed'}
-                    </span>
-                  </label>
-                </div>
               )}
+              <div className="policy-radio-group">
+                <label className="eval-radio-label policy-radio-label">
+                  <input
+                    type="radio"
+                    name={`${idPrefix}-activity-${rule.key}`}
+                    value="allow"
+                    checked={draftAllowed === true}
+                    aria-describedby={radioDescribedBy}
+                    onChange={() => onChangeRule(rule.key, true)}
+                  />
+                  <span>
+                    {mode === 'course_project'
+                      ? courseDisallowed
+                        ? 'Follow Course (Not allowed)'
+                        : 'Follow Course (Allowed)'
+                      : 'Allowed'}
+                  </span>
+                </label>
+                <label className="eval-radio-label policy-radio-label">
+                  <input
+                    type="radio"
+                    name={`${idPrefix}-activity-${rule.key}`}
+                    value="disallow"
+                    checked={draftAllowed === false}
+                    aria-describedby={radioDescribedBy}
+                    onChange={() => onChangeRule(rule.key, false)}
+                  />
+                  <span>
+                    {mode === 'course_project' ? 'Not allowed in this project' : 'Not allowed'}
+                  </span>
+                </label>
+              </div>
             </fieldset>
           );
         })}
@@ -1630,6 +1639,9 @@ function CourseDetailContent({
     course.ai_activity_rules,
     defaultCourseActivityRules(),
   );
+  const courseRestrictions = object(course.ai_policy_restrictions);
+  const blockedByForbidAllAi = courseRestrictions.forbid_all_ai === true;
+  const forbidProofreadingActive = courseRestrictions.forbid_proofreading === true;
   const savedBrainstorming = savedActivityRules.brainstorming_and_qa;
   const savedOutlining = savedActivityRules.outlining;
   const savedDraftFeedback = savedActivityRules.draft_feedback;
@@ -1702,7 +1714,7 @@ function CourseDetailContent({
               title,
               syllabus_ai_statement: aiPolicy,
               citation_style: citationStyle,
-              ...activityRuleFormFields(activityRules),
+              ...changedActivityRuleFormFields(activityRules, savedActivityRules),
               retain_until: retainUntil,
               return_to: 'detail',
             });
@@ -1785,7 +1797,20 @@ function CourseDetailContent({
             legend="Chat-activity rules"
             mode="course"
             draftRules={activityRules}
-            effectiveRules={activityRules}
+            effectiveRules={
+              blockedByForbidAllAi
+                ? {
+                    brainstorming_and_qa: false,
+                    outlining: false,
+                    draft_feedback: false,
+                    writing_paper_text: false,
+                  }
+                : activityRules
+            }
+            blockedByForbidAllAi={blockedByForbidAllAi}
+            forbidAllAiSource={blockedByForbidAllAi ? 'course' : ''}
+            forbidProofreadingActive={forbidProofreadingActive}
+            forbidProofreadingSource={forbidProofreadingActive ? 'course' : ''}
             onChangeRule={(key, allowed) =>
               setActivityRules((prev) => ({ ...prev, [key]: allowed }))
             }
@@ -2555,7 +2580,7 @@ function ProjectDetailContent({
               title,
               description,
               ai_policy: aiPolicy,
-              ...activityRuleFormFields(activityRules),
+              ...changedActivityRuleFormFields(activityRules, savedProjectActivityRules),
               retain_until: retainUntil,
               return_to: 'detail',
             };
