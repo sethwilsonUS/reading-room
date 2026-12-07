@@ -1,6 +1,6 @@
 # ADR 0016: Agent-ready local CLI instead of stdio MCP server
 
-Status: accepted
+Status: accepted (amended in December 2026; see below)
 
 Supersedes [ADR 0013](0013-local-stdio-mcp-agent-interface.md).
 
@@ -70,3 +70,14 @@ release):
   work-record verification remain the backstop.
 - Revisit a local stdio MCP server ([deferred work](../deferred.md)) only if shell-free
   host integration (such as shell-free Claude Desktop) becomes genuinely needed.
+
+## Amendment (December 2026)
+
+The Agent CLI remains the power-user lane alongside the planned in-app assistant
+([ADR 0017](0017-in-app-ai-assistant-byo-provider-keys.md)) and keeps its bounded
+**Local only** excerpts, because the agent host rather than the Reading Room sends them
+([ADR 0018](0018-local-only-text-never-sent-by-reading-room.md)). In a future release
+(planned; not yet implemented in this release), `agent context` will also report the
+project's chat-activity rules
+([ADR 0019](0019-native-assistant-chats-in-work-records.md)) as instructions for the host;
+the Reading Room cannot enforce them inside a host's own conversation.

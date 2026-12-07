@@ -1,6 +1,6 @@
 # ADR 0015: Local snapshot-and-diff proofreading via bring-your-own agent
 
-Status: accepted
+Status: accepted (amended by [ADR 0017](0017-in-app-ai-assistant-byo-provider-keys.md) and [ADR 0021](0021-writing-stays-in-authors-editor-studio.md))
 
 Supersedes [ADR 0012](0012-docs-suggestions-proofreader-identity.md).
 
@@ -22,7 +22,8 @@ can export `.docx` or `.md` drafts directly from any writing editor.
 
 Replace the planned Google Docs API `SUGGEST`-mode proofreader and Drive API revision
 scraping with a **local snapshot-and-diff proofreading workflow** via a bring-your-own
-(BYO) local agent (planned; not yet implemented in this release):
+(BYO) local agent (delivered in this release; see the December 2026 amendment below for
+the planned in-app studio lane):
 
 - Keep authoring in the writer's chosen editor (such as Google Docs with its built-in
   Version History, or a local Markdown/Word workflow), with built-in unlogged editor
@@ -57,7 +58,10 @@ scraping with a **local snapshot-and-diff proofreading workflow** via a bring-yo
   revision truncation and merging limits.
 - Build an in-app LLM proofreading client inside the Reading Room: rejected to avoid
   separate LLM API billing and provider lock-in when the user already has authorized
-  local BYO agent hosts.
+  local BYO agent hosts. **Reversed (December 2026):** the in-app assistant on the
+  user's own provider keys ([ADR 0017](0017-in-app-ai-assistant-byo-provider-keys.md))
+  addresses billing with an explicitly accepted assistant budget and lock-in with
+  provider parity.
 
 ## Consequences
 
@@ -71,3 +75,16 @@ scraping with a **local snapshot-and-diff proofreading workflow** via a bring-yo
   or **Evidence attachment**.
 - Existing Zotero unlinked-citation workflow reminders for submitted `.docx`/`.pdf`
   exports remain unchanged.
+
+## Amendment (December 2026)
+
+Proofreading will gain a second lane (planned; not yet implemented in this release). The
+planned **Check & Proofread Studio**
+([ADR 0021](0021-writing-stays-in-authors-editor-studio.md)) will run the same
+snapshot-and-diff workflow in the web interface with the in-app assistant at the Careful
+level (using the user's own provider key under the explicitly accepted assistant budget,
+[ADR 0017](0017-in-app-ai-assistant-byo-provider-keys.md)), replacing quoted text from
+**Local only** sources with withheld-quotation placeholders automatically
+([ADR 0018](0018-local-only-text-never-sent-by-reading-room.md)). The BYO-agent lane
+described above (delivered in this release, with zero Reading Room LLM charges) remains
+available. Drafting still happens in the author's chosen editor.
