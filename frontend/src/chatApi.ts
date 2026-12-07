@@ -116,6 +116,9 @@ export class ChatApiError extends ApiError {
     public suggestedModelId?: string | null,
     public suggestedModelLabel?: string | null,
     public uncertainCost?: boolean,
+    public recordedChat?: ProjectChatDetail | null,
+    public recordedUserTurn?: ProjectChatTurn | null,
+    public recordedAssistantTurn?: ProjectChatTurn | null,
   ) {
     super(message, status);
     this.name = 'ChatApiError';
@@ -712,8 +715,38 @@ export function parseChatSendResult(raw: unknown, status = 500): ChatSendResult 
   };
 }
 
-function buildErrorFromPayload(raw: unknown, status: number): ChatApiError {
+function buildErrorFromPayload(
+  raw: unknown,
+  status: number,
+  options: { isProject?: boolean } = {},
+): ChatApiError {
   if (isRecord(raw) && typeof raw.error === 'string') {
+    let recordedChat: ProjectChatDetail | null | undefined;
+    let recordedUserTurn: ProjectChatTurn | null | undefined;
+    let recordedAssistantTurn: ProjectChatTurn | null | undefined;
+    if (options.isProject) {
+      if (isRecord(raw.chat)) {
+        try {
+          recordedChat = parseProjectChatDetail(raw.chat, status);
+        } catch {
+          recordedChat = null;
+        }
+      }
+      if (isRecord(raw.user_turn)) {
+        try {
+          recordedUserTurn = parseProjectChatTurn(raw.user_turn, status);
+        } catch {
+          recordedUserTurn = null;
+        }
+      }
+      if (isRecord(raw.assistant_turn)) {
+        try {
+          recordedAssistantTurn = parseProjectChatTurn(raw.assistant_turn, status);
+        } catch {
+          recordedAssistantTurn = null;
+        }
+      }
+    }
     return new ChatApiError(
       raw.error,
       status,
@@ -724,10 +757,15 @@ function buildErrorFromPayload(raw: unknown, status: number): ChatApiError {
       parseOptionalString(raw.suggested_model_id),
       parseOptionalString(raw.suggested_model_label),
       typeof raw.uncertain_cost === 'boolean' ? raw.uncertain_cost : undefined,
+      recordedChat,
+      recordedUserTurn,
+      recordedAssistantTurn,
     );
   }
   return new ChatApiError(
-    `The private chat request could not finish (${status}). Please try again.`,
+    options.isProject
+      ? `The project chat request could not finish (${status}). Please try again.`
+      : `The private chat request could not finish (${status}). Please try again.`,
     status,
   );
 }
@@ -736,6 +774,7 @@ async function chatPostJson(
   path: string,
   payload: Record<string, unknown>,
   signal?: AbortSignal,
+  options: { isProject?: boolean } = {},
 ): Promise<Response> {
   if (signal?.aborted) throw new DOMException('The request was aborted.', 'AbortError');
   const csrf = await csrfToken();
@@ -753,7 +792,7 @@ async function chatPostJson(
   });
   if (!response.ok) {
     const body: unknown = await response.json().catch(() => null);
-    throw buildErrorFromPayload(body, response.status);
+    throw buildErrorFromPayload(body, response.status, options);
   }
   return response;
 }
@@ -1035,4 +1074,833 @@ export async function apiStreamChatMessage(
   } finally {
     reader.releaseLock();
   }
+}
+
+// ---------------------------------------------------------------------------
+// Project chats (recorded live when project work record is enabled)
+// ---------------------------------------------------------------------------
+
+export type ProjectChatTurnStatus = 'completed' | 'stopped' | 'failed' | 'interrupted' | 'error';
+
+export type ProjectChatScopeInfo = {
+  id: string;
+  title: string;
+  archived: boolean;
+  course_id: string | null;
+  course_title: string | null;
+  work_record_enabled: boolean;
+  work_record_valid: boolean;
+  work_record_status: string;
+  work_record_entry_count: number;
+  work_record_error: string;
+  recording_notice: string;
+};
+
+export type ProjectChatSummary = {
+  id: string;
+  home_kind: 'project';
+  project_id: string;
+  title: string;
+  title_custom: boolean;
+  level: ChatLevelOptionKind;
+  level_label: string;
+  turn_count: number;
+  latest_path_turn_count: number;
+  recorded_turn_count: number;
+  branch_count: number;
+  work_record_enabled: boolean;
+  belongs_to_work_record: boolean;
+  deletable: boolean;
+  delete_blocked_reason: string;
+  created_at: string;
+  updated_at: string;
+};
+
+export type ProjectChatTurn = {
+  id: string;
+  chat_id: string;
+  turn_index: number;
+  role: 'user' | 'assistant';
+  content: string;
+  provider: string;
+  model: string;
+  requested_model: string;
+  level: ChatLevelOptionKind;
+  level_label: string;
+  instruction_version: string;
+  status: ProjectChatTurnStatus;
+  reply_received: boolean;
+  status_reason: string | null;
+  finish_reason: string | null;
+  request_id: string | null;
+  parent_turn_id: string | null;
+  replaces_turn_id: string | null;
+  regenerates_turn_id: string | null;
+  work_record_entry_id: string | null;
+  work_record_seq: number | null;
+  work_record_recorded: boolean;
+  usage: Record<string, JsonValue> | null;
+  cost_usd: string | null;
+  cost_basis: string | null;
+  outgoing_check: Record<string, JsonValue> | null;
+  has_restored_withheld: boolean;
+  created_at: string;
+  branch_index: number;
+  branch_count: number;
+  sibling_turn_ids: string[];
+  on_latest_path: boolean;
+  has_assistant_reply: boolean;
+};
+
+export type ProjectChatDetail = ProjectChatSummary & {
+  turns: ProjectChatTurn[];
+  all_turns: ProjectChatTurn[];
+  latest_path_turn_ids: string[];
+};
+
+export type ProjectChatWorkspaceData = {
+  project: ProjectChatScopeInfo;
+  chats: ProjectChatSummary[];
+  active_chat: ProjectChatDetail | null;
+  chats_unavailable: boolean;
+  chats_error: string;
+  assistant: ChatAssistantInfo;
+  budget: AssistantBudgetMeterData;
+};
+
+export type ProjectChatSendResult = {
+  status: 'completed' | 'stopped' | 'failed' | 'outgoing_check_required';
+  allow_send_anyway: false;
+  outgoing_check: ChatOutgoingPrompt | null;
+  request_id: string;
+  chat: ProjectChatDetail | null;
+  user_turn: ProjectChatTurn | null;
+  assistant_turn: ProjectChatTurn | null;
+  budget: AssistantBudgetMeterData | null;
+  settlement: Record<string, JsonValue> | null;
+  message: string;
+};
+
+export type ProjectChatStreamEvent =
+  | {
+      type: 'status';
+      stage: string;
+      message: string;
+      request_id?: string;
+    }
+  | {
+      type: 'outgoing_check_required';
+      allow_send_anyway: false;
+      outgoing_check: ChatOutgoingPrompt;
+      request_id: string;
+    }
+  | {
+      type: 'delta';
+      text: string;
+    }
+  | {
+      type: 'done';
+      replayed?: boolean;
+      request_id?: string;
+      chat: ProjectChatDetail;
+      user_turn: ProjectChatTurn;
+      assistant_turn: ProjectChatTurn;
+      budget: AssistantBudgetMeterData;
+    }
+  | {
+      type: 'stopped';
+      dispatched: boolean;
+      request_id?: string;
+      message: string;
+      chat: ProjectChatDetail;
+      user_turn: ProjectChatTurn | null;
+      assistant_turn: ProjectChatTurn | null;
+      budget: AssistantBudgetMeterData;
+    }
+  | {
+      type: 'error';
+      status_code?: number;
+      code: string;
+      error: string;
+      budget?: AssistantBudgetMeterData;
+      budget_exceeded?: ChatBudgetExceededDetails;
+      suggested_level?: string | null;
+      suggested_model_id?: string | null;
+      suggested_model_label?: string | null;
+      uncertain_cost?: boolean;
+      chat?: ProjectChatDetail | null;
+      user_turn?: ProjectChatTurn | null;
+      assistant_turn?: ProjectChatTurn | null;
+    };
+
+function isProjectTurnStatus(value: unknown): value is ProjectChatTurnStatus {
+  return (
+    value === 'completed' ||
+    value === 'stopped' ||
+    value === 'failed' ||
+    value === 'interrupted' ||
+    value === 'error'
+  );
+}
+
+function parseAssistantInfo(raw: unknown, status: number): ChatAssistantInfo {
+  if (!isRecord(raw)) {
+    throw new ChatApiError('Incomplete assistant metadata in chat workspace.', status);
+  }
+  if (
+    typeof raw.enabled !== 'boolean' ||
+    typeof raw.provider !== 'string' ||
+    typeof raw.provider_display_name !== 'string' ||
+    !isChatLevelKind(raw.default_level) ||
+    typeof raw.credential_present !== 'boolean' ||
+    typeof raw.can_chat !== 'boolean' ||
+    typeof raw.instruction_version !== 'string'
+  ) {
+    throw new ChatApiError('Incomplete assistant metadata in chat workspace.', status);
+  }
+  const levelOptions: ChatLevelOption[] = [];
+  if (Array.isArray(raw.level_options)) {
+    for (const item of raw.level_options) {
+      if (
+        isRecord(item) &&
+        isChatLevelKind(item.level) &&
+        typeof item.label === 'string' &&
+        typeof item.description === 'string' &&
+        typeof item.model_id === 'string' &&
+        typeof item.display_name === 'string'
+      ) {
+        levelOptions.push({
+          level: item.level,
+          label: item.label,
+          description: item.description,
+          model_id: item.model_id,
+          display_name: item.display_name,
+          input_usd_per_million: parseOptionalString(item.input_usd_per_million),
+          output_usd_per_million: parseOptionalString(item.output_usd_per_million),
+          cost_note: parseOptionalString(item.cost_note),
+        });
+      }
+    }
+  }
+  return {
+    enabled: raw.enabled,
+    provider: raw.provider,
+    provider_display_name: raw.provider_display_name,
+    default_level: raw.default_level,
+    credential_present: raw.credential_present,
+    credential_source_label:
+      typeof raw.credential_source_label === 'string'
+        ? raw.credential_source_label
+        : 'Not configured',
+    keychain_error: parseOptionalString(raw.keychain_error),
+    can_chat: raw.can_chat,
+    blocker_reason: typeof raw.blocker_reason === 'string' ? raw.blocker_reason : '',
+    careful_cost_note: parseOptionalString(raw.careful_cost_note),
+    level_options: levelOptions,
+    instruction_version: raw.instruction_version,
+    instruction_doc_path:
+      typeof raw.instruction_doc_path === 'string'
+        ? raw.instruction_doc_path
+        : 'docs/assistant-instructions.md',
+    catalog_version: typeof raw.catalog_version === 'string' ? raw.catalog_version : '',
+  };
+}
+
+export function parseProjectChatScopeInfo(raw: unknown, status = 500): ProjectChatScopeInfo {
+  if (!isRecord(raw)) {
+    throw new ChatApiError('Unexpected project information in chat workspace.', status);
+  }
+  if (
+    typeof raw.id !== 'string' ||
+    typeof raw.title !== 'string' ||
+    typeof raw.work_record_enabled !== 'boolean'
+  ) {
+    throw new ChatApiError('Incomplete project information in chat workspace.', status);
+  }
+  return {
+    id: raw.id,
+    title: raw.title,
+    archived: typeof raw.archived === 'boolean' ? raw.archived : false,
+    course_id: parseOptionalString(raw.course_id),
+    course_title: parseOptionalString(raw.course_title),
+    work_record_enabled: raw.work_record_enabled,
+    work_record_valid: typeof raw.work_record_valid === 'boolean' ? raw.work_record_valid : true,
+    work_record_status:
+      typeof raw.work_record_status === 'string' ? raw.work_record_status : 'empty',
+    work_record_entry_count:
+      typeof raw.work_record_entry_count === 'number' ? raw.work_record_entry_count : 0,
+    work_record_error: typeof raw.work_record_error === 'string' ? raw.work_record_error : '',
+    recording_notice: typeof raw.recording_notice === 'string' ? raw.recording_notice : '',
+  };
+}
+
+export function parseProjectChatSummary(raw: unknown, status = 500): ProjectChatSummary {
+  if (!isRecord(raw)) {
+    throw new ChatApiError('Unexpected project chat summary from the library.', status);
+  }
+  if (
+    typeof raw.id !== 'string' ||
+    typeof raw.project_id !== 'string' ||
+    typeof raw.title !== 'string' ||
+    !isChatLevelKind(raw.level) ||
+    typeof raw.created_at !== 'string' ||
+    typeof raw.updated_at !== 'string' ||
+    typeof raw.deletable !== 'boolean'
+  ) {
+    throw new ChatApiError('Incomplete project chat summary from the library.', status);
+  }
+  return {
+    id: raw.id,
+    home_kind: 'project',
+    project_id: raw.project_id,
+    title: raw.title,
+    title_custom: typeof raw.title_custom === 'boolean' ? raw.title_custom : false,
+    level: raw.level,
+    level_label: typeof raw.level_label === 'string' ? raw.level_label : raw.level,
+    turn_count: typeof raw.turn_count === 'number' ? raw.turn_count : 0,
+    latest_path_turn_count:
+      typeof raw.latest_path_turn_count === 'number' ? raw.latest_path_turn_count : 0,
+    recorded_turn_count: typeof raw.recorded_turn_count === 'number' ? raw.recorded_turn_count : 0,
+    branch_count: typeof raw.branch_count === 'number' ? raw.branch_count : 0,
+    work_record_enabled:
+      typeof raw.work_record_enabled === 'boolean' ? raw.work_record_enabled : false,
+    belongs_to_work_record:
+      typeof raw.belongs_to_work_record === 'boolean' ? raw.belongs_to_work_record : false,
+    deletable: raw.deletable,
+    delete_blocked_reason:
+      typeof raw.delete_blocked_reason === 'string' ? raw.delete_blocked_reason : '',
+    created_at: raw.created_at,
+    updated_at: raw.updated_at,
+  };
+}
+
+export function parseProjectChatTurn(raw: unknown, status = 500): ProjectChatTurn {
+  if (!isRecord(raw)) {
+    throw new ChatApiError('Unexpected project chat turn from the library.', status);
+  }
+  if (
+    typeof raw.id !== 'string' ||
+    typeof raw.chat_id !== 'string' ||
+    typeof raw.turn_index !== 'number' ||
+    !isTurnRole(raw.role) ||
+    typeof raw.content !== 'string' ||
+    typeof raw.provider !== 'string' ||
+    typeof raw.model !== 'string' ||
+    typeof raw.requested_model !== 'string' ||
+    !isChatLevelKind(raw.level) ||
+    typeof raw.instruction_version !== 'string' ||
+    typeof raw.created_at !== 'string'
+  ) {
+    throw new ChatApiError('Incomplete project chat turn from the library.', status);
+  }
+  const siblingIds = Array.isArray(raw.sibling_turn_ids)
+    ? raw.sibling_turn_ids.filter((item): item is string => typeof item === 'string')
+    : [raw.id];
+  return {
+    id: raw.id,
+    chat_id: raw.chat_id,
+    turn_index: raw.turn_index,
+    role: raw.role,
+    content: raw.content,
+    provider: raw.provider,
+    model: raw.model,
+    requested_model: raw.requested_model,
+    level: raw.level,
+    level_label: typeof raw.level_label === 'string' ? raw.level_label : raw.level,
+    instruction_version: raw.instruction_version,
+    status: isProjectTurnStatus(raw.status) ? raw.status : 'completed',
+    reply_received: typeof raw.reply_received === 'boolean' ? raw.reply_received : true,
+    status_reason: parseOptionalString(raw.status_reason),
+    finish_reason: parseOptionalString(raw.finish_reason),
+    request_id: parseOptionalString(raw.request_id),
+    parent_turn_id: parseOptionalString(raw.parent_turn_id),
+    replaces_turn_id: parseOptionalString(raw.replaces_turn_id),
+    regenerates_turn_id: parseOptionalString(raw.regenerates_turn_id),
+    work_record_entry_id: parseOptionalString(raw.work_record_entry_id),
+    work_record_seq: typeof raw.work_record_seq === 'number' ? raw.work_record_seq : null,
+    work_record_recorded:
+      typeof raw.work_record_recorded === 'boolean' ? raw.work_record_recorded : false,
+    usage: isJsonRecord(raw.usage) ? raw.usage : null,
+    cost_usd: parseOptionalString(raw.cost_usd),
+    cost_basis: parseOptionalString(raw.cost_basis),
+    outgoing_check: isJsonRecord(raw.outgoing_check) ? raw.outgoing_check : null,
+    has_restored_withheld:
+      typeof raw.has_restored_withheld === 'boolean' ? raw.has_restored_withheld : false,
+    created_at: raw.created_at,
+    branch_index: typeof raw.branch_index === 'number' ? raw.branch_index : 1,
+    branch_count: typeof raw.branch_count === 'number' ? raw.branch_count : siblingIds.length || 1,
+    sibling_turn_ids: siblingIds.length > 0 ? siblingIds : [raw.id],
+    on_latest_path: typeof raw.on_latest_path === 'boolean' ? raw.on_latest_path : true,
+    has_assistant_reply:
+      typeof raw.has_assistant_reply === 'boolean'
+        ? raw.has_assistant_reply
+        : raw.role === 'assistant',
+  };
+}
+
+export function parseProjectChatDetail(raw: unknown, status = 500): ProjectChatDetail {
+  const summary = parseProjectChatSummary(raw, status);
+  if (!isRecord(raw) || !Array.isArray(raw.turns)) {
+    throw new ChatApiError('Incomplete project chat turns from the library.', status);
+  }
+  const turns = raw.turns.map((turn) => parseProjectChatTurn(turn, status));
+  const allTurns = Array.isArray(raw.all_turns)
+    ? raw.all_turns.map((turn) => parseProjectChatTurn(turn, status))
+    : turns;
+  const latestIds = Array.isArray(raw.latest_path_turn_ids)
+    ? raw.latest_path_turn_ids.filter((item): item is string => typeof item === 'string')
+    : turns.map((turn) => turn.id);
+  return {
+    ...summary,
+    turns,
+    all_turns: allTurns,
+    latest_path_turn_ids: latestIds,
+  };
+}
+
+export function parseProjectChatWorkspaceData(
+  raw: unknown,
+  status = 500,
+): ProjectChatWorkspaceData {
+  if (!isRecord(raw)) {
+    throw new ChatApiError('Unexpected project chat workspace payload from the library.', status);
+  }
+  if (!Array.isArray(raw.chats) || !isRecord(raw.assistant) || !isRecord(raw.project)) {
+    throw new ChatApiError('Incomplete project chat workspace payload from the library.', status);
+  }
+  const budget = parseBudgetMeter(raw.budget);
+  if (!budget) {
+    throw new ChatApiError('Incomplete assistant budget meter in project chat workspace.', status);
+  }
+  return {
+    project: parseProjectChatScopeInfo(raw.project, status),
+    chats: raw.chats.map((item) => parseProjectChatSummary(item, status)),
+    active_chat:
+      raw.active_chat !== null && raw.active_chat !== undefined
+        ? parseProjectChatDetail(raw.active_chat, status)
+        : null,
+    chats_unavailable: typeof raw.chats_unavailable === 'boolean' ? raw.chats_unavailable : false,
+    chats_error: typeof raw.chats_error === 'string' ? raw.chats_error : '',
+    assistant: parseAssistantInfo(raw.assistant, status),
+    budget,
+  };
+}
+
+export function parseProjectChatSendResult(raw: unknown, status = 500): ProjectChatSendResult {
+  if (!isRecord(raw)) {
+    throw new ChatApiError('Unexpected project chat send response from the library.', status);
+  }
+  if (
+    raw.status !== 'completed' &&
+    raw.status !== 'stopped' &&
+    raw.status !== 'failed' &&
+    raw.status !== 'outgoing_check_required'
+  ) {
+    throw new ChatApiError('Incomplete project chat send response from the library.', status);
+  }
+  return {
+    status: raw.status,
+    allow_send_anyway: false,
+    outgoing_check:
+      raw.outgoing_check !== null && raw.outgoing_check !== undefined
+        ? parseOutgoingPrompt(raw.outgoing_check, status)
+        : null,
+    request_id: typeof raw.request_id === 'string' ? raw.request_id : '',
+    chat:
+      raw.chat !== null && raw.chat !== undefined ? parseProjectChatDetail(raw.chat, status) : null,
+    user_turn:
+      raw.user_turn !== null && raw.user_turn !== undefined
+        ? parseProjectChatTurn(raw.user_turn, status)
+        : null,
+    assistant_turn:
+      raw.assistant_turn !== null && raw.assistant_turn !== undefined
+        ? parseProjectChatTurn(raw.assistant_turn, status)
+        : null,
+    budget: parseBudgetMeter(raw.budget) ?? null,
+    settlement: isJsonRecord(raw.settlement) ? raw.settlement : null,
+    message: typeof raw.message === 'string' ? raw.message : '',
+  };
+}
+
+export function parseProjectChatStreamEvent(raw: unknown): ProjectChatStreamEvent {
+  if (!isRecord(raw) || typeof raw.type !== 'string') {
+    throw new ChatApiError('Received an unreadable streaming event from the library.', 500);
+  }
+  if (raw.type === 'status') {
+    return {
+      type: 'status',
+      stage: typeof raw.stage === 'string' ? raw.stage : 'waiting',
+      message: typeof raw.message === 'string' ? raw.message : '',
+      request_id: typeof raw.request_id === 'string' ? raw.request_id : undefined,
+    };
+  }
+  if (raw.type === 'delta') {
+    if (typeof raw.text !== 'string') {
+      throw new ChatApiError('Received a malformed text chunk from the library.', 500);
+    }
+    return { type: 'delta', text: raw.text };
+  }
+  if (raw.type === 'outgoing_check_required') {
+    return {
+      type: 'outgoing_check_required',
+      allow_send_anyway: false,
+      outgoing_check: parseOutgoingPrompt(raw.outgoing_check, 200),
+      request_id: typeof raw.request_id === 'string' ? raw.request_id : '',
+    };
+  }
+  if (raw.type === 'done') {
+    const budget = parseBudgetMeter(raw.budget);
+    if (!budget) {
+      throw new ChatApiError('Missing assistant budget meter in completed chat stream.', 500);
+    }
+    return {
+      type: 'done',
+      replayed: typeof raw.replayed === 'boolean' ? raw.replayed : false,
+      request_id: typeof raw.request_id === 'string' ? raw.request_id : undefined,
+      chat: parseProjectChatDetail(raw.chat, 200),
+      user_turn: parseProjectChatTurn(raw.user_turn, 200),
+      assistant_turn: parseProjectChatTurn(raw.assistant_turn, 200),
+      budget,
+    };
+  }
+  if (raw.type === 'stopped') {
+    const budget = parseBudgetMeter(raw.budget);
+    if (!budget) {
+      throw new ChatApiError('Missing assistant budget meter in stopped chat stream.', 500);
+    }
+    return {
+      type: 'stopped',
+      dispatched: typeof raw.dispatched === 'boolean' ? raw.dispatched : false,
+      request_id: typeof raw.request_id === 'string' ? raw.request_id : undefined,
+      message: typeof raw.message === 'string' ? raw.message : 'Stopped.',
+      chat: parseProjectChatDetail(raw.chat, 200),
+      user_turn:
+        raw.user_turn !== null && raw.user_turn !== undefined
+          ? parseProjectChatTurn(raw.user_turn, 200)
+          : null,
+      assistant_turn:
+        raw.assistant_turn !== null && raw.assistant_turn !== undefined
+          ? parseProjectChatTurn(raw.assistant_turn, 200)
+          : null,
+      budget,
+    };
+  }
+  if (raw.type === 'error') {
+    let chat: ProjectChatDetail | null | undefined;
+    let userTurn: ProjectChatTurn | null | undefined;
+    let assistantTurn: ProjectChatTurn | null | undefined;
+    if (isRecord(raw.chat)) {
+      try {
+        chat = parseProjectChatDetail(raw.chat, 200);
+      } catch {
+        chat = null;
+      }
+    }
+    if (isRecord(raw.user_turn)) {
+      try {
+        userTurn = parseProjectChatTurn(raw.user_turn, 200);
+      } catch {
+        userTurn = null;
+      }
+    }
+    if (isRecord(raw.assistant_turn)) {
+      try {
+        assistantTurn = parseProjectChatTurn(raw.assistant_turn, 200);
+      } catch {
+        assistantTurn = null;
+      }
+    }
+    return {
+      type: 'error',
+      status_code: typeof raw.status_code === 'number' ? raw.status_code : 500,
+      code: typeof raw.code === 'string' ? raw.code : 'chat_error',
+      error:
+        typeof raw.error === 'string'
+          ? raw.error
+          : 'The assistant request could not finish. Please try again.',
+      budget: parseBudgetMeter(raw.budget),
+      budget_exceeded: parseBudgetExceeded(raw.budget_exceeded),
+      suggested_level: parseOptionalString(raw.suggested_level),
+      suggested_model_id: parseOptionalString(raw.suggested_model_id),
+      suggested_model_label: parseOptionalString(raw.suggested_model_label),
+      uncertain_cost: typeof raw.uncertain_cost === 'boolean' ? raw.uncertain_cost : undefined,
+      chat,
+      user_turn: userTurn,
+      assistant_turn: assistantTurn,
+    };
+  }
+  throw new ChatApiError(`Unknown streaming event type: ${raw.type}`, 500);
+}
+
+export async function apiGetProjectChatWorkspace(
+  projectId: string,
+  signal?: AbortSignal,
+): Promise<ProjectChatWorkspaceData> {
+  const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}/chats`, {
+    signal,
+    credentials: 'same-origin',
+    headers: { Accept: 'application/json' },
+  });
+  if (!response.ok) {
+    const body: unknown = await response.json().catch(() => null);
+    throw buildErrorFromPayload(body, response.status, { isProject: true });
+  }
+  const raw: unknown = await response.json().catch(() => null);
+  return parseProjectChatWorkspaceData(raw, response.status);
+}
+
+export async function apiGetProjectChat(
+  projectId: string,
+  chatId: string,
+  signal?: AbortSignal,
+): Promise<ProjectChatDetail> {
+  const response = await fetch(
+    `/api/projects/${encodeURIComponent(projectId)}/chats/${encodeURIComponent(chatId)}`,
+    {
+      signal,
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json' },
+    },
+  );
+  if (!response.ok) {
+    const body: unknown = await response.json().catch(() => null);
+    throw buildErrorFromPayload(body, response.status, { isProject: true });
+  }
+  const raw: unknown = await response.json().catch(() => null);
+  return parseProjectChatDetail(raw, response.status);
+}
+
+export async function apiCreateProjectChat(
+  projectId: string,
+  options: { title?: string; level?: ChatLevelOptionKind } = {},
+  signal?: AbortSignal,
+): Promise<ProjectChatDetail> {
+  const response = await chatPostJson(
+    `/api/projects/${encodeURIComponent(projectId)}/chats`,
+    options,
+    signal,
+    { isProject: true },
+  );
+  const raw: unknown = await response.json().catch(() => null);
+  return parseProjectChatDetail(raw, response.status);
+}
+
+export async function apiRenameProjectChat(
+  projectId: string,
+  chatId: string,
+  title: string,
+  signal?: AbortSignal,
+): Promise<ProjectChatDetail> {
+  const response = await chatPostJson(
+    `/api/projects/${encodeURIComponent(projectId)}/chats/${encodeURIComponent(chatId)}/rename`,
+    { title },
+    signal,
+    { isProject: true },
+  );
+  const raw: unknown = await response.json().catch(() => null);
+  return parseProjectChatDetail(raw, response.status);
+}
+
+export async function apiSetProjectChatLevel(
+  projectId: string,
+  chatId: string,
+  level: ChatLevelOptionKind,
+  signal?: AbortSignal,
+): Promise<ProjectChatDetail> {
+  const response = await chatPostJson(
+    `/api/projects/${encodeURIComponent(projectId)}/chats/${encodeURIComponent(chatId)}/level`,
+    { level },
+    signal,
+    { isProject: true },
+  );
+  const raw: unknown = await response.json().catch(() => null);
+  return parseProjectChatDetail(raw, response.status);
+}
+
+export async function apiDeleteProjectChat(
+  projectId: string,
+  chatId: string,
+  confirmed: boolean,
+  signal?: AbortSignal,
+): Promise<ChatDeleteResult> {
+  const response = await chatPostJson(
+    `/api/projects/${encodeURIComponent(projectId)}/chats/${encodeURIComponent(chatId)}/delete`,
+    { confirmed },
+    signal,
+    { isProject: true },
+  );
+  const raw: unknown = await response.json().catch(() => null);
+  if (
+    !isRecord(raw) ||
+    typeof raw.ok !== 'boolean' ||
+    typeof raw.deleted_id !== 'string' ||
+    typeof raw.deleted_title !== 'string' ||
+    typeof raw.message !== 'string'
+  ) {
+    throw new ChatApiError('Incomplete delete response from the library.', response.status);
+  }
+  return {
+    ok: raw.ok,
+    deleted_id: raw.deleted_id,
+    deleted_title: raw.deleted_title,
+    message: raw.message,
+  };
+}
+
+export async function apiCancelProjectChatRequest(
+  projectId: string,
+  chatId: string,
+  requestId: string,
+): Promise<ChatCancelResult> {
+  const response = await chatPostJson(
+    `/api/projects/${encodeURIComponent(projectId)}/chats/${encodeURIComponent(chatId)}/cancel`,
+    { request_id: requestId },
+    undefined,
+    { isProject: true },
+  );
+  const raw: unknown = await response.json().catch(() => null);
+  if (
+    !isRecord(raw) ||
+    typeof raw.ok !== 'boolean' ||
+    typeof raw.found !== 'boolean' ||
+    typeof raw.cancelled !== 'boolean' ||
+    typeof raw.request_id !== 'string' ||
+    typeof raw.chat_id !== 'string'
+  ) {
+    throw new ChatApiError('Incomplete cancel response from the library.', response.status);
+  }
+  return {
+    ok: raw.ok,
+    found: raw.found,
+    cancelled: raw.cancelled,
+    request_id: raw.request_id,
+    chat_id: raw.chat_id,
+  };
+}
+
+export interface SendProjectChatMessageOptions {
+  message: string;
+  level?: ChatLevelOptionKind;
+  parent_turn_id?: string | null;
+  replaces_turn_id?: string | null;
+  outgoing_decision?: OutgoingDecision;
+  match_decisions?: Record<string, OutgoingDecision>;
+  request_id?: string;
+}
+
+export interface RegenerateProjectChatReplyOptions {
+  turn_id: string;
+  level?: ChatLevelOptionKind;
+  outgoing_decision?: OutgoingDecision;
+  match_decisions?: Record<string, OutgoingDecision>;
+  request_id?: string;
+}
+
+export async function apiSendProjectChatMessage(
+  projectId: string,
+  chatId: string,
+  options: SendProjectChatMessageOptions,
+  signal?: AbortSignal,
+): Promise<ProjectChatSendResult> {
+  const response = await chatPostJson(
+    `/api/projects/${encodeURIComponent(projectId)}/chats/${encodeURIComponent(chatId)}/messages`,
+    { ...options },
+    signal,
+    { isProject: true },
+  );
+  const raw: unknown = await response.json().catch(() => null);
+  return parseProjectChatSendResult(raw, response.status);
+}
+
+export async function apiRegenerateProjectChatReply(
+  projectId: string,
+  chatId: string,
+  options: RegenerateProjectChatReplyOptions,
+  signal?: AbortSignal,
+): Promise<ProjectChatSendResult> {
+  const response = await chatPostJson(
+    `/api/projects/${encodeURIComponent(projectId)}/chats/${encodeURIComponent(chatId)}/regenerate`,
+    { ...options },
+    signal,
+    { isProject: true },
+  );
+  const raw: unknown = await response.json().catch(() => null);
+  return parseProjectChatSendResult(raw, response.status);
+}
+
+async function readNdjsonStream<T>(
+  response: Response,
+  parseEvent: (raw: unknown) => T,
+  onEvent: (event: T) => void,
+): Promise<void> {
+  if (!response.body) {
+    const text = await response.text();
+    for (const line of text.split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      const parsed: unknown = JSON.parse(trimmed);
+      onEvent(parseEvent(parsed));
+    }
+    return;
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let newlineIdx = buffer.indexOf('\n');
+      while (newlineIdx >= 0) {
+        const line = buffer.slice(0, newlineIdx).trim();
+        buffer = buffer.slice(newlineIdx + 1);
+        if (line) {
+          const parsed: unknown = JSON.parse(line);
+          onEvent(parseEvent(parsed));
+        }
+        newlineIdx = buffer.indexOf('\n');
+      }
+    }
+    buffer += decoder.decode();
+    const tail = buffer.trim();
+    if (tail) {
+      const parsed: unknown = JSON.parse(tail);
+      onEvent(parseEvent(parsed));
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+export async function apiStreamProjectChatMessage(
+  projectId: string,
+  chatId: string,
+  options: SendProjectChatMessageOptions,
+  onEvent: (event: ProjectChatStreamEvent) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const response = await chatPostJson(
+    `/api/projects/${encodeURIComponent(projectId)}/chats/${encodeURIComponent(chatId)}/messages/stream`,
+    { ...options },
+    signal,
+    { isProject: true },
+  );
+  await readNdjsonStream(response, parseProjectChatStreamEvent, onEvent);
+}
+
+export async function apiStreamProjectChatRegenerate(
+  projectId: string,
+  chatId: string,
+  options: RegenerateProjectChatReplyOptions,
+  onEvent: (event: ProjectChatStreamEvent) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const response = await chatPostJson(
+    `/api/projects/${encodeURIComponent(projectId)}/chats/${encodeURIComponent(chatId)}/regenerate/stream`,
+    { ...options },
+    signal,
+    { isProject: true },
+  );
+  await readNdjsonStream(response, parseProjectChatStreamEvent, onEvent);
 }

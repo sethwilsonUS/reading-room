@@ -114,7 +114,7 @@ _NOFOLLOW = getattr(os, 'O_NOFOLLOW', 0)
 
 ChatLevel = Literal['everyday', 'careful', 'custom']
 ChatTurnRole = Literal['user', 'assistant']
-ChatTurnStatus = Literal['completed', 'stopped', 'error']
+ChatTurnStatus = Literal['completed', 'stopped', 'failed', 'interrupted', 'error']
 
 _SCHEMA_SQL = '''
 PRAGMA journal_mode=DELETE;
@@ -123,6 +123,9 @@ PRAGMA foreign_keys=ON;
 CREATE TABLE IF NOT EXISTS chats(
     id TEXT PRIMARY KEY,
     home_kind TEXT NOT NULL DEFAULT 'private',
+    project_id TEXT,
+    course_id TEXT,
+    created_with_work_record INTEGER NOT NULL DEFAULT 0,
     title TEXT NOT NULL,
     title_custom INTEGER NOT NULL DEFAULT 0,
     level TEXT NOT NULL DEFAULT 'everyday',
@@ -151,6 +154,14 @@ CREATE TABLE IF NOT EXISTS chat_turns(
     cost_basis TEXT,
     outgoing_check_json TEXT,
     restore_map_json TEXT,
+    parent_turn_id TEXT,
+    replaces_turn_id TEXT,
+    regenerates_turn_id TEXT,
+    reply_received INTEGER NOT NULL DEFAULT 1,
+    status_reason TEXT,
+    work_record_entry_id TEXT,
+    work_record_seq INTEGER,
+    work_record_recorded INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     UNIQUE(chat_id, turn_index)
 );
@@ -185,12 +196,14 @@ class PrivateChatStorageError(RuntimeError):
 class _ActiveChatRequest:
     request_id: str
     chat_id: str
+    project_id: str | None = None
     cancel_event: threading.Event = field(default_factory=threading.Event)
     settlement_lock: threading.Lock = field(default_factory=threading.Lock)
     dispatched: bool = False
     reservation_settled: bool = False
     completed: bool = False
     close_hooks: list[Callable[[], None]] = field(default_factory=list)
+    lease_fds: list[int] = field(default_factory=list)
 
     def add_close_hook(self, hook: Callable[[], None]) -> None:
         with self.settlement_lock:
@@ -218,7 +231,130 @@ _ACTIVE_BY_REQUEST: dict[str, _ActiveChatRequest] = {}
 _ACTIVE_BY_CHAT: dict[str, str] = {}
 
 
-def _register_active_request(chat_id: str, request_id: str) -> _ActiveChatRequest:
+_LEASE_DIR_NAME = 'assistant-chat-leases'
+
+
+def _lease_filename(kind: str, entity_id: str) -> str:
+    digest = hashlib.sha256(entity_id.encode('utf-8')).hexdigest()[:24]
+    return f'{kind}_{digest}.lease'
+
+
+def _open_chat_lease_fd(state_dir: Path, filename: str, *, create: bool) -> int | None:
+    """Open a symlink-safe 0o600 lease file under ``.library/assistant-chat-leases/``."""
+    if not _assert_safe_ancestors_and_state_dir(state_dir, create=create):
+        return None
+    lease_dir = state_dir / _LEASE_DIR_NAME
+    if create:
+        try:
+            st = os.lstat(lease_dir)
+        except FileNotFoundError:
+            os.mkdir(lease_dir, 0o700)
+            fsync_dir(state_dir)
+        except OSError as exc:
+            raise PrivateChatStorageError(
+                f'Project chat active-lease directory could not be inspected: {_safe_os_error(exc)}'
+            ) from None
+        else:
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                raise PrivateChatStorageError(
+                    'Project chat active-lease directory must be an ordinary directory, not a symlink.'
+                )
+    else:
+        try:
+            st = os.lstat(lease_dir)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise PrivateChatStorageError(
+                f'Project chat active-lease directory could not be inspected: {_safe_os_error(exc)}'
+            ) from None
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise PrivateChatStorageError(
+                'Project chat active-lease directory must be an ordinary directory, not a symlink.'
+            )
+
+    lease_path = lease_dir / filename
+    flags = os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0)
+    if create:
+        flags |= os.O_CREAT
+    try:
+        fd = os.open(lease_path, flags, 0o600)
+    except FileNotFoundError:
+        if not create:
+            return None
+        raise
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, getattr(errno, 'EMLINK', -1)):
+            raise PrivateChatStorageError(
+                'Project chat active-lease file must be an ordinary file, not a symlink.'
+            ) from None
+        raise PrivateChatStorageError(
+            f'Project chat active-lease file could not be opened: {_safe_os_error(exc)}'
+        ) from None
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise PrivateChatStorageError(
+                'Project chat active-lease file must be an ordinary regular file.'
+            )
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+    return fd
+
+
+def _release_lease_fds(fds: list[int]) -> None:
+    while fds:
+        fd = fds.pop()
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _probe_lease_active(state_dir: Path, filename: str) -> bool:
+    """Return True if another holder currently holds a shared or exclusive flock on ``filename``."""
+    fd = _open_chat_lease_fd(state_dir, filename, create=False)
+    if fd is None:
+        return False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                return True
+            raise PrivateChatStorageError(
+                f'Project chat active-lease check failed: {_safe_os_error(exc)}'
+            ) from None
+        else:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            return False
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _register_active_request(
+    chat_id: str,
+    request_id: str,
+    *,
+    project_id: str | None = None,
+    state_dir: Path | str | None = None,
+) -> _ActiveChatRequest:
     with _ACTIVE_LOCK:
         existing_req_id = _ACTIVE_BY_CHAT.get(chat_id)
         if existing_req_id is not None:
@@ -231,10 +367,87 @@ def _register_active_request(chat_id: str, request_id: str) -> _ActiveChatReques
             raise PrivateChatConflictError(
                 'That message request is already in progress.'
             )
-        active = _ActiveChatRequest(request_id=request_id, chat_id=chat_id)
+        active = _ActiveChatRequest(request_id=request_id, chat_id=chat_id, project_id=project_id)
         _ACTIVE_BY_REQUEST[request_id] = active
         _ACTIVE_BY_CHAT[chat_id] = request_id
-        return active
+
+    if state_dir is not None and project_id is not None:
+        resolved_state = Path(state_dir)
+        acquired: list[int] = []
+        try:
+            chat_fd = _open_chat_lease_fd(resolved_state, _lease_filename('chat', chat_id), create=True)
+            assert chat_fd is not None
+            try:
+                fcntl.flock(chat_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                os.close(chat_fd)
+                raise PrivateChatConflictError(
+                    'A reply is already in progress in this chat. Wait for it to finish or press Stop first.'
+                ) from None
+            except OSError as exc:
+                os.close(chat_fd)
+                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                    raise PrivateChatConflictError(
+                        'A reply is already in progress in this chat. Wait for it to finish or press Stop first.'
+                    ) from None
+                raise PrivateChatStorageError(
+                    f'Project chat lease lock failed: {_safe_os_error(exc)}'
+                ) from None
+            acquired.append(chat_fd)
+
+            proj_fd = _open_chat_lease_fd(resolved_state, _lease_filename('project', project_id), create=True)
+            assert proj_fd is not None
+            try:
+                fcntl.flock(proj_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                os.close(proj_fd)
+                raise PrivateChatConflictError(
+                    'This project’s work record is currently being updated or deleted. Try again once it finishes.'
+                ) from None
+            except OSError as exc:
+                os.close(proj_fd)
+                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                    raise PrivateChatConflictError(
+                        'This project’s work record is currently being updated or deleted. Try again once it finishes.'
+                    ) from None
+                raise PrivateChatStorageError(
+                    f'Project work-record lease lock failed: {_safe_os_error(exc)}'
+                ) from None
+            acquired.append(proj_fd)
+            active.lease_fds.extend(acquired)
+        except BaseException:
+            _release_lease_fds(acquired)
+            _unregister_active_request(active)
+            raise
+    return active
+
+
+def has_active_chat_request(chat_id: str, *, state_dir: Path | str | None = None) -> bool:
+    """Return True if ``chat_id`` currently has an active in-flight request in this or another process."""
+    with _ACTIVE_LOCK:
+        req_id = _ACTIVE_BY_CHAT.get(chat_id)
+        if req_id is not None:
+            active = _ACTIVE_BY_REQUEST.get(req_id)
+            if active is not None and not active.completed:
+                return True
+    if state_dir is not None:
+        return _probe_lease_active(Path(state_dir), _lease_filename('chat', chat_id))
+    return False
+
+
+def has_active_project_chat_request(
+    project_id: str,
+    *,
+    state_dir: Path | str | None = None,
+) -> bool:
+    """Return True if any chat in ``project_id`` currently has an active request in this or another process."""
+    with _ACTIVE_LOCK:
+        for active in _ACTIVE_BY_REQUEST.values():
+            if not active.completed and active.project_id == project_id:
+                return True
+    if state_dir is not None:
+        return _probe_lease_active(Path(state_dir), _lease_filename('project', project_id))
+    return False
 
 
 def _unregister_active_request(active: _ActiveChatRequest) -> None:
@@ -244,15 +457,27 @@ def _unregister_active_request(active: _ActiveChatRequest) -> None:
             _ACTIVE_BY_REQUEST.pop(active.request_id, None)
         if _ACTIVE_BY_CHAT.get(active.chat_id) == active.request_id:
             _ACTIVE_BY_CHAT.pop(active.chat_id, None)
+        fds = list(active.lease_fds)
+        active.lease_fds.clear()
+    _release_lease_fds(fds)
 
 
-def cancel_chat_request(chat_id: str, request_id: str) -> dict[str, Any]:
+def cancel_chat_request(
+    chat_id: str,
+    request_id: str,
+    *,
+    project_id: str | None = None,
+) -> dict[str, Any]:
     """Signal cancellation for an active in-flight chat request."""
     clean_chat_id = validate_chat_id(chat_id)
     clean_req_id = validate_request_id(request_id)
     with _ACTIVE_LOCK:
         active = _ACTIVE_BY_REQUEST.get(clean_req_id)
-    if active is None or active.chat_id != clean_chat_id:
+    if (
+        active is None
+        or active.chat_id != clean_chat_id
+        or active.project_id != project_id
+    ):
         return {
             'ok': True,
             'found': False,
@@ -495,12 +720,36 @@ def _open_chat_db_rw(state_dir: Path):
     try:
         conn.row_factory = sqlite3.Row
         conn.executescript(_SCHEMA_SQL)
+        chat_cols = {
+            str(r['name'])
+            for r in conn.execute('PRAGMA table_info(chats)').fetchall()
+        }
+        if 'project_id' not in chat_cols:
+            conn.execute('ALTER TABLE chats ADD COLUMN project_id TEXT')
+        if 'course_id' not in chat_cols:
+            conn.execute('ALTER TABLE chats ADD COLUMN course_id TEXT')
+        if 'created_with_work_record' not in chat_cols:
+            conn.execute('ALTER TABLE chats ADD COLUMN created_with_work_record INTEGER NOT NULL DEFAULT 0')
+        conn.execute('CREATE INDEX IF NOT EXISTS chats_project_idx ON chats(home_kind, project_id, updated_at DESC, id DESC)')
+
         cols = {
             str(r['name'])
             for r in conn.execute('PRAGMA table_info(chat_turns)').fetchall()
         }
-        if 'restore_map_json' not in cols:
-            conn.execute('ALTER TABLE chat_turns ADD COLUMN restore_map_json TEXT')
+        for col_name, col_def in (
+            ('restore_map_json', 'TEXT'),
+            ('parent_turn_id', 'TEXT'),
+            ('replaces_turn_id', 'TEXT'),
+            ('regenerates_turn_id', 'TEXT'),
+            ('reply_received', 'INTEGER NOT NULL DEFAULT 1'),
+            ('status_reason', 'TEXT'),
+            ('work_record_entry_id', 'TEXT'),
+            ('work_record_seq', 'INTEGER'),
+            ('work_record_recorded', 'INTEGER NOT NULL DEFAULT 0'),
+        ):
+            if col_name not in cols:
+                conn.execute(f'ALTER TABLE chat_turns ADD COLUMN {col_name} {col_def}')
+        conn.execute('CREATE INDEX IF NOT EXISTS chat_turns_parent_idx ON chat_turns(chat_id, parent_turn_id)')
         conn.execute('PRAGMA foreign_keys=ON')
         return conn
     except (sqlite3.Error, OSError) as exc:
@@ -1423,6 +1672,25 @@ def error_payload_from_exception(
     except (ValueError, OSError) as meter_exc:
         meter = unavailable_assistant_budget_meter(str(meter_exc), provider=resolved_provider)
 
+    from ..work_record.models import WorkRecordIntegrityError
+
+    recorded_extras: dict[str, Any] = {}
+    if getattr(exc, 'recorded_chat', None) is not None:
+        recorded_extras['chat'] = getattr(exc, 'recorded_chat')
+    if getattr(exc, 'recorded_user_turn', None) is not None:
+        recorded_extras['user_turn'] = getattr(exc, 'recorded_user_turn')
+    if getattr(exc, 'recorded_assistant_turn', None) is not None:
+        recorded_extras['assistant_turn'] = getattr(exc, 'recorded_assistant_turn')
+
+    if isinstance(exc, WorkRecordIntegrityError):
+        return {
+            'type': 'error',
+            'status_code': 409,
+            'code': 'work_record_tampered',
+            'error': str(exc),
+            'budget': meter,
+            **recorded_extras,
+        }
     if isinstance(exc, AssistantBudgetExceededError):
         return {
             'type': 'error',
@@ -1497,6 +1765,7 @@ def error_payload_from_exception(
             'suggested_model_id': exc.suggested_model_id,
             'suggested_model_label': exc.suggested_model_label,
             'budget': meter,
+            **recorded_extras,
         }
     if isinstance(exc, ProviderAuthError):
         return {
@@ -1505,6 +1774,7 @@ def error_payload_from_exception(
             'code': exc.code,
             'error': exc.user_message,
             'budget': meter,
+            **recorded_extras,
         }
     if isinstance(exc, ProviderRateLimitError):
         return {
@@ -1514,6 +1784,7 @@ def error_payload_from_exception(
             'error': exc.user_message,
             'retry_after_seconds': exc.retry_after_seconds,
             'budget': meter,
+            **recorded_extras,
         }
     if isinstance(exc, ProviderContextTooLongError):
         return {
@@ -1522,6 +1793,7 @@ def error_payload_from_exception(
             'code': exc.code,
             'error': exc.user_message,
             'budget': meter,
+            **recorded_extras,
         }
     if isinstance(exc, (ProviderTimeoutError, ProviderNetworkError, ProviderResponseError, ProviderError)):
         return {
@@ -1531,6 +1803,7 @@ def error_payload_from_exception(
             'error': exc.user_message,
             'uncertain_cost': exc.uncertain_cost,
             'budget': meter,
+            **recorded_extras,
         }
     if isinstance(exc, PrivateChatNotFoundError):
         return {
@@ -1570,6 +1843,7 @@ def error_payload_from_exception(
         'code': 'unexpected_error',
         'error': 'The assistant request could not finish. Check AI assistant settings and try again.',
         'budget': meter,
+        **recorded_extras,
     }
 
 

@@ -2710,6 +2710,20 @@ function ProjectDetailContent({
         </form>
       </section>
 
+      <section className="projects-section" aria-labelledby="project-chats-heading">
+        <h2 id="project-chats-heading">Project chats</h2>
+        <p>
+          {project.work_record_enabled
+            ? 'Chat with your configured AI assistant inside this project. Every prompt, reply, edit branch, and regenerated response is recorded live in this project’s work record as it happens. There is no off-the-record mode here.'
+            : 'Chat with your configured AI assistant inside this project. Because this project’s work record is currently off, chats here stay with this project, are unrecorded, and can be deleted after confirmation.'}
+        </p>
+        <p>
+          <Link className="button" to={`/projects/${encodeURIComponent(projectId)}/chat`}>
+            Open project chats
+          </Link>
+        </p>
+      </section>
+
       <section className="projects-section" aria-labelledby="project-studio-heading">
         <h2 id="project-studio-heading">Check &amp; Proofread Studio</h2>
         <p>

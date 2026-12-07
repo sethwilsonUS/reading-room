@@ -40,6 +40,7 @@ import stat
 from typing import Any, Callable, Mapping, Sequence
 import zipfile
 
+from .assistant_chats import derive_assistant_chats, validate_assistant_chat_chain_references
 from .chain import build_head, compute_checkpoint_hash, compute_content_hash, parse_strict_json
 from .conversations import LinkedConversationExport, conversation_format_label, derive_conversation_links
 from .export import (
@@ -64,9 +65,11 @@ from .export import (
     _md_verbatim_block,
     _note_category_segments,
     _redaction_target_summary,
+    _render_html_assistant_chat,
     _render_html_conversation,
     _render_html_entry,
     _render_html_work_note,
+    _render_markdown_assistant_chat,
     _segments_to_text,
     _speaker_role_badge,
     _transcript_records_summary,
@@ -142,6 +145,8 @@ _ISSUE_CAUSE_MAP: dict[str, str] = {
     'entry_metadata_mismatch': 'altered',
     'invalid_entry_id': 'altered',
     'duplicate_entry_id': 'altered',
+    'duplicate_chat_turn_id': 'altered',
+    'invalid_chat_turn_reference': 'altered',
     'entry_hash_mismatch': 'altered',
     'head_count_mismatch': 'missing',
     'head_hash_mismatch': 'altered',
@@ -220,6 +225,8 @@ _CHAIN_ISSUE_CODES: frozenset[str] = frozenset({
     'entry_metadata_mismatch',
     'invalid_entry_id',
     'duplicate_entry_id',
+    'duplicate_chat_turn_id',
+    'invalid_chat_turn_reference',
     'entry_hash_mismatch',
     'head_count_mismatch',
     'head_hash_mismatch',
@@ -882,6 +889,7 @@ def _render_bundle_markdown(
     att_redactions: dict[tuple[str, str], list[ActiveRedaction]],
     detail_redacted_ids: frozenset[str],
     notes_state: dict[str, Any],
+    assistant_chats_state: dict[str, Any],
     tallies: dict[str, Any],
     passes: Sequence[dict[str, Any]],
     latest_pre_sub: dict[str, Any] | None,
@@ -1015,6 +1023,10 @@ def _render_bundle_markdown(
         f'(adopted: {proof_totals["adopted"]}, rejected: {proof_totals["rejected"]}, '
         f'rewritten: {proof_totals["rewritten"]}, ambiguous: {proof_totals["ambiguous"]}, '
         f'pending/unreconciled: {proof_totals["pending"]}), {proof_totals["comments"]} substantive comment(s)',
+        f'- **Project assistant chats (recorded live):** {assistant_chats_state["chat_count"]} chat(s), '
+        f'{assistant_chats_state["total_turns"]} total turn(s) '
+        f'({assistant_chats_state["branch_event_count"]} branch event(s), '
+        f'{assistant_chats_state["interrupted_or_failed_count"]} stopped/failed/interrupted)',
         f'- **Linked & attached AI chats:** {tallies.get("linked_conversation_count", 0)} linked conversation(s), '
         f'{tallies.get("external_chat_attachment_count", 0)} external chat attachment(s)',
         f'- **Manual AI entries:** {tallies.get("manual_ai_count", 0)}'
@@ -1022,6 +1034,26 @@ def _render_bundle_markdown(
         f'- **Unconfirmed agent-dictated Work notes (pending):** {len(pending_notes)}',
         '',
     ])
+    if assistant_chats_state['chats']:
+        lines.extend([
+            '#### Project Assistant Chats (Latest Path Summary)',
+            '',
+            'Latest path of each recorded project assistant chat. Complete chats including all edited and regenerated branches appear in Appendix 2.6.',
+            '',
+        ])
+        for idx, chat in enumerate(assistant_chats_state['chats'], start=1):
+            _render_markdown_assistant_chat(
+                lines,
+                chat,
+                index=idx,
+                mode='latest_path',
+                author_label=ctx.author_label.strip() or 'Author',
+                heading_level=5,
+                entry_redactions=entry_redactions,
+                redacted_entry_ids=redacted_entry_ids,
+                withhold_content=withhold_content,
+                withhold_notice=REDACTED_BUNDLE_NOTICE,
+            )
 
     # 1.3 Finalized AI Disclosure Statement & Seal
     lines.extend([
@@ -1331,19 +1363,46 @@ def _render_bundle_markdown(
                 lines.append(_md_escaped_blockquote(_segments_to_text(segs)))
             lines.append('')
 
-    # 2.6 Linked conversations
+    # 2.6 Project assistant chats & linked conversations
     lines.extend([
-        '### 2.6 Linked Agent Conversations (Complete Transcripts)',
+        '### 2.6 Project Assistant Chats & Linked Agent Conversations (Complete Transcripts)',
         '',
     ])
+    if assistant_chats_state['chats']:
+        lines.extend([
+            '#### Project Assistant Chats (Complete Record — All Branches)',
+            '',
+            'Every project assistant chat recorded live in this work record is included whole below, preserving all edited prompts, regenerated responses, outgoing-text check references, and stopped/failed/interrupted requests.',
+            '',
+        ])
+        for idx, chat in enumerate(assistant_chats_state['chats'], start=1):
+            _render_markdown_assistant_chat(
+                lines,
+                chat,
+                index=idx,
+                mode='all_branches',
+                author_label=ctx.author_label.strip() or 'Author',
+                heading_level=5,
+                entry_redactions=entry_redactions,
+                redacted_entry_ids=redacted_entry_ids,
+                withhold_content=withhold_content,
+                withhold_notice=REDACTED_BUNDLE_NOTICE,
+            )
+    else:
+        lines.append('No recorded project assistant chats.')
+        lines.append('')
     if not linked_conversations:
         lines.append('No currently linked agent conversations.')
     else:
+        lines.extend([
+            '#### Linked Agent Conversations (Complete Transcripts)',
+            '',
+        ])
         for idx, conv in enumerate(linked_conversations, start=1):
             fmt_label = conversation_format_label(conv.format)
             if withhold_content:
                 lines.extend([
-                    f'#### Conversation {idx} ({_md_inline(fmt_label)})',
+                    f'##### Conversation {idx} ({_md_inline(fmt_label)})',
                     '',
                     f'- **Linked in entry:** #{conv.linked_seq}',
                     f'- **Transcript:** {REDACTED_BUNDLE_NOTICE}',
@@ -1356,7 +1415,7 @@ def _render_bundle_markdown(
             )
             title_txt = _segments_to_text(title_segs) or conv.title
             lines.extend([
-                f'#### Conversation {idx}: {_md_inline(title_txt)} ({_md_inline(fmt_label)})',
+                f'##### Conversation {idx}: {_md_inline(title_txt)} ({_md_inline(fmt_label)})',
                 '',
                 f'- **Conversation ID:** {_md_code_span(conv.conversation_id)}',
                 f'- **Content SHA-256:** {_md_code_span(conv.content_sha256)}',
@@ -1370,7 +1429,7 @@ def _render_bundle_markdown(
             elif conv.parsed is not None and conv.parsed.turns:
                 for turn in conv.parsed.turns:
                     heading = _turn_heading_text(turn, author_label=ctx.author_label.strip() or 'Author')
-                    lines.append(f'##### {_md_inline(heading)}')
+                    lines.append(f'###### {_md_inline(heading)}')
                     lines.append('')
                     text_segs, _ = apply_redactions_to_segments(
                         turn.text,
@@ -1485,6 +1544,7 @@ def _render_bundle_html(
     att_redactions: dict[tuple[str, str], list[ActiveRedaction]],
     detail_redacted_ids: set[str],
     notes_state: dict[str, Any],
+    assistant_chats_state: dict[str, Any],
     tallies: dict[str, Any],
     passes: Sequence[dict[str, Any]],
     latest_pre_sub: dict[str, Any] | None,
@@ -1693,6 +1753,12 @@ def _render_bundle_html(
             f'pending: {proof_totals["pending"]})',
         ),
         (
+            'Project assistant chats (recorded live)',
+            f'{assistant_chats_state["chat_count"]} chat(s), {assistant_chats_state["total_turns"]} total turn(s) '
+            f'({assistant_chats_state["branch_event_count"]} branch event(s), '
+            f'{assistant_chats_state["interrupted_or_failed_count"]} stopped/failed/interrupted)',
+        ),
+        (
             'Linked conversations & attached external chats',
             f'{tallies.get("linked_conversation_count", 0)} linked conversation(s), '
             f'{tallies.get("external_chat_attachment_count", 0)} external chat attachment(s)',
@@ -1714,6 +1780,31 @@ def _render_bundle_html(
         f'<tbody>{ai_table_rows}</tbody>'
         '</table>'
     )
+    summary_assistant_chats_html = ''
+    if assistant_chats_state['chats']:
+        chat_summary_lis = [
+            _render_html_assistant_chat(
+                chat,
+                index=idx,
+                mode='latest_path',
+                author_label=author_label,
+                heading_level=5,
+                anchor_prefix='summary-assistant-chat',
+                entry_redactions=entry_redactions,
+                redacted_entry_ids=redacted_entry_ids,
+                withhold_content=withhold_content,
+                withhold_notice=REDACTED_BUNDLE_NOTICE,
+            )
+            for idx, chat in enumerate(assistant_chats_state['chats'], start=1)
+        ]
+        summary_assistant_chats_html = (
+            '<div class="summary-assistant-chats">'
+            '<h4>Project Assistant Chats (Latest Path Summary)</h4>'
+            '<p class="scope-note">Showing the latest path of each recorded project assistant chat. '
+            'All edited and regenerated branches appear in full in Appendix 2.6.</p>'
+            f'<ol class="conversation-list">{"".join(chat_summary_lis)}</ol>'
+            '</div>'
+        )
 
     # 1.3 Finalized disclosure statement
     latest_seal = seal_views[-1] if seal_views else None
@@ -2006,9 +2097,37 @@ def _render_bundle_html(
             )
         part2_atts_html = f'<ol class="entry-list">{"".join(att_cards)}</ol>'
 
-    # Part 2.5 Linked conversations (reusing export.py renderer shifted down cleanly to h4/h5)
+    # Part 2.6 Project assistant chats & linked conversations
+    if assistant_chats_state['chats']:
+        project_chat_lis = [
+            _render_html_assistant_chat(
+                chat,
+                index=idx,
+                mode='all_branches',
+                author_label=author_label,
+                heading_level=5,
+                anchor_prefix='appendix-assistant-chat',
+                entry_redactions=entry_redactions,
+                redacted_entry_ids=redacted_entry_ids,
+                withhold_content=withhold_content,
+                withhold_notice=REDACTED_BUNDLE_NOTICE,
+            )
+            for idx, chat in enumerate(assistant_chats_state['chats'], start=1)
+        ]
+        part2_project_chats_html = (
+            '<h4>Project Assistant Chats (Complete Record — All Branches)</h4>'
+            '<p class="scope-note">Every project assistant chat recorded live in this work record appears in full below, '
+            'preserving every edited prompt, regenerated response, outgoing-text check reference, and stopped/failed/interrupted request.</p>'
+            f'<ol class="conversation-list">{"".join(project_chat_lis)}</ol>'
+        )
+    else:
+        part2_project_chats_html = '<p class="muted">No recorded project assistant chats.</p>'
+
     if not linked_conversations:
-        part2_convs_html = '<p class="muted">No currently linked agent conversations.</p>'
+        part2_convs_html = (
+            f'{part2_project_chats_html}'
+            '<p class="muted">No currently linked agent conversations.</p>'
+        )
     else:
         conv_lis = [
             _demote_headings(
@@ -2020,11 +2139,15 @@ def _render_bundle_html(
                     turn_redactions=turn_redactions,
                     withhold_content=withhold_content,
                 ),
-                delta=1,
+                delta=2,
             )
             for idx, conv in enumerate(linked_conversations, start=1)
         ]
-        part2_convs_html = f'<ol class="conversation-list">{"".join(conv_lis)}</ol>'
+        part2_convs_html = (
+            f'{part2_project_chats_html}'
+            '<h4>Linked Agent Conversations (Complete Transcripts)</h4>'
+            f'<ol class="conversation-list">{"".join(conv_lis)}</ol>'
+        )
 
     # Part 2.6 Complete chronological timeline
     if not entries:
@@ -2131,6 +2254,7 @@ def _render_bundle_html(
 <section id="summary-ai-tallies" aria-labelledby="summary-ai-heading">
 <h3 id="summary-ai-heading">1.2 Recorded AI Assistance Tallies</h3>
 {ai_table_html}
+{summary_assistant_chats_html}
 </section>
 <section id="summary-disclosure" aria-labelledby="summary-disclosure-heading">
 <h3 id="summary-disclosure-heading">1.3 Finalized AI Disclosure Statement</h3>
@@ -2161,7 +2285,7 @@ def _render_bundle_html(
 {part2_atts_html}
 </section>
 <section id="appendix-conversations" aria-labelledby="appendix-conversations-heading">
-<h3 id="appendix-conversations-heading">2.6 Linked Agent Conversations (Complete Transcripts)</h3>
+<h3 id="appendix-conversations-heading">2.6 Project Assistant Chats &amp; Linked Agent Conversations (Complete Transcripts)</h3>
 {part2_convs_html}
 </section>
 <section id="appendix-timeline" aria-labelledby="appendix-timeline-heading">
@@ -2302,6 +2426,7 @@ def build_bundle_contents(
             file_entries_raw[bpath] = (sbytes, srole, smtype)
 
     notes_state = derive_work_notes(entries)
+    assistant_chats_state = derive_assistant_chats(entries)
     tallies = compute_ai_activity_tallies(entries)
     tallies['manual_tools'] = _visible_manual_tools(
         entries,
@@ -2340,6 +2465,7 @@ def build_bundle_contents(
         att_redactions=att_redactions,
         detail_redacted_ids=frozenset(detail_redacted_ids),
         notes_state=notes_state,
+        assistant_chats_state=assistant_chats_state,
         tallies=tallies,
         passes=passes,
         latest_pre_sub=latest_pre_sub,
@@ -2365,6 +2491,7 @@ def build_bundle_contents(
         att_redactions=att_redactions,
         detail_redacted_ids=detail_redacted_ids,
         notes_state=notes_state,
+        assistant_chats_state=assistant_chats_state,
         tallies=tallies,
         passes=passes,
         latest_pre_sub=latest_pre_sub,
@@ -3047,6 +3174,11 @@ def verify_bundle_manifest(
     justified_entry_ids: dict[str, list[str]] = {}
     justified_att_ids: dict[str, list[str]] = {}
     if not content_withheld:
+        for chat_iss in validate_assistant_chat_chain_references(
+            parsed_unredacted,
+            redacted_seqs=[seq_idx for seq_idx, _eid, _rids in redacted_chain_items],
+        ):
+            issues.append(chat_iss)
         try:
             _, derived_active_redactions = redactions_for_export(
                 parsed_unredacted,

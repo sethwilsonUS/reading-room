@@ -2712,6 +2712,12 @@ def archive_project(lib, project_id: str) -> dict[str, Any]:
             _flush_pending_governance_locked(lib, store, project, wr_store)
         _flush_pending_activities_locked(lib, wr_store, project_id=cleaned_id)
         if not project.get('archived'):
+            from .assistant.chat import has_active_project_chat_request
+
+            if has_active_project_chat_request(cleaned_id, state_dir=lib.state):
+                raise ValueError(
+                    'Stop the in-progress assistant chat reply for this project before archiving it.'
+                )
             stamp = now()
             project['archived'] = True
             project['archived_at'] = stamp

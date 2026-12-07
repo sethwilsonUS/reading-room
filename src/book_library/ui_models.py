@@ -942,6 +942,102 @@ class ChatPage(Page):
     data: ChatPageData
 
 
+class ProjectChatScopeInfo(Record):
+    id: str
+    title: str
+    archived: bool = False
+    course_id: str | None = None
+    course_title: str | None = None
+    work_record_enabled: bool = False
+    work_record_valid: bool = True
+    work_record_status: str = "empty"
+    work_record_entry_count: int = 0
+    work_record_error: str = ""
+    recording_notice: str = ""
+
+
+class ProjectChatSummary(Record):
+    id: str
+    home_kind: Literal["project"] = "project"
+    project_id: str
+    title: str
+    title_custom: bool = False
+    level: ChatLevelOptionKind = "everyday"
+    level_label: str = "Everyday"
+    turn_count: int = 0
+    latest_path_turn_count: int = 0
+    recorded_turn_count: int = 0
+    branch_count: int = 0
+    work_record_enabled: bool = False
+    belongs_to_work_record: bool = False
+    deletable: bool = False
+    delete_blocked_reason: str = ""
+    created_at: str
+    updated_at: str
+
+
+class ProjectChatTurn(Record):
+    id: str
+    chat_id: str
+    turn_index: int
+    role: Literal["user", "assistant"]
+    content: str
+    provider: str
+    model: str
+    requested_model: str
+    level: ChatLevelOptionKind
+    level_label: str
+    instruction_version: str
+    status: Literal["completed", "stopped", "failed", "interrupted", "error"] = "completed"
+    reply_received: bool = True
+    status_reason: str | None = None
+    finish_reason: str | None = None
+    request_id: str | None = None
+    parent_turn_id: str | None = None
+    replaces_turn_id: str | None = None
+    regenerates_turn_id: str | None = None
+    work_record_entry_id: str | None = None
+    work_record_seq: int | None = None
+    work_record_recorded: bool = False
+    usage: dict[str, JsonValue] | None = None
+    cost_usd: str | None = None
+    cost_basis: str | None = None
+    outgoing_check: dict[str, JsonValue] | None = None
+    has_restored_withheld: bool = False
+    created_at: str
+    branch_index: int = 1
+    branch_count: int = 1
+    sibling_turn_ids: list[str] = Field(default_factory=list)
+    on_latest_path: bool = True
+    has_assistant_reply: bool = False
+
+
+class ProjectChatDetail(ProjectChatSummary):
+    turns: list[ProjectChatTurn] = Field(default_factory=list)
+    all_turns: list[ProjectChatTurn] = Field(default_factory=list)
+    latest_path_turn_ids: list[str] = Field(default_factory=list)
+
+
+class ProjectChatWorkspaceResponse(Record):
+    project: ProjectChatScopeInfo
+    chats: list[ProjectChatSummary] = Field(default_factory=list)
+    active_chat: ProjectChatDetail | None = None
+    chats_unavailable: bool = False
+    chats_error: str = ""
+    assistant: ChatAssistantInfo
+    budget: AssistantBudgetMeter
+
+
+class ProjectChatPageData(ProjectChatWorkspaceResponse):
+    message: str = ""
+    error: str = ""
+
+
+class ProjectChatPage(Page):
+    page: Literal["project_chat"]
+    data: ProjectChatPageData
+
+
 class StatusPage(Page):
     page: Literal["status"]
     data: StatusData
@@ -970,6 +1066,7 @@ UiPage = Annotated[Union[
     TaxonomyTermPage, FocusesPage, FocusPage, FocusBooksPage, MetadataPage,
     HistoryPage, ProjectsPage, CoursePage, ProjectPage,
     QuotationCheckPage, StudioPage, ScripturePage, AiSettingsPage, ChatPage,
+    ProjectChatPage,
     StatusPage, EvaluationPage, IllustrationPage, ErrorPage,
 ], Field(discriminator="page")]
 PAGE_ADAPTER = TypeAdapter(UiPage)
@@ -1437,6 +1534,39 @@ class ChatSendResponse(Record):
     chat: PrivateChatDetail | None = None
     user_turn: PrivateChatTurn | None = None
     assistant_turn: PrivateChatTurn | None = None
+    budget: AssistantBudgetMeter | None = None
+    settlement: dict[str, JsonValue] | None = None
+    message: str = ""
+
+
+class ProjectChatSendRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    message: str
+    level: ChatLevelOptionKind | None = None
+    parent_turn_id: str | None = None
+    replaces_turn_id: str | None = None
+    outgoing_decision: OutgoingDecision | None = None
+    match_decisions: dict[str, OutgoingDecision] | None = None
+    request_id: str | None = None
+
+
+class ProjectChatRegenerateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    turn_id: str
+    level: ChatLevelOptionKind | None = None
+    outgoing_decision: OutgoingDecision | None = None
+    match_decisions: dict[str, OutgoingDecision] | None = None
+    request_id: str | None = None
+
+
+class ProjectChatSendResponse(Record):
+    status: Literal["completed", "stopped", "failed", "outgoing_check_required"]
+    allow_send_anyway: Literal[False] = False
+    outgoing_check: ChatOutgoingPrompt | None = None
+    request_id: str = ""
+    chat: ProjectChatDetail | None = None
+    user_turn: ProjectChatTurn | None = None
+    assistant_turn: ProjectChatTurn | None = None
     budget: AssistantBudgetMeter | None = None
     settlement: dict[str, JsonValue] | None = None
     message: str = ""

@@ -267,6 +267,15 @@ def _flush_pending_delete_locked(
         allow_missing=True,
         expected_chain=expected_chain,
     )
+    from .assistant.project_chat import delete_project_chats_for_deleted_record
+
+    effective_before_clear = _decorate_project(projects_store, _overlay_pending_target_updates(project))
+    deleted_chats = delete_project_chats_for_deleted_record(
+        lib,
+        project_id,
+        include_unrecorded=bool(effective_before_clear.get('work_record_enabled')),
+    )
+    deleted['deleted_project_chat_count'] = deleted_chats
     # Clear pending dual-log activities BEFORE clearing work_record_pending_delete so a crash
     # between the two calls can never leave stale selection/activity markers after deletion commits.
     _write_pending_activities_locked(lib, project_id, [], sync_if_missing=True)
@@ -1568,6 +1577,14 @@ def _toggle_and_update_project_locked(
         if retain_until is not _UNSET:
             target_updates['retain_until'] = candidate_project['retain_until']
 
+        if effective_after != effective_before:
+            from .assistant.chat import has_active_project_chat_request
+
+            if has_active_project_chat_request(cleaned_id, state_dir=lib.state):
+                raise ValueError(
+                    'Stop the in-progress assistant chat reply for this project before changing its work-record recording setting.'
+                )
+
         new_event: dict[str, Any] | None = None
         if effective_after and (not effective_before or verification.entry_count == 0):
             new_event = {
@@ -2242,6 +2259,11 @@ def record_project_entry(
         raise ValueError(
             f"Entry type {cleaned_type!r} cannot be added manually via add-entry; "
             'record outgoing-check events through the outgoing-text check service instead.'
+        )
+    if cleaned_type in ('assistant_chat_user_turn', 'assistant_chat_assistant_turn'):
+        raise ValueError(
+            f"Entry type {cleaned_type!r} cannot be added manually via add-entry; "
+            'assistant chat turns are recorded automatically by project chats.'
         )
     recorded = record_project_activity(
         lib,
@@ -4845,6 +4867,12 @@ def delete_project_work_record(
             raise ValueError(
                 f"{retention['warning_message']} Explicitly acknowledge this retention warning to delete the record."
             )
+        from .assistant.chat import has_active_project_chat_request
+
+        if has_active_project_chat_request(project['id'], state_dir=lib.state):
+            raise ValueError(
+                'Stop the in-progress assistant chat reply for this project before deleting its Project work record.'
+            )
         # Validate chain-directory preconditions before mutating projects.json so stray-file
         # or symlink errors never leave a staged deletion intent behind.
         chain_identity = wr_store.preflight_delete_record(project['id'], allow_missing=has_pending_delete)
@@ -4874,7 +4902,10 @@ def delete_project_work_record(
 
 def get_project_work_record(lib, project_id: str, *, today: dt.date | None = None) -> dict[str, Any]:
     """Read-only snapshot of a project's work record, verification state, redactions, and retention."""
+    from .assistant.project_chat import reconcile_project_chat_journal
+
     cleaned_id = _clean_id(project_id, 'project')
+    reconcile_project_chat_journal(lib, cleaned_id, tolerate_sqlite_error=True)
     projects_store = load_store(lib)
     raw_project = _require_project(projects_store, cleaned_id)
     project = _decorate_project(projects_store, raw_project)
@@ -4985,7 +5016,10 @@ def verify_project_work_record(
     against: str | None = None,
 ) -> dict[str, Any]:
     """Verify hash-chain integrity, or verify append-only growth against a Record fingerprint."""
+    from .assistant.project_chat import reconcile_project_chat_journal
+
     project = get_project(lib, project_id)
+    reconcile_project_chat_journal(lib, project['id'], tolerate_sqlite_error=True)
     store = work_record_store(lib)
     if against is not None:
         fp_result = store.verify_fingerprint(project['id'], against)
@@ -5023,7 +5057,10 @@ def export_project_work_record(
     export_scope: str | None = None,
 ) -> dict[str, Any]:
     """Export a project's work record as screen-reader-friendly HTML or Markdown."""
+    from .assistant.project_chat import reconcile_project_chat_journal
+
     project = get_project(lib, project_id)
+    reconcile_project_chat_journal(lib, project['id'], tolerate_sqlite_error=True)
     exported = work_record_store(lib).export(
         project['id'],
         fmt=fmt,
@@ -5236,7 +5273,10 @@ def export_project_submission_bundle(
     export_scope: str | None = None,
 ) -> dict[str, Any]:
     """Export a self-contained offline submission bundle (.zip or directory files)."""
+    from .assistant.project_chat import reconcile_project_chat_journal
+
     project = get_project(lib, project_id)
+    reconcile_project_chat_journal(lib, project['id'], tolerate_sqlite_error=True)
     exported = work_record_store(lib).export_bundle(
         project['id'],
         fmt=fmt,

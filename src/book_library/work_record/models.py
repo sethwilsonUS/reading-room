@@ -54,6 +54,8 @@ ENTRY_TYPES: dict[str, str] = {
     'agent_action': 'Agent action',
     'conversation_linked': 'Linked agent conversation',
     'conversation_unlinked': 'Unlinked agent conversation',
+    'assistant_chat_user_turn': 'Assistant chat turn (author)',
+    'assistant_chat_assistant_turn': 'Assistant chat turn (assistant)',
     'ai_revision': 'AI revision',
     # Record governance events
     'work_record_enabled': 'Project work record enabled',
@@ -96,6 +98,7 @@ AUTHOR_ONLY_ENTRY_TYPES: frozenset[str] = frozenset({
     'outgoing_check_match_found',
     'outgoing_text_removed',
     'outgoing_text_withheld',
+    'assistant_chat_user_turn',
 })
 
 EXPECTED_ENTRY_KEYS: frozenset[str] = frozenset({
@@ -143,7 +146,17 @@ MAX_TOOL = 200
 MAX_SUMMARY = 1_000
 MAX_DESCRIPTION = 16_000
 MAX_DETAILS_BYTES = 64_000
+MAX_ASSISTANT_CHAT_DETAILS_BYTES = 262_144
+MAX_ASSISTANT_CHAT_TITLE = 200
+MAX_ASSISTANT_CHAT_CONTENT_CHARS = 100_000
+MAX_ASSISTANT_CHAT_REASON = 1_000
 MAX_DETAIL_DEPTH = 8
+ASSISTANT_CHAT_ENTRY_TYPES: frozenset[str] = frozenset({
+    'assistant_chat_user_turn',
+    'assistant_chat_assistant_turn',
+})
+ASSISTANT_CHAT_LEVELS: tuple[str, ...] = ('everyday', 'careful', 'custom')
+ASSISTANT_CHAT_ASSISTANT_STATUSES: tuple[str, ...] = ('completed', 'stopped', 'failed', 'interrupted')
 MAX_DETAIL_KEY = 120
 MAX_REDACTION_REASON = 1_000
 MAX_EXPORT_SCOPE = 80
@@ -213,6 +226,8 @@ _TOOL_CALL_ARGS_FIELD_RE = re.compile(r'^tool_call\.(0|[1-9][0-9]*)\.args$')
 _CONV_ID_RE = re.compile(r'^conv_[a-f0-9]{24}$')
 _ATT_ID_RE = re.compile(r'^att_[a-f0-9]{24}$')
 _SUB_ID_RE = re.compile(r'^sub_[a-f0-9]{24}$')
+_ASSISTANT_CHAT_ID_RE = re.compile(r'^chat_[a-f0-9]{20}$')
+_ASSISTANT_TURN_ID_RE = re.compile(r'^turn_[a-f0-9]{20}$')
 RECORD_EVENT_ENTRY_TYPES: frozenset[str] = frozenset({
     'work_record_enabled',
     'work_record_disabled',
@@ -230,13 +245,18 @@ RECORD_EVENT_ENTRY_TYPES: frozenset[str] = frozenset({
 
 OUTGOING_CHECK_INPUT_KINDS: tuple[str, ...] = ('chat_message', 'work_note', 'draft', 'text')
 _OUTGOING_CHECK_FORBIDDEN_TEXT_KEYS: frozenset[str] = frozenset({
-    'matched_source_text',
-    'source_text',
-    'passage_text',
     'excerpt',
-    'quote_text',
+    'matched_source_text',
     'matched_text',
     'original_text',
+    'passage_text',
+    'quotation',
+    'quote',
+    'quote_text',
+    'raw_text',
+    'restored_text',
+    'snippet',
+    'source_text',
 })
 _OUTGOING_CHECK_ALLOWED_POINTER_KEYS: frozenset[str] = frozenset({
     'match_id',
@@ -440,6 +460,32 @@ def validate_submission_id(value: Any) -> str:
     if not isinstance(value, str) or not _SUB_ID_RE.fullmatch(value):
         raise ValueError('Invalid submission seal identifier (expected sub_<24 hex chars>).')
     return value
+
+
+def validate_assistant_chat_id(value: Any) -> str:
+    if not isinstance(value, str) or not _ASSISTANT_CHAT_ID_RE.fullmatch(value):
+        raise ValueError('Invalid assistant chat identifier (expected chat_<20 hex chars>).')
+    return value
+
+
+def validate_assistant_turn_id(value: Any, label: str = 'assistant chat turn') -> str:
+    if not isinstance(value, str) or not _ASSISTANT_TURN_ID_RE.fullmatch(value):
+        raise ValueError(f'Invalid {label} identifier (expected turn_<20 hex chars>).')
+    return value
+
+
+def _assert_no_forbidden_outgoing_text_keys(value: Any, label: str) -> None:
+    """Reject any raw Local only wording keys anywhere inside outgoing-check turn metadata."""
+    stack: list[Any] = [value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, dict):
+            for k, v in current.items():
+                if isinstance(k, str) and k.lower() in _OUTGOING_CHECK_FORBIDDEN_TEXT_KEYS:
+                    raise ValueError(f'{label} cannot store raw text field {k!r}.')
+                stack.append(v)
+        elif isinstance(current, list):
+            stack.extend(current)
 
 
 def validate_attachment_field_name(field: Any) -> str:
@@ -799,9 +845,9 @@ def validate_entry_semantics(
         raw_match_count = payload.get('match_count')
         if not is_strict_int(raw_match_count) or raw_match_count < 1:
             raise ValueError('Outgoing-check entry requires a positive integer details.match_count.')
-        for bad_key in sorted(_OUTGOING_CHECK_FORBIDDEN_TEXT_KEYS):
-            if bad_key in payload:
-                raise ValueError(f'Outgoing-check work-record entry cannot store raw text field {bad_key!r}.')
+        for k in sorted(payload.keys(), key=str):
+            if isinstance(k, str) and k.lower() in _OUTGOING_CHECK_FORBIDDEN_TEXT_KEYS:
+                raise ValueError(f'Outgoing-check work-record entry cannot store raw text field {k!r}.')
         raw_decision = payload.get('decision')
         if entry_type == 'outgoing_check_match_found':
             if raw_decision is not None:
@@ -833,10 +879,10 @@ def validate_entry_semantics(
         for item in raw_matches:
             if not isinstance(item, dict):
                 raise ValueError('Each outgoing-check match pointer must be a flat JSON object.')
-            for bad_key in sorted(_OUTGOING_CHECK_FORBIDDEN_TEXT_KEYS):
-                if bad_key in item:
+            for k in sorted(item.keys(), key=str):
+                if isinstance(k, str) and k.lower() in _OUTGOING_CHECK_FORBIDDEN_TEXT_KEYS:
                     raise ValueError(
-                        f'Outgoing-check match pointer cannot store raw text field {bad_key!r}.'
+                        f'Outgoing-check match pointer cannot store raw text field {k!r}.'
                     )
             unknown_keys = sorted(set(item.keys()) - _OUTGOING_CHECK_ALLOWED_POINTER_KEYS)
             if unknown_keys:
@@ -866,6 +912,111 @@ def validate_entry_semantics(
                 ph_val = item.get('placeholder')
                 if expected_action != 'withheld' or not isinstance(ph_val, str) or not _OUTGOING_CHECK_PLACEHOLDER_RE.fullmatch(ph_val):
                     raise ValueError('Outgoing-check pointer placeholder is only valid for withheld matches.')
+    elif entry_type in ASSISTANT_CHAT_ENTRY_TYPES:
+        payload = details if isinstance(details, dict) else {}
+        if category != 'ai_assistance':
+            raise ValueError(f"An {entry_type} entry must belong to category 'ai_assistance'.")
+        if attestation != 'system_recorded':
+            raise ValueError(f"An {entry_type} entry must carry attestation 'system_recorded'.")
+        validate_assistant_chat_id(payload.get('chat_id'))
+        validate_line(payload.get('chat_title'), 'Assistant chat title', maximum=MAX_ASSISTANT_CHAT_TITLE, required=True)
+        turn_id = validate_assistant_turn_id(payload.get('turn_id'))
+        raw_turn_index = payload.get('turn_index')
+        if not is_strict_int(raw_turn_index) or raw_turn_index < 1:
+            raise ValueError('Assistant chat turn entry requires a positive integer details.turn_index.')
+        validate_identifier(payload.get('provider'), 'provider')
+        validate_line(payload.get('model'), 'Assistant model', maximum=200, required=True)
+        validate_line(payload.get('requested_model'), 'Assistant requested_model', maximum=200, required=True)
+        raw_level = payload.get('level')
+        if not isinstance(raw_level, str) or raw_level not in ASSISTANT_CHAT_LEVELS:
+            raise ValueError(
+                f"Assistant chat turn details.level must be one of: {', '.join(ASSISTANT_CHAT_LEVELS)}."
+            )
+        validate_identifier(payload.get('instruction_version'), 'instruction version')
+        validate_identifier(payload.get('request_id'), 'chat request')
+        if 'outgoing_check' in payload and payload['outgoing_check'] is not None:
+            if not isinstance(payload['outgoing_check'], dict):
+                raise ValueError('Assistant chat turn details.outgoing_check must be an object when present.')
+            _assert_no_forbidden_outgoing_text_keys(payload['outgoing_check'], 'Assistant chat turn outgoing_check')
+        if entry_type == 'assistant_chat_user_turn':
+            if actor.kind != 'user':
+                raise ValueError('An assistant_chat_user_turn entry must be attributed to a user actor, not an agent.')
+            if payload.get('role') != 'user':
+                raise ValueError("An assistant_chat_user_turn entry must have details.role='user'.")
+            if payload.get('status') != 'sent':
+                raise ValueError("An assistant_chat_user_turn entry must have details.status='sent'.")
+            validate_multiline(
+                payload.get('content'),
+                'Author turn content',
+                maximum=MAX_ASSISTANT_CHAT_CONTENT_CHARS,
+                required=True,
+            )
+            parent_id = payload.get('parent_turn_id')
+            if parent_id is not None:
+                validated_parent = validate_assistant_turn_id(parent_id, 'parent turn')
+                if validated_parent == turn_id:
+                    raise ValueError('Assistant chat turn parent_turn_id cannot reference itself.')
+            replaces_id = payload.get('replaces_turn_id')
+            if replaces_id is not None:
+                validated_replaces = validate_assistant_turn_id(replaces_id, 'replaced turn')
+                if validated_replaces == turn_id:
+                    raise ValueError('Assistant chat turn replaces_turn_id cannot reference itself.')
+            if payload.get('regenerates_turn_id') is not None:
+                raise ValueError('An assistant_chat_user_turn entry cannot set details.regenerates_turn_id.')
+        else:
+            if actor.kind != 'agent':
+                raise ValueError('An assistant_chat_assistant_turn entry must be attributed to an agent actor.')
+            if payload.get('role') != 'assistant':
+                raise ValueError("An assistant_chat_assistant_turn entry must have details.role='assistant'.")
+            raw_status = payload.get('status')
+            if not isinstance(raw_status, str) or raw_status not in ASSISTANT_CHAT_ASSISTANT_STATUSES:
+                raise ValueError(
+                    'An assistant_chat_assistant_turn entry must set details.status to '
+                    f"one of: {', '.join(ASSISTANT_CHAT_ASSISTANT_STATUSES)}."
+                )
+            reply_received = payload.get('reply_received')
+            if not isinstance(reply_received, bool):
+                raise ValueError('An assistant_chat_assistant_turn entry requires a boolean details.reply_received.')
+            if raw_status == 'completed' and not reply_received:
+                raise ValueError('A completed assistant chat turn must set details.reply_received=true.')
+            raw_content = payload.get('content')
+            if not isinstance(raw_content, str):
+                raise ValueError('Assistant turn content must be text.')
+            cleaned_content = validate_multiline(
+                raw_content,
+                'Assistant turn content',
+                maximum=MAX_ASSISTANT_CHAT_CONTENT_CHARS,
+                required=(raw_status == 'completed' and reply_received),
+            )
+            if reply_received and not cleaned_content:
+                raise ValueError('Assistant turn with reply_received=true must contain non-empty content.')
+            if not reply_received and raw_content != '':
+                raise ValueError('Assistant turn with reply_received=false must have empty content.')
+            raw_reason = payload.get('status_reason')
+            if raw_status != 'completed':
+                validate_line(
+                    raw_reason,
+                    'Assistant turn status_reason',
+                    maximum=MAX_ASSISTANT_CHAT_REASON,
+                    required=True,
+                )
+            elif raw_reason is not None:
+                validate_line(
+                    raw_reason,
+                    'Assistant turn status_reason',
+                    maximum=MAX_ASSISTANT_CHAT_REASON,
+                    required=False,
+                )
+            parent_id = validate_assistant_turn_id(payload.get('parent_turn_id'), 'parent turn')
+            if parent_id == turn_id:
+                raise ValueError('Assistant chat turn parent_turn_id cannot reference itself.')
+            regen_id = payload.get('regenerates_turn_id')
+            if regen_id is not None:
+                validated_regen = validate_assistant_turn_id(regen_id, 'regenerated turn')
+                if validated_regen in (turn_id, parent_id):
+                    raise ValueError('Assistant chat turn regenerates_turn_id cannot reference itself or its parent.')
+            if payload.get('replaces_turn_id') is not None:
+                raise ValueError('An assistant_chat_assistant_turn entry cannot set details.replaces_turn_id.')
 
 
 def validate_line(value: Any, label: str, *, maximum: int, required: bool = False) -> str:
@@ -970,15 +1121,15 @@ def _validate_json_value(value: Any, *, depth: int) -> Any:
     raise ValueError(f'Entry details contain an unsupported value type ({type(value).__name__}).')
 
 
-def validate_details(value: Any) -> dict[str, Any]:
+def validate_details(value: Any, *, max_bytes: int = MAX_DETAILS_BYTES) -> dict[str, Any]:
     if value is None:
         return {}
     if not isinstance(value, dict):
         raise ValueError('Entry details must be a JSON object.')
     cleaned = _validate_json_value(value, depth=0)
     encoded = json.dumps(cleaned, sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False).encode('utf-8')
-    if len(encoded) > MAX_DETAILS_BYTES:
-        raise ValueError(f'Entry details must be at most {MAX_DETAILS_BYTES:,} bytes.')
+    if len(encoded) > max_bytes:
+        raise ValueError(f'Entry details must be at most {max_bytes:,} bytes.')
     return cleaned
 
 
@@ -1088,7 +1239,12 @@ class WorkRecordEntry:
         category = validate_category(raw['category'])
         entry_type = validate_entry_type(raw['entry_type'])
         attestation = validate_attestation(raw['attestation'])
-        details = validate_details(raw['details'])
+        max_det = (
+            MAX_ASSISTANT_CHAT_DETAILS_BYTES
+            if entry_type in ASSISTANT_CHAT_ENTRY_TYPES
+            else MAX_DETAILS_BYTES
+        )
+        details = validate_details(raw['details'], max_bytes=max_det)
         validate_entry_semantics(
             actor=actor,
             category=category,

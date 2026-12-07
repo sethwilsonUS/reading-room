@@ -6098,6 +6098,91 @@
     max-width: 100%;
     min-height: 7.5rem;
   }
+  .chat-recording-notice {
+    margin: 0.75rem 0;
+  }
+  .chat-recording-notice p:last-child {
+    margin-bottom: 0;
+  }
+  .chat-recording-notice--recorded {
+    border-left: 4px solid var(--accent);
+  }
+  .chat-recording-notice--unrecorded {
+    border-left: 4px solid var(--muted);
+  }
+  .chat-record-lock-note {
+    display: inline-flex;
+    align-items: center;
+    padding: 0.2rem 0.55rem;
+    font-size: 0.85rem;
+    color: var(--muted);
+    border: 1px solid var(--soft-line);
+    background: var(--paper);
+    overflow-wrap: anywhere;
+  }
+  .chat-branch-banner {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    margin-bottom: 1rem;
+  }
+  .chat-branch-banner p {
+    margin: 0;
+    min-width: 0;
+    flex: 1 1 14rem;
+  }
+  .chat-turn-header-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 0.5rem 0.85rem;
+  }
+  .chat-turn-header-row h3 {
+    margin: 0;
+    min-width: 0;
+  }
+  .chat-branch-nav {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.4rem;
+  }
+  .chat-branch-counter {
+    font-size: 0.88rem;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .chat-turn--failed {
+    border-left: 4px solid var(--error-border, var(--line));
+  }
+  .chat-turn-no-reply {
+    font-style: italic;
+    color: var(--muted);
+  }
+  .chat-turn-status-note {
+    margin-top: 0.5rem;
+  }
+  .chat-edit-branch-form {
+    margin-top: 0.85rem;
+    padding: 0.85rem 1rem;
+    border: 1px solid var(--line);
+    background: var(--paper);
+    display: grid;
+    gap: 0.5rem;
+    min-width: 0;
+  }
+  .chat-edit-branch-form label {
+    margin: 0;
+  }
+  .chat-edit-branch-form textarea {
+    width: 100%;
+    min-width: 0;
+    max-width: 100%;
+    min-height: 5rem;
+  }
   @media (max-width: 960px) {
     .chat-workspace-grid--split {
       display: block;
@@ -6125,7 +6210,11 @@
     :root[data-theme='high-contrast'] .chat-turn,
     :root[data-theme='high-contrast'] .chat-progress-bar,
     :root[data-theme='high-contrast'] .chat-outgoing-prompt,
-    :root[data-theme='high-contrast'] .chat-composer-section {
+    :root[data-theme='high-contrast'] .chat-composer-section,
+    :root[data-theme='high-contrast'] .chat-recording-notice,
+    :root[data-theme='high-contrast'] .chat-branch-banner,
+    :root[data-theme='high-contrast'] .chat-edit-branch-form,
+    :root[data-theme='high-contrast'] .chat-record-lock-note {
       border: 2px solid var(--control-border);
       box-shadow: none;
     }
@@ -6144,7 +6233,11 @@
     .chat-turn,
     .chat-progress-bar,
     .chat-outgoing-prompt,
-    .chat-composer-section {
+    .chat-composer-section,
+    .chat-recording-notice,
+    .chat-branch-banner,
+    .chat-edit-branch-form,
+    .chat-record-lock-note {
       border: 2px solid ButtonText;
     }
     .chat-list-item--active {
@@ -6161,6 +6254,9 @@
     .chat-progress-bar,
     .chat-outgoing-prompt,
     .chat-turn-actions,
+    .chat-branch-nav,
+    .chat-branch-banner,
+    .chat-edit-branch-form,
     .chat-header-row button,
     .chat-transcript-header button {
       display: none !important;

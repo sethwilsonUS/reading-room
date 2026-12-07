@@ -1,12 +1,16 @@
-"""Local-only web and JSON routes for private AI assistant chats (ADRs 0017–0019).
+"""Local-only web and JSON routes for private and project AI assistant chats (ADRs 0017–0019).
 
 Security invariants:
-- GET routes (/chat, /chat/{chat_id}, /api/chat, /api/chat/{chat_id}) are strictly
-  read-only: they never spend money, mutate storage, or contact external providers.
+- GET routes (/chat, /chat/{chat_id}, /api/chat, /api/chat/{chat_id},
+  /projects/{project_id}/chat, /projects/{project_id}/chat/{chat_id},
+  /api/projects/{project_id}/chats, /api/projects/{project_id}/chats/{chat_id}) are
+  strictly read-only: they never spend money, mutate storage, or contact external providers.
 - Every state-changing or billable route is POST with application/json,
   streaming body-size enforcement, strict JSON depth/constant checks, and
   localhost Host, Origin/Referer, and CSRF verification.
 - Matched Local only text cannot be bypassed (no ``send anyway`` value accepted).
+- Project chats have no off-the-record toggle and cannot be deleted individually while
+  the project's work record is enabled or contains recorded chat turns.
 """
 from __future__ import annotations
 
@@ -44,6 +48,19 @@ from .assistant.chat import (
     validate_chat_id,
 )
 from .assistant.keychain import KeychainError
+from .assistant.project_chat import (
+    create_project_chat,
+    delete_project_chat,
+    get_project_chat,
+    project_chat_workspace_view,
+    regenerate_project_chat_reply,
+    rename_project_chat,
+    send_project_chat_message,
+    set_project_chat_level,
+    stream_project_chat_message,
+    stream_project_chat_regenerate,
+    validate_project_id,
+)
 from .assistant.provider import (
     AssistantBudgetRequiredError,
     AssistantDisabledError,
@@ -68,13 +85,24 @@ from .ui_models import (
     ChatSendResponse,
     ChatWorkspaceResponse,
     PrivateChatDetail,
+    ProjectChatDetail,
+    ProjectChatRegenerateRequest,
+    ProjectChatSendRequest,
+    ProjectChatSendResponse,
+    ProjectChatWorkspaceResponse,
     UiError,
 )
+from .work_record.models import WorkRecordIntegrityError
 
 COOKIE = 'book_library_csrf'
 MAX_CHAT_BODY = 256 * 1024  # Allows multi-paragraph chat prompts while keeping JSON bounded.
 
-CHAT_UI_GET_ROUTES = frozenset({'ui_chat_page', 'ui_chat_detail_page'})
+CHAT_UI_GET_ROUTES = frozenset({
+    'ui_chat_page',
+    'ui_chat_detail_page',
+    'ui_project_chat_page',
+    'ui_project_chat_detail_page',
+})
 
 
 def _json_post_openapi(model: type[Any]) -> dict[str, Any]:
@@ -121,6 +149,31 @@ _CHAT_SEND_RESPONSES: dict[int | str, dict[str, Any]] = {
 }
 
 
+_PROJECT_CHAT_GET_RESPONSES: dict[int | str, dict[str, Any]] = {
+    400: {'model': UiError, 'description': 'Invalid project or chat identifier, or invalid assistant settings'},
+    404: {'model': UiError, 'description': 'Project or project chat not found'},
+    500: {'model': UiError, 'description': 'Project chat storage unavailable'},
+}
+
+_PROJECT_CHAT_MUTATION_RESPONSES: dict[int | str, dict[str, Any]] = {
+    400: {'model': UiError, 'description': 'Invalid project chat request'},
+    403: {'model': UiError, 'description': 'CSRF or origin check failed'},
+    404: {'model': UiError, 'description': 'Project or project chat not found'},
+    409: {'model': UiError, 'description': 'Project chat conflict, archived project, policy restriction, assistant disabled, budget paused, or work-record check failed'},
+    413: {'model': UiError, 'description': 'Request body too large'},
+    415: {'model': UiError, 'description': 'Unsupported request content type'},
+    500: {'model': UiError, 'description': 'Project chat storage error'},
+}
+
+_PROJECT_CHAT_SEND_RESPONSES: dict[int | str, dict[str, Any]] = {
+    **_PROJECT_CHAT_MUTATION_RESPONSES,
+    424: {'model': UiError, 'description': 'Configured model unavailable on provider account (no silent substitution)'},
+    429: {'model': UiError, 'description': 'Provider rate-limited the request'},
+    502: {'model': UiError, 'description': 'Provider request failed'},
+    503: {'model': UiError, 'description': 'macOS Keychain unavailable or locked'},
+}
+
+
 async def _parse_chat_json_body(
     request: Request,
     *,
@@ -151,9 +204,16 @@ async def _parse_chat_json_body(
     return parsed
 
 
-def _check_raw_chat_bypass_attempt(parsed: Any) -> None:
+def _check_raw_chat_bypass_attempt(parsed: Any, *, is_project: bool = False) -> None:
     if not isinstance(parsed, dict):
         return
+    if is_project:
+        for forbidden_key in ('off_the_record', 'unrecorded', 'skip_work_record', 'private_mode'):
+            if forbidden_key in parsed:
+                raise HTTPException(
+                    400,
+                    'Project chats do not have an off-the-record mode. Use Private chat for unrecorded conversations.',
+                )
     raw_decision = parsed.get('outgoing_decision')
     if raw_decision is not None:
         if not isinstance(raw_decision, str) or raw_decision.strip().lower() not in OUTGOING_DECISIONS:
@@ -490,6 +550,551 @@ def register_chat_routes(app: Any, library: Any, page: Any) -> None:
                     library,
                     clean_id,
                     payload.message,
+                    level=payload.level,
+                    outgoing_decision=payload.outgoing_decision,
+                    match_decisions=payload.match_decisions,
+                    stream=True,
+                    request_id=payload.request_id,
+                    cancel_event=cancel_evt,
+                ):
+                    _enqueue('event', ev)
+            except Exception as exc:
+                err_ev = error_payload_from_exception(exc, lib=library)
+                _enqueue('event', err_ev)
+            finally:
+                _enqueue('end', None)
+
+        producer_ctx = contextvars.copy_context()
+        worker = threading.Thread(target=producer_ctx.run, args=(_producer,), daemon=True)
+        worker.start()
+
+        async def _ndjson_stream():
+            finished_cleanly = False
+            try:
+                while True:
+                    kind, item = await event_q.get()
+                    if kind == 'end':
+                        finished_cleanly = True
+                        break
+                    yield (json.dumps(item, ensure_ascii=False) + '\n').encode('utf-8')
+            finally:
+                if not finished_cleanly:
+                    cancel_evt.set()
+
+        return StreamingResponse(
+            _ndjson_stream(),
+            media_type='application/x-ndjson',
+            headers={'X-Accel-Buffering': 'no'},
+        )
+
+    # ------------------------------------------------------------------
+    # Project chats (live-recorded when project work record is enabled)
+    # ------------------------------------------------------------------
+
+    def _render_project_chat_page(
+        request: Request,
+        view: dict[str, Any],
+        *,
+        status_code: int = 200,
+        message: str = '',
+        error: str = '',
+    ) -> Any:
+        project_info = view.get('project') if isinstance(view.get('project'), dict) else {}
+        project_title = str(project_info.get('title') or 'Project')
+        active = view.get('active_chat')
+        page_title = (
+            f"{active['title']} · {project_title} · Project chat"
+            if isinstance(active, dict) and active.get('title')
+            else f'{project_title} · Project chats'
+        )
+        return page(
+            request,
+            'project_chat.html',
+            status_code=status_code,
+            title=page_title,
+            nav='projects',
+            **view,
+            message=message,
+            error=error,
+        )
+
+    @app.get('/projects/{project_id}/chat', name='project_chat_page')
+    async def project_chat_page(request: Request, project_id: str) -> Any:
+        try:
+            clean_pid = validate_project_id(project_id)
+            view = await run_in_threadpool(project_chat_workspace_view, library, clean_pid)
+        except PrivateChatNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from None
+        except PrivateChatStorageError as exc:
+            raise HTTPException(500, str(exc)) from None
+        except (PrivateChatError, ValueError) as exc:
+            raise HTTPException(400, str(exc)) from None
+        return _render_project_chat_page(request, view)
+
+    @app.get('/projects/{project_id}/chat/{chat_id}', name='project_chat_detail_page')
+    async def project_chat_detail_page(request: Request, project_id: str, chat_id: str) -> Any:
+        try:
+            clean_pid = validate_project_id(project_id)
+            clean_cid = validate_chat_id(chat_id)
+            view = await run_in_threadpool(
+                project_chat_workspace_view,
+                library,
+                clean_pid,
+                chat_id=clean_cid,
+            )
+        except PrivateChatNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from None
+        except PrivateChatStorageError as exc:
+            raise HTTPException(500, str(exc)) from None
+        except (PrivateChatError, ValueError) as exc:
+            raise HTTPException(400, str(exc)) from None
+        return _render_project_chat_page(request, view)
+
+    @app.get(
+        '/api/projects/{project_id}/chats',
+        name='api_project_chat_workspace',
+        response_model=ProjectChatWorkspaceResponse,
+        responses=deepcopy(_PROJECT_CHAT_GET_RESPONSES),
+    )
+    async def api_project_chat_workspace(project_id: str) -> dict[str, Any]:
+        """Read-only snapshot of one project's chats, work-record status, assistant readiness, and budget meter."""
+        try:
+            clean_pid = validate_project_id(project_id)
+            return await run_in_threadpool(project_chat_workspace_view, library, clean_pid)
+        except PrivateChatNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from None
+        except PrivateChatStorageError as exc:
+            raise HTTPException(500, str(exc)) from None
+        except (PrivateChatError, ValueError) as exc:
+            raise HTTPException(400, str(exc)) from None
+
+    @app.get(
+        '/api/projects/{project_id}/chats/{chat_id}',
+        name='api_project_chat_detail',
+        response_model=ProjectChatDetail,
+        responses=deepcopy(_PROJECT_CHAT_GET_RESPONSES),
+    )
+    async def api_project_chat_detail(project_id: str, chat_id: str) -> dict[str, Any]:
+        """Read-only fetch of one project chat with latest path and all recorded branch turns."""
+        try:
+            clean_pid = validate_project_id(project_id)
+            clean_cid = validate_chat_id(chat_id)
+            return await run_in_threadpool(get_project_chat, library, clean_pid, clean_cid)
+        except PrivateChatNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from None
+        except PrivateChatStorageError as exc:
+            raise HTTPException(500, str(exc)) from None
+        except (PrivateChatError, ValueError) as exc:
+            raise HTTPException(400, str(exc)) from None
+
+    @app.post(
+        '/api/projects/{project_id}/chats',
+        name='api_project_chat_create',
+        response_model=ProjectChatDetail,
+        openapi_extra=_json_post_openapi(ChatCreateRequest),
+        responses=deepcopy(_PROJECT_CHAT_MUTATION_RESPONSES),
+    )
+    async def api_project_chat_create(request: Request, project_id: str) -> dict[str, Any]:
+        parsed = await _parse_chat_json_body(request, label='Create project chat request')
+        _check_raw_chat_bypass_attempt(parsed, is_project=True)
+        try:
+            payload = ChatCreateRequest.model_validate(parsed)
+        except ValidationError:
+            raise HTTPException(400, 'Invalid create project chat payload.') from None
+        try:
+            clean_pid = validate_project_id(project_id)
+            return await run_in_threadpool(
+                create_project_chat,
+                library,
+                clean_pid,
+                title=payload.title,
+                level=payload.level,
+            )
+        except PrivateChatNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from None
+        except PrivateChatConflictError as exc:
+            raise HTTPException(409, str(exc)) from None
+        except PrivateChatStorageError as exc:
+            raise HTTPException(500, str(exc)) from None
+        except (PrivateChatError, ValueError) as exc:
+            raise HTTPException(400, str(exc)) from None
+
+    @app.post(
+        '/api/projects/{project_id}/chats/{chat_id}/rename',
+        name='api_project_chat_rename',
+        response_model=ProjectChatDetail,
+        openapi_extra=_json_post_openapi(ChatRenameRequest),
+        responses=deepcopy(_PROJECT_CHAT_MUTATION_RESPONSES),
+    )
+    async def api_project_chat_rename(request: Request, project_id: str, chat_id: str) -> dict[str, Any]:
+        parsed = await _parse_chat_json_body(request, label='Rename project chat request')
+        try:
+            payload = ChatRenameRequest.model_validate(parsed)
+        except ValidationError:
+            raise HTTPException(400, 'Enter a valid title for this project chat.') from None
+        try:
+            clean_pid = validate_project_id(project_id)
+            clean_cid = validate_chat_id(chat_id)
+            return await run_in_threadpool(rename_project_chat, library, clean_pid, clean_cid, payload.title)
+        except PrivateChatNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from None
+        except PrivateChatConflictError as exc:
+            raise HTTPException(409, str(exc)) from None
+        except PrivateChatStorageError as exc:
+            raise HTTPException(500, str(exc)) from None
+        except (PrivateChatError, ValueError) as exc:
+            raise HTTPException(400, str(exc)) from None
+
+    @app.post(
+        '/api/projects/{project_id}/chats/{chat_id}/level',
+        name='api_project_chat_level',
+        response_model=ProjectChatDetail,
+        openapi_extra=_json_post_openapi(ChatLevelRequest),
+        responses=deepcopy(_PROJECT_CHAT_MUTATION_RESPONSES),
+    )
+    async def api_project_chat_level(request: Request, project_id: str, chat_id: str) -> dict[str, Any]:
+        parsed = await _parse_chat_json_body(request, label='Update project chat level request')
+        try:
+            payload = ChatLevelRequest.model_validate(parsed)
+        except ValidationError:
+            raise HTTPException(400, 'Choose Everyday, Careful, or your configured custom model.') from None
+        try:
+            clean_pid = validate_project_id(project_id)
+            clean_cid = validate_chat_id(chat_id)
+            return await run_in_threadpool(set_project_chat_level, library, clean_pid, clean_cid, payload.level)
+        except PrivateChatNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from None
+        except PrivateChatConflictError as exc:
+            raise HTTPException(409, str(exc)) from None
+        except PrivateChatStorageError as exc:
+            raise HTTPException(500, str(exc)) from None
+        except (PrivateChatError, ValueError) as exc:
+            raise HTTPException(400, str(exc)) from None
+
+    @app.post(
+        '/api/projects/{project_id}/chats/{chat_id}/delete',
+        name='api_project_chat_delete',
+        response_model=ChatDeleteResponse,
+        openapi_extra=_json_post_openapi(ChatDeleteRequest),
+        responses=deepcopy(_PROJECT_CHAT_MUTATION_RESPONSES),
+    )
+    async def api_project_chat_delete(request: Request, project_id: str, chat_id: str) -> dict[str, Any]:
+        parsed = await _parse_chat_json_body(request, label='Delete project chat request')
+        try:
+            payload = ChatDeleteRequest.model_validate(parsed)
+        except ValidationError:
+            raise HTTPException(400, 'Confirm deletion before removing this project chat.') from None
+        try:
+            clean_pid = validate_project_id(project_id)
+            clean_cid = validate_chat_id(chat_id)
+            return await run_in_threadpool(
+                delete_project_chat,
+                library,
+                clean_pid,
+                clean_cid,
+                confirmed=payload.confirmed,
+            )
+        except PrivateChatNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from None
+        except PrivateChatConflictError as exc:
+            raise HTTPException(409, str(exc)) from None
+        except PrivateChatStorageError as exc:
+            raise HTTPException(500, str(exc)) from None
+        except (PrivateChatError, ValueError) as exc:
+            raise HTTPException(400, str(exc)) from None
+
+    @app.post(
+        '/api/projects/{project_id}/chats/{chat_id}/cancel',
+        name='api_project_chat_cancel',
+        response_model=ChatCancelResponse,
+        openapi_extra=_json_post_openapi(ChatCancelRequest),
+        responses=deepcopy(_PROJECT_CHAT_MUTATION_RESPONSES),
+    )
+    async def api_project_chat_cancel(request: Request, project_id: str, chat_id: str) -> dict[str, Any]:
+        parsed = await _parse_chat_json_body(request, label='Cancel project chat request')
+        try:
+            payload = ChatCancelRequest.model_validate(parsed)
+        except ValidationError:
+            raise HTTPException(400, 'Provide a valid request_id to stop.') from None
+        try:
+            clean_pid = validate_project_id(project_id)
+            clean_cid = validate_chat_id(chat_id)
+            return await run_in_threadpool(
+                cancel_chat_request,
+                clean_cid,
+                payload.request_id,
+                project_id=clean_pid,
+            )
+        except (PrivateChatError, ValueError) as exc:
+            raise HTTPException(400, str(exc)) from None
+
+    @app.post(
+        '/api/projects/{project_id}/chats/{chat_id}/messages',
+        name='api_project_chat_send_message',
+        response_model=ProjectChatSendResponse,
+        openapi_extra=_json_post_openapi(ProjectChatSendRequest),
+        responses=deepcopy(_PROJECT_CHAT_SEND_RESPONSES),
+    )
+    async def api_project_chat_send_message(request: Request, project_id: str, chat_id: str) -> Any:
+        """Send or edit-and-resend a project chat prompt (all-at-once default reply mode)."""
+        parsed = await _parse_chat_json_body(request, label='Project chat message request')
+        _check_raw_chat_bypass_attempt(parsed, is_project=True)
+        try:
+            payload = ProjectChatSendRequest.model_validate(parsed)
+        except ValidationError:
+            raise HTTPException(400, 'Invalid project chat message request payload.') from None
+        try:
+            clean_pid = validate_project_id(project_id)
+            clean_cid = validate_chat_id(chat_id)
+        except PrivateChatError as exc:
+            raise HTTPException(400, str(exc)) from None
+        cancel_evt = threading.Event()
+        done_flag = False
+
+        async def _watch_disconnect() -> None:
+            while not done_flag:
+                if await request.is_disconnected():
+                    cancel_evt.set()
+                    return
+                await asyncio.sleep(0.05)
+
+        watcher = asyncio.create_task(_watch_disconnect())
+        try:
+            return await run_in_threadpool(
+                send_project_chat_message,
+                library,
+                clean_pid,
+                clean_cid,
+                payload.message,
+                level=payload.level,
+                parent_turn_id=payload.parent_turn_id,
+                replaces_turn_id=payload.replaces_turn_id,
+                outgoing_decision=payload.outgoing_decision,
+                match_decisions=payload.match_decisions,
+                request_id=payload.request_id,
+                cancel_event=cancel_evt,
+            )
+        except (
+            AssistantBudgetExceededError,
+            AssistantBudgetRequiredError,
+            AssistantDisabledError,
+            PaidRequestsDisabledError,
+            KeychainError,
+            OutgoingCheckPermissionError,
+            OutgoingCheckBypassProhibitedError,
+            OutgoingCheckError,
+            ProviderError,
+            WorkRecordIntegrityError,
+            PrivateChatNotFoundError,
+            PrivateChatConflictError,
+            PrivateChatStorageError,
+            PrivateChatError,
+            ValueError,
+        ) as exc:
+            return _json_error_from_exc(exc, library)
+        finally:
+            done_flag = True
+            watcher.cancel()
+            try:
+                await watcher
+            except asyncio.CancelledError:
+                pass
+
+    @app.post(
+        '/api/projects/{project_id}/chats/{chat_id}/messages/stream',
+        name='api_project_chat_send_message_stream',
+        openapi_extra=_json_post_openapi(ProjectChatSendRequest),
+        responses={
+            200: {
+                'content': {'application/x-ndjson': {'schema': {'type': 'string'}}},
+                'description': 'Newline-delimited JSON events for streaming project chat replies',
+            },
+            **deepcopy(_PROJECT_CHAT_SEND_RESPONSES),
+        },
+    )
+    async def api_project_chat_send_message_stream(request: Request, project_id: str, chat_id: str) -> Any:
+        """Send or edit-and-resend a project chat prompt with opt-in NDJSON streaming delivery."""
+        parsed = await _parse_chat_json_body(request, label='Streaming project chat message request')
+        _check_raw_chat_bypass_attempt(parsed, is_project=True)
+        try:
+            payload = ProjectChatSendRequest.model_validate(parsed)
+        except ValidationError:
+            raise HTTPException(400, 'Invalid project chat message request payload.') from None
+        try:
+            clean_pid = validate_project_id(project_id)
+            clean_cid = validate_chat_id(chat_id)
+        except PrivateChatError as exc:
+            raise HTTPException(400, str(exc)) from None
+
+        cancel_evt = threading.Event()
+        loop = asyncio.get_running_loop()
+        event_q: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+
+        def _enqueue(kind: str, item: Any) -> None:
+            try:
+                loop.call_soon_threadsafe(event_q.put_nowait, (kind, item))
+            except RuntimeError:
+                cancel_evt.set()
+
+        def _producer() -> None:
+            try:
+                for ev in stream_project_chat_message(
+                    library,
+                    clean_pid,
+                    clean_cid,
+                    payload.message,
+                    level=payload.level,
+                    parent_turn_id=payload.parent_turn_id,
+                    replaces_turn_id=payload.replaces_turn_id,
+                    outgoing_decision=payload.outgoing_decision,
+                    match_decisions=payload.match_decisions,
+                    stream=True,
+                    request_id=payload.request_id,
+                    cancel_event=cancel_evt,
+                ):
+                    _enqueue('event', ev)
+            except Exception as exc:
+                err_ev = error_payload_from_exception(exc, lib=library)
+                _enqueue('event', err_ev)
+            finally:
+                _enqueue('end', None)
+
+        producer_ctx = contextvars.copy_context()
+        worker = threading.Thread(target=producer_ctx.run, args=(_producer,), daemon=True)
+        worker.start()
+
+        async def _ndjson_stream():
+            finished_cleanly = False
+            try:
+                while True:
+                    kind, item = await event_q.get()
+                    if kind == 'end':
+                        finished_cleanly = True
+                        break
+                    yield (json.dumps(item, ensure_ascii=False) + '\n').encode('utf-8')
+            finally:
+                if not finished_cleanly:
+                    cancel_evt.set()
+
+        return StreamingResponse(
+            _ndjson_stream(),
+            media_type='application/x-ndjson',
+            headers={'X-Accel-Buffering': 'no'},
+        )
+
+    @app.post(
+        '/api/projects/{project_id}/chats/{chat_id}/regenerate',
+        name='api_project_chat_regenerate',
+        response_model=ProjectChatSendResponse,
+        openapi_extra=_json_post_openapi(ProjectChatRegenerateRequest),
+        responses=deepcopy(_PROJECT_CHAT_SEND_RESPONSES),
+    )
+    async def api_project_chat_regenerate(request: Request, project_id: str, chat_id: str) -> Any:
+        """Regenerate an assistant reply (or retry an unanswered prompt) all-at-once, preserving prior branches."""
+        parsed = await _parse_chat_json_body(request, label='Regenerate project chat reply request')
+        _check_raw_chat_bypass_attempt(parsed, is_project=True)
+        try:
+            payload = ProjectChatRegenerateRequest.model_validate(parsed)
+        except ValidationError:
+            raise HTTPException(400, 'Invalid regenerate project chat request payload.') from None
+        try:
+            clean_pid = validate_project_id(project_id)
+            clean_cid = validate_chat_id(chat_id)
+        except PrivateChatError as exc:
+            raise HTTPException(400, str(exc)) from None
+        cancel_evt = threading.Event()
+        done_flag = False
+
+        async def _watch_disconnect() -> None:
+            while not done_flag:
+                if await request.is_disconnected():
+                    cancel_evt.set()
+                    return
+                await asyncio.sleep(0.05)
+
+        watcher = asyncio.create_task(_watch_disconnect())
+        try:
+            return await run_in_threadpool(
+                regenerate_project_chat_reply,
+                library,
+                clean_pid,
+                clean_cid,
+                payload.turn_id,
+                level=payload.level,
+                outgoing_decision=payload.outgoing_decision,
+                match_decisions=payload.match_decisions,
+                request_id=payload.request_id,
+                cancel_event=cancel_evt,
+            )
+        except (
+            AssistantBudgetExceededError,
+            AssistantBudgetRequiredError,
+            AssistantDisabledError,
+            PaidRequestsDisabledError,
+            KeychainError,
+            OutgoingCheckPermissionError,
+            OutgoingCheckBypassProhibitedError,
+            OutgoingCheckError,
+            ProviderError,
+            WorkRecordIntegrityError,
+            PrivateChatNotFoundError,
+            PrivateChatConflictError,
+            PrivateChatStorageError,
+            PrivateChatError,
+            ValueError,
+        ) as exc:
+            return _json_error_from_exc(exc, library)
+        finally:
+            done_flag = True
+            watcher.cancel()
+            try:
+                await watcher
+            except asyncio.CancelledError:
+                pass
+
+    @app.post(
+        '/api/projects/{project_id}/chats/{chat_id}/regenerate/stream',
+        name='api_project_chat_regenerate_stream',
+        openapi_extra=_json_post_openapi(ProjectChatRegenerateRequest),
+        responses={
+            200: {
+                'content': {'application/x-ndjson': {'schema': {'type': 'string'}}},
+                'description': 'Newline-delimited JSON events for streaming project chat regeneration',
+            },
+            **deepcopy(_PROJECT_CHAT_SEND_RESPONSES),
+        },
+    )
+    async def api_project_chat_regenerate_stream(request: Request, project_id: str, chat_id: str) -> Any:
+        """Regenerate an assistant reply with opt-in NDJSON streaming delivery, preserving prior branches."""
+        parsed = await _parse_chat_json_body(request, label='Streaming regenerate project chat request')
+        _check_raw_chat_bypass_attempt(parsed, is_project=True)
+        try:
+            payload = ProjectChatRegenerateRequest.model_validate(parsed)
+        except ValidationError:
+            raise HTTPException(400, 'Invalid regenerate project chat request payload.') from None
+        try:
+            clean_pid = validate_project_id(project_id)
+            clean_cid = validate_chat_id(chat_id)
+        except PrivateChatError as exc:
+            raise HTTPException(400, str(exc)) from None
+
+        cancel_evt = threading.Event()
+        loop = asyncio.get_running_loop()
+        event_q: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+
+        def _enqueue(kind: str, item: Any) -> None:
+            try:
+                loop.call_soon_threadsafe(event_q.put_nowait, (kind, item))
+            except RuntimeError:
+                cancel_evt.set()
+
+        def _producer() -> None:
+            try:
+                for ev in stream_project_chat_regenerate(
+                    library,
+                    clean_pid,
+                    clean_cid,
+                    payload.turn_id,
                     level=payload.level,
                     outgoing_decision=payload.outgoing_decision,
                     match_decisions=payload.match_decisions,

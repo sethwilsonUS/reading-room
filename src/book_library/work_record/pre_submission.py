@@ -14,6 +14,7 @@ import json
 import re
 from typing import Any, Sequence
 
+from .assistant_chats import derive_assistant_chats
 from .conversations import derive_conversation_links
 from .hybrid import derive_evidence_attachments, derive_work_notes
 from .models import (
@@ -229,6 +230,7 @@ def compute_ai_activity_tallies(entries: Sequence[WorkRecordEntry]) -> dict[str,
     conv_links = derive_conversation_links(entries)
     attachments = derive_evidence_attachments(entries)
     work_notes = derive_work_notes(entries)
+    assistant_chats = derive_assistant_chats(entries)
 
     linked_conversations = conv_links['linked']
     linked_attachments = attachments['linked']
@@ -269,6 +271,8 @@ def compute_ai_activity_tallies(entries: Sequence[WorkRecordEntry]) -> dict[str,
     manual_ai_count = len(manual_ai_entries)
     linked_conversation_count = len(linked_conversations)
     external_chat_attachment_count = len(external_chat_attachments)
+    assistant_chat_count = int(assistant_chats['chat_count'])
+    assistant_chat_turn_count = int(assistant_chats['total_turns'])
 
     has_ai_assistance = bool(
         agent_cli_action_count > 0
@@ -276,6 +280,7 @@ def compute_ai_activity_tallies(entries: Sequence[WorkRecordEntry]) -> dict[str,
         or manual_ai_count > 0
         or linked_conversation_count > 0
         or external_chat_attachment_count > 0
+        or assistant_chat_turn_count > 0
     )
 
     return {
@@ -286,6 +291,13 @@ def compute_ai_activity_tallies(entries: Sequence[WorkRecordEntry]) -> dict[str,
         'proofread_pass_ids': [str(p.get('pass_id') or '') for p in passes if p.get('pass_id')],
         'manual_ai_count': manual_ai_count,
         'manual_tools': manual_tools,
+        'assistant_chat_count': assistant_chat_count,
+        'assistant_chat_turn_count': assistant_chat_turn_count,
+        'assistant_chat_user_turn_count': int(assistant_chats['user_turn_count']),
+        'assistant_chat_assistant_turn_count': int(assistant_chats['assistant_turn_count']),
+        'assistant_chat_branch_count': int(assistant_chats['branch_event_count']),
+        'assistant_chat_interrupted_or_failed_count': int(assistant_chats['interrupted_or_failed_count']),
+        'assistant_chat_ids': [str(c['chat_id']) for c in assistant_chats['chats']],
         'linked_conversation_count': linked_conversation_count,
         'linked_conversation_ids': [
             str(c.get('conversation_id') or '') for c in linked_conversations if c.get('conversation_id')
@@ -337,6 +349,8 @@ def build_ai_disclosure_draft(
     agent_cli_count = int(tallies.get('agent_cli_action_count', 0))
     proofread_count = int(tallies.get('proofread_pass_count', 0))
     manual_ai_count = int(tallies.get('manual_ai_count', 0))
+    assistant_chat_count = int(tallies.get('assistant_chat_count', 0))
+    assistant_chat_turn_count = int(tallies.get('assistant_chat_turn_count', 0))
     conv_count = int(tallies.get('linked_conversation_count', 0))
     ext_chat_count = int(tallies.get('external_chat_attachment_count', 0))
     named_agents = [str(name) for name in (tallies.get('named_agents') or []) if str(name).strip()]
@@ -377,6 +391,10 @@ def build_ai_disclosure_draft(
             tool_summary = _summarize_tool_names(manual_tools)
             tool_note = f' ({tool_summary})' if tool_summary else ''
             clauses.append(f'{manual_ai_count} attested manual AI {entry_word}{tool_note}')
+        if assistant_chat_count > 0:
+            chat_word = 'chat' if assistant_chat_count == 1 else 'chats'
+            turn_word = 'turn' if assistant_chat_turn_count == 1 else 'turns'
+            clauses.append(f'{assistant_chat_count} recorded project assistant {chat_word} ({assistant_chat_turn_count} {turn_word})')
         if conv_count > 0:
             conv_word = 'conversation' if conv_count == 1 else 'conversations'
             clauses.append(f'{conv_count} linked agent {conv_word}')
@@ -387,10 +405,15 @@ def build_ai_disclosure_draft(
         sentences.append(
             f"Recorded AI-assisted activity for this project included {'; '.join(clauses)}."
         )
-        if conv_count > 0 or ext_chat_count > 0:
-            sentences.append(
-                'Recorded tool actions, proofreading decisions, and linked chat evidence are preserved in the project work record.'
-            )
+        if assistant_chat_count > 0 or conv_count > 0 or ext_chat_count > 0:
+            if assistant_chat_count > 0 and conv_count == 0 and ext_chat_count == 0:
+                sentences.append(
+                    'Complete project assistant chats (including all branches) are preserved in the project work record.'
+                )
+            else:
+                sentences.append(
+                    'Recorded tool actions, proofreading decisions, and linked chat evidence are preserved in the project work record.'
+                )
         else:
             sentences.append(
                 'Recorded tool actions and proofreading decisions appear in the project work record; no linked chat transcripts or external chat attachments are recorded.'
