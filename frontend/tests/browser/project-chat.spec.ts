@@ -392,12 +392,12 @@ test('Project chat activity rules: header rules + honest enforcement label, syll
   await page.goto('/projects');
   await page.getByRole('button', { name: 'Create a course', exact: true }).click();
   await page.getByLabel('Term', { exact: true }).fill('Fall 2027');
-  await page.getByLabel('Course title', { exact: true }).fill('Seminar on Ethics');
+  await page.getByLabel('Course title', { exact: true }).fill('Chat Activity Policy Seminar');
   await page.getByLabel(/Syllabus AI statement/i).fill(syllabusStatement);
   await page.getByRole('button', { name: 'Create course', exact: true }).click();
   await expect(page.getByRole('status').first()).toContainText('Created course');
 
-  await page.getByRole('link', { name: 'Seminar on Ethics', exact: true }).click();
+  await page.getByRole('link', { name: 'Chat Activity Policy Seminar', exact: true }).click();
   await page.getByLabel('Project title', { exact: true }).fill('Ethics Policy Paper');
   await page.getByRole('button', { name: 'Create project', exact: true }).click();
   await expect(page.getByRole('status').first()).toContainText(
