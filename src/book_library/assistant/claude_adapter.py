@@ -621,33 +621,48 @@ class ClaudeAdapter:
                 own_continuations = [
                     cont for cont in msg.continuation_items if cont.provider == self.provider_id
                 ]
-                leading = [c for c in own_continuations if c.after_tool_call_id is None]
-                after_map: dict[str, list[ProviderContinuationItem]] = {}
+                ordered_content_blocks: list[dict[str, Any]] | None = None
                 for cont in own_continuations:
-                    if cont.after_tool_call_id is not None:
-                        after_map.setdefault(cont.after_tool_call_id, []).append(cont)
+                    if cont.payload.get('kind') == 'content_blocks':
+                        raw_saved_blocks = cont.payload.get('blocks')
+                        if (
+                            isinstance(raw_saved_blocks, list)
+                            and raw_saved_blocks
+                            and all(isinstance(item, dict) for item in raw_saved_blocks)
+                        ):
+                            ordered_content_blocks = copy.deepcopy(raw_saved_blocks)
+                            break
 
-                blocks: list[dict[str, Any]] = []
-                for cont in leading:
-                    blocks.append(copy.deepcopy(cont.payload))
-                if msg.content:
-                    blocks.append({'type': 'text', 'text': msg.content})
-                emitted_after_ids: set[str] = set()
-                for tc in msg.tool_calls:
-                    blocks.append({
-                        'type': 'tool_use',
-                        'id': tc.id,
-                        'name': tc.name,
-                        'input': copy.deepcopy(tc.arguments),
-                    })
-                    if tc.id in after_map:
-                        emitted_after_ids.add(tc.id)
-                        for cont in after_map[tc.id]:
-                            blocks.append(copy.deepcopy(cont.payload))
-                for call_id, items in after_map.items():
-                    if call_id not in emitted_after_ids:
-                        for cont in items:
-                            blocks.append(copy.deepcopy(cont.payload))
+                if ordered_content_blocks is not None:
+                    blocks = ordered_content_blocks
+                else:
+                    leading = [c for c in own_continuations if c.after_tool_call_id is None]
+                    after_map: dict[str, list[ProviderContinuationItem]] = {}
+                    for cont in own_continuations:
+                        if cont.after_tool_call_id is not None:
+                            after_map.setdefault(cont.after_tool_call_id, []).append(cont)
+
+                    blocks = []
+                    for cont in leading:
+                        blocks.append(copy.deepcopy(cont.payload))
+                    if msg.content:
+                        blocks.append({'type': 'text', 'text': msg.content})
+                    emitted_after_ids: set[str] = set()
+                    for tc in msg.tool_calls:
+                        blocks.append({
+                            'type': 'tool_use',
+                            'id': tc.id,
+                            'name': tc.name,
+                            'input': copy.deepcopy(tc.arguments),
+                        })
+                        if tc.id in after_map:
+                            emitted_after_ids.add(tc.id)
+                            for cont in after_map[tc.id]:
+                                blocks.append(copy.deepcopy(cont.payload))
+                    for call_id, items in after_map.items():
+                        if call_id not in emitted_after_ids:
+                            for cont in items:
+                                blocks.append(copy.deepcopy(cont.payload))
                 if not blocks:
                     raise ValueError(
                         'Assistant messages must include content, tool calls, or continuation state.'
@@ -778,8 +793,8 @@ class ClaudeAdapter:
 
         text_parts: list[str] = []
         tool_calls: list[ToolCall] = []
-        continuation_items: list[ProviderContinuationItem] = []
-        last_tool_call_id: str | None = None
+        raw_replay_blocks: list[dict[str, Any]] = []
+        needs_raw_replay = False
 
         for block in content_blocks:
             if not isinstance(block, dict):
@@ -790,13 +805,6 @@ class ClaudeAdapter:
                     continue
                 try:
                     check_json_depth(block)
-                    continuation_items.append(
-                        ProviderContinuationItem(
-                            provider=self.provider_id,
-                            payload=block,
-                            after_tool_call_id=last_tool_call_id,
-                        )
-                    )
                 except ValueError as exc:
                     raise ProviderResponseError(
                         'Claude returned an overly nested or malformed thinking block.',
@@ -804,10 +812,24 @@ class ClaudeAdapter:
                         model=request.model,
                         usage=usage,
                     ) from exc
+                raw_replay_blocks.append(copy.deepcopy(block))
+                needs_raw_replay = True
             elif block_type == 'text':
                 chunk = block.get('text')
                 if isinstance(chunk, str):
-                    text_parts.append(chunk)
+                    if chunk:
+                        text_parts.append(chunk)
+                    if not is_truncated and not is_refusal:
+                        try:
+                            check_json_depth(block)
+                        except ValueError as exc:
+                            raise ProviderResponseError(
+                                'Claude returned an overly nested or malformed text block.',
+                                provider=self.provider_id,
+                                model=request.model,
+                                usage=usage,
+                            ) from exc
+                        raw_replay_blocks.append(copy.deepcopy(block))
             elif block_type == 'tool_use':
                 if is_truncated or is_refusal:
                     continue
@@ -829,7 +851,7 @@ class ClaudeAdapter:
                         usage=usage,
                     )
                 try:
-                    check_json_depth(raw_input)
+                    check_json_depth(block)
                     raw_args_str = json.dumps(raw_input, ensure_ascii=False)
                     tool_calls.append(
                         ToolCall(
@@ -839,7 +861,6 @@ class ClaudeAdapter:
                             raw_arguments=raw_args_str,
                         )
                     )
-                    last_tool_call_id = call_id
                 except ValueError as exc:
                     raise ProviderResponseError(
                         f'Claude returned an invalid tool call ({exc}).',
@@ -847,6 +868,29 @@ class ClaudeAdapter:
                         model=request.model,
                         usage=usage,
                     ) from exc
+                raw_replay_blocks.append(copy.deepcopy(block))
+
+        continuation_items: list[ProviderContinuationItem] = []
+        if (
+            not is_truncated
+            and not is_refusal
+            and raw_replay_blocks
+            and (needs_raw_replay or (text_parts and tool_calls) or len(text_parts) > 1)
+        ):
+            try:
+                continuation_items.append(
+                    ProviderContinuationItem(
+                        provider=self.provider_id,
+                        payload={'kind': 'content_blocks', 'blocks': raw_replay_blocks},
+                    )
+                )
+            except ValueError as exc:
+                raise ProviderResponseError(
+                    'Claude returned an overly nested or malformed continuation payload.',
+                    provider=self.provider_id,
+                    model=request.model,
+                    usage=usage,
+                ) from exc
 
         text = '\n'.join(text_parts)
         refusal_text: str | None = None

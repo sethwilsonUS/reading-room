@@ -11,6 +11,7 @@ explicitly confirmed, spend-capped billable live check, invoke
 """
 from __future__ import annotations
 
+from collections import deque
 from decimal import Decimal
 import importlib.util
 import os
@@ -20,7 +21,9 @@ from typing import Any
 import pytest
 
 from book_library.assistant import (
+    CompletionResponse,
     FakeAssistantProvider,
+    TokenUsage,
     get_curated_model,
     get_provider_adapter,
     get_provider_info,
@@ -105,6 +108,93 @@ def test_standalone_billable_smoke_script_enforces_ci_confirmation_and_spend_cap
     assert report['billable'] is False
     assert report['results']['claude']['connection_ok'] is True
     assert secret not in str(report)
+
+
+def test_standalone_billable_smoke_script_checks_plain_and_structured_replies(capsys: pytest.CaptureFixture[str]):
+    """Verify --billable fails with exit code 1 when either plain or structured reply fails."""
+    mod = _load_smoke_script()
+    secret = 'synthetic-offline-smoke-billable-9999'
+    everyday_id = get_curated_model('claude', 'everyday').model_id
+    usage = TokenUsage(input_tokens=12, output_tokens=6, total_tokens=18)
+
+    def _resp(
+        *,
+        text: str = '',
+        finish_reason: str = 'stop',
+        structured_data: Any = None,
+    ) -> CompletionResponse:
+        return CompletionResponse(
+            provider='claude',
+            model=everyday_id,
+            requested_model=everyday_id,
+            text=text,
+            structured_data=structured_data,
+            finish_reason=finish_reason,  # type: ignore[arg-type]
+            usage=usage,
+        )
+
+    billable_argv = ['--provider', 'claude', '--billable', '--i-accept-live-charges']
+    env = {'ANTHROPIC_API_KEY': secret}
+
+    # 1. Both plain and structured pass -> exit 0
+    fake_ok = FakeAssistantProvider(
+        provider_id='claude',
+        scripted_responses=deque([
+            _resp(text='Smoke check ok.', finish_reason='stop'),
+            _resp(text='{"ok": true}', finish_reason='stop', structured_data={'ok': True}),
+        ]),
+    )
+    with use_provider_adapter('claude', fake_ok):
+        rc_ok = mod.main(billable_argv, env=env)
+    assert rc_ok == 0
+    out_ok = capsys.readouterr().out
+    assert secret not in out_ok
+    assert '"plain_ok": true' in out_ok
+    assert '"structured_ok": true' in out_ok
+
+    # 2. Plain reply truncated (finish_reason='length') while structured passes -> exit 1
+    fake_trunc = FakeAssistantProvider(
+        provider_id='claude',
+        scripted_responses=deque([
+            _resp(text='Smoke check ok.', finish_reason='length'),
+            _resp(text='{"ok": true}', finish_reason='stop', structured_data={'ok': True}),
+        ]),
+    )
+    with use_provider_adapter('claude', fake_trunc):
+        rc_trunc = mod.main(billable_argv, env=env)
+    assert rc_trunc == 1
+    out_trunc = capsys.readouterr().out
+    assert '"plain_ok": false' in out_trunc
+    assert '"structured_ok": true' in out_trunc
+
+    # 3. Plain reply has unexpected text while structured passes -> exit 1
+    fake_wrong_text = FakeAssistantProvider(
+        provider_id='claude',
+        scripted_responses=deque([
+            _resp(text='Something unrelated.', finish_reason='stop'),
+            _resp(text='{"ok": true}', finish_reason='stop', structured_data={'ok': True}),
+        ]),
+    )
+    with use_provider_adapter('claude', fake_wrong_text):
+        rc_wrong = mod.main(billable_argv, env=env)
+    assert rc_wrong == 1
+    out_wrong = capsys.readouterr().out
+    assert '"plain_ok": false' in out_wrong
+
+    # 4. Plain reply passes while structured reply fails -> exit 1
+    fake_bad_struct = FakeAssistantProvider(
+        provider_id='claude',
+        scripted_responses=deque([
+            _resp(text='smoke check ok', finish_reason='stop'),
+            _resp(text='{"ok": false}', finish_reason='stop', structured_data={'ok': False}),
+        ]),
+    )
+    with use_provider_adapter('claude', fake_bad_struct):
+        rc_bad_struct = mod.main(billable_argv, env=env)
+    assert rc_bad_struct == 1
+    out_bad_struct = capsys.readouterr().out
+    assert '"plain_ok": true' in out_bad_struct
+    assert '"structured_ok": false' in out_bad_struct
 
 
 @pytest.mark.skipif(

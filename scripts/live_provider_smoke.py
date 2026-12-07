@@ -27,6 +27,7 @@ if str(SRC) not in sys.path:
 from book_library.assistant import (  # noqa: E402
     ChatMessage,
     CompletionRequest,
+    CompletionResponse,
     StructuredOutputSchema,
     get_curated_model,
     get_provider_adapter,
@@ -73,6 +74,23 @@ def estimate_billable_smoke_usd(provider_id: str) -> Decimal:
         + (total_output / million) * everyday.output_usd_per_million
     )
     return est.quantize(Decimal('0.000001'))
+
+
+def _plain_smoke_reply_ok(plain: CompletionResponse) -> bool:
+    if plain.finish_reason != 'stop':
+        return False
+    normalized_words = ''.join(
+        ch if ch.isalnum() else ' ' for ch in plain.text.casefold()
+    ).split()
+    return 'smoke check ok' in ' '.join(normalized_words)
+
+
+def _entry_failed(item: dict[str, Any], *, billable: bool) -> bool:
+    if not item.get('connection_ok'):
+        return True
+    if billable and (not item.get('plain_ok') or not item.get('structured_ok')):
+        return True
+    return False
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -198,7 +216,9 @@ def run_smoke(
                     api_key=api_key,
                 )
             entry['billable'] = True
+            entry['plain_ok'] = _plain_smoke_reply_ok(plain)
             entry['plain_finish_reason'] = plain.finish_reason
+            entry['plain_text'] = plain.text.strip()
             entry['plain_usage'] = plain.usage.to_dict()
             entry['structured_ok'] = (
                 structured.finish_reason == 'stop'
@@ -216,9 +236,13 @@ def run_smoke(
     }
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    env: dict[str, str] | None = None,
+) -> int:
     try:
-        report = run_smoke(argv)
+        report = run_smoke(argv, env=env)
     except (RuntimeError, ValueError) as exc:
         print(f'Error: {exc}', file=sys.stderr)
         return 2
@@ -226,7 +250,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     failed = [
         pid
         for pid, item in report['results'].items()
-        if not item.get('connection_ok') or (report['billable'] and not item.get('structured_ok'))
+        if _entry_failed(item, billable=bool(report['billable']))
     ]
     return 1 if failed else 0
 

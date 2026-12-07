@@ -1068,6 +1068,88 @@ def test_claude_context_window_truncation_and_cache_write_accounting():
         assert resp.usage.complete is expected_complete
 
 
+def test_claude_preserves_interleaved_ordered_blocks_without_merging():
+    secret_c = SYNTH_KEYS['claude']
+    interleaved_blocks = [
+        {'type': 'text', 'text': 'Checking North Pier first.'},
+        {
+            'type': 'thinking',
+            'thinking': 'Reviewing synthetic harbor schedule before calling tool.',
+            'signature': 'synthetic_claude_mid_turn_sig_v1',
+        },
+        {
+            'type': 'tool_use',
+            'id': 'toolu_interleaved_1',
+            'name': 'lookup_harbor_note',
+            'input': {'pier': 'north'},
+        },
+        {'type': 'text', 'text': 'Noted after call.'},
+    ]
+    turn_1 = {
+        'id': 'msg_interleaved_1',
+        'type': 'message',
+        'role': 'assistant',
+        'model': 'claude-sonnet-5-5',
+        'stop_reason': 'tool_use',
+        'content': interleaved_blocks,
+        'usage': {'input_tokens': 50, 'output_tokens': 25},
+    }
+    turn_2 = {
+        'id': 'msg_interleaved_2',
+        'type': 'message',
+        'role': 'assistant',
+        'model': 'claude-sonnet-5-5',
+        'stop_reason': 'end_turn',
+        'content': [{'type': 'text', 'text': 'Done.'}],
+        'usage': {'input_tokens': 95, 'output_tokens': 5},
+    }
+    sent_payloads: list[dict[str, Any]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        sent_payloads.append(json.loads(req.content.decode('utf-8')))
+        return httpx.Response(200, json=turn_1 if len(sent_payloads) == 1 else turn_2)
+
+    adapter = ClaudeAdapter(transport=httpx.MockTransport(handler))
+    tools = (
+        ToolDefinition(
+            name='lookup_harbor_note',
+            description='Look up synthetic harbor note.',
+            parameters={'type': 'object', 'properties': {'pier': {'type': 'string'}}},
+        ),
+    )
+    r1 = adapter.complete(
+        CompletionRequest(
+            model='claude-sonnet-5-5',
+            messages=(ChatMessage(role='user', content='Check north pier.'),),
+            tools=tools,
+        ),
+        api_key=secret_c,
+    )
+    assert r1.text == 'Checking North Pier first.\nNoted after call.'
+    assert len(r1.tool_calls) == 1
+    assert r1.tool_calls[0].id == 'toolu_interleaved_1'
+
+    r2 = adapter.complete(
+        CompletionRequest(
+            model='claude-sonnet-5-5',
+            messages=(
+                ChatMessage(role='user', content='Check north pier.'),
+                r1.to_assistant_message(),
+                ChatMessage(
+                    role='tool',
+                    tool_call_id='toolu_interleaved_1',
+                    content='{"lantern": "brass"}',
+                ),
+            ),
+            tools=tools,
+        ),
+        api_key=secret_c,
+    )
+    assert r2.text == 'Done.'
+    replayed_blocks = sent_payloads[1]['messages'][1]['content']
+    assert replayed_blocks == interleaved_blocks
+
+
 def test_gemini_preserves_interleaved_ordered_signed_parts_without_merging():
     secret_g = SYNTH_KEYS['gemini']
     interleaved_parts = [
