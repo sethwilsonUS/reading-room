@@ -6,28 +6,31 @@ The Reading Room combines a Python indexing service, a browser interface, and a 
 
 Browse the complete [skills and their reference guides](skills/README.md) directly in the repository. Setup links them under `.agents/skills` for project discovery, and `scripts/manage_skills.py` can install links for user-wide or custom host skill folders. There is **no local or remote MCP server** in this release; the Agent CLI is the supported host-agnostic interface.
 
-**v0.1.0 is a macOS technical preview.** You install it from source. Books and private library records stay outside this repository. No books, Bookshare membership, agent-host access, or OpenAI API usage are included.
+**The Reading Room is a local macOS application.** Books and private library records stay on your Mac, outside this repository. No books, Bookshare membership, agent-host access, or AI provider usage are included.
 
-## Try it
+## Install and try it
 
-You need Git, **Python 3.12–3.15**, and a supported Node.js version; **Node 24.15.0 or newer within 24.x** is recommended. Node is needed to install/build the interface; normal operation uses one Python server. See the [quickstart](docs/quickstart.md) for the supported version ranges and expected results.
-
-```sh
-git clone https://github.com/sethwilsonUS/reading-room.git
-cd reading-room
-./bin/setup
-./bin/library demo
-```
-
-Open the address printed by the demo, normally [http://127.0.0.1:18768](http://127.0.0.1:18768). Search for **copper birds**. The demo uses invented text in a temporary library, with paid processing disabled. Press Control-C in the terminal to stop it.
-
-To open your own library afterward, double-click **Reading Room.app** in the checkout folder (setup creates it), or run:
+On macOS, open **Terminal** and paste one line (no Python installer, Node.js, Git, or Xcode needed):
 
 ```sh
-./bin/library app
+sh -c "$(curl -fsSL https://raw.githubusercontent.com/sethwilsonUS/reading-room/main/scripts/install.sh)"
 ```
 
-The library opens in its own window; closing the window stops the server it started. The first launch may ask for permission to open files in your Documents folder. Prefer a browser tab? `./bin/library serve` serves the same interface at [http://127.0.0.1:18765](http://127.0.0.1:18765). Follow [your first book](docs/quickstart.md#add-your-first-book) to add a permitted EPUB, DOCX, or PDF (text-layer or scanned on macOS). The server listens on your computer only.
+The installer shows everything it will download (`uv`, pinned Python 3.12, the verified release files, and verified prebuilt web-interface assets) and asks before downloading. It creates **Reading Room.app** in your app folder (default `~/Applications/Reading Room`), preserves existing libraries and settings on re-run, and opens the app. See the [quickstart](docs/quickstart.md) for step-by-step plain-language instructions.
+
+Developers who want to clone and build the web interface from source can follow [For developers: build from source](docs/quickstart.md#for-developers-build-from-source) (`git clone`, `./bin/setup --frontend build`, Python 3.12–3.15, and Node.js 24.15.0+ recommended).
+
+To try the built-in demonstration library first (invented text in a temporary read-only folder, with paid processing disabled):
+
+```sh
+"$HOME/Applications/Reading Room/bin/library" demo
+```
+
+Open the address printed by the demo, normally [http://127.0.0.1:18768](http://127.0.0.1:18768), and search for **copper birds**. Press Control-C in Terminal to stop it.
+
+To open your own library afterward, double-click **Reading Room.app** inside your app folder, or run `"$HOME/Applications/Reading Room/bin/library" app` (or `./bin/library app` inside a source checkout).
+
+The library opens in its own window; closing the window stops the server it started. The first launch may ask for permission to open files in your Documents folder. Prefer a browser tab? `bin/library serve` serves the same interface at [http://127.0.0.1:18765](http://127.0.0.1:18765). Follow [your first book](docs/quickstart.md#add-your-first-book) to add a permitted EPUB, DOCX, or PDF (text-layer or scanned on macOS). The server listens on your computer only.
 
 ## What works locally
 

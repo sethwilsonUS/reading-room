@@ -140,3 +140,64 @@ def test_sdist_matcher_handles_gitignore_include_rules():
     assert not _covered_by_sdist('src/book_library_extra/cli.py', spec(['/src/book_library']))
     assert _covered_by_sdist('pyproject.toml', spec([]))
     assert not _covered_by_sdist('pyproject.toml', spec([]), is_dir=True)
+
+
+def _write_tar(path: Path, files: list[tuple[str, bytes]], *, symlink: tuple[str, str] | None = None) -> None:
+    with tarfile.open(path, 'w:gz') as tar:
+        for name, data in files:
+            member = tarfile.TarInfo(name)
+            member.size = len(data)
+            tar.addfile(member, io.BytesIO(data))
+        if symlink is not None:
+            link = tarfile.TarInfo(symlink[0])
+            link.type = tarfile.SYMTYPE
+            link.linkname = symlink[1]
+            tar.addfile(link)
+
+
+def test_frontend_archive_audit_passes_valid_assets_and_rejects_leaks(audit, tmp_path):
+    good = tmp_path / 'reading-room-frontend-v0.1.0.tar.gz'
+    _write_tar(
+        good,
+        [
+            ('frontend_dist/index.html', b'<!doctype html><title>The Reading Room</title>'),
+            ('frontend_dist/assets/app.js', b'console.log("ok");'),
+            ('frontend_dist/third-party-notices.txt', b'MIT'),
+        ],
+    )
+    assert audit.check_archive(good) == []
+    assert audit.check_archive(good, kind='frontend') == []
+    # Explicit source kind must reject a frontend archive masquerading as source.
+    assert audit.check_archive(good, kind='source') != []
+
+    private_leak = tmp_path / 'leak.tar.gz'
+    _write_tar(
+        private_leak,
+        [
+            ('frontend_dist/index.html', b'<!doctype html>'),
+            ('frontend_dist/assets/app.js', b'const key = "sk-' + b'a' * 36 + b'";'),
+        ],
+    )
+    assert any('Private path or credential-shaped content' in err for err in audit.check_archive(private_leak))
+
+    bad_type = tmp_path / 'sourcemap.tar.gz'
+    _write_tar(
+        bad_type,
+        [
+            ('frontend_dist/index.html', b'<!doctype html>'),
+            ('frontend_dist/assets/app.js.map', b'{}'),
+        ],
+    )
+    assert any('Unexpected file type' in err for err in audit.check_archive(bad_type))
+
+    bad_link = tmp_path / 'symlink.tar.gz'
+    _write_tar(
+        bad_link,
+        [('frontend_dist/index.html', b'<!doctype html>')],
+        symlink=('frontend_dist/link.js', '/etc/passwd'),
+    )
+    assert any('Non-regular frontend archive entry' in err for err in audit.check_archive(bad_link))
+
+    missing_index = tmp_path / 'no-index.tar.gz'
+    _write_tar(missing_index, [('frontend_dist/assets/app.js', b'1')])
+    assert any('frontend_dist/index.html' in err for err in audit.check_archive(missing_index))

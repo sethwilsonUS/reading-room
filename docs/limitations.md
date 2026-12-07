@@ -4,7 +4,7 @@ This is a source-installed macOS technical preview, maintained as a personal pro
 
 ## Supported scope
 
-- Python 3.12–3.15 and Node.js 22.22.2+ within 22.x, 24.15.0+ within 24.x, or 26.0.0+ for source setup/builds; 24.x is recommended. Normal use runs the Python server.
+- Guided macOS installation via `scripts/install.sh` uses `uv` to fetch pinned Python 3.12 (avoiding source builds such as Python 3.15's `numkong`) and installs SHA-256-verified prebuilt web-interface assets from GitHub Releases so end users never need Node.js or Xcode Command Line Tools. Developer source builds support Python 3.12–3.15 and Node.js 22.22.2+ within 22.x, 24.15.0+ within 24.x (recommended), or 26.0.0+. Normal use runs the Python server.
 - Local EPUB, DOCX (including supported split Word exports), and PDF sources (text-layer PDFs on all supported platforms, plus strictly on-device macOS Vision OCR for image-only PDF scans on macOS).
 - Exact-text retrieval and optional OpenAI `text-embedding-3-large` semantic retrieval (still the supported full-library default), plus optional pinned on-device local embedding candidates (`library local-embed`, requiring optional extra `.[local-embeddings]` on Python <3.15 and explicit `--confirm-download`) for local indexing, private three-configuration evaluation comparisons, and on-device semantic coverage of `local-only` sources (`--local-only`) merged by rank fusion with provider-embedded sources (or serving the whole library when a local candidate is selected as primary) without altering paid caches.
 - Optional evidence-backed metadata review, with provisional corrections and manual verification.

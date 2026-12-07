@@ -1,0 +1,137 @@
+name: Release
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  build-and-publish:
+    name: Build, audit, and publish release assets
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      OPENAI_API_KEY: ''
+      LIBRARY_OPENAI_ENV: ''
+      NPM_CONFIG_AUDIT: 'false'
+      NPM_CONFIG_FUND: 'false'
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: '24.15.0'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Resolve and validate release version
+        id: version
+        env:
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          import tomllib
+
+          pyproject = tomllib.loads(Path('pyproject.toml').read_text(encoding='utf-8'))
+          version = pyproject['project']['version']
+          expected_tag = f'v{version}'
+          ref_type = os.environ.get('GITHUB_REF_TYPE', '')
+          ref_name = os.environ.get('GITHUB_REF_NAME', '')
+          if ref_type == 'tag' and ref_name != expected_tag:
+              raise SystemExit(
+                  f'Tag {ref_name!r} does not match pyproject.toml version {version!r} (expected {expected_tag!r}).'
+              )
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as out:
+              out.write(f'version={version}\n')
+              out.write(f'tag={expected_tag}\n')
+          print(f'Validated release tag {expected_tag}')
+          PY
+      - name: Build environment and frontend from source
+        run: |
+          python scripts/setup.py \
+            --root "$RUNNER_TEMP/Reading Room release books" \
+            --non-interactive \
+            --allow-experimental-platform \
+            --frontend build \
+            --no-uv
+          .venv/bin/python -m pip install -r requirements-dev.lock.txt
+      - name: Verify contracts, docs, and public boundary
+        run: |
+          .venv/bin/python scripts/check_public_release.py
+          .venv/bin/python scripts/check_docs.py
+          git diff --exit-code -- frontend/openapi.json frontend/src/generated/api.d.ts
+          npm --prefix frontend run lint
+          npm --prefix frontend test
+          .venv/bin/python -m pytest -n auto -q
+      - name: Package release archives and SHA-256 checksums
+        env:
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          .venv/bin/python scripts/package_release.py \
+            --output-dir dist/release \
+            --version "$RELEASE_TAG" \
+            --from-git-index
+          .venv/bin/python -m build --sdist --no-isolation
+          .venv/bin/python -m build --wheel --no-isolation
+          (cd dist/release && sha256sum -c SHA256SUMS.txt)
+      - name: Audit every release artifact for private material
+        env:
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          .venv/bin/python scripts/check_public_release.py --archive "dist/release/reading-room-${RELEASE_TAG}-source.tar.gz" --archive-kind source
+          .venv/bin/python scripts/check_public_release.py --archive "dist/release/reading-room-frontend-${RELEASE_TAG}.tar.gz" --archive-kind frontend
+          .venv/bin/python scripts/check_public_release.py --archive "dist/reading_room_library-${RELEASE_VERSION}.tar.gz" --archive-kind source
+          .venv/bin/python scripts/check_public_release.py --archive "dist/reading_room_library-${RELEASE_VERSION}-py3-none-any.whl" --archive-kind wheel
+      - name: Verify prebuilt frontend installation without Node
+        env:
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          .venv/bin/python - <<'PY'
+          import importlib.util
+          import os
+          from pathlib import Path
+          import tempfile
+
+          spec = importlib.util.spec_from_file_location('setup', Path('scripts/setup.py'))
+          setup = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(setup)
+          with tempfile.TemporaryDirectory(prefix='rr-release-verify-') as tmp:
+              checkout = Path(tmp) / 'checkout'
+              (checkout / 'src' / 'book_library').mkdir(parents=True)
+              info = setup.install_prebuilt_frontend(
+                  checkout,
+                  tag=os.environ['RELEASE_TAG'],
+                  release_dir=Path('dist/release').resolve(),
+              )
+              assert info['source'] == 'prebuilt'
+              assert (checkout / 'src' / 'book_library' / 'frontend_dist' / 'index.html').is_file()
+              print(f'Verified prebuilt release asset {info["archive"]} ({info["sha256"][:12]}...)')
+          PY
+      - name: Publish verified release assets to GitHub Release
+        if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          SOURCE_ASSET="dist/release/reading-room-${RELEASE_TAG}-source.tar.gz"
+          FRONTEND_ASSET="dist/release/reading-room-frontend-${RELEASE_TAG}.tar.gz"
+          CHECKSUMS_ASSET="dist/release/SHA256SUMS.txt"
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "$SOURCE_ASSET" "$FRONTEND_ASSET" "$CHECKSUMS_ASSET" --clobber
+          else
+            gh release create "$RELEASE_TAG" "$SOURCE_ASSET" "$FRONTEND_ASSET" "$CHECKSUMS_ASSET" \
+              --title "The Reading Room ${RELEASE_TAG}" \
+              --generate-notes
+          fi
