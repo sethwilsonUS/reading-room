@@ -382,6 +382,8 @@ def policy_instruction_fingerprint(policy: Mapping[str, Any]) -> str:
     """Return a canonical digest of effective chat policy fields sent to the model."""
     payload = {
         'scope_kind': policy.get('scope_kind'),
+        'scope_title': str(policy.get('scope_title') or ''),
+        'course_title': str(policy.get('course_title') or ''),
         'forbid_all_ai': bool(policy.get('forbid_all_ai')),
         'forbid_proofreading': bool(policy.get('forbid_proofreading')),
         'effective_activity_rules': dict(policy.get('effective_activity_rules') or {}),

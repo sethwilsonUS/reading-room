@@ -1132,26 +1132,8 @@ class ClaudeAdapter:
                                     prev_s = str(blocks_by_index[raw_idx].get('signature') or '')
                                     blocks_by_index[raw_idx]['signature'] = prev_s + s_chunk
                     elif ev_type == 'content_block_stop':
-                        raw_idx = obj.get('index')
-                        if (
-                            isinstance(raw_idx, int)
-                            and not isinstance(raw_idx, bool)
-                            and raw_idx in tool_json_buffers
-                            and raw_idx in blocks_by_index
-                        ):
-                            raw_buf = ''.join(tool_json_buffers[raw_idx])
-                            if raw_buf.strip():
-                                try:
-                                    parsed_inp = loads_strict_json(raw_buf)
-                                except ValueError as exc:
-                                    raise ProviderResponseError(
-                                        'Claude returned malformed JSON arguments in a streaming tool call.',
-                                        provider=self.provider_id,
-                                        model=request.model,
-                                        usage=_extract_usage(raw_usage) if raw_usage else None,
-                                        uncertain_cost=not bool(raw_usage),
-                                    ) from exc
-                                blocks_by_index[raw_idx]['input'] = parsed_inp
+                        # Wait until message_delta delivers final stop_reason & usage before parsing buffered tool JSON.
+                        pass
                     elif ev_type == 'message_delta':
                         delta = obj.get('delta')
                         if isinstance(delta, dict):
@@ -1213,6 +1195,29 @@ class ClaudeAdapter:
             )
 
         usage = _extract_usage(raw_usage)
+        is_truncated = stop_reason in ('max_tokens', 'model_context_window_exceeded')
+        for idx, chunks in tool_json_buffers.items():
+            if idx not in blocks_by_index:
+                continue
+            raw_buf = ''.join(chunks)
+            if not raw_buf.strip():
+                continue
+            try:
+                parsed_inp = loads_strict_json(raw_buf)
+            except ValueError as exc:
+                if is_truncated:
+                    # Tool JSON truncated by max_tokens: drop incomplete tool block so finish_reason='length' returns with final usage.
+                    blocks_by_index.pop(idx, None)
+                    continue
+                raise ProviderResponseError(
+                    'Claude returned malformed JSON arguments in a streaming tool call.',
+                    provider=self.provider_id,
+                    model=request.model,
+                    usage=usage,
+                    uncertain_cost=not usage.complete,
+                ) from exc
+            blocks_by_index[idx]['input'] = parsed_inp
+
         ordered_blocks = [blocks_by_index[i] for i in sorted(blocks_by_index)]
         synthetic_data: dict[str, Any] = {
             'model': reported_model,

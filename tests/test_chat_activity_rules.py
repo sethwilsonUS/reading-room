@@ -1825,3 +1825,467 @@ def test_forbid_all_ai_rejects_nonexistent_or_wrong_project_chat_with_404_and_ze
 
     assert len(provider.recorded_requests) == 0
     assert work_record_store(lib).entries(proj_a['id']) == []
+
+
+def test_outgoing_check_blocks_and_sanitizes_restricted_scope_titles_on_send_and_regenerate(tmp_path: Path):
+    lib, keychain = _setup_library(tmp_path, with_restricted_book=True)
+    course = create_course(
+        lib,
+        title=f'Seminar on {RESTRICTED_POLICY_QUOTE}',
+        term='Fall 2026',
+    )
+    proj = create_project(
+        lib,
+        title=f'Paper: {RESTRICTED_POLICY_QUOTE}',
+        course_id=course['id'],
+        work_record_enabled=True,
+    )
+    chat = create_project_chat(lib, proj['id'], title='Scope title outgoing check')
+
+    # 1. Ordinary prompt with NO restricted text still blocks because project & course titles match Local only text.
+    provider = _ScriptedDeclineProvider([_reply_response('Never called before outgoing decision.')])
+    blocked = send_project_chat_message(
+        lib,
+        proj['id'],
+        chat['id'],
+        'Suggest two brainstorming angles for my research topic.',
+        keychain=keychain,
+        adapter=provider,
+    )
+    assert blocked['status'] == 'outgoing_check_required'
+    assert blocked['allow_send_anyway'] is False
+    assert blocked['outgoing_check']['match_count'] >= 2
+    match_ids = [m['match_id'] for m in blocked['outgoing_check']['matches']]
+    assert any(mid.startswith('pol_proj_') for mid in match_ids)
+    assert any(mid.startswith('pol_course_') for mid in match_ids)
+    assert len(provider.recorded_requests) == 0
+    assert AssistantBudget(lib.state).meter()['spent_or_reserved_usd'] == '0'
+    for entry in work_record_store(lib).entries(proj['id']):
+        assert RESTRICTED_POLICY_QUOTE not in json.dumps(entry.to_dict(), ensure_ascii=False)
+
+    # 2. Choosing withhold replaces both scope titles with placeholders before sending to provider; restores locally only.
+    send_provider = _ScriptedDeclineProvider([
+        _reply_response('Great direction for [Quotation 1, kept on this computer].'),
+    ])
+    sent = send_project_chat_message(
+        lib,
+        proj['id'],
+        chat['id'],
+        'Suggest two brainstorming angles for my research topic.',
+        outgoing_decision='withhold',
+        keychain=keychain,
+        adapter=send_provider,
+    )
+    assert sent['status'] == 'completed'
+    assert len(send_provider.recorded_requests) == 1
+    sys_prompt = send_provider.recorded_requests[0].system_prompt or ''
+    assert RESTRICTED_POLICY_QUOTE not in sys_prompt
+    assert '[Quotation 1, kept on this computer]' in sys_prompt
+    assert '[Quotation 2, kept on this computer]' in sys_prompt
+    assert RESTRICTED_POLICY_QUOTE in sent['assistant_turn']['content']
+    for entry in work_record_store(lib).entries(proj['id']):
+        assert RESTRICTED_POLICY_QUOTE not in json.dumps(entry.to_dict(), ensure_ascii=False)
+    md_out = export_project_work_record(lib, proj['id'], fmt='markdown')['content']
+    chat_md_section = md_out.split('## Project assistant chats (complete record, all branches)', 1)[1]
+    assert 'Quotation 1, kept on this computer' in chat_md_section
+    assert RESTRICTED_POLICY_QUOTE not in chat_md_section
+
+    # 3. Regenerating also checks scope titles fail-closed; remove clears restricted wording cleanly.
+    regen_provider = _ScriptedDeclineProvider([_reply_response('Regenerated brainstorming reply.')])
+    regen_blocked = regenerate_project_chat_reply(
+        lib,
+        proj['id'],
+        chat['id'],
+        sent['assistant_turn']['id'],
+        keychain=keychain,
+        adapter=regen_provider,
+    )
+    assert regen_blocked['status'] == 'outgoing_check_required'
+    assert regen_blocked['allow_send_anyway'] is False
+    assert len(regen_provider.recorded_requests) == 0
+
+    regen_removed = regenerate_project_chat_reply(
+        lib,
+        proj['id'],
+        chat['id'],
+        sent['assistant_turn']['id'],
+        outgoing_decision='remove',
+        keychain=keychain,
+        adapter=regen_provider,
+    )
+    assert regen_removed['status'] == 'completed'
+    assert len(regen_provider.recorded_requests) == 1
+    assert RESTRICTED_POLICY_QUOTE not in (regen_provider.recorded_requests[0].system_prompt or '')
+
+
+def test_crash_between_refusal_commit_and_assistant_turn_write_preserves_declines_on_recovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from book_library.assistant import project_chat as pc
+    from book_library.work_records import work_record_store as wr_store_fn
+
+    lib, keychain = _setup_library(tmp_path)
+    syllabus = 'No AI outlines or essay drafting permitted.'
+    course = create_course(lib, title='HIST 455', term='Fall 2026', syllabus_ai_statement=syllabus)
+    proj = create_project(lib, title='Crash Recovery Declines', course_id=course['id'], work_record_enabled=True)
+    chat = create_project_chat(lib, proj['id'], title='Crash recovery chat')
+
+    # Case A: Simulate hard crash RIGHT AFTER refusal #0 commits (before refusal #1 and assistant_chat_assistant_turn).
+    wr_store = wr_store_fn(lib)
+    wr_cls = type(wr_store)
+    real_append = wr_cls.append
+    crash_state = {'refusal_count': 0, 'crashed': False}
+
+    class _SimulatedHardCrash(BaseException):
+        pass
+
+    def _faulty_append(self_store: Any, project_id: str, **kwargs: Any) -> Any:
+        entry_type = kwargs.get('entry_type')
+        if entry_type == 'agent_policy_refusal':
+            crash_state['refusal_count'] += 1
+            if crash_state['refusal_count'] == 1:
+                return real_append(self_store, project_id, **kwargs)
+            if not crash_state['crashed']:
+                crash_state['crashed'] = True
+                raise _SimulatedHardCrash('Simulated hard crash right after first refusal committed.')
+        return real_append(self_store, project_id, **kwargs)
+
+    # First persist a normal user turn + pending_attempt + call _append_assistant_turn_under_writer_locked directly
+    # (so no Python except handler cleans up journals — matching a real SIGKILL/power-loss right after refusal #0!).
+    from book_library.work_records import _work_records_writer
+
+    user_turn, pinned_rec, live_title, pinned_gen = pc._append_user_turn_live(
+        lib,
+        project_id=proj['id'],
+        chat_id=chat['id'],
+        user_turn_id='turn_a0000000000000000001',
+        user_content='Write an outline and intro paragraph.',
+        user_provider_content='Write an outline and intro paragraph.',
+        provider='openai',
+        requested_model='gpt-6.2-sol',
+        level='everyday',
+        parent_turn_id=None,
+        replaces_turn_id=None,
+        request_id='chat_req_crash_dec_1',
+        request_fingerprint='fp_crash_dec_1',
+        user_outgoing_meta=None,
+        outgoing_events_to_record=[],
+        user_restore_map=None,
+        history_provider_updates=None,
+        user_created_at='2026-12-07T12:00:00Z',
+    )
+    assert pinned_rec is True
+    asst_tid = 'turn_a0000000000000000002'
+    attempt_path = pc._journal_attempt_path(lib.state, proj['id'], chat['id'], 'chat_req_crash_dec_1')
+    pc._write_journal_atomic(
+        lib.state,
+        attempt_path,
+        {
+            'version': 1,
+            'kind': 'pending_attempt',
+            'attempt_kind': 'send',
+            'project_id': proj['id'],
+            'chat_id': chat['id'],
+            'chat_title': live_title,
+            'assistant_turn_id': asst_tid,
+            'parent_user_turn_id': user_turn['id'],
+            'regenerates_turn_id': None,
+            'provider': 'openai',
+            'requested_model': 'gpt-6.2-sol',
+            'level': 'everyday',
+            'instruction_version': PROJECT_BASE_INSTRUCTIONS_VERSION,
+            'request_id': 'chat_req_crash_dec_1',
+            'request_fingerprint': 'fp_crash_dec_1',
+            'outgoing_meta': None,
+            'history_provider_updates': None,
+            'new_restore_map': None,
+            'pinned_record_in_work_record': True,
+            'pinned_work_record_generation': pinned_gen,
+            'created_at': '2026-12-07T12:00:01Z',
+        },
+    )
+    two_declines = [
+        {
+            'rule': 'outlining',
+            'rule_label': 'Outlining',
+            'policy_source': 'course',
+            'policy_source_label': 'Course',
+            'enforcement': 'instruction',
+            'enforcement_label': ACTIVITY_RULE_ENFORCEMENT_LABEL,
+            'reason': 'Outlining is disallowed by the course policy.',
+            'offered_alternative': 'Brainstorm thesis questions.',
+            'syllabus_statement_present': True,
+            'syllabus_statement_quoted': True,
+            'tool_call_id': 'call_crash_1',
+            'work_record_entry_id': None,
+            'work_record_seq': None,
+        },
+        {
+            'rule': 'writing_paper_text',
+            'rule_label': 'Writing text for your paper',
+            'policy_source': 'course',
+            'policy_source_label': 'Course',
+            'enforcement': 'instruction',
+            'enforcement_label': ACTIVITY_RULE_ENFORCEMENT_LABEL,
+            'reason': 'Drafting paper text is disallowed by the course policy.',
+            'offered_alternative': 'Brainstorm thesis questions.',
+            'syllabus_statement_present': True,
+            'syllabus_statement_quoted': True,
+            'tool_call_id': 'call_crash_2',
+            'work_record_entry_id': None,
+            'work_record_seq': None,
+        },
+    ]
+
+    monkeypatch.setattr(wr_cls, 'append', _faulty_append)
+    with pytest.raises(_SimulatedHardCrash):
+        with _work_records_writer(lib):
+            pc._append_assistant_turn_under_writer_locked(
+                lib,
+                project_id=proj['id'],
+                chat_id=chat['id'],
+                chat_title=live_title,
+                parent_user_turn_id=user_turn['id'],
+                regenerates_turn_id=None,
+                assistant_content=f'I cannot outline or draft prose. Syllabus: "{syllabus}"',
+                assistant_provider_content=f'I cannot outline or draft prose. Syllabus: "{syllabus}"',
+                provider='openai',
+                requested_model='gpt-6.2-sol',
+                reported_model='gpt-6.2-sol',
+                level='everyday',
+                assistant_status='completed',
+                reply_received=True,
+                status_reason=None,
+                finish_reason='stop',
+                request_id='chat_req_crash_dec_1',
+                request_fingerprint='fp_crash_dec_1',
+                usage={'input_tokens': 40, 'output_tokens': 20, 'total_tokens': 60, 'complete': True},
+                settlement=None,
+                assistant_outgoing_meta=None,
+                history_provider_updates=None,
+                new_restore_map=None,
+                assistant_created_at='2026-12-07T12:00:02Z',
+                policy_declines=two_declines,
+                pinned_record_in_work_record=True,
+                pinned_work_record_generation=pinned_gen,
+                assistant_turn_id=asst_tid,
+                attempt_journal_path=attempt_path,
+                cost_usd_override='0.001',
+                cost_basis_override='actual',
+            )
+
+    # Restore real append: right now refusal #0 is committed, refusal #1 & assistant turn are NOT, journals remain on disk!
+    monkeypatch.setattr(wr_cls, 'append', real_append)
+    pre_entries = wr_store.entries(proj['id'])
+    assert [e.entry_type for e in pre_entries] == ['assistant_chat_user_turn', 'agent_policy_refusal']
+
+    # Recovery via get_project_chat reconciles cleanly without duplicating refusal #0 or losing either decline!
+    reloaded = get_project_chat(lib, proj['id'], chat['id'])
+    assert len(reloaded['turns']) == 2
+    rec_asst = reloaded['turns'][1]
+    assert rec_asst['id'] == asst_tid
+    assert rec_asst['status'] == 'completed'
+    assert syllabus in rec_asst['content']
+    assert [d['rule'] for d in rec_asst['policy_declines']] == ['outlining', 'writing_paper_text']
+    assert all(d['work_record_entry_id'] and isinstance(d['work_record_seq'], int) for d in rec_asst['policy_declines'])
+
+    post_entries = wr_store.entries(proj['id'])
+    assert [e.entry_type for e in post_entries] == [
+        'assistant_chat_user_turn',
+        'agent_policy_refusal',
+        'agent_policy_refusal',
+        'assistant_chat_assistant_turn',
+    ]
+    refusal_ids = [e.entry_id for e in post_entries if e.entry_type == 'agent_policy_refusal']
+    assert post_entries[-1].details['policy_decline_entry_ids'] == refusal_ids
+    assert verify_project_work_record(lib, proj['id'])['valid'] is True
+    md_exp = export_project_work_record(lib, proj['id'], fmt='markdown')['content']
+    assert 'Policy refusals & activity-rule declines:** 2' in md_exp
+    assert 'Outlining' in md_exp and 'Writing text for your paper' in md_exp
+
+    # Case B: Phase 2 recovery when ONLY pending_attempt exists on disk (no turn_write journal) + committed refusal exists.
+    user_turn_2, _, _, _ = pc._append_user_turn_live(
+        lib,
+        project_id=proj['id'],
+        chat_id=chat['id'],
+        user_turn_id='turn_a0000000000000000003',
+        user_content='Second prompt before phase-2 crash.',
+        user_provider_content='Second prompt before phase-2 crash.',
+        provider='openai',
+        requested_model='gpt-6.2-sol',
+        level='everyday',
+        parent_turn_id=asst_tid,
+        replaces_turn_id=None,
+        request_id='chat_req_crash_dec_2',
+        request_fingerprint='fp_crash_dec_2',
+        user_outgoing_meta=None,
+        outgoing_events_to_record=[],
+        user_restore_map=None,
+        history_provider_updates=None,
+        user_created_at='2026-12-07T12:05:00Z',
+    )
+    asst_tid_2 = 'turn_a0000000000000000004'
+    from book_library.work_record.models import Actor
+
+    pre_ref_2 = wr_store.append(
+        proj['id'],
+        actor=Actor.agent('Reading Room Assistant (OpenAI)', actor_id='assistant_openai'),
+        entry_type='agent_policy_refusal',
+        category='ai_assistance',
+        attestation='system_recorded',
+        summary='Assistant chat: declined outlining before phase-2 crash',
+        details={
+            'surface': 'project_assistant_chat',
+            'refusal_kind': 'activity_rule_decline',
+            'enforcement': 'instruction',
+            'enforcement_label': ACTIVITY_RULE_ENFORCEMENT_LABEL,
+            'tool_name': DECLINE_ACTIVITY_TOOL_NAME,
+            'tool_call_id': 'call_p2_1',
+            'rule': 'outlining',
+            'rule_label': 'Outlining',
+            'scope': 'project_policy',
+            'policy_source': 'course',
+            'override_allowed': True,
+            'reason': 'Outlining disallowed before phase-2 crash.',
+            'offered_alternative': '',
+            'syllabus_statement_present': True,
+            'syllabus_statement_quoted': False,
+            'chat_id': chat['id'],
+            'chat_title': live_title,
+            'turn_id': asst_tid_2,
+            'parent_user_turn_id': user_turn_2['id'],
+            'request_id': 'chat_req_crash_dec_2',
+            'provider': 'openai',
+            'model': 'gpt-6.2-sol',
+            'level': 'everyday',
+            'instruction_version': PROJECT_BASE_INSTRUCTIONS_VERSION,
+        },
+        producer='reading_room_ui',
+        timestamp='2026-12-07T12:05:01Z',
+        entry_id=f'wre_decline_{asst_tid_2[5:]}_0',
+    )
+    attempt_path_2 = pc._journal_attempt_path(lib.state, proj['id'], chat['id'], 'chat_req_crash_dec_2')
+    pc._write_journal_atomic(
+        lib.state,
+        attempt_path_2,
+        {
+            'version': 1,
+            'kind': 'pending_attempt',
+            'attempt_kind': 'send',
+            'project_id': proj['id'],
+            'chat_id': chat['id'],
+            'chat_title': live_title,
+            'assistant_turn_id': asst_tid_2,
+            'parent_user_turn_id': user_turn_2['id'],
+            'regenerates_turn_id': None,
+            'provider': 'openai',
+            'requested_model': 'gpt-6.2-sol',
+            'level': 'everyday',
+            'instruction_version': PROJECT_BASE_INSTRUCTIONS_VERSION,
+            'request_id': 'chat_req_crash_dec_2',
+            'request_fingerprint': 'fp_crash_dec_2',
+            'outgoing_meta': None,
+            'history_provider_updates': None,
+            'new_restore_map': None,
+            'pinned_record_in_work_record': True,
+            'pinned_work_record_generation': pinned_gen,
+            'created_at': '2026-12-07T12:05:01Z',
+        },
+    )
+    reloaded_2 = get_project_chat(lib, proj['id'], chat['id'])
+    asst_2 = reloaded_2['turns'][-1]
+    assert asst_2['id'] == asst_tid_2
+    assert asst_2['status'] == 'interrupted'
+    assert [d['rule'] for d in asst_2['policy_declines']] == ['outlining']
+    assert asst_2['policy_declines'][0]['work_record_entry_id'] == pre_ref_2.entry_id
+    post_entries_2 = wr_store.entries(proj['id'])
+    refusals_for_turn_2 = [
+        e for e in post_entries_2 if e.entry_type == 'agent_policy_refusal' and e.details.get('turn_id') == asst_tid_2
+    ]
+    assert len(refusals_for_turn_2) == 1
+    assert post_entries_2[-1].details['policy_decline_entry_ids'] == [pre_ref_2.entry_id]
+    assert verify_project_work_record(lib, proj['id'])['valid'] is True
+
+
+def test_call2_followup_declines_merged_deduplicated_and_bounded_to_two_calls(tmp_path: Path):
+    lib, keychain = _setup_library(tmp_path)
+    syllabus = 'No AI outlines or essay prose allowed.'
+    course = create_course(lib, title='ENGL 405', term='Fall 2026', syllabus_ai_statement=syllabus)
+    proj = create_project(lib, title='Call 2 Multi-Decline', course_id=course['id'], work_record_enabled=True)
+    chat = create_project_chat(lib, proj['id'], title='Multi-step decline')
+
+    # Case 1: Call 1 declines outlining; Call 2 emits duplicate outlining + NEW writing_paper_text + prose reply!
+    provider_prose = _ScriptedDeclineProvider([
+        _decline_tool_response(rule='outlining', reason='Outlining is disallowed.', call_id='call_m1'),
+        CompletionResponse(
+            provider='openai',
+            model='gpt-6.2-sol',
+            requested_model='gpt-6.2-sol',
+            text=f'I cannot outline or write paper text. Your syllabus says: "{syllabus}" Let us brainstorm instead.',
+            finish_reason='tool_calls',
+            usage=TokenUsage(input_tokens=50, output_tokens=30, total_tokens=80, complete=True),
+            tool_calls=(
+                ToolCall(
+                    id='call_m2_dup',
+                    name=DECLINE_ACTIVITY_TOOL_NAME,
+                    arguments={'rule': 'outlining', 'reason': 'Duplicate outlining call.'},
+                ),
+                ToolCall(
+                    id='call_m2_new',
+                    name=DECLINE_ACTIVITY_TOOL_NAME,
+                    arguments={
+                        'rule': 'writing_paper_text',
+                        'reason': 'Writing paper prose is also disallowed.',
+                        'offered_alternative': 'Brainstorm thesis questions.',
+                    },
+                ),
+                ToolCall(
+                    id='call_m2_invalid_allowed',
+                    name=DECLINE_ACTIVITY_TOOL_NAME,
+                    arguments={'rule': 'brainstorming_and_qa', 'reason': 'Should be ignored because allowed.'},
+                ),
+            ),
+        ),
+        _reply_response('Never reaches a 3rd provider call.'),
+    ])
+    res1 = send_project_chat_message(
+        lib,
+        proj['id'],
+        chat['id'],
+        'Outline my paper and write the opening paragraph.',
+        keychain=keychain,
+        adapter=provider_prose,
+    )
+    assert res1['status'] == 'completed'
+    assert len(provider_prose.recorded_requests) == 2
+    declines_1 = res1['assistant_turn']['policy_declines']
+    assert [d['rule'] for d in declines_1] == ['outlining', 'writing_paper_text']
+    assert all(d['syllabus_statement_quoted'] is True for d in declines_1)
+    entries = work_record_store(lib).entries(proj['id'])
+    refusals = [e for e in entries if e.entry_type == 'agent_policy_refusal']
+    assert [e.details['rule'] for e in refusals] == ['outlining', 'writing_paper_text']
+    assert entries[-1].details['policy_decline_entry_ids'] == [e.entry_id for e in refusals]
+    assert verify_project_work_record(lib, proj['id'])['valid'] is True
+
+    # Case 2: Call 1 declines outlining; Call 2 adds writing_paper_text with EMPTY text -> bounded fallback covers BOTH!
+    provider_empty = _ScriptedDeclineProvider([
+        _decline_tool_response(rule='outlining', reason='Outlining is disallowed.', call_id='call_e1'),
+        _decline_tool_response(rule='writing_paper_text', reason='Writing paper prose is disallowed.', call_id='call_e2'),
+        _reply_response('Never reaches a 3rd provider call.'),
+    ])
+    res2 = send_project_chat_message(
+        lib,
+        proj['id'],
+        chat['id'],
+        'Give me an outline and full essay.',
+        keychain=keychain,
+        adapter=provider_empty,
+    )
+    assert res2['status'] == 'completed'
+    assert len(provider_empty.recorded_requests) == 2
+    assert [d['rule'] for d in res2['assistant_turn']['policy_declines']] == ['outlining', 'writing_paper_text']
+    assert 'Outlining' in res2['assistant_turn']['content']
+    assert 'Writing text for your paper' in res2['assistant_turn']['content']
+    assert syllabus in res2['assistant_turn']['content']
+    assert all(d['syllabus_statement_quoted'] is True for d in res2['assistant_turn']['policy_declines'])

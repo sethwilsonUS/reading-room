@@ -1997,6 +1997,55 @@ def _append_user_turn_live(
     return _serialize_project_turn_row(saved_user), wr_recorded, next_title, pinned_generation
 
 
+def _decline_record_from_wr_entry(entry: Any) -> dict[str, Any]:
+    """Reconstruct a normalized structured policy-decline dict from a committed ``agent_policy_refusal`` entry."""
+    wd = entry.details if isinstance(entry.details, dict) else {}
+    p_src = str(wd.get('policy_source') or 'project')
+    return {
+        'rule': str(wd.get('rule') or ''),
+        'rule_label': str(wd.get('rule_label') or wd.get('rule') or ''),
+        'policy_source': p_src,
+        'policy_source_label': policy_source_display_label(p_src),
+        'enforcement': str(wd.get('enforcement') or 'instruction'),
+        'enforcement_label': str(wd.get('enforcement_label') or 'Instruction the assistant follows'),
+        'reason': str(wd.get('reason') or ''),
+        'offered_alternative': str(wd.get('offered_alternative') or ''),
+        'syllabus_statement_present': bool(wd.get('syllabus_statement_present')),
+        'syllabus_statement_quoted': bool(wd.get('syllabus_statement_quoted')),
+        'tool_call_id': wd.get('tool_call_id'),
+        'work_record_entry_id': entry.entry_id,
+        'work_record_seq': entry.seq,
+    }
+
+
+def _committed_refusals_for_turn(
+    wr_entries: list[Any],
+    turn_id: str,
+    *,
+    entry_ids: list[str] | None = None,
+) -> list[Any]:
+    """Return committed ``agent_policy_refusal`` entries belonging to ``turn_id`` in ledger order."""
+    id_set = {str(eid) for eid in (entry_ids or []) if isinstance(eid, str) and eid}
+    id_prefix = f'wre_decline_{turn_id[5:]}_' if len(turn_id) > 5 else ''
+    matched: list[Any] = []
+    seen_eids: set[str] = set()
+    for ent in wr_entries:
+        if ent.entry_type != 'agent_policy_refusal':
+            continue
+        ent_id = str(ent.entry_id)
+        if ent_id in seen_eids:
+            continue
+        wd = ent.details if isinstance(ent.details, dict) else {}
+        if (
+            (id_set and ent_id in id_set)
+            or wd.get('turn_id') == turn_id
+            or (id_prefix and ent_id.startswith(id_prefix))
+        ):
+            seen_eids.add(ent_id)
+            matched.append(ent)
+    return matched
+
+
 def _append_assistant_turn_under_writer_locked(
     lib: Any,
     *,
@@ -2030,6 +2079,8 @@ def _append_assistant_turn_under_writer_locked(
     attempt_journal_path: Path | None = None,
     fallback_turn_index: int | None = None,
     fallback_wr_chat_title: str | None = None,
+    cost_usd_override: str | None = None,
+    cost_basis_override: str | None = None,
 ) -> sqlite3.Row:
     """Append an assistant turn to work record AND SQLite while caller already holds ``_work_records_writer(lib)``."""
     from ..work_records import (
@@ -2043,8 +2094,8 @@ def _append_assistant_turn_under_writer_locked(
     asst_turn_id = validate_turn_id(assistant_turn_id, 'assistant turn') if assistant_turn_id else uid('turn')
     provider_display = get_provider_info(provider).display_name if provider in ('openai', 'claude', 'gemini') else provider
     level_lbl = _level_label(level)
-    cost_usd = format(settlement.dollars, 'f') if settlement is not None else None
-    cost_basis = settlement.cost_basis if settlement is not None else None
+    cost_usd = format(settlement.dollars, 'f') if settlement is not None else cost_usd_override
+    cost_basis = settlement.cost_basis if settlement is not None else cost_basis_override
     cleaned_reason = _clip_status_reason(status_reason) if status_reason is not None else (
         _clip_status_reason('Request did not complete.') if assistant_status != 'completed' else None
     )
@@ -2168,119 +2219,158 @@ def _append_assistant_turn_under_writer_locked(
             f'Reading Room Assistant ({provider_display})',
             actor_id=f'assistant_{provider}',
         )
+        existing_entries_now = list(wr_store.entries(project_id))
+        prior_refusals = _committed_refusals_for_turn(existing_entries_now, asst_turn_id)
+        prior_by_eid = {str(ent.entry_id): ent for ent in prior_refusals}
+        prior_by_rule: dict[str, Any] = {}
+        for ent in prior_refusals:
+            r_key = str((ent.details or {}).get('rule') or '')
+            if r_key and r_key not in prior_by_rule:
+                prior_by_rule[r_key] = ent
+
         recorded_decline_entry_ids: list[str] = []
+        adopted_eids: set[str] = set()
         for d_idx, dec in enumerate(declines_to_save):
             dec_rule = str(dec['rule'])
             dec_label = str(dec['rule_label'])
             dec_reason = str(dec['reason'])
             dec_source = str(dec['policy_source'])
-            refusal_details: dict[str, Any] = {
-                'surface': 'project_assistant_chat',
-                'refusal_kind': 'activity_rule_decline',
-                'enforcement': 'instruction',
-                'enforcement_label': str(dec['enforcement_label']),
-                'tool_name': DECLINE_ACTIVITY_TOOL_NAME,
-                'tool_call_id': dec.get('tool_call_id'),
-                'rule': dec_rule,
-                'rule_label': dec_label,
-                'scope': 'project_policy',
-                'policy_source': dec_source,
-                'override_allowed': True,
-                'reason': dec_reason,
-                'offered_alternative': str(dec.get('offered_alternative') or ''),
-                'syllabus_statement_present': bool(dec.get('syllabus_statement_present')),
-                'syllabus_statement_quoted': bool(dec.get('syllabus_statement_quoted')),
+            expected_dec_id = f'wre_decline_{asst_turn_id[5:]}_{d_idx}'
+            existing_ref = prior_by_eid.get(expected_dec_id) or prior_by_rule.get(dec_rule)
+            if existing_ref is not None:
+                ref_entry = existing_ref
+            else:
+                refusal_details: dict[str, Any] = {
+                    'surface': 'project_assistant_chat',
+                    'refusal_kind': 'activity_rule_decline',
+                    'enforcement': 'instruction',
+                    'enforcement_label': str(dec['enforcement_label']),
+                    'tool_name': DECLINE_ACTIVITY_TOOL_NAME,
+                    'tool_call_id': dec.get('tool_call_id'),
+                    'rule': dec_rule,
+                    'rule_label': dec_label,
+                    'scope': 'project_policy',
+                    'policy_source': dec_source,
+                    'override_allowed': True,
+                    'reason': dec_reason,
+                    'offered_alternative': str(dec.get('offered_alternative') or ''),
+                    'syllabus_statement_present': bool(dec.get('syllabus_statement_present')),
+                    'syllabus_statement_quoted': bool(dec.get('syllabus_statement_quoted')),
+                    'chat_id': chat_id,
+                    'chat_title': wr_chat_title,
+                    'turn_id': asst_turn_id,
+                    'parent_user_turn_id': parent_user_turn_id,
+                    'request_id': request_id,
+                    'provider': provider,
+                    'model': reported_model,
+                    'level': level,
+                    'instruction_version': PROJECT_BASE_INSTRUCTIONS_VERSION,
+                }
+                refusal_summary = _clip_entry_summary(
+                    f'Assistant chat “{wr_chat_title}”: declined request under {dec_label} ({dec_rule}) — {dec_reason}'
+                )
+                ref_entry = wr_store.append(
+                    project_id,
+                    actor=assistant_actor,
+                    entry_type='agent_policy_refusal',
+                    category='ai_assistance',
+                    attestation='system_recorded',
+                    summary=refusal_summary,
+                    details=refusal_details,
+                    producer='reading_room_ui',
+                    timestamp=assistant_created_at,
+                    entry_id=expected_dec_id,
+                )
+            dec['work_record_entry_id'] = ref_entry.entry_id
+            dec['work_record_seq'] = ref_entry.seq
+            if ref_entry.entry_id not in adopted_eids:
+                adopted_eids.add(ref_entry.entry_id)
+                recorded_decline_entry_ids.append(ref_entry.entry_id)
+
+        # Adopt any already-committed refusal entries for this turn (e.g. crash recovery after refusal commit).
+        for ent in prior_refusals:
+            if ent.entry_id not in adopted_eids:
+                adopted_eids.add(ent.entry_id)
+                recorded_decline_entry_ids.append(ent.entry_id)
+                declines_to_save.append(_decline_record_from_wr_entry(ent))
+
+        existing_turn_entry = next(
+            (
+                ent
+                for ent in existing_entries_now
+                if ent.entry_type == 'assistant_chat_assistant_turn'
+                and (
+                    ent.details.get('turn_id') == asst_turn_id
+                    or (expected_wr_entry_id and ent.entry_id == expected_wr_entry_id)
+                )
+            ),
+            None,
+        )
+        if existing_turn_entry is not None:
+            wr_entry = existing_turn_entry
+        else:
+            details: dict[str, Any] = {
                 'chat_id': chat_id,
                 'chat_title': wr_chat_title,
                 'turn_id': asst_turn_id,
-                'parent_user_turn_id': parent_user_turn_id,
-                'request_id': request_id,
+                'turn_index': next_turn_index,
+                'role': 'assistant',
+                'content': assistant_provider_content,
                 'provider': provider,
                 'model': reported_model,
+                'requested_model': requested_model,
                 'level': level,
                 'instruction_version': PROJECT_BASE_INSTRUCTIONS_VERSION,
+                'status': assistant_status,
+                'reply_received': bool(reply_received),
+                'status_reason': cleaned_reason,
+                'finish_reason': finish_reason,
+                'parent_turn_id': parent_user_turn_id,
+                'regenerates_turn_id': regenerates_turn_id,
+                'request_id': request_id,
+                'cost_usd': cost_usd,
+                'cost_basis': cost_basis,
             }
-            refusal_summary = _clip_entry_summary(
-                f'Assistant chat “{wr_chat_title}”: declined request under {dec_label} ({dec_rule}) — {dec_reason}'
-            )
-            ref_entry = wr_store.append(
+            if usage is not None:
+                details['usage'] = usage
+            if assistant_outgoing_meta is not None:
+                details['outgoing_check'] = assistant_outgoing_meta
+            if recorded_decline_entry_ids:
+                details['policy_decline_entry_ids'] = recorded_decline_entry_ids
+
+            if assistant_status == 'completed':
+                action_phrase = 'regenerated reply' if regenerates_turn_id else 'assistant reply'
+                summary = _clip_entry_summary(
+                    f'Assistant chat “{wr_chat_title}”: {action_phrase} ({level_lbl}, {reported_model}, turn {next_turn_index}).'
+                )
+            elif assistant_status == 'stopped':
+                outcome_phrase = 'stopped early with partial reply' if reply_received else 'stopped before a reply arrived'
+                summary = _clip_entry_summary(
+                    f'Assistant chat “{wr_chat_title}”: {outcome_phrase} ({level_lbl}, {reported_model}, turn {next_turn_index}).'
+                )
+            elif assistant_status == 'failed':
+                outcome_phrase = 'request failed with partial reply' if reply_received else 'request failed, no reply'
+                summary = _clip_entry_summary(
+                    f'Assistant chat “{wr_chat_title}”: {outcome_phrase} ({level_lbl}, {reported_model}, turn {next_turn_index}).'
+                )
+            else:
+                outcome_phrase = 'request interrupted with partial reply' if reply_received else 'request interrupted before reply'
+                summary = _clip_entry_summary(
+                    f'Assistant chat “{wr_chat_title}”: {outcome_phrase} ({level_lbl}, {reported_model}, turn {next_turn_index}).'
+                )
+
+            wr_entry = wr_store.append(
                 project_id,
                 actor=assistant_actor,
-                entry_type='agent_policy_refusal',
+                entry_type='assistant_chat_assistant_turn',
                 category='ai_assistance',
                 attestation='system_recorded',
-                summary=refusal_summary,
-                details=refusal_details,
+                summary=summary,
+                details=details,
                 producer='reading_room_ui',
                 timestamp=assistant_created_at,
-                entry_id=f'wre_decline_{asst_turn_id[5:]}_{d_idx}',
+                entry_id=expected_wr_entry_id,
             )
-            dec['work_record_entry_id'] = ref_entry.entry_id
-            dec['work_record_seq'] = ref_entry.seq
-            recorded_decline_entry_ids.append(ref_entry.entry_id)
-
-        details: dict[str, Any] = {
-            'chat_id': chat_id,
-            'chat_title': wr_chat_title,
-            'turn_id': asst_turn_id,
-            'turn_index': next_turn_index,
-            'role': 'assistant',
-            'content': assistant_provider_content,
-            'provider': provider,
-            'model': reported_model,
-            'requested_model': requested_model,
-            'level': level,
-            'instruction_version': PROJECT_BASE_INSTRUCTIONS_VERSION,
-            'status': assistant_status,
-            'reply_received': bool(reply_received),
-            'status_reason': cleaned_reason,
-            'finish_reason': finish_reason,
-            'parent_turn_id': parent_user_turn_id,
-            'regenerates_turn_id': regenerates_turn_id,
-            'request_id': request_id,
-            'cost_usd': cost_usd,
-            'cost_basis': cost_basis,
-        }
-        if usage is not None:
-            details['usage'] = usage
-        if assistant_outgoing_meta is not None:
-            details['outgoing_check'] = assistant_outgoing_meta
-        if recorded_decline_entry_ids:
-            details['policy_decline_entry_ids'] = recorded_decline_entry_ids
-
-        if assistant_status == 'completed':
-            action_phrase = 'regenerated reply' if regenerates_turn_id else 'assistant reply'
-            summary = _clip_entry_summary(
-                f'Assistant chat “{wr_chat_title}”: {action_phrase} ({level_lbl}, {reported_model}, turn {next_turn_index}).'
-            )
-        elif assistant_status == 'stopped':
-            outcome_phrase = 'stopped early with partial reply' if reply_received else 'stopped before a reply arrived'
-            summary = _clip_entry_summary(
-                f'Assistant chat “{wr_chat_title}”: {outcome_phrase} ({level_lbl}, {reported_model}, turn {next_turn_index}).'
-            )
-        elif assistant_status == 'failed':
-            outcome_phrase = 'request failed with partial reply' if reply_received else 'request failed, no reply'
-            summary = _clip_entry_summary(
-                f'Assistant chat “{wr_chat_title}”: {outcome_phrase} ({level_lbl}, {reported_model}, turn {next_turn_index}).'
-            )
-        else:
-            outcome_phrase = 'request interrupted with partial reply' if reply_received else 'request interrupted before reply'
-            summary = _clip_entry_summary(
-                f'Assistant chat “{wr_chat_title}”: {outcome_phrase} ({level_lbl}, {reported_model}, turn {next_turn_index}).'
-            )
-
-        wr_entry = wr_store.append(
-            project_id,
-            actor=assistant_actor,
-            entry_type='assistant_chat_assistant_turn',
-            category='ai_assistance',
-            attestation='system_recorded',
-            summary=summary,
-            details=details,
-            producer='reading_room_ui',
-            timestamp=assistant_created_at,
-            entry_id=expected_wr_entry_id,
-        )
         wr_entry_id = wr_entry.entry_id
         wr_seq = wr_entry.seq
         wr_recorded = True
@@ -2454,17 +2544,30 @@ def _reconcile_project_chat_journal_locked(
         should_record = bool(rec.get('should_record'))
         expected_eid = rec.get('expected_work_record_entry_id')
         matched_entry = None
+        wr_entries_phase1: list[Any] | None = None
+        committed_turn_refusals: list[Any] = []
         if should_record:
-            wr_entries = _entries_for(pid)
-            if wr_entries is None:
+            wr_entries_phase1 = _entries_for(pid)
+            if wr_entries_phase1 is None:
                 # Work record could not be read/verified: keep recovery journal intact on disk.
                 continue
-            for entry in wr_entries:
+            for entry in wr_entries_phase1:
                 if entry.entry_type not in ('assistant_chat_user_turn', 'assistant_chat_assistant_turn'):
                     continue
                 if entry.details.get('turn_id') == tid or (expected_eid and entry.entry_id == expected_eid):
                     matched_entry = entry
                     break
+            if rec.get('role') == 'assistant':
+                raw_dec_ids_m = (
+                    matched_entry.details.get('policy_decline_entry_ids')
+                    if matched_entry is not None and isinstance(matched_entry.details, dict)
+                    else None
+                )
+                committed_turn_refusals = _committed_refusals_for_turn(
+                    wr_entries_phase1,
+                    tid,
+                    entry_ids=raw_dec_ids_m if isinstance(raw_dec_ids_m, list) else None,
+                )
 
         if matched_entry is not None:
             rec_copy = dict(rec)
@@ -2473,6 +2576,9 @@ def _reconcile_project_chat_journal_locked(
             rec_copy['work_record_recorded'] = True
             if isinstance(matched_entry.details.get('turn_index'), int):
                 rec_copy['turn_index'] = int(matched_entry.details['turn_index'])
+            if committed_turn_refusals:
+                hydrated_declines = [_decline_record_from_wr_entry(ent) for ent in committed_turn_refusals]
+                rec_copy['policy_declines_json'] = json.dumps(hydrated_declines, ensure_ascii=False)
             try:
                 with _chat_store_lock(state_dir):
                     with _open_chat_db_rw(state_dir) as conn:
@@ -2512,6 +2618,107 @@ def _reconcile_project_chat_journal_locked(
                 raise PrivateChatStorageError(f'Project chat journal recovery failed: {exc}') from None
             _delete_journal_file(path)
             recovered += 1
+        elif should_record and rec.get('role') == 'assistant' and committed_turn_refusals:
+            # Crash happened AFTER one or more agent_policy_refusal entries committed but BEFORE
+            # assistant_chat_assistant_turn committed. Complete the assistant turn idempotently so
+            # committed declines and policy_decline_entry_ids are never lost or duplicated.
+            pinned_gen_p1 = rec.get('pinned_work_record_generation')
+            if isinstance(pinned_gen_p1, int):
+                if project_work_record_generation_locked(lib, pid) != pinned_gen_p1:
+                    _delete_journal_file(path)
+                    continue
+            parsed_declines = _parse_policy_declines_json(rec.get('policy_declines_json'))
+            if not parsed_declines:
+                parsed_declines = [_decline_record_from_wr_entry(ent) for ent in committed_turn_refusals]
+            raw_lvl_p1 = str(rec.get('level') or 'everyday')
+            lvl_p1: ChatLevel = raw_lvl_p1 if raw_lvl_p1 in ('everyday', 'careful', 'custom') else 'everyday'
+            raw_st_p1 = str(rec.get('status') or 'completed')
+            st_p1: ChatTurnStatus = (
+                raw_st_p1 if raw_st_p1 in ('completed', 'stopped', 'failed', 'interrupted') else 'interrupted'
+            )
+            matching_attempt_path = next(
+                (
+                    ap
+                    for ap, arec in attempt_items
+                    if str(arec.get('project_id') or '') == pid
+                    and str(arec.get('chat_id') or '') == cid
+                    and (
+                        str(arec.get('assistant_turn_id') or '') == tid
+                        or (rec.get('request_id') and str(arec.get('request_id') or '') == str(rec.get('request_id')))
+                    )
+                ),
+                None,
+            )
+            fb_idx_p1: int | None = None
+            fb_title_p1: str | None = None
+            if wr_entries_phase1 is not None:
+                wr_chat_turns_p1 = [
+                    e
+                    for e in wr_entries_phase1
+                    if e.entry_type in ('assistant_chat_user_turn', 'assistant_chat_assistant_turn')
+                    and e.details.get('chat_id') == cid
+                ]
+                raw_ti = rec.get('turn_index')
+                fb_idx_p1 = (
+                    int(raw_ti)
+                    if isinstance(raw_ti, int) and raw_ti > 0
+                    else (max((int(e.details.get('turn_index') or 0) for e in wr_chat_turns_p1), default=0) + 1)
+                )
+                ref_title = str((committed_turn_refusals[0].details or {}).get('chat_title') or '')
+                fb_title_p1 = (
+                    ref_title
+                    or (str(wr_chat_turns_p1[-1].details.get('chat_title') or '') if wr_chat_turns_p1 else '')
+                    or DEFAULT_PROJECT_CHAT_TITLE
+                )
+            try:
+                _append_assistant_turn_under_writer_locked(
+                    lib,
+                    project_id=pid,
+                    chat_id=cid,
+                    chat_title=fb_title_p1 or DEFAULT_PROJECT_CHAT_TITLE,
+                    parent_user_turn_id=str(rec.get('parent_turn_id') or ''),
+                    regenerates_turn_id=rec.get('regenerates_turn_id'),
+                    assistant_content=str(rec.get('content') or ''),
+                    assistant_provider_content=str(rec.get('provider_content') or ''),
+                    provider=str(rec.get('provider') or 'openai'),
+                    requested_model=str(rec.get('requested_model') or ''),
+                    reported_model=str(rec.get('model') or rec.get('requested_model') or ''),
+                    level=lvl_p1,
+                    assistant_status=st_p1,
+                    reply_received=bool(rec.get('reply_received')),
+                    status_reason=rec.get('status_reason'),
+                    finish_reason=rec.get('finish_reason'),
+                    request_id=str(rec.get('request_id') or ''),
+                    request_fingerprint=str(rec.get('request_fingerprint') or ''),
+                    usage=_parse_optional_json_dict(rec.get('usage_json'), 'usage'),
+                    settlement=None,
+                    assistant_outgoing_meta=_parse_optional_json_dict(rec.get('outgoing_check_json'), 'outgoing_check'),
+                    history_provider_updates=(
+                        rec.get('history_provider_updates')
+                        if isinstance(rec.get('history_provider_updates'), dict)
+                        else None
+                    ),
+                    new_restore_map=_parse_optional_json_dict(rec.get('restore_map_json'), 'restore_map'),
+                    assistant_created_at=str(rec.get('created_at') or now()),
+                    policy_declines=parsed_declines,
+                    pinned_record_in_work_record=True,
+                    pinned_work_record_generation=pinned_gen_p1 if isinstance(pinned_gen_p1, int) else None,
+                    assistant_turn_id=tid,
+                    attempt_journal_path=matching_attempt_path,
+                    fallback_turn_index=fb_idx_p1,
+                    fallback_wr_chat_title=fb_title_p1,
+                    cost_usd_override=rec.get('cost_usd'),
+                    cost_basis_override=rec.get('cost_basis'),
+                )
+            except (sqlite3.Error, PrivateChatStorageError) as exc:
+                if not tolerate_sqlite_error:
+                    raise
+                wr_entries_cache.pop(pid, None)
+                if getattr(exc, 'work_record_committed', False):
+                    recovered += 1
+                continue
+            wr_entries_cache.pop(pid, None)
+            recovered += 1
         elif should_record:
             # Crash happened before work-record append committed; neither store has a committed recorded turn.
             _delete_journal_file(path)
@@ -2522,6 +2729,8 @@ def _reconcile_project_chat_journal_locked(
     # Phase 2: Reconcile crashed mid-flight attempts (regenerate or send where process died before terminal turn).
     attempt_items.sort(key=lambda item: str(item[1].get('created_at') or ''))
     for path, rec in attempt_items:
+        if not path.exists():
+            continue
         pid = str(rec.get('project_id') or '')
         cid = str(rec.get('chat_id') or '')
         req_id = str(rec.get('request_id') or '')
@@ -2600,28 +2809,13 @@ def _reconcile_project_chat_journal_locked(
             d = existing_wr_asst.details
             rec_declines: list[dict[str, Any]] = []
             raw_dec_ids = d.get('policy_decline_entry_ids')
-            if isinstance(raw_dec_ids, list) and wr_entries is not None:
-                dec_id_set = {str(eid) for eid in raw_dec_ids if isinstance(eid, str) and eid}
-                for w_ent in wr_entries:
-                    if w_ent.entry_type != 'agent_policy_refusal' or w_ent.entry_id not in dec_id_set:
-                        continue
-                    wd = w_ent.details if isinstance(w_ent.details, dict) else {}
-                    p_src = str(wd.get('policy_source') or 'project')
-                    rec_declines.append({
-                        'rule': str(wd.get('rule') or ''),
-                        'rule_label': str(wd.get('rule_label') or wd.get('rule') or ''),
-                        'policy_source': p_src,
-                        'policy_source_label': policy_source_display_label(p_src),
-                        'enforcement': str(wd.get('enforcement') or 'instruction'),
-                        'enforcement_label': str(wd.get('enforcement_label') or 'Instruction the assistant follows'),
-                        'reason': str(wd.get('reason') or ''),
-                        'offered_alternative': str(wd.get('offered_alternative') or ''),
-                        'syllabus_statement_present': bool(wd.get('syllabus_statement_present')),
-                        'syllabus_statement_quoted': bool(wd.get('syllabus_statement_quoted')),
-                        'tool_call_id': wd.get('tool_call_id'),
-                        'work_record_entry_id': w_ent.entry_id,
-                        'work_record_seq': w_ent.seq,
-                    })
+            if wr_entries is not None:
+                matched_refusals = _committed_refusals_for_turn(
+                    wr_entries,
+                    str(d.get('turn_id') or asst_tid),
+                    entry_ids=raw_dec_ids if isinstance(raw_dec_ids, list) else None,
+                )
+                rec_declines = [_decline_record_from_wr_entry(w_ent) for w_ent in matched_refusals]
             reconstructed: dict[str, Any] = {
                 'turn_id': str(d.get('turn_id') or asst_tid),
                 'chat_id': cid,
@@ -3307,6 +3501,21 @@ def _run_provider_turn_with_declines(
     turn_state['current_pricing'] = None
     turn_state['current_reservation_dispatched'] = False
 
+    # Validate and merge any valid decline tool calls emitted on Call 2 (still bounded to 2 provider calls total).
+    if response_2.tool_calls:
+        seen_rules_step2 = {
+            str(d['rule'])
+            for d in turn_state['recorded_declines']
+            if isinstance(d, Mapping) and isinstance(d.get('rule'), str)
+        }
+        for tc2 in response_2.tool_calls:
+            decline_rec_2, _tool_res_2 = validate_activity_decline_tool_call(tc2, policy)
+            if decline_rec_2 is not None:
+                rule_key_2 = str(decline_rec_2['rule'])
+                if rule_key_2 not in seen_rules_step2:
+                    seen_rules_step2.add(rule_key_2)
+                    turn_state['recorded_declines'].append(decline_rec_2)
+
     final_reply_text = response_2.text
     if not final_reply_text.strip() and response_2.refusal:
         final_reply_text = response_2.refusal
@@ -3727,6 +3936,8 @@ def stream_project_chat_message(
 
         policy_checks: list[tuple[str, str, str, dict[str, Any]]] = []
         for field_key, prefix, loc_label in (
+            ('scope_title', 'pol_proj_', 'Project title'),
+            ('course_title', 'pol_course_', 'Course title'),
             ('syllabus_ai_statement', 'pol_syl_', 'Course syllabus AI statement'),
             ('project_ai_policy_text', 'pol_note_', 'Project AI policy note'),
         ):
@@ -5210,6 +5421,8 @@ def stream_project_chat_regenerate(
 
         policy_checks: list[tuple[str, str, str, dict[str, Any]]] = []
         for field_key, prefix, loc_label in (
+            ('scope_title', 'pol_proj_', 'Project title'),
+            ('course_title', 'pol_course_', 'Course title'),
             ('syllabus_ai_statement', 'pol_syl_', 'Course syllabus AI statement'),
             ('project_ai_policy_text', 'pol_note_', 'Project AI policy note'),
         ):
