@@ -11,6 +11,10 @@ import {
   type JsonObject,
   type UiPage,
 } from '../api';
+import {
+  CourseChatsLinkPromptDialog,
+  type CourseChatLinkCandidateItem,
+} from '../components/ChatLinkDialogs';
 import { DefinitionList, humanize, number, object, records, text } from './AdminShared';
 import { PreSubmissionCheckSection } from './PreSubmissionCheckSection';
 import { SubmissionSealSection } from './SubmissionSealSection';
@@ -493,9 +497,8 @@ function ActivityRulesFieldset({
       <legend>{legend}</legend>
       <p className="hint policy-activity-intro">
         Each activity rule is an <strong>instruction the assistant follows</strong>, unlike tool
-        rules enforced in code. These rules apply in project chats now (and in planned course chats
-        when they arrive); external agent hosts receive them through <code>agent context</code> as
-        instructions only.
+        rules enforced in code. These rules apply in course chats and project chats now; external
+        agent hosts receive them through <code>agent context</code> as instructions only.
       </p>
       {blockedByForbidAllAi && (
         <p className="notice policy-hard-block-note">
@@ -740,9 +743,13 @@ export function ProjectsIndexPage() {
   );
   const [projectRetainUntil, setProjectRetainUntil] = useState('');
   const [promptAnnouncement, setPromptAnnouncement] = useState('');
+  const [indexLinkDialogOpen, setIndexLinkDialogOpen] = useState(false);
 
   const coursesHeadingRef = useRef<HTMLHeadingElement>(null);
   const projectsHeadingRef = useRef<HTMLHeadingElement>(null);
+  const indexCreateProjectSubmitRef = useRef<HTMLButtonElement>(null);
+  const indexLinkPromptTriggerRef = useRef<HTMLButtonElement>(null);
+  const indexLinkReturnFocusRef = useRef<HTMLElement | null>(null);
   const promptFrameRef = useRef<number | null>(null);
   const promptMountedRef = useRef(false);
   const courseDraftRef = useRef({
@@ -802,6 +809,7 @@ export function ProjectsIndexPage() {
   const courses = records(s.data.courses);
   const projects = records(s.data.projects);
   const activeCourses = records(s.data.active_courses);
+  const courseChatsByCourseMap = object(s.data.course_chats_by_course);
   const showArchived = s.data.show_archived === true;
   const validParents = new Set<string>([
     'standalone',
@@ -809,6 +817,21 @@ export function ProjectsIndexPage() {
   ]);
   const effectiveProjectParent = validParents.has(projectParent) ? projectParent : 'standalone';
   const isCourseProject = effectiveProjectParent.startsWith('course:');
+  const selectedCourseIdForProject = isCourseProject
+    ? effectiveProjectParent.slice('course:'.length)
+    : '';
+  const selectedCourseForProject = selectedCourseIdForProject
+    ? activeCourses.find((c) => text(c.id) === selectedCourseIdForProject)
+    : undefined;
+  const selectedCourseChatCandidates: CourseChatLinkCandidateItem[] = selectedCourseIdForProject
+    ? records(courseChatsByCourseMap[selectedCourseIdForProject]).map((chat) => ({
+        id: text(chat.id),
+        title: text(chat.title),
+        turn_count: number(chat.turn_count),
+        level_label: text(chat.level_label),
+        updated_at: text(chat.updated_at),
+      }))
+    : [];
   const keepWorkRecord =
     projectWorkRecord === 'true' ? true : projectWorkRecord === 'false' ? false : isCourseProject;
   const effectiveWorkRecordField: 'default' | 'true' | 'false' = isCourseProject
@@ -1136,6 +1159,11 @@ export function ProjectsIndexPage() {
             className="editor-form"
             onSubmit={(event) => {
               event.preventDefault();
+              if (isCourseProject && selectedCourseChatCandidates.length > 0) {
+                indexLinkReturnFocusRef.current = indexCreateProjectSubmitRef.current;
+                setIndexLinkDialogOpen(true);
+                return;
+              }
               const submittedTitle = projectTitle;
               const submittedParent = effectiveProjectParent;
               const submittedDescription = projectDescription;
@@ -1346,12 +1374,110 @@ export function ProjectsIndexPage() {
               Optional end date for this project’s retention window. Course projects inherit the
               Course’s date when this is left blank. Work records are never deleted automatically.
             </p>
+            {isCourseProject && selectedCourseChatCandidates.length > 0 && (
+              <p className="hint">
+                This course has {selectedCourseChatCandidates.length} unlinked course{' '}
+                {selectedCourseChatCandidates.length === 1 ? 'chat' : 'chats'}. Choosing Create
+                project lets you link whole course chats to the new project.
+              </p>
+            )}
             <div className="form-actions">
-              <button type="submit" aria-disabled={s.busy}>
+              <button ref={indexCreateProjectSubmitRef} type="submit" aria-disabled={s.busy}>
                 {s.busy ? 'Creating…' : 'Create project'}
               </button>
+              {isCourseProject && selectedCourseChatCandidates.length > 0 && (
+                <button
+                  ref={indexLinkPromptTriggerRef}
+                  type="button"
+                  className="secondary"
+                  aria-disabled={s.busy}
+                  onClick={() => {
+                    if (!projectTitle.trim()) {
+                      announcePrompt('Enter a project title before choosing course chats to link.');
+                      document.getElementById('new-project-title')?.focus();
+                      return;
+                    }
+                    indexLinkReturnFocusRef.current = indexLinkPromptTriggerRef.current;
+                    setIndexLinkDialogOpen(true);
+                  }}
+                >
+                  Choose course chats to link…
+                </button>
+              )}
             </div>
           </form>
+          <CourseChatsLinkPromptDialog
+            open={indexLinkDialogOpen}
+            courseTitle={text(selectedCourseForProject?.title, 'this course')}
+            projectTitle={projectTitle}
+            chats={selectedCourseChatCandidates}
+            busy={s.busy}
+            returnFocusRef={indexLinkReturnFocusRef}
+            onClose={() => {
+              setIndexLinkDialogOpen(false);
+              announcePrompt('Cancelled linking course chats.');
+            }}
+            onCreateWithLinkedChats={async (chatIds) => {
+              const submittedTitle = projectTitle;
+              const submittedParent = effectiveProjectParent;
+              const submittedDescription = projectDescription;
+              const submittedPolicy = projectPolicy;
+              const submittedWorkRecord = effectiveWorkRecordField;
+              const submittedRawWorkRecord = projectWorkRecord;
+              const submittedRetainUntil = projectRetainUntil;
+              const fields: Fields = {
+                title: submittedTitle,
+                parent: submittedParent,
+                description: submittedDescription,
+                ai_policy: submittedPolicy,
+                work_record_enabled: submittedWorkRecord,
+                retain_until: submittedRetainUntil,
+                show_archived: String(showArchived),
+                link_chat_ids: chatIds,
+              };
+              const res = await s.runAction('/projects', fields, {
+                onSuccess: () => {
+                  setProjectTitle('');
+                  setProjectParent('standalone');
+                  setProjectDescription('');
+                  setProjectPolicy('');
+                  setProjectWorkRecord((prev) =>
+                    prev === submittedRawWorkRecord ? 'default' : prev,
+                  );
+                  setProjectRetainUntil('');
+                  setIndexLinkDialogOpen(false);
+                  setShowNewProject(false);
+                },
+                focusFallback: () => projectsHeadingRef.current,
+              });
+              if (!res) setIndexLinkDialogOpen(false);
+            }}
+            onCreateWithoutLinking={async () => {
+              const fields: Fields = {
+                title: projectTitle,
+                parent: effectiveProjectParent,
+                description: projectDescription,
+                ai_policy: projectPolicy,
+                work_record_enabled: effectiveWorkRecordField,
+                retain_until: projectRetainUntil,
+                show_archived: String(showArchived),
+              };
+              const res = await s.runAction('/projects', fields, {
+                onSuccess: () => {
+                  setProjectTitle('');
+                  setProjectParent('standalone');
+                  setProjectDescription('');
+                  setProjectPolicy('');
+                  setProjectWorkRecord('default');
+                  setProjectRetainUntil('');
+                  setIndexLinkDialogOpen(false);
+                  setShowNewProject(false);
+                },
+                focusFallback: () => projectsHeadingRef.current,
+              });
+              if (!res) setIndexLinkDialogOpen(false);
+            }}
+          />
         </div>
 
         {projects.length > 0 ? (
@@ -1625,10 +1751,20 @@ function ReadingEntryRow({
 function CourseDetailContent({
   course,
   projects,
+  courseChats,
+  linkedCourseChats,
+  courseChatRetention,
+  courseChatsUnavailable,
+  courseChatsError,
   s,
 }: {
   course: JsonObject;
   projects: JsonObject[];
+  courseChats: JsonObject[];
+  linkedCourseChats: JsonObject[];
+  courseChatRetention: JsonObject | null;
+  courseChatsUnavailable: boolean;
+  courseChatsError: string;
   s: ReturnType<typeof useProjectsPage>;
 }) {
   const courseId = text(course.id);
@@ -1663,8 +1799,20 @@ function CourseDetailContent({
 
   const [newProjectTitle, setNewProjectTitle] = useState('');
   const [newProjectDescription, setNewProjectDescription] = useState('');
+  const [courseLinkDialogOpen, setCourseLinkDialogOpen] = useState(false);
+  const [courseLinkAnnouncement, setCourseLinkAnnouncement] = useState('');
 
   const readingHeadingRef = useRef<HTMLHeadingElement>(null);
+  const courseProjectSubmitRef = useRef<HTMLButtonElement>(null);
+  const courseLinkTriggerRef = useRef<HTMLButtonElement>(null);
+  const courseLinkReturnFocusRef = useRef<HTMLElement | null>(null);
+  const courseLinkCandidates: CourseChatLinkCandidateItem[] = courseChats.map((chat) => ({
+    id: text(chat.id),
+    title: text(chat.title),
+    turn_count: number(chat.turn_count),
+    level_label: text(chat.level_label),
+    updated_at: text(chat.updated_at),
+  }));
 
   useEffect(() => {
     setTerm(text(course.term));
@@ -1971,6 +2119,111 @@ function CourseDetailContent({
         </form>
       </section>
 
+      <section className="projects-section" aria-labelledby="course-chats-heading">
+        <div className="projects-section-header">
+          <div>
+            <h2 id="course-chats-heading">Course chats</h2>
+            <p className="hint">
+              Course-scoped assistant conversations governed by this course’s AI policy and activity
+              rules. Protected from deletion until this course’s retention period ends.
+            </p>
+          </div>
+          <Link className="button secondary" to={`/courses/${encodeURIComponent(courseId)}/chat`}>
+            Open course chats
+          </Link>
+        </div>
+
+        {courseChatRetention && (
+          <p className="hint">
+            <strong>Retention:</strong> {text(courseChatRetention.status_summary)}
+          </p>
+        )}
+
+        {courseChatsUnavailable ? (
+          <p className="notice review-error">
+            <strong>Course chats unavailable:</strong> {courseChatsError}
+          </p>
+        ) : (
+          <>
+            {courseChats.length > 0 ? (
+              <ul className="project-card-list course-chat-list">
+                {courseChats.map((chat) => {
+                  const cid = text(chat.id);
+                  const ctitle = text(chat.title);
+                  const turns = number(chat.turn_count);
+                  const deletable = chat.deletable === true;
+                  return (
+                    <li key={cid}>
+                      <article className="project-card">
+                        <div className="project-card-header">
+                          <h3>
+                            <Link
+                              to={`/courses/${encodeURIComponent(courseId)}/chat/${encodeURIComponent(cid)}`}
+                            >
+                              {ctitle}
+                            </Link>
+                          </h3>
+                          <span className="status-badge">
+                            {deletable ? 'Retention ended' : 'Protected'}
+                          </span>
+                        </div>
+                        <p className="project-card-meta">
+                          {text(chat.level_label, 'Everyday')} · {turns}{' '}
+                          {turns === 1 ? 'turn' : 'turns'}
+                          {text(chat.updated_at) ? ` · Updated ${text(chat.updated_at)}` : ''}
+                        </p>
+                      </article>
+                    </li>
+                  );
+                })}
+              </ul>
+            ) : (
+              <p className="empty-state">
+                No unlinked course chats yet.{' '}
+                <Link to={`/courses/${encodeURIComponent(courseId)}/chat`}>
+                  Start a course chat
+                </Link>{' '}
+                to discuss readings or ideas under this course’s policy.
+              </p>
+            )}
+
+            {linkedCourseChats.length > 0 && (
+              <div className="course-linked-chats">
+                <h3>Course chats linked to projects ({linkedCourseChats.length})</h3>
+                <ul className="project-card-list">
+                  {linkedCourseChats.map((item) => {
+                    const cid = text(item.id);
+                    const pid = text(item.linked_project_id);
+                    const ptitle = text(item.linked_project_title, pid);
+                    const turns = number(item.turn_count);
+                    return (
+                      <li key={cid}>
+                        <article className="project-card">
+                          <div className="project-card-header">
+                            <h3>
+                              <Link
+                                to={`/projects/${encodeURIComponent(pid)}/chat/${encodeURIComponent(cid)}`}
+                              >
+                                {text(item.title)}
+                              </Link>
+                            </h3>
+                            <span className="status-badge">Linked to {ptitle}</span>
+                          </div>
+                          <p className="project-card-meta">
+                            {turns} {turns === 1 ? 'turn' : 'turns'} · Linked {text(item.linked_at)}{' '}
+                            · Non-deletable individually
+                          </p>
+                        </article>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            )}
+          </>
+        )}
+      </section>
+
       <section className="projects-section" aria-labelledby="course-projects-heading">
         <h2 id="course-projects-heading">Projects in this Course</h2>
         {projects.length > 0 ? (
@@ -1995,52 +2248,135 @@ function CourseDetailContent({
           <p className="empty-state">No projects belong to this Course yet.</p>
         )}
 
+        <span className="visually-hidden" aria-live="polite" aria-atomic="true">
+          {courseLinkAnnouncement}
+        </span>
+
         {archived ? (
           <p className="hint">Restore this Course before creating new projects inside it.</p>
         ) : (
-          <form
-            className="editor-form projects-subform"
-            onSubmit={(event) => {
-              event.preventDefault();
-              void s.runAction(
-                `/courses/${encodeURIComponent(courseId)}/projects`,
-                { title: newProjectTitle, description: newProjectDescription },
-                {
-                  onSuccess: () => {
-                    setNewProjectTitle('');
-                    setNewProjectDescription('');
+          <>
+            <form
+              className="editor-form projects-subform"
+              onSubmit={(event) => {
+                event.preventDefault();
+                if (courseLinkCandidates.length > 0) {
+                  courseLinkReturnFocusRef.current = courseProjectSubmitRef.current;
+                  setCourseLinkDialogOpen(true);
+                  return;
+                }
+                void s.runAction(
+                  `/courses/${encodeURIComponent(courseId)}/projects`,
+                  { title: newProjectTitle, description: newProjectDescription },
+                  {
+                    onSuccess: () => {
+                      setNewProjectTitle('');
+                      setNewProjectDescription('');
+                    },
                   },
-                },
-              );
-            }}
-          >
-            <h3>Create a project in this Course</h3>
-            <label htmlFor="course-project-title">Project title</label>
-            <input
-              id="course-project-title"
-              name="title"
-              value={newProjectTitle}
-              onChange={(event) => setNewProjectTitle(event.target.value)}
-              maxLength={240}
-              required
+                );
+              }}
+            >
+              <h3>Create a project in this Course</h3>
+              <label htmlFor="course-project-title">Project title</label>
+              <input
+                id="course-project-title"
+                name="title"
+                value={newProjectTitle}
+                onChange={(event) => setNewProjectTitle(event.target.value)}
+                maxLength={240}
+                required
+              />
+              <label htmlFor="course-project-description">
+                Description <span className="optional">(optional)</span>
+              </label>
+              <textarea
+                id="course-project-description"
+                name="description"
+                rows={3}
+                maxLength={4000}
+                value={newProjectDescription}
+                onChange={(event) => setNewProjectDescription(event.target.value)}
+              />
+              {courseLinkCandidates.length > 0 && (
+                <p className="hint">
+                  This course has {courseLinkCandidates.length} existing course{' '}
+                  {courseLinkCandidates.length === 1 ? 'chat' : 'chats'}. Choosing Create project
+                  offers them so you can link whole course chats to the new project.
+                </p>
+              )}
+              <div className="form-actions">
+                <button ref={courseProjectSubmitRef} type="submit" aria-disabled={s.busy}>
+                  {s.busy ? 'Creating…' : 'Create project'}
+                </button>
+                {courseLinkCandidates.length > 0 && (
+                  <button
+                    ref={courseLinkTriggerRef}
+                    type="button"
+                    className="secondary"
+                    aria-disabled={s.busy}
+                    onClick={() => {
+                      if (!newProjectTitle.trim()) {
+                        setCourseLinkAnnouncement(
+                          'Enter a project title before choosing course chats to link.',
+                        );
+                        document.getElementById('course-project-title')?.focus();
+                        return;
+                      }
+                      courseLinkReturnFocusRef.current = courseLinkTriggerRef.current;
+                      setCourseLinkDialogOpen(true);
+                    }}
+                  >
+                    Choose course chats to link…
+                  </button>
+                )}
+              </div>
+            </form>
+            <CourseChatsLinkPromptDialog
+              open={courseLinkDialogOpen}
+              courseTitle={text(course.title)}
+              projectTitle={newProjectTitle}
+              chats={courseLinkCandidates}
+              busy={s.busy}
+              returnFocusRef={courseLinkReturnFocusRef}
+              onClose={() => {
+                setCourseLinkDialogOpen(false);
+                setCourseLinkAnnouncement('Cancelled linking course chats.');
+              }}
+              onCreateWithLinkedChats={async (chatIds) => {
+                const res = await s.runAction(
+                  `/courses/${encodeURIComponent(courseId)}/projects`,
+                  {
+                    title: newProjectTitle,
+                    description: newProjectDescription,
+                    link_chat_ids: chatIds,
+                  },
+                  {
+                    onSuccess: () => {
+                      setNewProjectTitle('');
+                      setNewProjectDescription('');
+                      setCourseLinkDialogOpen(false);
+                    },
+                  },
+                );
+                if (!res) setCourseLinkDialogOpen(false);
+              }}
+              onCreateWithoutLinking={async () => {
+                const res = await s.runAction(
+                  `/courses/${encodeURIComponent(courseId)}/projects`,
+                  { title: newProjectTitle, description: newProjectDescription },
+                  {
+                    onSuccess: () => {
+                      setNewProjectTitle('');
+                      setNewProjectDescription('');
+                      setCourseLinkDialogOpen(false);
+                    },
+                  },
+                );
+                if (!res) setCourseLinkDialogOpen(false);
+              }}
             />
-            <label htmlFor="course-project-description">
-              Description <span className="optional">(optional)</span>
-            </label>
-            <textarea
-              id="course-project-description"
-              name="description"
-              rows={3}
-              maxLength={4000}
-              value={newProjectDescription}
-              onChange={(event) => setNewProjectDescription(event.target.value)}
-            />
-            <div className="form-actions">
-              <button type="submit" aria-disabled={s.busy}>
-                {s.busy ? 'Creating…' : 'Create project'}
-              </button>
-            </div>
-          </form>
+          </>
         )}
       </section>
     </div>
@@ -2053,11 +2389,21 @@ export function CourseDetailPage() {
     return <ProjectsLoading query={s.query} status={s.statusMessage} error={s.errorMessage} />;
   }
   const course = object(s.data.course);
+  const rawRetention = s.data.course_chat_retention;
+  const courseChatRetention =
+    rawRetention && typeof rawRetention === 'object' && !Array.isArray(rawRetention)
+      ? object(rawRetention)
+      : null;
   return (
     <CourseDetailContent
       key={text(course.id)}
       course={course}
       projects={records(s.data.projects)}
+      courseChats={records(s.data.course_chats)}
+      linkedCourseChats={records(s.data.linked_course_chats)}
+      courseChatRetention={courseChatRetention}
+      courseChatsUnavailable={s.data.course_chats_unavailable === true}
+      courseChatsError={text(s.data.course_chats_error)}
       s={s}
     />
   );

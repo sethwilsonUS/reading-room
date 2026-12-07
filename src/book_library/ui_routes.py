@@ -302,14 +302,30 @@ def install_ui_routes(app: FastAPI, bundle_dir: Path) -> None:
             elif name in CHAT_UI_GET_ROUTES:
                 if name == "ui_chat_page":
                     responses.pop(404, None)
-                responses.pop(409, None)
+                    responses.pop(409, None)
+                elif name == "ui_chat_detail_page":
+                    responses[409] = {"model": UiError, "description": "Private chat was already linked to a project"}
+                elif name == "ui_course_chat_page":
+                    responses.pop(409, None)
+                    responses[404] = {"model": UiError, "description": "Course not found"}
+                elif name == "ui_course_chat_detail_page":
+                    responses[404] = {"model": UiError, "description": "Course or course chat not found"}
+                    responses[409] = {"model": UiError, "description": "Course chat was already linked to a project"}
+                else:
+                    responses.pop(409, None)
+                    responses[404] = {"model": UiError, "description": "Project or project chat not found"}
                 is_project_chat = name in ("ui_project_chat_page", "ui_project_chat_detail_page")
+                is_course_chat = name in ("ui_course_chat_page", "ui_course_chat_detail_page")
                 responses[500] = {
                     "model": UiError,
-                    "description": "Project chat storage unavailable" if is_project_chat else "Private chat storage unavailable",
+                    "description": (
+                        "Project chat storage unavailable"
+                        if is_project_chat
+                        else "Course chat storage unavailable"
+                        if is_course_chat
+                        else "Private chat storage unavailable"
+                    ),
                 }
-                if is_project_chat:
-                    responses[404] = {"model": UiError, "description": "Project or project chat not found"}
             elif name in ASSISTANT_POST_ROUTES:
                 responses.pop(404, None)
                 if name in ASSISTANT_CONFLICT_ROUTES:
@@ -466,6 +482,8 @@ def install_ui_routes(app: FastAPI, bundle_dir: Path) -> None:
             ("/api/chat/{chat_id}/level", "post"),
             ("/api/chat/{chat_id}/delete", "post"),
             ("/api/chat/{chat_id}/cancel", "post"),
+            ("/api/chat/{chat_id}/link", "post"),
+            ("/api/chat/{chat_id}/start-project", "post"),
             ("/api/chat/{chat_id}/messages", "post"),
             ("/api/chat/{chat_id}/messages/stream", "post"),
             ("/api/chat/{chat_id}/continue", "post"),
@@ -485,6 +503,21 @@ def install_ui_routes(app: FastAPI, bundle_dir: Path) -> None:
             ("/api/projects/{project_id}/chats/{chat_id}/regenerate/stream", "post"),
             ("/api/projects/{project_id}/chats/{chat_id}/continue", "post"),
             ("/api/projects/{project_id}/chats/{chat_id}/continue/stream", "post"),
+            ("/api/ui/courses/{course_id}/chat", "get"),
+            ("/api/ui/courses/{course_id}/chat/{chat_id}", "get"),
+            ("/api/courses/{course_id}/chats", "get"),
+            ("/api/courses/{course_id}/chats", "post"),
+            ("/api/courses/{course_id}/chats/{chat_id}", "get"),
+            ("/api/courses/{course_id}/chats/{chat_id}/rename", "post"),
+            ("/api/courses/{course_id}/chats/{chat_id}/level", "post"),
+            ("/api/courses/{course_id}/chats/{chat_id}/delete", "post"),
+            ("/api/courses/{course_id}/chats/{chat_id}/cancel", "post"),
+            ("/api/courses/{course_id}/chats/{chat_id}/link", "post"),
+            ("/api/courses/{course_id}/chats/{chat_id}/start-project", "post"),
+            ("/api/courses/{course_id}/chats/{chat_id}/messages", "post"),
+            ("/api/courses/{course_id}/chats/{chat_id}/messages/stream", "post"),
+            ("/api/courses/{course_id}/chats/{chat_id}/regenerate", "post"),
+            ("/api/courses/{course_id}/chats/{chat_id}/regenerate/stream", "post"),
         ):
             op = schema.get("paths", {}).get(activity_path, {}).get(method)
             if isinstance(op, dict) and isinstance(op.get("responses"), dict):

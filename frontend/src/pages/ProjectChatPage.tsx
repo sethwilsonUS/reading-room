@@ -188,7 +188,13 @@ function mergeProjectChatIntoList(
   const summary: ProjectChatSummary = {
     id: updated.id,
     home_kind: 'project',
+    origin_home_kind: updated.origin_home_kind,
     project_id: updated.project_id,
+    linked_from_course_id: updated.linked_from_course_id,
+    linked_from_course_title: updated.linked_from_course_title,
+    linked_at: updated.linked_at,
+    link_entry_id: updated.link_entry_id,
+    started_project_from_chat: updated.started_project_from_chat,
     title: updated.title,
     title_custom: updated.title_custom,
     level: updated.level,
@@ -363,6 +369,22 @@ export function ProjectChatPage() {
       if (mountedRef.current) setStatusAnnouncement(message);
     }, 20);
   }, []);
+
+  const announcedLinkKeyRef = useRef<string>('');
+  useEffect(() => {
+    const rawState: unknown = location.state;
+    if (
+      rawState &&
+      typeof rawState === 'object' &&
+      'linkAnnouncement' in rawState &&
+      typeof rawState.linkAnnouncement === 'string' &&
+      rawState.linkAnnouncement.trim() &&
+      announcedLinkKeyRef.current !== location.key
+    ) {
+      announcedLinkKeyRef.current = location.key;
+      announceStatus(rawState.linkAnnouncement);
+    }
+  }, [location.key, location.state, announceStatus]);
 
   const readAloud = useChatReadAloud(announceStatus);
 
@@ -2122,6 +2144,8 @@ export function ProjectChatPage() {
                       {chat.turn_count === 1 ? 'turn' : 'turns'}
                       {chat.branch_count > 0 &&
                         ` · ${chat.branch_count} ${chat.branch_count === 1 ? 'branch' : 'branches'}`}
+                      {chat.origin_home_kind === 'course' && ' · Linked from course chat'}
+                      {chat.origin_home_kind === 'private' && ' · Linked from private chat'}
                       {' · '}
                       {chat.belongs_to_work_record ? 'Recorded' : 'Unrecorded'} ·{' '}
                       {formatTurnTime(chat.updated_at)}
@@ -2162,7 +2186,7 @@ export function ProjectChatPage() {
                           'Recorded project chats cannot be deleted individually.'
                         }
                       >
-                        Recorded
+                        {chat.origin_home_kind !== 'project' ? 'Linked' : 'Recorded'}
                       </span>
                     )}
                   </div>
@@ -2649,6 +2673,32 @@ export function ProjectChatPage() {
                   )}
                 </div>
 
+                {activeChat && activeChat.origin_home_kind !== 'project' && (
+                  <div
+                    className="notice chat-link-provenance-banner"
+                    role="region"
+                    aria-label="Linked chat provenance"
+                  >
+                    <p>
+                      <strong>
+                        {activeChat.origin_home_kind === 'course'
+                          ? `Linked whole from a course chat${
+                              activeChat.linked_from_course_title
+                                ? ` (${activeChat.linked_from_course_title})`
+                                : ''
+                            }`
+                          : 'Linked whole from a private chat'}
+                        {activeChat.linked_at ? ` on ${formatTurnTime(activeChat.linked_at)}` : ''}.
+                      </strong>{' '}
+                      {activeChat.started_project_from_chat
+                        ? 'This project was started from this chat. '
+                        : ''}
+                      Every earlier turn keeps its original timestamp and is marked as linked after
+                      the fact. Linked chats cannot be deleted individually.
+                    </p>
+                  </div>
+                )}
+
                 {viewingEarlierBranch && (
                   <div
                     className="notice chat-branch-banner"
@@ -3024,6 +3074,14 @@ export function ProjectChatPage() {
                             {turn.level_label} · Instructions{' '}
                             <code>{turn.instruction_version}</code>
                             {' · '}
+                            {turn.linked_after_the_fact && (
+                              <>
+                                <span className="chat-linked-badge">Linked after the fact</span>
+                                {turn.linked_at
+                                  ? ` (original time ${formatTurnTime(turn.created_at)}; linked ${formatTurnTime(turn.linked_at)}) · `
+                                  : ' · '}
+                              </>
+                            )}
                             {turn.work_record_recorded
                               ? turn.work_record_seq !== null
                                 ? `Recorded in work record · Entry #${turn.work_record_seq}`

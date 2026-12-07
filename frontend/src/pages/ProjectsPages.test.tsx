@@ -52,6 +52,9 @@ describe('Courses and Projects pages', () => {
         courses: [],
         projects: [],
         active_courses: [],
+        course_chats_by_course: {},
+        course_chats_unavailable: false,
+        course_chats_error: '',
         show_archived: false,
         message: '',
         error: '',
@@ -145,6 +148,9 @@ describe('Courses and Projects pages', () => {
         courses: [course],
         projects: [],
         active_courses: [course],
+        course_chats_by_course: {},
+        course_chats_unavailable: false,
+        course_chats_error: '',
         show_archived: false,
         message: '',
         error: '',
@@ -226,6 +232,11 @@ describe('Courses and Projects pages', () => {
           reading_list: [],
         },
         projects: [],
+        course_chats: [],
+        linked_course_chats: [],
+        course_chat_retention: null,
+        course_chats_unavailable: false,
+        course_chats_error: '',
         message: '',
         error: '',
       },
@@ -327,6 +338,9 @@ describe('Courses and Projects pages', () => {
         courses: [course, courseTwo],
         projects: [],
         active_courses: [course, courseTwo],
+        course_chats_by_course: {},
+        course_chats_unavailable: false,
+        course_chats_error: '',
         show_archived: false,
         message: '',
         error: '',
@@ -465,6 +479,9 @@ describe('Courses and Projects pages', () => {
           },
         ],
         active_courses: [],
+        course_chats_by_course: {},
+        course_chats_unavailable: false,
+        course_chats_error: '',
         show_archived: false,
         message: '',
         error: '',
@@ -551,6 +568,11 @@ describe('Courses and Projects pages', () => {
           ],
         },
         projects: [],
+        course_chats: [],
+        linked_course_chats: [],
+        course_chat_retention: null,
+        course_chats_unavailable: false,
+        course_chats_error: '',
         message: '',
         error: '',
       },
@@ -994,6 +1016,11 @@ describe('Courses and Projects pages', () => {
           reading_list: [],
         },
         projects: [],
+        course_chats: [],
+        linked_course_chats: [],
+        course_chat_retention: null,
+        course_chats_unavailable: false,
+        course_chats_error: '',
         message: '',
         error: '',
       },
@@ -1099,6 +1126,11 @@ describe('Courses and Projects pages', () => {
           reading_list: [],
         },
         projects: [],
+        course_chats: [],
+        linked_course_chats: [],
+        course_chat_retention: null,
+        course_chats_unavailable: false,
+        course_chats_error: '',
         message: '',
         error: '',
       },
@@ -1441,5 +1473,108 @@ describe('Courses and Projects pages', () => {
     ).getByRole('group', { name: 'Outlining' });
     expect(within(updatedOutliningGroup).getByText('Effective: Allowed')).toBeInTheDocument();
     expect(within(updatedOutliningGroup).getByText('Set by: Author override')).toBeInTheDocument();
+  });
+
+  it('lists course chats on CourseDetailPage and prompts to link existing course chats when starting a new project', async () => {
+    const coursePage: UiPage = {
+      page: 'course',
+      title: 'Coastal Archives (Fall 2026)',
+      nav: 'projects',
+      data: {
+        course: {
+          id: 'course_coastal',
+          term: 'Fall 2026',
+          title: 'Coastal Archives',
+          ai_policy: 'Brainstorming allowed.',
+          syllabus_ai_statement: 'Brainstorming allowed.',
+          citation_style: 'chicago',
+          citation_style_label: 'Chicago 18 notes-bibliography',
+          retain_until: '2027-06-01',
+          archived: false,
+          reading_list: [],
+        },
+        projects: [],
+        course_chats: [
+          {
+            id: 'chat_aaaa1111222233334444',
+            home_kind: 'course',
+            origin_home_kind: 'course',
+            course_id: 'course_coastal',
+            title: 'Harbor ledger questions',
+            title_custom: true,
+            level: 'everyday',
+            level_label: 'Everyday',
+            turn_count: 2,
+            latest_path_turn_count: 2,
+            branch_count: 0,
+            deletable: false,
+            delete_blocked_reason: 'Protected through 2027-06-01.',
+            retention_window_state: 'active',
+            retain_until: '2027-06-01',
+            created_at: '2026-12-06T10:00:00Z',
+            updated_at: '2026-12-06T10:05:00Z',
+          },
+        ],
+        linked_course_chats: [],
+        course_chat_retention: {
+          retain_until: '2027-06-01',
+          evaluated_date: '2026-12-07',
+          window_state: 'active',
+          deletion_blocked: true,
+          block_code: 'course_retention_active',
+          block_reason: 'Course chats cannot be deleted through 2027-06-01.',
+          status_summary: 'Protected from deletion through 2027-06-01.',
+          auto_delete: false,
+        },
+        course_chats_unavailable: false,
+        course_chats_error: '',
+        message: '',
+        error: '',
+      },
+    };
+    const afterCreatePage: UiPage = {
+      ...coursePage,
+      data: {
+        ...coursePage.data,
+        course_chats: [],
+        message:
+          'Created project “Coastal Trade Essay” in this course and linked 1 course chat whole.',
+      },
+    };
+
+    const { requests } = renderPage(
+      <CourseDetailPage />,
+      coursePage,
+      '/courses/course_coastal',
+      () => Response.json(afterCreatePage),
+    );
+
+    // Course page lists the course chat and its retention protection status.
+    expect(screen.getByRole('heading', { name: 'Course chats' })).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Harbor ledger questions' })).toHaveAttribute(
+      'href',
+      '/courses/course_coastal/chat/chat_aaaa1111222233334444',
+    );
+    expect(screen.getByText(/Protected from deletion through 2027-06-01/i)).toBeInTheDocument();
+
+    // Submitting New project opens the accessible link prompt dialog offering existing course chats.
+    const projectTitleInput = screen.getByLabelText('Project title');
+    fireEvent.change(projectTitleInput, { target: { value: 'Coastal Trade Essay' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Create project' }));
+
+    const dialog = await screen.findByRole('dialog', { name: 'Link existing course chats?' });
+    const checkbox = within(dialog).getByRole('checkbox', { name: /Harbor ledger questions/i });
+    fireEvent.click(checkbox);
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Create project and link 1 chat' }));
+
+    await waitFor(() => expect(requests).toHaveLength(1));
+    expect(requests[0].path).toBe('/api/ui/courses/course_coastal/projects');
+    expect(requests[0].fields.title).toBe('Coastal Trade Essay');
+    expect(requests[0].fields.link_chat_ids).toEqual(['chat_aaaa1111222233334444']);
+    await waitFor(() =>
+      expect(screen.getByRole('status')).toHaveTextContent(
+        'Created project “Coastal Trade Essay” in this course and linked 1 course chat whole.',
+      ),
+    );
   });
 });

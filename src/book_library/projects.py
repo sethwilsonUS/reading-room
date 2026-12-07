@@ -2108,8 +2108,11 @@ def list_projects(
     course_id: str | None = None,
     standalone: bool = False,
 ) -> list[dict[str, Any]]:
+    from .assistant.course_chat import reconcile_chat_link_journals
+
     if course_id is not None and standalone:
         raise ValueError('Filter projects by at most one of course or standalone.')
+    reconcile_chat_link_journals(lib)
     if course_id is not None:
         course_id = _clean_id(course_id, 'course')
     store = load_store(lib)
@@ -2134,6 +2137,9 @@ def list_projects(
 
 
 def get_project(lib, project_id: str) -> dict[str, Any]:
+    from .assistant.course_chat import reconcile_chat_link_journals
+
+    reconcile_chat_link_journals(lib, project_id=project_id)
     store = load_store(lib)
     raw = _require_project(store, project_id)
     return _reconcile_project_submission_state(

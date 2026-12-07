@@ -303,7 +303,7 @@ def summarize_recorded_activities(
 ) -> list[str]:
     """Return a deterministic list of AI assistance activities actually recorded in the work record."""
     activities: list[str] = []
-    if int(tallies.get('assistant_chat_count', 0)) > 0:
+    if int(tallies.get('assistant_chat_turn_count', 0)) > 0:
         activities.append('in-app assistant chats')
     if int(proofreading.get('pass_count', 0)) > 0:
         in_app = int(proofreading.get('in_app_pass_count', 0))
@@ -527,6 +527,7 @@ def build_guided_disclosure_template(
     # 2. Recorded AI assistance SECOND
     has_ai = bool(tallies.get('has_ai_assistance', False)) or agent_pre_sub_check_count > 0
     assistant_chat_count = int(tallies.get('assistant_chat_count', 0))
+    assistant_chat_linked_count = int(tallies.get('assistant_chat_linked_count', 0))
     assistant_chat_turn_count = int(tallies.get('assistant_chat_turn_count', 0))
     assistant_chat_branch_count = int(tallies.get('assistant_chat_branch_count', 0))
     policy_decline_count = int(assistant_chats.get('policy_decline_count', 0))
@@ -559,8 +560,10 @@ def build_guided_disclosure_template(
 
         # Assistant chats & external chats summary
         chat_parts: list[str] = []
-        if assistant_chat_count > 0:
+        if assistant_chat_turn_count > 0:
             extras: list[str] = [_plural(assistant_chat_turn_count, 'turn')]
+            if assistant_chat_linked_count > 0:
+                extras.append(f'{assistant_chat_linked_count} linked after the fact')
             if assistant_chat_branch_count > 0:
                 extras.append(_plural(assistant_chat_branch_count, 'edit or regenerate branch', 'edit or regenerate branches'))
             if policy_decline_count > 0:

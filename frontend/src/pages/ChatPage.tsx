@@ -19,8 +19,10 @@ import {
   apiDismissPrivateChatSuggestion,
   apiGetChatWorkspace,
   apiGetPrivateChat,
+  apiLinkPrivateChatToProject,
   apiRenamePrivateChat,
   apiSetPrivateChatLevel,
+  apiStartProjectFromPrivateChat,
   apiStreamChatMessage,
   apiStreamContinueChat,
   mergeSuggestionDecisionIntoPrivateChat,
@@ -53,6 +55,11 @@ import {
   readableReplyTextForSpeech,
   renderChatReplyParagraphs,
 } from '../components/ChatResearchView';
+import {
+  LinkChatToProjectDialog,
+  StartProjectFromChatDialog,
+  type StartProjectFromChatSubmitPayload,
+} from '../components/ChatLinkDialogs';
 import { prefersReducedMotion } from '../readAloud';
 
 function generateChatRequestId(): string {
@@ -257,6 +264,15 @@ export function ChatPage() {
 
   const [statusAnnouncement, setStatusAnnouncement] = useState('');
   const [errorMessage, setErrorMessage] = useState('');
+  const [startProjectDialogOpen, setStartProjectDialogOpen] = useState(false);
+  const [linkProjectDialogOpen, setLinkProjectDialogOpen] = useState(false);
+  const [dialogTargetChat, setDialogTargetChat] = useState<{
+    id: string;
+    title: string;
+    turnCount: number;
+  } | null>(null);
+  const [dialogBusy, setDialogBusy] = useState(false);
+  const [dialogError, setDialogError] = useState('');
 
   const mountedRef = useRef(false);
   const workspaceLoadedRef = useRef(false);
@@ -284,6 +300,8 @@ export function ChatPage() {
 
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const newChatButtonRef = useRef<HTMLButtonElement | null>(null);
+  const startProjectTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const linkProjectTriggerRef = useRef<HTMLButtonElement | null>(null);
   const outgoingHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const stepCapHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const restoredLocationKeyRef = useRef<string | null>(null);
@@ -718,9 +736,72 @@ export function ChatPage() {
         void handleStop();
       }
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isSending, focusLatestReply, focusAdjacentTurn, focusComposer, handleStop]);
+    const guardedOnKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (startProjectDialogOpen || linkProjectDialogOpen) return;
+      onKeyDown(event);
+    };
+    window.addEventListener('keydown', guardedOnKeyDown);
+    return () => window.removeEventListener('keydown', guardedOnKeyDown);
+  }, [
+    isSending,
+    focusLatestReply,
+    focusAdjacentTurn,
+    focusComposer,
+    handleStop,
+    startProjectDialogOpen,
+    linkProjectDialogOpen,
+  ]);
+
+  async function handleStartProjectSubmit(payload: StartProjectFromChatSubmitPayload) {
+    const target = dialogTargetChat;
+    if (!target || dialogBusy) return;
+    setDialogBusy(true);
+    setDialogError('');
+    try {
+      const result = await apiStartProjectFromPrivateChat(target.id, {
+        title: payload.title,
+        course_id: payload.course_id ?? null,
+        description: payload.description,
+        work_record_enabled: payload.work_record_enabled,
+      });
+      if (!mountedRef.current) return;
+      setStartProjectDialogOpen(false);
+      setDialogTargetChat(null);
+      void navigate(
+        `/projects/${encodeURIComponent(result.project_id)}/chat/${encodeURIComponent(result.chat.id)}`,
+        { state: { linkAnnouncement: result.message } },
+      );
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setDialogError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (mountedRef.current) setDialogBusy(false);
+    }
+  }
+
+  async function handleLinkToProjectSubmit(projectId: string) {
+    const target = dialogTargetChat;
+    if (!target || dialogBusy) return;
+    setDialogBusy(true);
+    setDialogError('');
+    try {
+      const result = await apiLinkPrivateChatToProject(target.id, {
+        project_id: projectId,
+      });
+      if (!mountedRef.current) return;
+      setLinkProjectDialogOpen(false);
+      setDialogTargetChat(null);
+      void navigate(
+        `/projects/${encodeURIComponent(result.project_id)}/chat/${encodeURIComponent(result.chat.id)}`,
+        { state: { linkAnnouncement: result.message } },
+      );
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setDialogError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (mountedRef.current) setDialogBusy(false);
+    }
+  }
 
   function handleSelectReply(turn: PrivateChatTurn) {
     const bodyEl = replyBodyRefs.current.get(turn.id);
@@ -1611,6 +1692,37 @@ export function ChatPage() {
           })}
         </ul>
       )}
+
+      {(workspace?.linked_chats?.length ?? 0) > 0 && (
+        <div className="chat-linked-section">
+          <h3>Linked to projects ({workspace?.linked_chats.length ?? 0})</h3>
+          <p className="hint">
+            Private chats linked to a project are non-deletable individually and now live in their
+            project.
+          </p>
+          <ul className="chat-list chat-linked-list">
+            {(workspace?.linked_chats ?? []).map((item) => (
+              <li key={item.id} className="chat-list-item chat-list-item--linked">
+                <div className="chat-list-item-main">
+                  <Link
+                    to={`/projects/${encodeURIComponent(item.linked_project_id)}/chat/${encodeURIComponent(item.id)}`}
+                    className="chat-list-link"
+                  >
+                    <span className="chat-list-title">{item.title}</span>
+                    <span className="chat-list-meta">
+                      Linked to {item.linked_project_title} · {item.turn_count}{' '}
+                      {item.turn_count === 1 ? 'turn' : 'turns'} · {formatTurnTime(item.linked_at)}
+                    </span>
+                  </Link>
+                  <span className="chat-record-lock-note" title={item.delete_blocked_reason}>
+                    Linked
+                  </span>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
     </div>
   );
 
@@ -1636,9 +1748,11 @@ export function ChatPage() {
         </div>
         <p className="lede">
           Private conversation with your configured AI assistant, outside any course or project.
-          Private chats belong to no project work record and stay deletable after confirmation.
-          Library research tools are available in pointer-only mode: exact search is the default,
-          and Local only sources stay on this computer as Passage pointers.
+          Unlinked private chats belong to no project work record and stay deletable after
+          confirmation. Library research tools are available in pointer-only mode: exact search is
+          the default, and Local only sources stay on this computer as Passage pointers. If you link
+          a private chat to a project, the whole chat moves into that project with original
+          timestamps preserved and becomes non-deletable.
         </p>
         <p className="hint chat-scope-links">
           {assistant && (
@@ -1848,15 +1962,73 @@ export function ChatPage() {
               <section className="chat-transcript-section" aria-label="Conversation">
                 <div className="chat-transcript-header">
                   <h2>{activeChat ? activeChat.title : 'Start a private chat'}</h2>
-                  {turns.length > 0 && (
-                    <button
-                      type="button"
-                      className="secondary chat-compact-button"
-                      onClick={focusLatestReply}
-                    >
-                      Jump to latest reply
-                    </button>
-                  )}
+                  <div className="chat-transcript-actions">
+                    {activeChat && (
+                      <>
+                        <button
+                          ref={startProjectTriggerRef}
+                          type="button"
+                          className="secondary chat-compact-button"
+                          disabled={
+                            isSending ||
+                            mutatingChat ||
+                            dialogBusy ||
+                            !isRouteChatReady ||
+                            pendingSuggestionIds.size > 0
+                          }
+                          onClick={() => {
+                            if (!activeChat || !isRouteChatReady || pendingSuggestionIds.size > 0) {
+                              return;
+                            }
+                            setDialogError('');
+                            setDialogTargetChat({
+                              id: activeChat.id,
+                              title: activeChat.title,
+                              turnCount: activeChat.turns.length,
+                            });
+                            setStartProjectDialogOpen(true);
+                          }}
+                        >
+                          Start a project from this chat
+                        </button>
+                        <button
+                          ref={linkProjectTriggerRef}
+                          type="button"
+                          className="secondary chat-compact-button"
+                          disabled={
+                            isSending ||
+                            mutatingChat ||
+                            dialogBusy ||
+                            !isRouteChatReady ||
+                            pendingSuggestionIds.size > 0
+                          }
+                          onClick={() => {
+                            if (!activeChat || !isRouteChatReady || pendingSuggestionIds.size > 0) {
+                              return;
+                            }
+                            setDialogError('');
+                            setDialogTargetChat({
+                              id: activeChat.id,
+                              title: activeChat.title,
+                              turnCount: activeChat.turns.length,
+                            });
+                            setLinkProjectDialogOpen(true);
+                          }}
+                        >
+                          Link to a project…
+                        </button>
+                      </>
+                    )}
+                    {turns.length > 0 && (
+                      <button
+                        type="button"
+                        className="secondary chat-compact-button"
+                        onClick={focusLatestReply}
+                      >
+                        Jump to latest reply
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 {loadingChat ? (
@@ -2162,6 +2334,52 @@ export function ChatPage() {
               </section>
             </div>
           </div>
+        </>
+      )}
+
+      {(dialogTargetChat || activeChat) && (
+        <>
+          <StartProjectFromChatDialog
+            open={startProjectDialogOpen}
+            sourceKind="private"
+            chatTitle={dialogTargetChat?.title ?? activeChat?.title ?? ''}
+            turnCount={dialogTargetChat?.turnCount ?? activeChat?.turns.length ?? 0}
+            courses={workspace?.linkable_courses ?? []}
+            busy={dialogBusy}
+            errorMessage={dialogError}
+            returnFocusRef={startProjectTriggerRef}
+            onClose={() => {
+              setStartProjectDialogOpen(false);
+              setDialogTargetChat(null);
+              setDialogError('');
+              announceStatus('Cancelled starting a project from this private chat.');
+            }}
+            onSubmit={handleStartProjectSubmit}
+          />
+          <LinkChatToProjectDialog
+            open={linkProjectDialogOpen}
+            sourceKind="private"
+            chatTitle={dialogTargetChat?.title ?? activeChat?.title ?? ''}
+            turnCount={dialogTargetChat?.turnCount ?? activeChat?.turns.length ?? 0}
+            projects={workspace?.linkable_projects ?? []}
+            projectsUnavailable={Boolean(workspace?.projects_unavailable)}
+            projectsError={workspace?.projects_error ?? ''}
+            busy={dialogBusy}
+            errorMessage={dialogError}
+            returnFocusRef={linkProjectTriggerRef}
+            onClose={() => {
+              setLinkProjectDialogOpen(false);
+              setDialogTargetChat(null);
+              setDialogError('');
+              announceStatus('Cancelled linking this private chat to a project.');
+            }}
+            onSubmit={handleLinkToProjectSubmit}
+            onSwitchToStartProject={() => {
+              setLinkProjectDialogOpen(false);
+              setDialogError('');
+              setStartProjectDialogOpen(true);
+            }}
+          />
         </>
       )}
     </div>

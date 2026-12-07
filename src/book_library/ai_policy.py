@@ -76,8 +76,8 @@ ALL_OVERRIDABLE_POLICY_RULES: tuple[str, ...] = ALL_RESTRICTION_KEYS + ACTIVITY_
 
 ACTIVITY_RULE_ENFORCEMENT_LABEL = 'Instruction the assistant follows'
 ACTIVITY_RULE_ENFORCEMENT_NOTE = (
-    'Activity rules are instructions the assistant follows in project chats (and planned course '
-    'chats), unlike tool rules enforced in code. A determined prompt can sometimes defeat '
+    'Activity rules are instructions the assistant follows in course and project chats, unlike '
+    'tool rules enforced in code. A determined prompt can sometimes defeat '
     'instructions, so declines are recorded as policy refusals and every turn is recorded when '
     'the work record is on; external agent hosts receive them through `agent context` as '
     'instructions only.'

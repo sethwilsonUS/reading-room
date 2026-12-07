@@ -20,7 +20,7 @@ Invariants (ADRs 0017, 0018, 0019):
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 import contextlib
 import contextvars
 from dataclasses import dataclass, field
@@ -127,8 +127,13 @@ PRAGMA foreign_keys=ON;
 CREATE TABLE IF NOT EXISTS chats(
     id TEXT PRIMARY KEY,
     home_kind TEXT NOT NULL DEFAULT 'private',
+    origin_home_kind TEXT,
     project_id TEXT,
     course_id TEXT,
+    linked_from_course_id TEXT,
+    linked_at TEXT,
+    link_entry_id TEXT,
+    linked_started_project INTEGER NOT NULL DEFAULT 0,
     created_with_work_record INTEGER NOT NULL DEFAULT 0,
     title TEXT NOT NULL,
     title_custom INTEGER NOT NULL DEFAULT 0,
@@ -166,6 +171,9 @@ CREATE TABLE IF NOT EXISTS chat_turns(
     work_record_entry_id TEXT,
     work_record_seq INTEGER,
     work_record_recorded INTEGER NOT NULL DEFAULT 0,
+    linked_after_the_fact INTEGER NOT NULL DEFAULT 0,
+    linked_at TEXT,
+    link_entry_id TEXT,
     policy_declines_json TEXT,
     tool_calls_json TEXT,
     passage_pointers_json TEXT,
@@ -245,6 +253,22 @@ CREATE TABLE IF NOT EXISTS chat_selection_suggestions(
 );
 CREATE INDEX IF NOT EXISTS chat_selection_suggestions_turn_idx ON chat_selection_suggestions(chat_id, turn_id, created_at);
 CREATE INDEX IF NOT EXISTS chat_selection_suggestions_project_idx ON chat_selection_suggestions(project_id, status);
+CREATE TABLE IF NOT EXISTS chat_project_links(
+    id TEXT PRIMARY KEY,
+    chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+    project_id TEXT NOT NULL,
+    source_home_kind TEXT NOT NULL,
+    source_course_id TEXT,
+    linked_at TEXT NOT NULL,
+    started_project_from_chat INTEGER NOT NULL DEFAULT 0,
+    work_record_recorded INTEGER NOT NULL DEFAULT 0,
+    link_entry_id TEXT,
+    link_entry_seq INTEGER,
+    linked_turn_count INTEGER NOT NULL DEFAULT 0,
+    request_id TEXT,
+    UNIQUE(chat_id, project_id)
+);
+CREATE INDEX IF NOT EXISTS chat_project_links_project_idx ON chat_project_links(project_id, linked_at DESC);
 '''
 
 
@@ -542,6 +566,63 @@ def _unregister_active_request(active: _ActiveChatRequest) -> None:
     _release_lease_fds(fds)
 
 
+@contextlib.contextmanager
+def chat_exclusive_mutation_lease(
+    chat_ids: Sequence[str],
+    *,
+    state_dir: Path | str,
+    conflict_message: str,
+) -> Iterator[None]:
+    """Acquire and hold exclusive in-process + cross-process leases (``LOCK_EX | LOCK_NB``) on ``chat_ids``."""
+    ordered_ids = sorted({validate_chat_id(cid) for cid in chat_ids})
+    if not ordered_ids:
+        yield
+        return
+    resolved_state = Path(state_dir)
+    sentinels: list[_ActiveChatRequest] = []
+    acquired_fds: list[int] = []
+    try:
+        with _ACTIVE_LOCK:
+            for cid in ordered_ids:
+                existing_req_id = _ACTIVE_BY_CHAT.get(cid)
+                if existing_req_id is not None:
+                    existing = _ACTIVE_BY_REQUEST.get(existing_req_id)
+                    if existing is not None and not existing.completed:
+                        raise PrivateChatConflictError(conflict_message)
+            for cid in ordered_ids:
+                mut_id = f'__mut_{uid("lease")}_{cid}'
+                sentinel = _ActiveChatRequest(request_id=mut_id, chat_id=cid, project_id=None)
+                _ACTIVE_BY_REQUEST[mut_id] = sentinel
+                _ACTIVE_BY_CHAT[cid] = mut_id
+                sentinels.append(sentinel)
+        for cid in ordered_ids:
+            fd = _open_chat_lease_fd(resolved_state, _lease_filename('chat', cid), create=True)
+            assert fd is not None
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                os.close(fd)
+                raise PrivateChatConflictError(conflict_message) from None
+            except OSError as exc:
+                os.close(fd)
+                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                    raise PrivateChatConflictError(conflict_message) from None
+                raise PrivateChatStorageError(
+                    f'Chat lease lock failed: {_safe_os_error(exc)}'
+                ) from None
+            acquired_fds.append(fd)
+        yield
+    finally:
+        _release_lease_fds(acquired_fds)
+        with _ACTIVE_LOCK:
+            for sentinel in sentinels:
+                sentinel.completed = True
+                if _ACTIVE_BY_REQUEST.get(sentinel.request_id) is sentinel:
+                    _ACTIVE_BY_REQUEST.pop(sentinel.request_id, None)
+                if _ACTIVE_BY_CHAT.get(sentinel.chat_id) == sentinel.request_id:
+                    _ACTIVE_BY_CHAT.pop(sentinel.chat_id, None)
+
+
 def cancel_chat_request(
     chat_id: str,
     request_id: str,
@@ -827,13 +908,20 @@ def _open_chat_db_rw(state_dir: Path):
             str(r['name'])
             for r in conn.execute('PRAGMA table_info(chats)').fetchall()
         }
-        if 'project_id' not in chat_cols:
-            conn.execute('ALTER TABLE chats ADD COLUMN project_id TEXT')
-        if 'course_id' not in chat_cols:
-            conn.execute('ALTER TABLE chats ADD COLUMN course_id TEXT')
-        if 'created_with_work_record' not in chat_cols:
-            conn.execute('ALTER TABLE chats ADD COLUMN created_with_work_record INTEGER NOT NULL DEFAULT 0')
+        for col_name, col_def in (
+            ('origin_home_kind', 'TEXT'),
+            ('project_id', 'TEXT'),
+            ('course_id', 'TEXT'),
+            ('linked_from_course_id', 'TEXT'),
+            ('linked_at', 'TEXT'),
+            ('link_entry_id', 'TEXT'),
+            ('linked_started_project', 'INTEGER NOT NULL DEFAULT 0'),
+            ('created_with_work_record', 'INTEGER NOT NULL DEFAULT 0'),
+        ):
+            if col_name not in chat_cols:
+                conn.execute(f'ALTER TABLE chats ADD COLUMN {col_name} {col_def}')
         conn.execute('CREATE INDEX IF NOT EXISTS chats_project_idx ON chats(home_kind, project_id, updated_at DESC, id DESC)')
+        conn.execute('CREATE INDEX IF NOT EXISTS chats_course_idx ON chats(home_kind, course_id, updated_at DESC, id DESC)')
 
         cols = {
             str(r['name'])
@@ -849,6 +937,9 @@ def _open_chat_db_rw(state_dir: Path):
             ('work_record_entry_id', 'TEXT'),
             ('work_record_seq', 'INTEGER'),
             ('work_record_recorded', 'INTEGER NOT NULL DEFAULT 0'),
+            ('linked_after_the_fact', 'INTEGER NOT NULL DEFAULT 0'),
+            ('linked_at', 'TEXT'),
+            ('link_entry_id', 'TEXT'),
             ('policy_declines_json', 'TEXT'),
             ('tool_calls_json', 'TEXT'),
             ('passage_pointers_json', 'TEXT'),
@@ -1717,8 +1808,89 @@ def _serialize_turn_row(
     }
 
 
+def _raise_if_linked_private_chat(conn: sqlite3.Connection, chat_id: str, *, action: str) -> None:
+    """Raise 409 Conflict when ``chat_id`` was originally a private chat that has been linked to a project."""
+    cols = {str(r['name']) for r in conn.execute('PRAGMA table_info(chats)').fetchall()}
+    if 'origin_home_kind' not in cols:
+        return
+    row = conn.execute(
+        'SELECT id, home_kind, origin_home_kind, project_id, linked_at FROM chats WHERE id = ?',
+        (chat_id,),
+    ).fetchone()
+    if row is None:
+        return
+    if str(row['origin_home_kind'] or '') == 'private' and (
+        str(row['home_kind'] or '') == 'project' or row['linked_at'] is not None
+    ):
+        linked_at = str(row['linked_at'] or '').strip()
+        date_suffix = f' on {linked_at}' if linked_at else ''
+        raise PrivateChatConflictError(
+            f'This private chat was linked to a project{date_suffix} and can no longer be {action} as a private chat. '
+            'Open it in its linked project instead.',
+            code='chat_linked',
+        )
+
+
+def list_linked_private_chats(
+    lib: Any,
+    *,
+    project_titles: Mapping[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    """List previously private chats that have been linked to projects (read-only, non-deletable)."""
+    state_dir = Path(lib.state)
+    conn = _open_chat_db_ro(state_dir)
+    if conn is None:
+        return []
+    try:
+        with conn:
+            cols = {str(r['name']) for r in conn.execute('PRAGMA table_info(chats)').fetchall()}
+            if 'origin_home_kind' not in cols or 'linked_at' not in cols:
+                return []
+            rows = conn.execute(
+                'SELECT c.id, c.title, c.title_custom, c.level, c.project_id, c.linked_at, '
+                'c.link_entry_id, c.linked_started_project, c.created_with_work_record, '
+                'c.created_at, c.updated_at, COUNT(t.id) AS turn_count '
+                'FROM chats c LEFT JOIN chat_turns t ON t.chat_id = c.id '
+                "WHERE c.origin_home_kind = 'private' AND c.home_kind = 'project' AND c.project_id IS NOT NULL "
+                'GROUP BY c.id '
+                'ORDER BY COALESCE(c.linked_at, c.updated_at) DESC, c.id DESC'
+            ).fetchall()
+    except sqlite3.Error as exc:
+        raise PrivateChatStorageError(f'Linked private chats could not be read: {exc}') from None
+
+    titles_map = dict(project_titles or {})
+    results: list[dict[str, Any]] = []
+    for row in rows:
+        pid = str(row['project_id'] or '')
+        level = str(row['level'])
+        results.append({
+            'id': str(row['id']),
+            'origin_home_kind': 'private',
+            'title': str(row['title']),
+            'level': level,
+            'level_label': _level_label(level),
+            'turn_count': int(row['turn_count']),
+            'linked_project_id': pid,
+            'linked_project_title': titles_map.get(pid, pid),
+            'linked_at': str(row['linked_at'] or row['updated_at']),
+            'link_entry_id': str(row['link_entry_id']) if row['link_entry_id'] is not None else None,
+            'started_project_from_chat': bool(row['linked_started_project']),
+            'work_record_recorded': bool(row['link_entry_id'] or row['created_with_work_record']),
+            'deletable': False,
+            'delete_blocked_reason': (
+                'This chat was linked to a project and can no longer be deleted as a private chat.'
+            ),
+            'created_at': str(row['created_at']),
+            'updated_at': str(row['updated_at']),
+        })
+    return results
+
+
 def list_private_chats(lib: Any) -> list[dict[str, Any]]:
-    """List all private chats ordered by most recently updated first (read-only)."""
+    """List all unlinked private chats ordered by most recently updated first (read-only)."""
+    from .course_chat import reconcile_chat_link_journals
+
+    reconcile_chat_link_journals(lib)
     state_dir = Path(lib.state)
     reconcile_private_chat_journal(lib)
     conn = _open_chat_db_ro(state_dir)
@@ -1740,8 +1912,11 @@ def list_private_chats(lib: Any) -> list[dict[str, Any]]:
 
 
 def get_private_chat(lib: Any, chat_id: str) -> dict[str, Any]:
-    """Return one private chat and its ordered turns (read-only)."""
+    """Return one unlinked private chat and its ordered turns (read-only)."""
+    from .course_chat import reconcile_chat_link_journals
+
     clean_id = validate_chat_id(chat_id)
+    reconcile_chat_link_journals(lib, chat_id=clean_id)
     state_dir = Path(lib.state)
     reconcile_private_chat_journal(lib, clean_id)
     conn = _open_chat_db_ro(state_dir)
@@ -1755,6 +1930,7 @@ def get_private_chat(lib: Any, chat_id: str) -> dict[str, Any]:
                 (clean_id,),
             ).fetchone()
             if chat_row is None:
+                _raise_if_linked_private_chat(conn, clean_id, action='opened')
                 raise PrivateChatNotFoundError('That private chat was not found.')
             turn_rows = _select_private_turn_rows_ro(conn, clean_id)
             suggestions_by_turn = _load_chat_suggestions_by_turn_ro(conn, clean_id)
@@ -1768,7 +1944,7 @@ def get_private_chat(lib: Any, chat_id: str) -> dict[str, Any]:
                 resolved_cache=shared_ptr_cache,
                 preview_cache=shared_preview_cache,
             )
-    except PrivateChatNotFoundError:
+    except (PrivateChatNotFoundError, PrivateChatConflictError):
         raise
     except sqlite3.Error as exc:
         raise PrivateChatStorageError(f'Private chat could not be read: {exc}') from None
@@ -1825,8 +2001,8 @@ def create_private_chat(
     with _chat_store_lock(state_dir):
         with _open_chat_db_rw(state_dir) as conn:
             conn.execute(
-                'INSERT INTO chats(id, home_kind, title, title_custom, level, created_at, updated_at) '
-                "VALUES(?, 'private', ?, ?, ?, ?, ?)",
+                'INSERT INTO chats(id, home_kind, origin_home_kind, title, title_custom, level, created_at, updated_at) '
+                "VALUES(?, 'private', 'private', ?, ?, ?, ?, ?)",
                 (chat_id, clean_title, title_custom, chosen_level, ts, ts),
             )
     return {
@@ -1855,9 +2031,12 @@ def _db_exists_for_update(state_dir: Path) -> bool:
 
 
 def rename_private_chat(lib: Any, chat_id: str, title: str) -> dict[str, Any]:
-    """Rename an existing private chat."""
+    """Rename an existing unlinked private chat."""
+    from .course_chat import reconcile_chat_link_journals
+
     clean_id = validate_chat_id(chat_id)
     clean_title = validate_chat_title(title)
+    reconcile_chat_link_journals(lib, chat_id=clean_id, raise_on_incomplete=True)
     state_dir = Path(lib.state)
     ts = now()
     with _chat_store_lock(state_dir):
@@ -1870,13 +2049,17 @@ def rename_private_chat(lib: Any, chat_id: str, title: str) -> dict[str, Any]:
                 (clean_title, ts, clean_id),
             )
             if cursor.rowcount == 0:
+                _raise_if_linked_private_chat(conn, clean_id, action='renamed')
                 raise PrivateChatNotFoundError('That private chat was not found.')
     return get_private_chat(lib, clean_id)
 
 
 def set_private_chat_level(lib: Any, chat_id: str, level: str) -> dict[str, Any]:
-    """Switch the model level for one private chat (Everyday, Careful, or configured Custom)."""
+    """Switch the model level for one unlinked private chat (Everyday, Careful, or configured Custom)."""
+    from .course_chat import reconcile_chat_link_journals
+
     clean_id = validate_chat_id(chat_id)
+    reconcile_chat_link_journals(lib, chat_id=clean_id, raise_on_incomplete=True)
     state_dir = Path(lib.state)
     cfg = read_assistant_config(state_dir)
     chosen_level = validate_chat_level(level, cfg=cfg)
@@ -1891,38 +2074,56 @@ def set_private_chat_level(lib: Any, chat_id: str, level: str) -> dict[str, Any]
                 (chosen_level, ts, clean_id),
             )
             if cursor.rowcount == 0:
+                _raise_if_linked_private_chat(conn, clean_id, action='updated')
                 raise PrivateChatNotFoundError('That private chat was not found.')
     return get_private_chat(lib, clean_id)
 
 
 def delete_private_chat(lib: Any, chat_id: str, *, confirmed: bool = False) -> dict[str, Any]:
-    """Delete a private chat strictly after explicit confirmation."""
+    """Delete an unlinked private chat strictly after explicit confirmation; refuse once linked to a project."""
+    from ..work_records import _work_records_writer
+    from .course_chat import _reconcile_chat_link_journals_locked
+
     clean_id = validate_chat_id(chat_id)
     if confirmed is not True:
         raise PrivateChatError(
             'Confirm deletion before removing this private chat.'
         )
     state_dir = Path(lib.state)
-    if has_active_chat_request(clean_id, state_dir=state_dir):
-        raise PrivateChatConflictError(
-            'Stop the in-progress reply before deleting this private chat.'
-        )
-    with _chat_store_lock(state_dir):
-        if not _db_exists_for_update(state_dir):
-            raise PrivateChatNotFoundError('That private chat was not found.')
-        with _open_chat_db_rw(state_dir) as conn:
-            row = conn.execute(
-                "SELECT id, title FROM chats WHERE id = ? AND home_kind = 'private'",
-                (clean_id,),
-            ).fetchone()
-            if row is None:
-                raise PrivateChatNotFoundError('That private chat was not found.')
-            deleted_title = str(row['title'])
-            conn.execute('DELETE FROM chat_continue_receipts WHERE chat_id = ?', (clean_id,))
-            conn.execute('DELETE FROM chat_continuations WHERE chat_id = ?', (clean_id,))
-            conn.execute('DELETE FROM chat_turns WHERE chat_id = ?', (clean_id,))
-            conn.execute("DELETE FROM chats WHERE id = ? AND home_kind = 'private'", (clean_id,))
-    _purge_private_journal_files(state_dir, chat_id=clean_id)
+    with _work_records_writer(lib):
+        with chat_exclusive_mutation_lease(
+            [clean_id],
+            state_dir=state_dir,
+            conflict_message='Stop the in-progress reply before deleting this private chat.',
+        ):
+            _reconcile_chat_link_journals_locked(lib, chat_id=clean_id, raise_on_incomplete=True)
+            with _chat_store_lock(state_dir):
+                if not _db_exists_for_update(state_dir):
+                    raise PrivateChatNotFoundError('That private chat was not found.')
+                with _open_chat_db_rw(state_dir) as conn:
+                    row = conn.execute(
+                        "SELECT id, title FROM chats WHERE id = ? AND home_kind = 'private'",
+                        (clean_id,),
+                    ).fetchone()
+                    if row is None:
+                        _raise_if_linked_private_chat(conn, clean_id, action='deleted')
+                        raise PrivateChatNotFoundError('That private chat was not found.')
+                    link_row = conn.execute(
+                        'SELECT project_id, linked_at FROM chat_project_links WHERE chat_id = ? LIMIT 1',
+                        (clean_id,),
+                    ).fetchone()
+                    if link_row is not None:
+                        raise PrivateChatConflictError(
+                            'This private chat has been linked to a project and can no longer be deleted.',
+                            code='chat_linked',
+                        )
+                    deleted_title = str(row['title'])
+                    conn.execute('DELETE FROM chat_continue_receipts WHERE chat_id = ?', (clean_id,))
+                    conn.execute('DELETE FROM chat_continuations WHERE chat_id = ?', (clean_id,))
+                    conn.execute('DELETE FROM chat_selection_suggestions WHERE chat_id = ?', (clean_id,))
+                    conn.execute('DELETE FROM chat_turns WHERE chat_id = ?', (clean_id,))
+                    conn.execute("DELETE FROM chats WHERE id = ? AND home_kind = 'private'", (clean_id,))
+            _purge_private_journal_files(state_dir, chat_id=clean_id)
     return {
         'ok': True,
         'deleted_id': clean_id,
@@ -2002,15 +2203,51 @@ def chat_workspace_view(
     except (ValueError, OSError) as exc:
         budget_meter = unavailable_assistant_budget_meter(str(exc), provider=provider_id)
 
+    projects_unavailable = False
+    projects_error = ''
+    linkable_projects: list[dict[str, Any]] = []
+    linkable_courses: list[dict[str, Any]] = []
+    project_titles: dict[str, str] = {}
+    try:
+        from ..projects import list_courses, list_projects
+
+        all_projects = list_projects(lib, include_archived=True)
+        for proj in all_projects:
+            pid = str(proj.get('id') or '')
+            if pid:
+                project_titles[pid] = str(proj.get('title') or pid)
+            if not proj.get('archived'):
+                linkable_projects.append({
+                    'id': pid,
+                    'title': str(proj.get('title') or pid),
+                    'course_id': str(proj['course_id']) if proj.get('course_id') else None,
+                    'course_title': str(proj.get('parent_title') or '') or None,
+                    'work_record_enabled': bool(proj.get('work_record_enabled')),
+                })
+        active_courses = list_courses(lib, include_archived=False)
+        for crs in active_courses:
+            cid = str(crs.get('id') or '')
+            if cid:
+                linkable_courses.append({
+                    'id': cid,
+                    'title': str(crs.get('title') or cid),
+                    'term': str(crs.get('term') or ''),
+                })
+    except (ValueError, OSError) as exc:
+        projects_unavailable = True
+        projects_error = str(exc)
+
     chats_unavailable = False
     chats_error = ''
     chats: list[dict[str, Any]] = []
+    linked_chats: list[dict[str, Any]] = []
     active_chat: dict[str, Any] | None = None
     try:
         chats = list_private_chats(lib)
+        linked_chats = list_linked_private_chats(lib, project_titles=project_titles)
         if chat_id is not None:
             active_chat = get_private_chat(lib, chat_id)
-    except PrivateChatNotFoundError:
+    except (PrivateChatNotFoundError, PrivateChatConflictError):
         raise
     except PrivateChatStorageError as exc:
         chats_unavailable = True
@@ -2089,6 +2326,11 @@ def chat_workspace_view(
 
     return {
         'chats': chats,
+        'linked_chats': linked_chats,
+        'linkable_projects': linkable_projects,
+        'linkable_courses': linkable_courses,
+        'projects_unavailable': projects_unavailable,
+        'projects_error': projects_error,
         'active_chat': active_chat,
         'chats_unavailable': chats_unavailable,
         'chats_error': chats_error,
@@ -2226,6 +2468,7 @@ def _load_provider_history(
                 (chat_id,),
             ).fetchone()
             if chat_row is None:
+                _raise_if_linked_private_chat(conn, chat_id, action='continued')
                 raise PrivateChatNotFoundError('That private chat was not found.')
             cols = {
                 str(r['name'])
@@ -2241,7 +2484,7 @@ def _load_provider_history(
                 f'SELECT {select_cols} FROM chat_turns WHERE chat_id = ? ORDER BY turn_index ASC',
                 (chat_id,),
             ).fetchall()
-    except PrivateChatNotFoundError:
+    except (PrivateChatNotFoundError, PrivateChatConflictError):
         raise
     except sqlite3.Error as exc:
         raise PrivateChatStorageError(f'Private chat history could not be read: {exc}') from None
@@ -2547,6 +2790,7 @@ def _persist_exchange_in_conn(
         (chat_id,),
     ).fetchone()
     if chat_row is None:
+        _raise_if_linked_private_chat(conn, chat_id, action='continued')
         raise PrivateChatNotFoundError('That private chat was deleted before the reply finished.')
     if history_provider_updates:
         for prev_turn_id, sanitized_text in history_provider_updates.items():
@@ -2559,14 +2803,19 @@ def _persist_exchange_in_conn(
         (chat_id,),
     ).fetchone()
     base_idx = int(max_row['max_idx']) if max_row is not None else 0
+    prev_asst_row = conn.execute(
+        "SELECT id FROM chat_turns WHERE chat_id = ? AND role = 'assistant' ORDER BY turn_index DESC LIMIT 1",
+        (chat_id,),
+    ).fetchone()
+    prev_asst_id = str(prev_asst_row['id']) if prev_asst_row is not None else None
 
     conn.execute(
         'INSERT INTO chat_turns('
         'id, chat_id, turn_index, role, content, provider_content, provider, model, '
         'requested_model, level, instruction_version, status, finish_reason, request_id, '
         'request_fingerprint, usage_json, cost_usd, cost_basis, outgoing_check_json, '
-        'restore_map_json, tool_calls_json, passage_pointers_json, citation_drafts_json, created_at'
-        ') VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+        'restore_map_json, parent_turn_id, tool_calls_json, passage_pointers_json, citation_drafts_json, created_at'
+        ') VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
         (
             user_turn_id,
             chat_id,
@@ -2588,6 +2837,7 @@ def _persist_exchange_in_conn(
             None,
             user_og_json,
             user_rm_json,
+            prev_asst_id,
             None,
             None,
             None,
@@ -2599,8 +2849,8 @@ def _persist_exchange_in_conn(
         'id, chat_id, turn_index, role, content, provider_content, provider, model, '
         'requested_model, level, instruction_version, status, finish_reason, request_id, '
         'request_fingerprint, usage_json, cost_usd, cost_basis, outgoing_check_json, '
-        'restore_map_json, tool_calls_json, passage_pointers_json, citation_drafts_json, created_at'
-        ') VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+        'restore_map_json, parent_turn_id, tool_calls_json, passage_pointers_json, citation_drafts_json, created_at'
+        ') VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
         (
             asst_turn_id,
             chat_id,
@@ -2622,6 +2872,7 @@ def _persist_exchange_in_conn(
             cost_basis,
             asst_og_json,
             None,
+            user_turn_id,
             tool_calls_json,
             pointers_json,
             citation_drafts_json,
@@ -2683,6 +2934,7 @@ def reconcile_private_chat_journal(
     chat_id: str | None = None,
     *,
     tolerate_sqlite_error: bool = False,
+    _assume_lease_held: bool = False,
 ) -> int:
     """Recover crashed mid-flight private chat continuations into honest interrupted turns.
 
@@ -2731,14 +2983,15 @@ def reconcile_private_chat_journal(
         if not cid or not cont_id or not cont_req_id or not orig_req_id:
             _delete_private_journal_file(path)
             continue
-        if has_active_chat_request(cid, state_dir=state_dir):
+        skip_active = _assume_lease_held and chat_id is not None and cid == chat_id
+        if not skip_active and has_active_chat_request(cid, state_dir=state_dir):
             continue
 
         should_delete = False
         did_recover = False
         try:
             with _chat_store_lock(state_dir):
-                if has_active_chat_request(cid, state_dir=state_dir):
+                if not skip_active and has_active_chat_request(cid, state_dir=state_dir):
                     continue
                 if not _db_exists_for_update(state_dir):
                     should_delete = True
@@ -3560,6 +3813,9 @@ def stream_private_chat_message(
         }
 
     try:
+        from .course_chat import reconcile_chat_link_journals
+
+        reconcile_chat_link_journals(lib, chat_id=clean_chat_id, raise_on_incomplete=True)
         chat_meta, history_entries, next_placeholder_num, conversation_restore = _load_provider_history(
             lib, clean_chat_id
         )
@@ -5491,6 +5747,8 @@ def confirm_chat_selection_suggestion(
                         (clean_chat_id,),
                     ).fetchone()
                 if chat_row is None:
+                    if cleaned_pid is None:
+                        _raise_if_linked_private_chat(conn, clean_chat_id, action='updated')
                     raise PrivateChatNotFoundError('That chat was not found.')
 
                 sugg_row = conn.execute(
@@ -5672,6 +5930,8 @@ def dismiss_chat_selection_suggestion(
                         (clean_chat_id,),
                     ).fetchone()
                 if chat_row is None:
+                    if cleaned_pid is None:
+                        _raise_if_linked_private_chat(conn, clean_chat_id, action='updated')
                     raise PrivateChatNotFoundError('That chat was not found.')
 
                 sugg_row = conn.execute(

@@ -20,6 +20,7 @@ import tempfile
 from typing import Any, Callable, Iterator, Literal, NoReturn, Sequence, TypeVar
 import uuid
 
+from .assistant_chats import validate_assistant_chat_chain_references
 from .chain import (
     build_entry,
     build_head,
@@ -2856,7 +2857,13 @@ class WorkRecordStore:
                 note_states[nid] = 'dismissed'
         return issues
 
-    def _read_chain_only_unlocked(self, record_id: str, record_dir: Path) -> tuple[VerificationResult, list[WorkRecordEntry]]:
+    def _read_chain_only_unlocked(
+        self,
+        record_id: str,
+        record_dir: Path,
+        *,
+        allow_pending_link_incomplete: bool = False,
+    ) -> tuple[VerificationResult, list[WorkRecordEntry]]:
         log_path = record_dir / LOG_FILENAME
         head_path = record_dir / HEAD_FILENAME
         pending_path = record_dir / PENDING_FILENAME
@@ -2871,6 +2878,7 @@ class WorkRecordStore:
             has_head_file=has_head,
             raw_pending_bytes=raw_pending,
             has_pending_file=has_pending,
+            allow_pending_link_incomplete=allow_pending_link_incomplete,
         )
 
     def _verify_active_redactions(
@@ -3173,6 +3181,8 @@ class WorkRecordStore:
         self,
         record_id: str,
         record_dir: Path,
+        *,
+        allow_pending_link_incomplete: bool = False,
     ) -> tuple[
         VerificationResult,
         list[WorkRecordEntry],
@@ -3180,7 +3190,11 @@ class WorkRecordStore:
         dict[tuple[str, str, int | None, str, str, str], tuple[ArchivedConversation | None, str | None, str]],
         dict[tuple[str, str, int, str, str, str, str, str, str, str], tuple[ArchivedAttachment | None, str | None, str]],
     ]:
-        result, parsed = self._read_chain_only_unlocked(record_id, record_dir)
+        result, parsed = self._read_chain_only_unlocked(
+            record_id,
+            record_dir,
+            allow_pending_link_incomplete=allow_pending_link_incomplete,
+        )
         chain_valid = result.valid
         work_note_issues = self._verify_work_notes(parsed)
         conv_issues, conv_cache = self._verify_referenced_conversations_with_cache(parsed)
@@ -3202,8 +3216,18 @@ class WorkRecordStore:
             )
         return result, parsed, chain_valid, conv_cache, att_cache
 
-    def _read_and_verify_unlocked(self, record_id: str, record_dir: Path) -> tuple[VerificationResult, list[WorkRecordEntry]]:
-        result, parsed, _, _, _ = self._read_and_verify_with_cache_unlocked(record_id, record_dir)
+    def _read_and_verify_unlocked(
+        self,
+        record_id: str,
+        record_dir: Path,
+        *,
+        allow_pending_link_incomplete: bool = False,
+    ) -> tuple[VerificationResult, list[WorkRecordEntry]]:
+        result, parsed, _, _, _ = self._read_and_verify_with_cache_unlocked(
+            record_id,
+            record_dir,
+            allow_pending_link_incomplete=allow_pending_link_incomplete,
+        )
         return result, parsed
 
     def _read_and_verify_with_cache_synchronized(
@@ -3263,15 +3287,93 @@ class WorkRecordStore:
         record_dir: Path,
     ) -> tuple[VerificationResult, list[WorkRecordEntry]]:
         """Complete or discard a staged pending append under the exclusive write lock."""
-        verification, parsed = self._read_and_verify_unlocked(record_id, record_dir)
-        if not verification.valid:
-            first_msg = verification.issues[0].message if verification.issues else 'Hash-chain verification failed.'
-            raise WorkRecordIntegrityError(
-                f'Cannot append to tampered work record {record_id!r}: {first_msg}',
-                verification=verification,
+        batch_path = record_dir / BATCH_PENDING_FILENAME
+        has_batch_pending = _lstat_optional(batch_path) is not None
+        queued_entries: list[WorkRecordEntry] = []
+        if has_batch_pending:
+            raw_batch = _read_ordinary_bytes(
+                batch_path,
+                'Work-record pending batch journal',
+                max_bytes=MAX_BATCH_PENDING_BYTES,
             )
+            try:
+                batch_obj = parse_proofread_payload_json(
+                    raw_batch.decode('utf-8'),
+                    label='Work-record pending batch journal',
+                    max_bytes=MAX_BATCH_PENDING_BYTES,
+                )
+            except (UnicodeDecodeError, ValueError) as exc:
+                raise WorkRecordIntegrityError(
+                    f'Pending batch journal for {record_id!r} is malformed: {exc}'
+                ) from exc
+            queued_raw = batch_obj.get('entries') if isinstance(batch_obj, dict) else None
+            if not isinstance(queued_raw, list):
+                raise WorkRecordIntegrityError(
+                    f'Pending batch journal for {record_id!r} is malformed.'
+                )
+            try:
+                for raw_item in queued_raw:
+                    candidate = WorkRecordEntry.from_dict(raw_item)
+                    if candidate.record_id != record_id:
+                        raise ValueError('Pending batch entry belongs to another record.')
+                    queued_entries.append(candidate)
+            except ValueError as exc:
+                raise WorkRecordIntegrityError(
+                    f'Pending batch journal for {record_id!r} is malformed: {exc}'
+                ) from exc
+
+        queued_entry_ids = {entry.entry_id for entry in queued_entries}
+
+        def _incomplete_link_matches_batch(
+            ver: VerificationResult,
+            current_entries: Sequence[WorkRecordEntry],
+            pending_entry_id: str | None = None,
+        ) -> bool:
+            if not (
+                has_batch_pending
+                and queued_entries
+                and bool(ver.issues)
+                and all(iss.code == 'invalid_chat_link_reference' for iss in ver.issues)
+            ):
+                return False
+            if pending_entry_id is not None and pending_entry_id not in queued_entry_ids:
+                return False
+            seen_current = {entry.entry_id for entry in current_entries}
+            simulated = [
+                *current_entries,
+                *(cand for cand in queued_entries if cand.entry_id not in seen_current),
+            ]
+            return len(validate_assistant_chat_chain_references(simulated)) == 0
+
         pending_path = record_dir / PENDING_FILENAME
         has_pending, raw_pending = _read_optional_ordinary_bytes(pending_path, 'Work-record pending append record')
+        pending_entry_id_hint: str | None = None
+        if has_pending and raw_pending is not None:
+            try:
+                _, pending_entry_hint = parse_pending(record_id, raw_pending)
+                pending_entry_id_hint = pending_entry_hint.entry_id
+            except ValueError:
+                pending_entry_id_hint = None
+
+        verification, parsed = self._read_and_verify_unlocked(
+            record_id,
+            record_dir,
+            allow_pending_link_incomplete=has_batch_pending and bool(queued_entries),
+        )
+        if not verification.valid:
+            # An interrupted append_batch of an assistant_chat_linked + linked turns batch can
+            # legitimately leave an intact hash chain (with or without pending.json) whose ONLY
+            # verification issue is an unfinished link batch matching .pending-batch.json.
+            if not _incomplete_link_matches_batch(
+                verification,
+                parsed,
+                pending_entry_id=pending_entry_id_hint,
+            ):
+                first_msg = verification.issues[0].message if verification.issues else 'Hash-chain verification failed.'
+                raise WorkRecordIntegrityError(
+                    f'Cannot append to tampered work record {record_id!r}: {first_msg}',
+                    verification=verification,
+                )
         if has_pending and raw_pending is not None:
             log_path = record_dir / LOG_FILENAME
             head_path = record_dir / HEAD_FILENAME
@@ -3348,35 +3450,31 @@ class WorkRecordStore:
                 _fsync_dir(record_dir)
             pending_path.unlink()
             _fsync_dir(record_dir)
-            verification, parsed = self._read_and_verify_unlocked(record_id, record_dir)
+            verification, parsed = self._read_and_verify_unlocked(
+                record_id,
+                record_dir,
+                allow_pending_link_incomplete=has_batch_pending and bool(queued_entries),
+            )
             if not verification.valid:
-                first_msg = verification.issues[0].message if verification.issues else 'Hash-chain verification failed.'
-                raise WorkRecordIntegrityError(
-                    f'Work record recovery failed for {record_id!r}: {first_msg}',
-                    verification=verification,
-                )
-        batch_path = record_dir / BATCH_PENDING_FILENAME
-        if _lstat_optional(batch_path) is not None:
-            raw_batch = _read_ordinary_bytes(
-                batch_path,
-                'Work-record pending batch journal',
-                max_bytes=MAX_BATCH_PENDING_BYTES,
-            )
-            batch_obj = parse_proofread_payload_json(
-                raw_batch.decode('utf-8'),
-                label='Work-record pending batch journal',
-                max_bytes=MAX_BATCH_PENDING_BYTES,
-            )
-            queued = batch_obj.get('entries') if isinstance(batch_obj, dict) else None
-            if not isinstance(queued, list):
-                raise WorkRecordIntegrityError(
-                    f'Pending batch journal for {record_id!r} is malformed.'
-                )
+                if not _incomplete_link_matches_batch(verification, parsed):
+                    first_msg = verification.issues[0].message if verification.issues else 'Hash-chain verification failed.'
+                    raise WorkRecordIntegrityError(
+                        f'Work record recovery failed for {record_id!r}: {first_msg}',
+                        verification=verification,
+                    )
+        if has_batch_pending:
             seen_ids = {entry.entry_id for entry in parsed}
             cur_parsed = list(parsed)
-            cur_verification = verification
-            for raw_item in queued:
-                candidate = WorkRecordEntry.from_dict(raw_item)
+            cur_verification = VerificationResult(
+                record_id=record_id,
+                valid=True,
+                status='valid',
+                entry_count=len(cur_parsed),
+                head_seq=cur_parsed[-1].seq if cur_parsed else 0,
+                head_hash=cur_parsed[-1].content_hash if cur_parsed else GENESIS_HASH,
+                issues=(),
+            )
+            for candidate in queued_entries:
                 if candidate.entry_id in seen_ids:
                     continue
                 appended = self._append_entry_unlocked(
@@ -3407,7 +3505,13 @@ class WorkRecordStore:
                 )
             batch_path.unlink()
             _fsync_dir(record_dir)
-            verification, parsed = cur_verification, cur_parsed
+            verification, parsed = self._read_and_verify_unlocked(record_id, record_dir)
+            if not verification.valid:
+                first_msg = verification.issues[0].message if verification.issues else 'Hash-chain verification failed.'
+                raise WorkRecordIntegrityError(
+                    f'Work record batch recovery failed for {record_id!r}: {first_msg}',
+                    verification=verification,
+                )
         return verification, parsed
 
     def recover(self, record_id: str) -> VerificationResult:
@@ -4046,6 +4150,10 @@ class WorkRecordStore:
                 seen_ids.add(candidate.entry_id)
                 sim_head = candidate.content_hash
                 prebuilt.append(candidate)
+
+            chat_ref_issues = validate_assistant_chat_chain_references([*cur_parsed, *prebuilt])
+            if chat_ref_issues:
+                raise ValueError(str(chat_ref_issues[0]['message']))
 
             batch_payload = {'schema_version': SCHEMA_VERSION, 'entries': [item.to_dict() for item in prebuilt]}
             validate_json_depth_and_utf8(batch_payload, 'Work-record pending batch journal')

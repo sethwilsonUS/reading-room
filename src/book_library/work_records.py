@@ -2275,10 +2275,10 @@ def record_project_entry(
             f"Entry type {cleaned_type!r} cannot be added manually via add-entry; "
             'record outgoing-check events through the outgoing-text check service instead.'
         )
-    if cleaned_type in ('assistant_chat_user_turn', 'assistant_chat_assistant_turn'):
+    if cleaned_type in ('assistant_chat_linked', 'assistant_chat_user_turn', 'assistant_chat_assistant_turn'):
         raise ValueError(
             f"Entry type {cleaned_type!r} cannot be added manually via add-entry; "
-            'assistant chat turns are recorded automatically by project chats.'
+            'assistant chat links and turns are recorded automatically by Reading Room chats.'
         )
     recorded = record_project_activity(
         lib,
@@ -4612,6 +4612,78 @@ def list_work_record_conversations(lib, *, project_id: str | None = None) -> dic
         'project_id': project['id'],
         'project_title': project['title'],
         'available_conversations': available,
+    }
+
+
+def evaluate_course_chat_retention(
+    course: dict[str, Any],
+    *,
+    today: dt.date | None = None,
+) -> dict[str, Any]:
+    """Evaluate course-chat deletion protection by reusing the Course's ``retain_until`` governance.
+
+    Course chats are kept privately and protected from deletion while the course's
+    configured retention period is active OR while no retention end date has been
+    set yet. Unlinked course chats become deletable (after confirmation) only once
+    the course's ``retain_until`` calendar date has elapsed (``today > retain_until``).
+    Course chats are never deleted automatically.
+    """
+    if today is not None and (not isinstance(today, dt.date) or isinstance(today, dt.datetime)):
+        raise ValueError('Evaluation date must be a calendar date.')
+    current_date = today if today is not None else dt.date.today()
+    retain_until = course.get('retain_until')
+    if isinstance(retain_until, str) and retain_until.strip():
+        from .projects import _clean_optional_date
+
+        cleaned_date = _clean_optional_date(retain_until, 'Course retention date')
+        assert cleaned_date is not None
+        retain_date = dt.date.fromisoformat(cleaned_date)
+        if current_date <= retain_date:
+            return {
+                'retain_until': cleaned_date,
+                'evaluated_date': current_date.isoformat(),
+                'window_state': 'active',
+                'deletion_blocked': True,
+                'block_code': 'course_retention_active',
+                'block_reason': (
+                    f'Course chats cannot be deleted during this course’s retention period '
+                    f'(through {cleaned_date}). Unlinked course chats can be deleted after {cleaned_date} passes.'
+                ),
+                'status_summary': (
+                    f'Course chats are protected from deletion through {cleaned_date} '
+                    '(inside this course’s retention window; never deleted automatically).'
+                ),
+                'auto_delete': False,
+            }
+        return {
+            'retain_until': cleaned_date,
+            'evaluated_date': current_date.isoformat(),
+            'window_state': 'elapsed',
+            'deletion_blocked': False,
+            'block_code': None,
+            'block_reason': '',
+            'status_summary': (
+                f'This course’s retention period ended on {cleaned_date}. '
+                'Unlinked course chats can now be deleted after explicit confirmation (never deleted automatically).'
+            ),
+            'auto_delete': False,
+        }
+
+    return {
+        'retain_until': None,
+        'evaluated_date': current_date.isoformat(),
+        'window_state': 'unset',
+        'deletion_blocked': True,
+        'block_code': 'course_retention_unset',
+        'block_reason': (
+            'Course chats stay protected from deletion until a “Retain work records until” end date '
+            'is set on this course and that date passes.'
+        ),
+        'status_summary': (
+            'No retention end date is set on this course yet, so course chats stay protected from deletion. '
+            'Set “Retain work records until” in Course details to mark when the term and appeal window ends.'
+        ),
+        'auto_delete': False,
     }
 
 

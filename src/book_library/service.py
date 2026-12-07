@@ -3416,8 +3416,28 @@ class Library:
         citation_style=None,
         work_record_enabled=None,
         retain_until=None,
+        link_chat_ids=(),
+        request_id=None,
         producer='reading_room',
     ):
+        if link_chat_ids:
+            from .assistant.course_chat import create_project_with_linked_chats
+            return create_project_with_linked_chats(
+                self,
+                title=title,
+                course_id=course_id,
+                description=description,
+                ai_policy=ai_policy,
+                ai_policy_restrictions=ai_policy_restrictions,
+                ai_activity_rules=ai_activity_rules,
+                ai_activity_rule_updates=ai_activity_rule_updates,
+                citation_style=citation_style,
+                work_record_enabled=work_record_enabled,
+                retain_until=retain_until,
+                link_chat_ids=link_chat_ids,
+                request_id=request_id,
+                producer=producer,
+            )
         from .work_records import create_project_with_work_record
         return create_project_with_work_record(
             self,
@@ -3431,6 +3451,68 @@ class Library:
             citation_style=citation_style,
             work_record_enabled=work_record_enabled,
             retain_until=retain_until,
+            producer=producer,
+        )
+
+    def list_course_chats(self, course_id):
+        from .assistant.course_chat import list_course_chats
+        return list_course_chats(self, course_id)
+
+    def create_course_chat(self, course_id, *, title=None, level=None):
+        from .assistant.course_chat import create_course_chat
+        return create_course_chat(self, course_id, title=title, level=level)
+
+    def delete_course_chat(self, course_id, chat_id, *, confirmed=False, today=None):
+        from .assistant.course_chat import delete_course_chat
+        return delete_course_chat(self, course_id, chat_id, confirmed=confirmed, today=today)
+
+    def link_chat_to_project(
+        self,
+        chat_id,
+        project_id,
+        *,
+        expected_source_kind=None,
+        expected_course_id=None,
+        request_id=None,
+    ):
+        from .assistant.course_chat import link_chat_to_project
+        return link_chat_to_project(
+            self,
+            chat_id,
+            project_id,
+            expected_source_kind=expected_source_kind,
+            expected_course_id=expected_course_id,
+            request_id=request_id,
+        )
+
+    def start_project_from_chat(
+        self,
+        chat_id,
+        *,
+        title,
+        course_id=None,
+        description='',
+        ai_policy='',
+        work_record_enabled=None,
+        retain_until=None,
+        expected_source_kind=None,
+        expected_course_id=None,
+        request_id=None,
+        producer='reading_room',
+    ):
+        from .assistant.course_chat import start_project_from_chat
+        return start_project_from_chat(
+            self,
+            chat_id,
+            title=title,
+            course_id=course_id,
+            description=description,
+            ai_policy=ai_policy,
+            work_record_enabled=work_record_enabled,
+            retain_until=retain_until,
+            expected_source_kind=expected_source_kind,
+            expected_course_id=expected_course_id,
+            request_id=request_id,
             producer=producer,
         )
 

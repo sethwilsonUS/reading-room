@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import {
@@ -147,6 +147,11 @@ function makeWorkspace(overrides: Partial<ChatWorkspaceData> = {}): ChatWorkspac
         updated_at: '2026-12-07T14:00:00+00:00',
       },
     ],
+    linked_chats: [],
+    linkable_projects: [],
+    linkable_courses: [],
+    projects_unavailable: false,
+    projects_error: '',
     active_chat: null,
     chats_unavailable: false,
     chats_error: '',
@@ -2023,5 +2028,323 @@ describe('ChatPage', () => {
     expect(
       screen.getByText('Brand new follow-up answer that must stay visible.'),
     ).toBeInTheDocument();
+  });
+
+  it('shows linked private chats as non-deletable and opens keyboard-operable Start-project and Link dialogs', async () => {
+    const active = makeChatDetail({
+      id: CHAT_ID_1,
+      title: 'Private brainstorm',
+      turns: [
+        makeTurn({ id: 'turn_p1', turn_index: 1, role: 'user', content: 'Early idea.' }),
+        makeTurn({ id: 'turn_p2', turn_index: 2, role: 'assistant', content: 'Helpful response.' }),
+      ],
+    });
+    const ws = makeWorkspace({
+      chats: [
+        {
+          id: CHAT_ID_1,
+          home_kind: 'private',
+          title: 'Private brainstorm',
+          title_custom: true,
+          level: 'everyday',
+          level_label: 'Everyday',
+          turn_count: 2,
+          belongs_to_work_record: false,
+          deletable: true,
+          created_at: '2026-12-07T15:14:00+00:00',
+          updated_at: '2026-12-07T15:15:00+00:00',
+        },
+      ],
+      linked_chats: [
+        {
+          id: CHAT_ID_2,
+          origin_home_kind: 'private',
+          source_course_id: null,
+          title: 'Locked private chat',
+          level: 'everyday',
+          level_label: 'Everyday',
+          turn_count: 4,
+          linked_project_id: 'project_locked_1',
+          linked_project_title: 'Locked Project Paper',
+          linked_at: '2026-12-07T14:00:00+00:00',
+          link_entry_id: 'wre_link_9',
+          started_project_from_chat: true,
+          work_record_recorded: true,
+          deletable: false,
+          delete_blocked_reason: 'Linked to Locked Project Paper.',
+          created_at: '2026-12-07T13:00:00+00:00',
+          updated_at: '2026-12-07T14:00:00+00:00',
+        },
+      ],
+      linkable_projects: [
+        {
+          id: 'project_target_1',
+          title: 'Harbor Logistics Paper',
+          course_id: null,
+          course_title: null,
+          work_record_enabled: true,
+        },
+      ],
+      linkable_courses: [{ id: 'course_1', title: 'Maritime Seminar', term: 'Fall 2026' }],
+      active_chat: active,
+    });
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === '/api/ui/bootstrap') return jsonResponse({ csrf: 'a'.repeat(64) });
+        if (url === '/api/chat') return jsonResponse(ws);
+        if (url === `/api/chat/${CHAT_ID_1}`) return jsonResponse(active);
+        throw new Error(`Unexpected fetch: ${url}`);
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderChat(`/chat/${CHAT_ID_1}`);
+    await screen.findByText('Helpful response.');
+
+    // Unlinked private chat keeps Delete; linked private chat appears in Linked section with NO delete button.
+    expect(screen.getByRole('button', { name: 'Delete Private brainstorm' })).toBeInTheDocument();
+    expect(screen.getByText('Locked private chat')).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: /Delete Locked private chat/i }),
+    ).not.toBeInTheDocument();
+
+    // Escape closes Start-project dialog and restores focus to trigger button.
+    const startBtn = screen.getByRole('button', { name: 'Start a project from this chat' });
+    await user.click(startBtn);
+    const startDialog = screen.getByRole('dialog', { name: 'Start a project from this chat' });
+    expect(within(startDialog).getByText(/can no longer be deleted/i)).toBeInTheDocument();
+    fireEvent.keyDown(startDialog, { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    await waitFor(() => expect(startBtn).toHaveFocus());
+
+    // Link dialog lists active projects and returns focus on Escape.
+    const linkBtn = screen.getByRole('button', { name: 'Link to a project…' });
+    await user.click(linkBtn);
+    const linkDialog = screen.getByRole('dialog', { name: 'Link this chat to a project' });
+    expect(
+      within(linkDialog).getByRole('option', { name: /Harbor Logistics Paper/i }),
+    ).toBeInTheDocument();
+    fireEvent.keyDown(linkDialog, { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    await waitFor(() => expect(linkBtn).toHaveFocus());
+  });
+
+  it('keeps focus on Start-project title input when switching from empty-project Link dialog on ChatPage', async () => {
+    const active = makeChatDetail({
+      turn_count: 2,
+      turns: [
+        makeTurn({ id: 'turn_p1', turn_index: 1, role: 'user', content: 'Private seed idea.' }),
+        makeTurn({ id: 'turn_p2', turn_index: 2, role: 'assistant', content: 'Helpful response.' }),
+      ],
+    });
+    const ws = makeWorkspace({
+      chats: [
+        {
+          id: CHAT_ID_1,
+          home_kind: 'private',
+          title: 'Private brainstorm',
+          title_custom: true,
+          level: 'everyday',
+          level_label: 'Everyday',
+          turn_count: 2,
+          belongs_to_work_record: false,
+          deletable: true,
+          created_at: '2026-12-07T15:14:00+00:00',
+          updated_at: '2026-12-07T15:15:00+00:00',
+        },
+      ],
+      linkable_projects: [],
+      linkable_courses: [{ id: 'course_1', title: 'Maritime Seminar', term: 'Fall 2026' }],
+      active_chat: active,
+    });
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === '/api/ui/bootstrap') return jsonResponse({ csrf: 'a'.repeat(64) });
+        if (url === '/api/chat') return jsonResponse(ws);
+        if (url === `/api/chat/${CHAT_ID_1}`) return jsonResponse(active);
+        throw new Error(`Unexpected fetch: ${url}`);
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderChat(`/chat/${CHAT_ID_1}`);
+    await screen.findByText('Helpful response.');
+
+    const linkBtn = screen.getByRole('button', { name: 'Link to a project…' });
+    await user.click(linkBtn);
+    const linkDialog = screen.getByRole('dialog', { name: 'Link this chat to a project' });
+    await user.click(
+      within(linkDialog).getByRole('button', { name: 'Start a project from this chat' }),
+    );
+
+    const startDialog = await screen.findByRole('dialog', {
+      name: 'Start a project from this chat',
+    });
+    const titleInput = within(startDialog).getByLabelText('Project title');
+    await waitFor(() => expect(titleInput).toHaveFocus());
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    expect(titleInput).toHaveFocus();
+  });
+
+  it('disables link triggers while another private chat is loading and pins the open dialog target across chat updates', async () => {
+    const chatA = makeChatDetail({
+      id: CHAT_ID_1,
+      title: 'Private Alpha',
+      turn_count: 2,
+      turns: [
+        makeTurn({ id: 'turn_pa1', turn_index: 1, role: 'user', content: 'Alpha seed.' }),
+        makeTurn({ id: 'turn_pa2', turn_index: 2, role: 'assistant', content: 'Alpha reply.' }),
+      ],
+    });
+    const chatB = makeChatDetail({
+      id: CHAT_ID_2,
+      title: 'Private Beta',
+      turn_count: 0,
+      turns: [],
+    });
+    const ws = makeWorkspace({
+      chats: [
+        {
+          id: CHAT_ID_1,
+          home_kind: 'private',
+          title: 'Private Alpha',
+          title_custom: true,
+          level: 'everyday',
+          level_label: 'Everyday',
+          turn_count: 2,
+          belongs_to_work_record: false,
+          deletable: true,
+          created_at: '2026-12-07T15:14:00+00:00',
+          updated_at: '2026-12-07T15:15:00+00:00',
+        },
+        {
+          id: CHAT_ID_2,
+          home_kind: 'private',
+          title: 'Private Beta',
+          title_custom: true,
+          level: 'everyday',
+          level_label: 'Everyday',
+          turn_count: 0,
+          belongs_to_work_record: false,
+          deletable: true,
+          created_at: '2026-12-07T15:16:00+00:00',
+          updated_at: '2026-12-07T15:16:00+00:00',
+        },
+      ],
+      linkable_projects: [
+        {
+          id: 'proj_target_1',
+          title: 'Harbor Logistics Paper',
+          course_id: null,
+          course_title: null,
+          work_record_enabled: true,
+        },
+      ],
+      linkable_courses: [],
+      active_chat: chatA,
+    });
+
+    let resolveChatB: ((res: Response) => void) | null = null;
+    const linkRequestUrls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/ui/bootstrap') return jsonResponse({ csrf: 'a'.repeat(64) });
+        if (url === '/api/chat') return jsonResponse(ws);
+        if (url === `/api/chat/${CHAT_ID_1}` && (!init?.method || init.method === 'GET')) {
+          return jsonResponse(chatA);
+        }
+        if (url === `/api/chat/${CHAT_ID_2}` && (!init?.method || init.method === 'GET')) {
+          return await new Promise<Response>((resolve) => {
+            resolveChatB = resolve;
+          });
+        }
+        if (url.endsWith('/link') && init?.method === 'POST') {
+          linkRequestUrls.push(url);
+          return jsonResponse({
+            ok: true,
+            project_id: 'proj_target_1',
+            project_title: 'Harbor Logistics Paper',
+            course_id: null,
+            work_record_enabled: true,
+            replayed: false,
+            link: {
+              chat_id: CHAT_ID_1,
+              project_id: 'proj_target_1',
+              source_home_kind: 'private',
+              source_course_id: null,
+              linked_at: '2026-12-07T16:00:00Z',
+              started_project_from_chat: false,
+              work_record_recorded: true,
+              link_entry_id: 'wre_link_priv_pinned',
+              link_entry_seq: 2,
+              linked_turn_count: 2,
+              replayed: false,
+            },
+            chat: {
+              id: CHAT_ID_1,
+              home_kind: 'project',
+              origin_home_kind: 'private',
+              project_id: 'proj_target_1',
+              linked_from_course_id: null,
+              linked_from_course_title: null,
+              linked_at: '2026-12-07T16:00:00Z',
+              link_entry_id: 'wre_link_priv_pinned',
+              started_project_from_chat: false,
+              title: 'Private Alpha',
+              title_custom: true,
+              level: 'everyday',
+              level_label: 'Everyday',
+              turn_count: 2,
+              latest_path_turn_count: 2,
+              recorded_turn_count: 2,
+              branch_count: 0,
+              work_record_enabled: true,
+              belongs_to_work_record: true,
+              deletable: false,
+              delete_blocked_reason: 'Recorded in work record.',
+              created_at: chatA.created_at,
+              updated_at: chatA.updated_at,
+              turns: [],
+              all_turns: [],
+              latest_path_turn_ids: [],
+            },
+            message: 'Linked Private Alpha whole into Harbor Logistics Paper.',
+          });
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderChat(`/chat/${CHAT_ID_1}`);
+    await screen.findByText('Alpha reply.');
+
+    // Open Link dialog on Chat A, then switch route to Chat B while dialog is open.
+    await user.click(screen.getByRole('button', { name: 'Link to a project…' }));
+    const linkDialog = screen.getByRole('dialog', { name: 'Link this chat to a project' });
+    expect(within(linkDialog).getByText(/Private Alpha/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('link', { name: /Private Beta/i }));
+    await waitFor(() => expect(resolveChatB).not.toBeNull());
+    expect(screen.getByRole('button', { name: 'Link to a project…' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Start a project from this chat' })).toBeDisabled();
+
+    // Finish loading Chat B underneath the open dialog.
+    resolveChatB!(jsonResponse(chatB));
+    await screen.findByRole('heading', { level: 2, name: 'Private Beta' });
+
+    // Confirming still targets pinned Chat A!
+    expect(within(linkDialog).getByText(/Private Alpha/)).toBeInTheDocument();
+    await user.click(within(linkDialog).getByRole('button', { name: 'Link whole chat' }));
+
+    await waitFor(() => expect(linkRequestUrls).toEqual([`/api/chat/${CHAT_ID_1}/link`]));
   });
 });

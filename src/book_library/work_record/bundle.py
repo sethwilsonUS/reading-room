@@ -148,6 +148,8 @@ _ISSUE_CAUSE_MAP: dict[str, str] = {
     'duplicate_entry_id': 'altered',
     'duplicate_chat_turn_id': 'altered',
     'invalid_chat_turn_reference': 'altered',
+    'duplicate_chat_link': 'altered',
+    'invalid_chat_link_reference': 'altered',
     'entry_hash_mismatch': 'altered',
     'head_count_mismatch': 'missing',
     'head_hash_mismatch': 'altered',
@@ -228,6 +230,8 @@ _CHAIN_ISSUE_CODES: frozenset[str] = frozenset({
     'duplicate_entry_id',
     'duplicate_chat_turn_id',
     'invalid_chat_turn_reference',
+    'duplicate_chat_link',
+    'invalid_chat_link_reference',
     'entry_hash_mismatch',
     'head_count_mismatch',
     'head_hash_mismatch',
@@ -1025,8 +1029,13 @@ def _render_bundle_markdown(
         f'(adopted: {proof_totals["adopted"]}, rejected: {proof_totals["rejected"]}, '
         f'rewritten: {proof_totals["rewritten"]}, ambiguous: {proof_totals["ambiguous"]}, '
         f'pending/unreconciled: {proof_totals["pending"]}), {proof_totals["comments"]} substantive comment(s)',
-        f'- **Project assistant chats (recorded live):** {assistant_chats_state["chat_count"]} chat(s), '
-        f'{assistant_chats_state["total_turns"]} total turn(s) '
+        f'- **Project assistant chats:** {assistant_chats_state["chat_count"]} chat(s)'
+        + (
+            f' ({assistant_chats_state["linked_chat_count"]} linked after the fact)'
+            if assistant_chats_state.get('linked_chat_count')
+            else ''
+        )
+        + f', {assistant_chats_state["total_turns"]} total turn(s) '
         f'({assistant_chats_state["branch_event_count"]} branch event(s), '
         f'{assistant_chats_state["interrupted_or_failed_count"]} stopped/failed/interrupted'
         + (
@@ -1805,8 +1814,14 @@ def _render_bundle_html(
             f'pending: {proof_totals["pending"]})',
         ),
         (
-            'Project assistant chats (recorded live)',
-            f'{assistant_chats_state["chat_count"]} chat(s), {assistant_chats_state["total_turns"]} total turn(s) '
+            'Project assistant chats',
+            f'{assistant_chats_state["chat_count"]} chat(s)'
+            + (
+                f' ({assistant_chats_state["linked_chat_count"]} linked after the fact)'
+                if assistant_chats_state.get('linked_chat_count')
+                else ''
+            )
+            + f', {assistant_chats_state["total_turns"]} total turn(s) '
             f'({assistant_chats_state["branch_event_count"]} branch event(s), '
             f'{assistant_chats_state["interrupted_or_failed_count"]} stopped/failed/interrupted'
             + (

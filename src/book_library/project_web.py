@@ -5,8 +5,17 @@ import json
 from typing import Any
 
 from fastapi import HTTPException, Query, Request
+from starlette.concurrency import run_in_threadpool
 
 from .ai_policy import ACTIVITY_RULE_KEYS, reject_json_constant, validate_json_depth
+from .assistant.chat import (
+    PrivateChatConflictError,
+    PrivateChatError,
+    PrivateChatNotFoundError,
+    PrivateChatStorageError,
+    validate_chat_id,
+)
+from .assistant.course_chat import list_course_chats, list_unlinked_course_chats_by_course
 from .projects import (
     MAX_AI_POLICY,
     MAX_DESCRIPTION,
@@ -19,6 +28,20 @@ from .projects import (
     ProjectNotFoundError,
     _clean_multiline,
 )
+from .work_record.models import WorkRecordIntegrityError
+from .work_records import evaluate_course_chat_retention
+
+_PARTIAL_LINK_FORM_KEYS = frozenset({
+    'turn_ids',
+    'selected_turn_ids',
+    'selected_turns',
+    'partial',
+    'turn_indices',
+    'only_turns',
+    'turns',
+    'from_turn_id',
+    'to_turn_id',
+})
 
 
 PROJECTS_UNAVAILABLE_MESSAGE = (
@@ -127,10 +150,45 @@ def register_project_routes(app, library, page, form, call, identifier):
         show_archived = data.get('show_archived', '').strip().lower() == 'true'
         return target, show_archived
 
+    def parse_link_chat_ids(data: dict[str, str]) -> list[str]:
+        for key in _PARTIAL_LINK_FORM_KEYS:
+            if key in data and str(data.get(key) or '').strip():
+                raise HTTPException(
+                    400,
+                    'Selected turns can never be linked. Linking always attaches whole course chats.',
+                )
+        raw = data.get('link_chat_ids', '')
+        if not raw or not raw.strip():
+            return []
+        seen: set[str] = set()
+        result: list[str] = []
+        for token in raw.replace(',', '\n').splitlines():
+            item = token.strip()
+            if not item:
+                continue
+            try:
+                cid = validate_chat_id(item)
+            except PrivateChatError as exc:
+                raise HTTPException(400, str(exc)) from None
+            if cid not in seen:
+                seen.add(cid)
+                result.append(cid)
+        if len(result) > 100:
+            raise HTTPException(400, 'Please select 100 or fewer course chats to link at once.')
+        return result
+
     async def render_index(request: Request, *, show_archived: bool = False, message: str = '', error: str = ''):
         courses = await call('list_courses', include_archived=show_archived)
         projects = await call('list_projects', include_archived=show_archived)
         active_courses = [c for c in courses if not c.get('archived')] if show_archived else courses
+        course_chats_by_course: dict[str, list[dict[str, Any]]] = {}
+        course_chats_unavailable = False
+        course_chats_error = ''
+        try:
+            course_chats_by_course = await run_in_threadpool(list_unlinked_course_chats_by_course, library)
+        except (PrivateChatStorageError, OSError, ValueError) as exc:
+            course_chats_unavailable = True
+            course_chats_error = str(exc)
         return page(
             request,
             'projects.html',
@@ -139,6 +197,9 @@ def register_project_routes(app, library, page, form, call, identifier):
             courses=courses,
             projects=projects,
             active_courses=active_courses,
+            course_chats_by_course=course_chats_by_course,
+            course_chats_unavailable=course_chats_unavailable,
+            course_chats_error=course_chats_error,
             show_archived=show_archived,
             message=message,
             error=error,
@@ -150,6 +211,18 @@ def register_project_routes(app, library, page, form, call, identifier):
         except ProjectNotFoundError as exc:
             raise HTTPException(404, str(exc)) from None
         projects = await call('list_projects', course_id=course['id'], include_archived=True)
+        course_chat_retention = evaluate_course_chat_retention(course)
+        course_chats: list[dict[str, Any]] = []
+        linked_course_chats: list[dict[str, Any]] = []
+        course_chats_unavailable = False
+        course_chats_error = ''
+        try:
+            listed = await run_in_threadpool(list_course_chats, library, course['id'], include_linked=True)
+            assert isinstance(listed, tuple)
+            course_chats, linked_course_chats = listed
+        except (PrivateChatStorageError, PrivateChatError, OSError, ValueError) as exc:
+            course_chats_unavailable = True
+            course_chats_error = str(exc)
         return page(
             request,
             'course.html',
@@ -157,6 +230,11 @@ def register_project_routes(app, library, page, form, call, identifier):
             nav='projects',
             course=course,
             projects=projects,
+            course_chats=course_chats,
+            linked_course_chats=linked_course_chats,
+            course_chat_retention=course_chat_retention,
+            course_chats_unavailable=course_chats_unavailable,
+            course_chats_error=course_chats_error,
             message=message,
             error=error,
         )
@@ -199,9 +277,13 @@ def register_project_routes(app, library, page, form, call, identifier):
     async def run_mutation(method: str, *args: Any, **kwargs: Any) -> Any:
         try:
             return await call(method, *args, **kwargs)
-        except ProjectNotFoundError as exc:
+        except (ProjectNotFoundError, PrivateChatNotFoundError) as exc:
             raise HTTPException(404, str(exc)) from None
-        except ValueError as exc:
+        except (PrivateChatConflictError, WorkRecordIntegrityError) as exc:
+            raise HTTPException(409, str(exc)) from None
+        except PrivateChatStorageError as exc:
+            raise HTTPException(500, str(exc)) from None
+        except (PrivateChatError, ValueError) as exc:
             raise HTTPException(400, str(exc)) from None
 
     # ------------------------------------------------------------------
@@ -267,6 +349,7 @@ def register_project_routes(app, library, page, form, call, identifier):
         else:
             raw_course = data.get('course_id', '').strip()
             course_id = identifier(raw_course) if raw_course else None
+        link_chat_ids = parse_link_chat_ids(data)
         created = await run_mutation(
             'create_project',
             title=title,
@@ -278,12 +361,19 @@ def register_project_routes(app, library, page, form, call, identifier):
             citation_style=citation_style,
             work_record_enabled=work_record_enabled,
             retain_until=retain_until,
+            link_chat_ids=link_chat_ids,
         )
         wr_label = 'work record on' if created.get('work_record_enabled') else 'work record off'
+        linked_cnt = len(created.get('linked_chats') or [])
+        link_suffix = (
+            f' and linked {linked_cnt} course {"chat" if linked_cnt == 1 else "chats"} whole'
+            if linked_cnt > 0
+            else ''
+        )
         return await render_index(
             request,
             show_archived=show_archived,
-            message=f"Created project “{created['title']}” ({wr_label}).",
+            message=f"Created project “{created['title']}” ({wr_label}){link_suffix}.",
         )
 
     # ------------------------------------------------------------------
@@ -399,6 +489,7 @@ def register_project_routes(app, library, page, form, call, identifier):
         data = await form(request)
         activity_rules, activity_updates = parse_activity_rules(data)
         citation_style = parse_raw_bounded(data['citation_style'], 80) if 'citation_style' in data else None
+        link_chat_ids = parse_link_chat_ids(data)
         created = await run_mutation(
             'create_project',
             title=clean(data.get('title', ''), MAX_TITLE),
@@ -409,11 +500,18 @@ def register_project_routes(app, library, page, form, call, identifier):
             ai_activity_rule_updates=activity_updates,
             citation_style=citation_style,
             retain_until=clean(data.get('retain_until', ''), 20) or None,
+            link_chat_ids=link_chat_ids,
+        )
+        linked_cnt = len(created.get('linked_chats') or [])
+        link_suffix = (
+            f' and linked {linked_cnt} course {"chat" if linked_cnt == 1 else "chats"} whole'
+            if linked_cnt > 0
+            else ''
         )
         return await render_course(
             request,
             identifier(course_id),
-            message=f"Created project “{created['title']}” in this course.",
+            message=f"Created project “{created['title']}” in this course{link_suffix}.",
         )
 
     # ------------------------------------------------------------------
@@ -526,7 +624,27 @@ def register_project_routes(app, library, page, form, call, identifier):
             course = await call('course', identifier(course_id), with_holdings=with_holdings)
         except ProjectNotFoundError as exc:
             raise HTTPException(404, str(exc)) from None
-        return {**course, 'projects': await call('list_projects', course_id=course['id'], include_archived=True)}
+        course_chat_retention = evaluate_course_chat_retention(course)
+        course_chats: list[dict[str, Any]] = []
+        linked_course_chats: list[dict[str, Any]] = []
+        course_chats_unavailable = False
+        course_chats_error = ''
+        try:
+            listed = await run_in_threadpool(list_course_chats, library, course['id'], include_linked=True)
+            assert isinstance(listed, tuple)
+            course_chats, linked_course_chats = listed
+        except (PrivateChatStorageError, PrivateChatError, OSError, ValueError) as exc:
+            course_chats_unavailable = True
+            course_chats_error = str(exc)
+        return {
+            **course,
+            'projects': await call('list_projects', course_id=course['id'], include_archived=True),
+            'course_chats': course_chats,
+            'linked_course_chats': linked_course_chats,
+            'course_chat_retention': course_chat_retention,
+            'course_chats_unavailable': course_chats_unavailable,
+            'course_chats_error': course_chats_error,
+        }
 
     @app.get('/api/projects')
     async def api_projects(
