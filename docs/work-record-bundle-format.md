@@ -11,7 +11,7 @@ Everyday UI copy, CLI help text, and the no-install browser verifier use plain-l
 | Plain-language name (UI / everyday docs) | Technical / wire name (v1 format & legacy CLI) | Wire & CLI details |
 | --- | --- | --- |
 | **Record stamp** (labeled **work record reference** in the app) | Record fingerprint | Single-line `RRFP1 rec=... seq=... sha256=... utc=...`, entry type `record_fingerprint_shared`, manifest field `post_seal_fingerprint`, CLI `work-record stamp` (alias of `work-record fingerprint`) |
-| **Record packet** | Submission / export bundle | `bundle_format_version = 1`, `manifest.json`, `index.html`, `index.md`, `attachments/`, `submitted/`, wire cause `not in this bundle`, CLI `work-record export-packet` / `verify-packet` (aliases of `export-bundle` / `verify-bundle`) |
+| **Record packet** | Submission / export bundle | `bundle_format_version = 1`, `manifest.json`, `index.html`, `index.md`, `how-to-check.html`, `attachments/`, `submitted/`, wire cause `not in this bundle`, CLI `work-record export-packet` / `verify-packet` (aliases of `export-bundle` / `verify-bundle`) |
 | **Ready-to-submit check** | Pre-submission check | Entry types `pre_submission_check`, `pre_submission_acknowledged`, `pre_submission_acknowledgment_revoked`, CLI `work-record ready-to-submit-check` / `acknowledge-ready-to-submit` / `unacknowledge-ready-to-submit` (aliases of `pre-submission-check` / `acknowledge-pre-submission` / `unacknowledge-pre-submission`) |
 
 ## 1. Canonical JSON serialization and number rules
@@ -133,16 +133,17 @@ An exported submission bundle (`.zip` or directory) contains:
 submission-bundle-<slug>/
   index.html                             # Self-contained report (Part 1 summary -> Part 2 appendix; 0 <script> tags)
   index.md                               # Matching Markdown report in the same Part 1 -> Part 2 order
+  how-to-check.html                      # Plain-language "How to check" guide explaining the work record reference (0 <script> tags)
   manifest.json                          # Data-only machine-readable manifest (v1)
   attachments/<attachment_id>/<filename> # Unredacted Evidence attachment files
   submitted/<submission_id>/<filename>   # Unredacted sealed .docx or .pdf copy (when attached)
 ```
 
 Bundle safety invariants:
-- `index.html` contains **zero `<script>` tags**, zero external URLs (`http://`, `https://`, `//`, CSS `url()`/`@import`), allowed semantic tags/attributes only, and `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">`.
-- The standalone interactive verifier ([`examples/work-record-verifier.html`](../examples/work-record-verifier.html)) is shipped in this repository for recipients to open locally via `file://` and is **never** included inside exported bundles.
+- `index.html` and `how-to-check.html` contain **zero `<script>` tags**, zero external URLs (`http://`, `https://`, `//`, CSS `url()`/`@import`), allowed semantic tags/attributes only, and `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">`.
+- The standalone interactive verifier ([`examples/work-record-verifier.html`](../examples/work-record-verifier.html)) is shipped in this repository (and downloadable separately from the **Finish and submit** page) for recipients to open locally via `file://` and is **never** included inside exported bundles.
 - No symbolic links or directory traversal segments (`..`, `\`, leading `/`) are allowed in directories or `.zip` archives.
-- Every file other than `manifest.json` is listed in `manifest.files` (`path`, `role`, `media_type`, `byte_size`, `sha256`), and both `index.html` and `index.md` are required. No unindexed stray files are permitted.
+- Every file other than `manifest.json` is listed in `manifest.files` (`path`, `role`, `media_type`, `byte_size`, `sha256`), and both `index.html` and `index.md` are required (`how-to-check.html` has `role: "how_to_check"` and is produced on all new exports while remaining optional in v1 readers for backward compatibility with earlier v1 bundles). No unindexed stray files are permitted.
 
 ## 6. Redacted material in exported bundles
 

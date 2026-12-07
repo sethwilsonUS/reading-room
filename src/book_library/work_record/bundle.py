@@ -109,6 +109,7 @@ from .submission import derive_submission_seals
 BUNDLE_MANIFEST_FILENAME = 'manifest.json'
 BUNDLE_HTML_FILENAME = 'index.html'
 BUNDLE_MARKDOWN_FILENAME = 'index.md'
+BUNDLE_HOW_TO_CHECK_FILENAME = 'how-to-check.html'
 ATTACHMENTS_BUNDLE_DIR = 'attachments'
 SUBMITTED_BUNDLE_DIR = 'submitted'
 MAX_BUNDLE_FILE_BYTES = 100 * 1024 * 1024
@@ -1517,6 +1518,7 @@ def _render_bundle_markdown(
     lines.extend([
         '### 2.8 Integrity, Redaction & Record Packet Verification Summary',
         '',
+        f'- **How to check this Record packet:** Open [`{BUNDLE_HOW_TO_CHECK_FILENAME}`]({BUNDLE_HOW_TO_CHECK_FILENAME}) for plain-language instructions on using the no-install offline checker and verifying a work record reference.',
         f'- **Verification status:** {_md_inline(_verification_label(verification))}',
         f'- **Entry count:** {verification.entry_count}',
         f'- **Head sequence:** #{verification.head_seq}',
@@ -2205,6 +2207,7 @@ def _render_bundle_html(
 
     # Part 2.7 Verification & Manifest summary
     verify_pairs: list[tuple[str, str | _TrustedHtml]] = [
+        ('How to check', _html_trusted(f'<a href="{BUNDLE_HOW_TO_CHECK_FILENAME}">Open the plain-language How to check page ({_html_code(BUNDLE_HOW_TO_CHECK_FILENAME).html})</a>')),
         ('Verification status', _verification_label(verification)),
         ('Entry count', str(verification.entry_count)),
         ('Head sequence', f'#{verification.head_seq}'),
@@ -2261,6 +2264,7 @@ def _render_bundle_html(
 <li><a href="#appendix-conversations">Linked conversations</a></li>
 <li><a href="#appendix-timeline">Full timeline</a></li>
 <li><a href="#appendix-verification">Verification &amp; manifest</a></li>
+<li><a href="how-to-check.html">How to check</a></li>
 </ul>
 </nav>
 <main id="main-content" tabindex="-1">
@@ -2324,6 +2328,82 @@ def _render_bundle_html(
 </main>
 <footer>
 <p>Generated locally and offline from private project work-record storage. Redacted items preserve hashes without disclosing withheld content.</p>
+</footer>
+</body>
+</html>
+"""
+
+
+def _render_bundle_how_to_check_html(*, title: str, withhold_content: bool) -> str:
+    """Render the self-contained, script-free plain-language 'How to check' page for a Record packet."""
+    display_title = 'this Record packet' if withhold_content or not title.strip() else title.strip()
+    page_heading = (
+        'How to check this Record packet'
+        if withhold_content or not title.strip()
+        else f'How to check: {display_title}'
+    )
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>How to Check — {_esc(display_title)}</title>
+<style>
+{_HTML_STYLES}
+{_BUNDLE_EXTRA_CSS}
+</style>
+</head>
+<body>
+<a class="skip-link" href="#main-content">Skip to main content</a>
+<header>
+<h1>{_esc(page_heading)}</h1>
+<p class="scope-note">Plain-language guide for readers and instructors checking a Reading Room Record packet offline.</p>
+<p><a href="{BUNDLE_HTML_FILENAME}">Open the readable report ({BUNDLE_HTML_FILENAME})</a></p>
+</header>
+<main id="main-content" tabindex="-1">
+<section aria-labelledby="what-is-here-heading">
+<h2 id="what-is-here-heading">1. What is in this Record packet</h2>
+<ul class="compact-list">
+<li><strong><a href="{BUNDLE_HTML_FILENAME}">{BUNDLE_HTML_FILENAME}</a></strong> (and <code>{BUNDLE_MARKDOWN_FILENAME}</code>): the readable report. Part 1 is a one-page summary showing the author’s own work first, followed by recorded AI assistance tallies and the final AI disclosure statement. Part 2 is the full appendix of chats, proofreading decisions, work notes, attachments, and timeline entries.</li>
+<li><strong><code>submitted/</code></strong>: an exact copy of the <code>.docx</code> or <code>.pdf</code> file sealed for submission, when a file was attached and not redacted.</li>
+<li><strong><code>attachments/</code></strong>: any unredacted process evidence or external chat files attached to the project record.</li>
+<li><strong><code>{BUNDLE_MANIFEST_FILENAME}</code></strong>: the structured data file used by the offline checker.</li>
+</ul>
+</section>
+
+<section aria-labelledby="how-to-verify-heading">
+<h2 id="how-to-verify-heading">2. How to check this packet without installing anything</h2>
+<p>You do not need to install the Reading Room or Python to verify this Record packet. Use the standalone offline checker page (<code>work-record-verifier.html</code>), which runs locally in Safari, Chrome, or Firefox and sends nothing over the internet. The checker is kept outside this folder so this Record packet itself contains zero scripts.</p>
+<ol class="compact-list">
+<li>Unzip the Record packet <code>.zip</code> archive so you have an ordinary folder on your computer.</li>
+<li>Open <code>work-record-verifier.html</code> in your web browser.</li>
+<li>Choose the unzipped Record packet folder (or drop the folder onto the page).</li>
+<li>If the paper or an email includes a <strong>work record reference</strong> (a Record stamp), paste the code starting with <code>RRFP1</code> into the optional box.</li>
+<li>Choose <strong>Verify Record packet</strong> to view the plain-language results.</li>
+</ol>
+</section>
+
+<section aria-labelledby="reference-heading">
+<h2 id="reference-heading">3. What the work record reference means</h2>
+<div class="summary-banner">
+<p><strong>Instructors need do nothing with a work record reference</strong> unless a question about process or timing ever comes up.</p>
+</div>
+<p>A student’s paper disclosure or self-sent email may end with a single line that looks like this:</p>
+<p><code>Work record reference: RRFP1 rec=... seq=... sha256=... utc=...</code></p>
+<p>That line is a <strong>Record stamp</strong> taken from the project work record <em>before</em> the final file was exported and sealed. It reveals no private notes, chats, or book text inside the paper itself. Because the submitted paper (or sent email) carries an independent date and time from the system that received it, pasting the <code>RRFP1 ...</code> part into the offline checker confirms that the recorded entries up through that sequence existed in that exact state by then and were never rewritten afterwards.</p>
+<p>If the author also sealed the exported file afterwards, the checker verifies that the submitted file copy in <code>submitted/</code> matches the Submission seal recorded in this packet. Any intentionally hidden material appears as a clearly marked gap labeled “{_esc(REDACTED_BUNDLE_NOTICE)}”.</p>
+</section>
+
+<section aria-labelledby="limits-heading">
+<h2 id="limits-heading">4. What this Record packet cannot prove</h2>
+<div class="summary-banner">
+<p>{_esc(FIXED_BUNDLE_LIMITATIONS_STATEMENT)}</p>
+</div>
+</section>
+</main>
+<footer>
+<p>Self-contained, script-free guide included with this Reading Room Record packet.</p>
 </footer>
 </body>
 </html>
@@ -2528,6 +2608,14 @@ def build_bundle_contents(
     if html_err is not None:
         raise ValueError(f'Refused to emit unsafe bundle HTML: {html_err}')
 
+    how_to_check_html = _render_bundle_how_to_check_html(
+        title=ctx.project_title,
+        withhold_content=withhold_content,
+    )
+    how_to_check_err = _validate_bundle_html(how_to_check_html)
+    if how_to_check_err is not None:
+        raise ValueError(f'Refused to emit unsafe bundle how-to-check HTML: {how_to_check_err}')
+
     file_entries_raw[BUNDLE_MARKDOWN_FILENAME] = (
         md_text.encode('utf-8'),
         'bundle_markdown',
@@ -2536,6 +2624,11 @@ def build_bundle_contents(
     file_entries_raw[BUNDLE_HTML_FILENAME] = (
         html_text.encode('utf-8'),
         'bundle_html',
+        _MEDIA_TYPES_BY_EXT['.html'],
+    )
+    file_entries_raw[BUNDLE_HOW_TO_CHECK_FILENAME] = (
+        how_to_check_html.encode('utf-8'),
+        'how_to_check',
         _MEDIA_TYPES_BY_EXT['.html'],
     )
 
@@ -2638,6 +2731,7 @@ def build_bundle_contents(
         'redacted_attachment_count': manifest['redacted_attachment_count'],
         'content_withheld': withhold_content,
         'html': html_text,
+        'how_to_check_html': how_to_check_html,
         'markdown': md_text,
         'manifest': manifest,
         'manifest_bytes': manifest_bytes,
@@ -3158,7 +3252,7 @@ def verify_bundle_manifest(
                 file_statuses[rel] = 'altered'
                 issues.append({'code': 'bundled_file_hash_mismatch', 'message': f'Integrity mismatch for {rel!r} (altered).'})
                 continue
-            if rel == BUNDLE_HTML_FILENAME:
+            if rel in (BUNDLE_HTML_FILENAME, BUNDLE_HOW_TO_CHECK_FILENAME):
                 html_str = raw_bytes.decode('utf-8', errors='replace')
                 html_err = _validate_bundle_html(html_str)
                 if html_err is not None:

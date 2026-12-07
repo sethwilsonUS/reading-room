@@ -117,6 +117,7 @@ def install_ui_routes(app: FastAPI, bundle_dir: Path) -> None:
         "source_image", "work_cover", "export_citation", "export_verified_citation",
         "export_work_record", "download_work_record",
         "export_submission_bundle", "download_submission_bundle",
+        "download_finish_verifier",
         "review_state",
     }
     public_pages: list[APIRoute] = []
@@ -148,6 +149,7 @@ def install_ui_routes(app: FastAPI, bundle_dir: Path) -> None:
             "source_image", "work_cover", "export_citation", "export_verified_citation",
             "export_work_record", "download_work_record",
             "export_submission_bundle", "download_submission_bundle",
+            "download_finish_verifier",
         }
         status_only = route.path.endswith("/state")
         response_model = None if binary or status_only else UiResponse
@@ -433,6 +435,15 @@ def install_ui_routes(app: FastAPI, bundle_dir: Path) -> None:
             ("/api/assistant/meter", "get"),
             ("/api/assistant/budget/raise", "post"),
             ("/api/ui/projects/{project_id}/studio", "get"),
+            ("/api/ui/projects/{project_id}/finish", "get"),
+            ("/api/projects/{project_id}/finish", "get"),
+            ("/api/projects/{project_id}/finish/check", "post"),
+            ("/api/projects/{project_id}/finish/disclosure", "post"),
+            ("/api/projects/{project_id}/finish/stamp", "post"),
+            ("/api/projects/{project_id}/finish/seal", "post"),
+            ("/api/projects/{project_id}/finish/step", "post"),
+            ("/projects/{project_id}/finish/verifier", "get"),
+            ("/api/ui/projects/{project_id}/finish/verifier", "get"),
             ("/api/projects/{project_id}/studio/latest-download", "get"),
             ("/api/projects/{project_id}/studio/check-quotations", "post"),
             ("/api/projects/{project_id}/studio/snapshot", "post"),

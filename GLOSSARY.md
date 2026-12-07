@@ -177,7 +177,7 @@ establishes what the draft contained, not that every word was unassisted.
 
 **Pre-submission check**: The combined review of a draft before it is submitted:
 its quotation check, AI revisions, project work record, and disclosure draft.
-Planned app label: "Ready-to-submit check".
+App label: "Ready-to-submit check".
 
 **Course**: A term-bound class with its own reading list. Its required and
 recommended readings are expectations to satisfy, not evidence that the library

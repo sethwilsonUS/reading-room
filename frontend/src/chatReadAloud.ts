@@ -11,7 +11,11 @@ export interface ChatReadAloudController {
   speechSupported: boolean;
   status: ChatReadAloudStatus;
   activeTurnId: string | null;
-  readReply: (turnId: string, text: string, opts?: { isLocalOnly?: boolean }) => void;
+  readReply: (
+    turnId: string,
+    text: string,
+    opts?: { isLocalOnly?: boolean; label?: string },
+  ) => void;
   stopReading: (announceStop?: boolean) => void;
 }
 
@@ -69,6 +73,7 @@ export function useChatReadAloud(onStatus: (message: string) => void): ChatReadA
   const voicesRef = useRef<SpeechSynthesisVoice[]>(readBrowserVoices());
   const tokenRef = useRef<number>(0);
   const activeTurnRef = useRef<string | null>(null);
+  const activeLabelRef = useRef<string>('reply');
   const onStatusRef = useRef(onStatus);
 
   useLayoutEffect(() => {
@@ -106,18 +111,21 @@ export function useChatReadAloud(onStatus: (message: string) => void): ChatReadA
 
   const stopReading = useCallback((announceStop = false) => {
     const wasActive = activeTurnRef.current !== null;
+    const label = activeLabelRef.current || 'reply';
     tokenRef.current += 1;
     activeTurnRef.current = null;
+    activeLabelRef.current = 'reply';
     cancelBrowserSpeech();
     setActiveTurnId(null);
     setStatus(hasSpeechSynthesis() ? 'idle' : 'unsupported');
     if (announceStop && wasActive) {
-      onStatusRef.current('Stopped reading reply aloud.');
+      onStatusRef.current(`Stopped reading ${label} aloud.`);
     }
   }, []);
 
   const readReply = useCallback(
-    (turnId: string, text: string, opts?: { isLocalOnly?: boolean }) => {
+    (turnId: string, text: string, opts?: { isLocalOnly?: boolean; label?: string }) => {
+      const label = (opts?.label || 'reply').trim() || 'reply';
       if (!hasSpeechSynthesis()) {
         setStatus('unsupported');
         onStatusRef.current('On-device read-aloud is not available in this browser.');
@@ -129,7 +137,7 @@ export function useChatReadAloud(onStatus: (message: string) => void): ChatReadA
       }
       const trimmed = text.trim();
       if (!trimmed) {
-        onStatusRef.current('This reply has no text to read aloud.');
+        onStatusRef.current(`This ${label} has no text to read aloud.`);
         return;
       }
 
@@ -155,6 +163,7 @@ export function useChatReadAloud(onStatus: (message: string) => void): ChatReadA
 
       const myToken = ++tokenRef.current;
       activeTurnRef.current = turnId;
+      activeLabelRef.current = label;
       setActiveTurnId(turnId);
       setStatus('playing');
       cancelBrowserSpeech();
@@ -164,9 +173,10 @@ export function useChatReadAloud(onStatus: (message: string) => void): ChatReadA
         if (tokenRef.current !== myToken) return;
         if (idx >= chunks.length) {
           activeTurnRef.current = null;
+          activeLabelRef.current = 'reply';
           setActiveTurnId(null);
           setStatus('idle');
-          onStatusRef.current('Finished reading reply aloud.');
+          onStatusRef.current(`Finished reading ${label} aloud.`);
           return;
         }
         const utterance = new SpeechSynthesisUtterance(chunks[idx]);
@@ -181,22 +191,24 @@ export function useChatReadAloud(onStatus: (message: string) => void): ChatReadA
           const errCode = 'error' in event && typeof event.error === 'string' ? event.error : '';
           if (errCode === 'canceled' || errCode === 'interrupted') return;
           activeTurnRef.current = null;
+          activeLabelRef.current = 'reply';
           setActiveTurnId(null);
           setStatus('error');
-          onStatusRef.current('Read-aloud could not finish speaking this reply.');
+          onStatusRef.current(`Read-aloud could not finish speaking this ${label}.`);
         };
         try {
           window.speechSynthesis.speak(utterance);
         } catch {
           if (tokenRef.current !== myToken) return;
           activeTurnRef.current = null;
+          activeLabelRef.current = 'reply';
           setActiveTurnId(null);
           setStatus('error');
           onStatusRef.current('Read-aloud could not start in this browser.');
         }
       };
 
-      onStatusRef.current(`Reading reply aloud using ${resolution.voice.name}.`);
+      onStatusRef.current(`Reading ${label} aloud using ${resolution.voice.name}.`);
       speakAt(0);
     },
     [stopReading],

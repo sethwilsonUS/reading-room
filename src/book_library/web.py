@@ -933,5 +933,7 @@ def create_app(library: Library | None = None, *, enable_intake_worker: bool | N
     register_assistant_routes(app, library, page, form)
     from .chat_web import register_chat_routes
     register_chat_routes(app, library, page)
+    from .finish_submit_web import register_finish_submit_routes
+    register_finish_submit_routes(app, library, page, form, call, _identifier)
     install_ui_routes(app, frontend_dir or HERE / "frontend_dist")
     return app

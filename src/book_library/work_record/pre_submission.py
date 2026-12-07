@@ -935,13 +935,17 @@ def build_pre_submission_report(
             },
         })
 
-    # 4. Record-completeness reminders (whether agent chats or external Evidence attachments are linked)
+    # 4. Record-completeness reminders (whether external agent chats or Evidence attachments are linked)
     agent_cli_count = int(tallies.get('agent_cli_action_count', 0))
     proofread_count = int(tallies.get('proofread_pass_count', 0))
+    external_proofread_count = sum(
+        1 for p in proofread_summaries
+        if str(p.get('producer') or '') != 'reading_room_studio_ai'
+    ) if proofread_summaries else proofread_count
     linked_conv_count = int(tallies.get('linked_conversation_count', 0))
     ext_chat_count = int(tallies.get('external_chat_attachment_count', 0))
 
-    if (agent_cli_count > 0 or proofread_count > 0) and linked_conv_count == 0 and ext_chat_count == 0:
+    if (agent_cli_count > 0 or external_proofread_count > 0) and linked_conv_count == 0 and ext_chat_count == 0:
         target_key = 'record:missing_ai_chat_evidence'
         target_sha = compute_target_sha256({
             'agent_cli_action_count': agent_cli_count,

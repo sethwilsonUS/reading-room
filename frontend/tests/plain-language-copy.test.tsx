@@ -1,9 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { fireEvent, render } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { describe, expect, it, vi } from 'vitest';
+import { FinishSubmitWorkspace } from '../src/pages/FinishSubmitPage';
 import { PreSubmissionCheckSection } from '../src/pages/PreSubmissionCheckSection';
 import { ProofreadingSection } from '../src/pages/ProofreadingSection';
 import { SubmissionSealSection } from '../src/pages/SubmissionSealSection';
@@ -718,5 +720,218 @@ describe('plain-language everyday UI copy hygiene', () => {
     // Zero duplicate labels and zero forbidden technical words across all options and everyday UI.
     expect(new Set(labels.map((l) => l.toLowerCase())).size).toBe(labels.length);
     assertZeroForbiddenEverydayTerms(container, 'WorkRecordSection-hardened');
+  });
+
+  it('has zero forbidden technical jargon on the Finish and submit page outside technical details', () => {
+    const sampleStamp =
+      'RRFP1 rec=0123456789abcdef seq=5 sha256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa utc=2026-12-06T03:00:00Z';
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const { container } = render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={['/projects/project_1/finish']}>
+          <FinishSubmitWorkspace
+            pageAddress="/projects/project_1/finish"
+            pageTitle="Finish and submit — Harbor Essay"
+            initialState={{
+              project: { id: 'project_1', title: 'Harbor Essay', archived: false },
+              work_record_enabled: true,
+              work_record_valid: true,
+              work_record_status: 'verified',
+              work_record_entry_count: 5,
+              work_record_head_seq: 5,
+              work_record_verification_unavailable: false,
+              work_record_error: '',
+              state_unavailable: false,
+              state_error: '',
+              archived: false,
+              steps: [
+                {
+                  id: 'ready_check',
+                  number: 1,
+                  title: 'Ready-to-submit check',
+                  optional: false,
+                  status: 'done',
+                  status_label: 'done',
+                  status_reason: 'Checked essay.docx.',
+                  skipped: false,
+                },
+                {
+                  id: 'disclosure',
+                  number: 2,
+                  title: 'AI disclosure',
+                  optional: false,
+                  status: 'done',
+                  status_label: 'done',
+                  status_reason: 'Final AI disclosure wording is saved.',
+                  skipped: false,
+                },
+                {
+                  id: 'stamp',
+                  number: 3,
+                  title: "Protect your record's timing (optional)",
+                  optional: true,
+                  status: 'done',
+                  status_label: 'done',
+                  status_reason: 'Record stamp created.',
+                  skipped: false,
+                },
+                {
+                  id: 'seal',
+                  number: 4,
+                  title: "Seal the file you're turning in",
+                  optional: false,
+                  status: 'done',
+                  status_label: 'done',
+                  status_reason: 'Sealed essay.docx.',
+                  skipped: false,
+                },
+                {
+                  id: 'packet',
+                  number: 5,
+                  title: 'Save the Record packet',
+                  optional: false,
+                  status: 'needs_attention',
+                  status_label: 'needs attention',
+                  status_reason: 'Save your Record packet (.zip).',
+                  skipped: false,
+                },
+              ],
+              completed_count: 4,
+              skipped_count: 0,
+              total_steps: 5,
+              resume_step: 'packet',
+              last_active_step: 'seal',
+              order_guidance: {
+                sequence: ['stamp', 'paste', 'export', 'seal'],
+                summary:
+                  'Order when protecting timing: (1) create your Record stamp in Step 3, (2) paste the Work record reference line, (3) export, and (4) seal in Step 4.',
+                seal_notice: 'Upload this exact file. If you change it, seal it again.',
+                stamp_explanation:
+                  'This protects you if the timing of your work is ever questioned, and instructors need do nothing unless they choose to check it later.',
+              },
+              ready_check: {
+                quotations: {
+                  checked: true,
+                  draft_filename: 'essay.docx',
+                  quotation_count: 1,
+                  quotation_open_discrepancies: 0,
+                  footnote_count: 1,
+                  footnote_open_mismatches: 0,
+                },
+                proofreading: {
+                  pass_count: 1,
+                  accepted: 1,
+                  rewritten: 0,
+                  rejected: 0,
+                  undecided: 0,
+                  studio_notes_unreviewed: 0,
+                  incomplete_passes: 0,
+                },
+                work_notes: {
+                  confirmed_count: 1,
+                  pending_count: 0,
+                  dismissed_count: 0,
+                  pending: [],
+                },
+                project_chats: {
+                  chat_count: 1,
+                  total_turns: 2,
+                  user_turn_count: 1,
+                  assistant_turn_count: 1,
+                  branch_count: 0,
+                  interrupted_or_failed_count: 0,
+                  policy_decline_count: 0,
+                  unrecorded_chat_count: 0,
+                  unrecorded_chats_unavailable: false,
+                  linked_conversation_count: 0,
+                  external_chat_attachment_count: 0,
+                  providers_models_levels: [],
+                },
+                latest_download: { candidate: null },
+              },
+              disclosure: {
+                template: {
+                  text: 'My recorded work includes 1 confirmed work note.',
+                  template_sha256: 'b'.repeat(64),
+                  limits_statement: 'Record limits: reflects only this project work record.',
+                  facts: {
+                    activities_used: ['in-app assistant chats'],
+                    assistant_chat_count: 1,
+                    assistant_chat_turn_count: 2,
+                    proofreading: { accepted: 1, rewritten: 0, rejected: 0, undecided: 0 },
+                  },
+                },
+                final_text: 'My recorded work includes 1 confirmed work note.',
+                draft_text: 'My recorded work includes 1 confirmed work note.',
+                saved: true,
+                saved_at: '2026-12-06T03:00:00Z',
+                saved_entry_id: 'wre_1',
+                saved_seq: 4,
+                customized: false,
+                template_changed_since_save: false,
+                include_assistive_technology_disclosure: false,
+              },
+              stamp: {
+                explanation:
+                  'This protects you if the timing of your work is ever questioned, and instructors need do nothing unless they choose to check it later.',
+                reference_prefix: 'Work record reference: ',
+                can_stamp: true,
+                latest_pre_seal: {
+                  entry_id: 'wre_2',
+                  seq: 5,
+                  timestamp: '2026-12-06T03:00:00Z',
+                  captured_at: '2026-12-06T03:00:00Z',
+                  fingerprinted_seq: 4,
+                  fingerprinted_hash: 'a'.repeat(64),
+                  record_tag: '0123456789abcdef',
+                  fingerprint: sampleStamp,
+                  copy_line: `Work record reference: ${sampleStamp}`,
+                  mailto_href: 'mailto:?subject=Record%20stamp&body=test',
+                  spoken_summary: 'Sequence 4, December 6, 2026 at 03:00:00 UTC',
+                  note: '',
+                  copied_at: null,
+                  emailed_at: null,
+                  newer_work_since_stamp: false,
+                },
+                pre_seal_count: 1,
+                post_seal_count: 0,
+              },
+              seal: {
+                upload_exact_notice: 'Upload this exact file. If you change it, seal it again.',
+                can_seal: true,
+                latest_submission: {
+                  submission_id: 'sub_000000000000000000000001',
+                  has_submitted_file: true,
+                  raw_filename: 'essay.docx',
+                  timestamp: '2026-12-06T03:05:00Z',
+                  file_sha256: 'c'.repeat(64),
+                },
+                submission_count: 1,
+                reseal_recommended: false,
+                reseal_reasons: [],
+              },
+              packet: {
+                last_exported_at: null,
+                last_export_scope: 'all',
+                last_export_submission_id: null,
+                last_export_head_seq: null,
+                outdated: false,
+                export_scopes: [],
+                verifier_download_url: '/projects/project_1/finish/verifier',
+                packet_download_url: '/projects/project_1/work-record/export-bundle',
+              },
+              upload_limits: {
+                docx_bytes: 20 * 1024 * 1024,
+                text_bytes: 5 * 1024 * 1024,
+                submission_bytes: 50 * 1024 * 1024,
+              },
+              message: '',
+              error: '',
+            }}
+          />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    assertZeroForbiddenEverydayTerms(container, 'FinishSubmitWorkspace');
   });
 });

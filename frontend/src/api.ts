@@ -160,6 +160,19 @@ export async function apiAction(
   return response.json() as Promise<ActionResponse>;
 }
 
+export async function apiPostFields(
+  path: string,
+  fields: Fields = {},
+  signal?: AbortSignal,
+): Promise<{ status: number; raw: unknown }> {
+  const response = await actionResponse(path, fields, signal);
+  const raw: unknown = await response.json().catch(() => null);
+  if (signal?.aborted) {
+    throw new DOMException('The request was aborted.', 'AbortError');
+  }
+  return { status: response.status, raw };
+}
+
 export interface WorkRecordActivityResult {
   recorded: boolean;
   project_id: string;

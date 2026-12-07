@@ -29,6 +29,9 @@ library = "book_library.cli:main"
 packages = ["src/book_library"]
 artifacts = ["src/book_library/frontend_dist/**"]
 
+[tool.hatch.build.targets.wheel.force-include]
+"examples/work-record-verifier.html" = "book_library/static/work-record-verifier.html"
+
 [tool.hatch.build]
 exclude = ["**/node_modules", "**/__pycache__", "**/.pytest_cache", "/.venv", "/frontend/test-results", "/frontend/playwright-report"]
 

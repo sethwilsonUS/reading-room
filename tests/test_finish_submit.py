@@ -1,0 +1,934 @@
+"""Tests for the guided, resumable per-project 'Finish and submit' flow.
+
+All projects, courses, drafts, assistant chats, proofreading passes, and
+work-record entries are 100% synthetic with zero live network or Keychain calls.
+"""
+
+from __future__ import annotations
+
+import base64
+from html.parser import HTMLParser
+import io
+import json
+from pathlib import Path
+import re
+import urllib.parse
+import zipfile
+
+from fastapi.testclient import TestClient
+import pytest
+
+from book_library import work_records
+from book_library.ai_policy import PolicyConfigurationError
+from book_library.finish_submit import (
+    finish_submit_create_stamp,
+    finish_submit_page_data,
+    finish_submit_run_check,
+    finish_submit_save_disclosure,
+    finish_submit_seal_submission,
+    finish_submit_state_path,
+    finish_submit_update_step,
+)
+from book_library.service import Library
+from book_library.web import create_app
+from book_library.work_record import (
+    ASSISTIVE_TECHNOLOGY_DISCLOSURE_SENTENCE,
+    BUNDLE_HOW_TO_CHECK_FILENAME,
+    BUNDLE_HTML_FILENAME,
+    BUNDLE_MANIFEST_FILENAME,
+    BUNDLE_MARKDOWN_FILENAME,
+    DISCLOSURE_REFERENCE_PREFIX,
+    FIXED_BUNDLE_LIMITATIONS_STATEMENT,
+    SEAL_UPLOAD_EXACT_FILE_NOTICE,
+    STAMP_TIMING_ONE_SENTENCE,
+    Actor,
+    WorkRecordIntegrityError,
+    WorkRecordStore,
+    build_guided_disclosure_template,
+    build_mailto_stamp_href,
+    format_disclosure_reference_line,
+    verify_bundle_directory,
+    verify_bundle_zip,
+)
+from test_service import docx as make_docx, seed
+
+
+ORIGIN = 'http://localhost'
+
+
+class _SafeHtmlInspector(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.script_count = 0
+        self.external_urls: list[str] = []
+        self.csp_values: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        lower = tag.lower()
+        attr_map = {k.lower(): (v or '') for k, v in attrs}
+        if lower == 'script':
+            self.script_count += 1
+        if lower == 'meta' and attr_map.get('http-equiv', '').lower() == 'content-security-policy':
+            self.csp_values.append(attr_map.get('content', ''))
+        for key in ('href', 'src', 'action'):
+            val = attr_map.get(key, '').strip()
+            if val.lower().startswith(('http://', 'https://', '//')):
+                self.external_urls.append(val)
+
+
+def _csrf_headers(client: TestClient) -> dict[str, str]:
+    boot = client.get('/api/ui/bootstrap')
+    assert boot.status_code == 200
+    return {
+        'Origin': ORIGIN,
+        'X-CSRF-Token': boot.json()['csrf'],
+    }
+
+
+def _record_chat_exchange(
+    lib: Library,
+    project_id: str,
+    *,
+    chat_id: str,
+    chat_title: str,
+    user_turn_id: str,
+    asst_turn_id: str,
+    provider: str,
+    model: str,
+    level: str,
+    prompt: str,
+    reply: str,
+    turn_index_user: int = 1,
+    turn_index_asst: int = 2,
+    parent_turn_id: str | None = None,
+    replaces_turn_id: str | None = None,
+    regenerates_turn_id: str | None = None,
+    include_decline: bool = False,
+) -> None:
+    user_details: dict[str, object] = {
+        'chat_id': chat_id,
+        'turn_id': user_turn_id,
+        'turn_index': turn_index_user,
+        'chat_title': chat_title,
+        'role': 'user',
+        'status': 'sent',
+        'content': prompt,
+        'provider': provider,
+        'model': model,
+        'requested_model': model,
+        'level': level,
+        'instruction_version': 'reading-room-project-v2',
+        'request_id': f'req_{user_turn_id}',
+    }
+    if parent_turn_id is not None:
+        user_details['parent_turn_id'] = parent_turn_id
+    if replaces_turn_id is not None:
+        user_details['replaces_turn_id'] = replaces_turn_id
+    work_records.record_project_activity(
+        lib,
+        project_id,
+        actor=Actor.user(),
+        entry_type='assistant_chat_user_turn',
+        summary=f'Author prompt in {chat_title}',
+        details=user_details,
+        producer='reading_room_chat',
+        category='ai_assistance',
+        attestation='system_recorded',
+    )
+
+    decline_ids: list[str] = []
+    if include_decline:
+        decline_entry = work_records.record_project_activity(
+            lib,
+            project_id,
+            actor=Actor.agent(provider, provider),
+            entry_type='agent_policy_refusal',
+            summary='Declined writing paper text under course policy.',
+            details={
+                'chat_id': chat_id,
+                'turn_id': asst_turn_id,
+                'rule': 'forbid_writing_paper_text',
+                'rule_label': 'Writing paper text',
+                'policy_source': 'course',
+                'enforcement': 'instruction_plus_recorded_decline',
+                'reason': 'Course policy forbids AI drafting essay prose.',
+            },
+            producer='reading_room_chat',
+            category='ai_assistance',
+            attestation='system_recorded',
+        )
+        assert decline_entry is not None
+        decline_ids.append(str(decline_entry['entry_id']))
+
+    asst_details: dict[str, object] = {
+        'chat_id': chat_id,
+        'turn_id': asst_turn_id,
+        'turn_index': turn_index_asst,
+        'chat_title': chat_title,
+        'role': 'assistant',
+        'status': 'completed',
+        'reply_received': True,
+        'content': reply,
+        'parent_turn_id': user_turn_id,
+        'provider': provider,
+        'model': model,
+        'requested_model': model,
+        'level': level,
+        'instruction_version': 'reading-room-project-v2',
+        'request_id': f'req_{asst_turn_id}',
+    }
+    if regenerates_turn_id is not None:
+        asst_details['regenerates_turn_id'] = regenerates_turn_id
+    if decline_ids:
+        asst_details['policy_decline_entry_ids'] = decline_ids
+
+    work_records.record_project_activity(
+        lib,
+        project_id,
+        actor=Actor.agent(provider, provider),
+        entry_type='assistant_chat_assistant_turn',
+        summary=f'Assistant reply in {chat_title}',
+        details=asst_details,
+        producer='reading_room_chat',
+        category='ai_assistance',
+        attestation='system_recorded',
+    )
+
+
+def _seed_synthetic_project(tmp_path: Path) -> tuple[Library, dict[str, object], Path]:
+    """Create a rich synthetic project with chats, proofreading, quotations, notes, and read-aloud."""
+    books = tmp_path / 'books'
+    source_path = make_docx(
+        books / 'Synthetic' / 'ArchivalGuide.docx',
+        [('Heading1', 'Chapter 1'), 'Primary archival inventories establish reliable source provenance.'],
+    )
+    lib = seed(books, [{'title': 'Archival Guide', 'author': 'M. Archivist', 'paths': [source_path]}])
+    course = lib.create_course(
+        term='Fall 2026',
+        title='Synthetic Seminar in Archival Methods',
+        ai_policy='AI Assessment Scale Level 2 — AI permitted for brainstorming and proofreading only.',
+    )
+    project = lib.create_project(
+        title='Archival Methods Final Paper',
+        course_id=course['id'],
+        work_record_enabled=True,
+    )
+    pid = str(project['id'])
+
+    # Author work: reading, selection, quotation verification, confirmed note, read-aloud
+    works = lib.books()
+    first_work = works[0]
+    work_records.record_project_activity(
+        lib,
+        pid,
+        actor=Actor.user(),
+        entry_type='reading_marked',
+        summary='Marked chapter 1 as read for seminar essay.',
+        details={'work_id': first_work['id'], 'scope': 'unit', 'target_id': first_work['id']},
+        producer='reading_room_ui',
+        category='author_work',
+        attestation='user_attested',
+    )
+    work_records.record_project_activity(
+        lib,
+        pid,
+        actor=Actor.user(),
+        entry_type='read_aloud',
+        summary='Listened to chapter 1 via on-device read-aloud.',
+        details={'work_id': first_work['id'], 'scope': 'passage', 'target_id': first_work['id']},
+        producer='reading_room_ui',
+        category='author_work',
+        attestation='user_attested',
+    )
+    lib.add_work_note(
+        pid,
+        note_category='reading',
+        note_date='2026-12-01',
+        text='Compared primary archival inventory against secondary summary.',
+        source='Reading Room',
+    )
+    pending_note_res = lib.add_work_note(
+        pid,
+        note_category='drafting',
+        note_date='2026-12-02',
+        text='Drafted outline headings during voice dictation session.',
+        source='Dictation',
+        actor=Actor.agent('Codex', 'codex'),
+        producer='agent_cli',
+    )
+
+    # Native recorded assistant chats across two providers/models/levels + branch + decline
+    _record_chat_exchange(
+        lib,
+        pid,
+        chat_id='chat_11111111111111111111',
+        chat_title='Outline brainstorming',
+        user_turn_id='turn_11111111111111111101',
+        asst_turn_id='turn_11111111111111111102',
+        provider='openai',
+        model='gpt-5.2',
+        level='everyday',
+        prompt='Help me test three possible section orders for my outline.',
+        reply='Here are three clear structural options you can compare.',
+    )
+    _record_chat_exchange(
+        lib,
+        pid,
+        chat_id='chat_22222222222222222222',
+        chat_title='Clarity review',
+        user_turn_id='turn_22222222222222222201',
+        asst_turn_id='turn_22222222222222222202',
+        provider='claude',
+        model='claude-sonnet-4-6',
+        level='careful',
+        prompt='Please write the conclusion paragraph for me.',
+        reply='I cannot write paper prose under your course policy, so here is a checklist for your own conclusion.',
+        include_decline=True,
+    )
+
+    # Studio in-app proofreading pass with accepted, rewritten, rejected, and undecided proposals
+    draft_path = tmp_path / 'draft_v1.docx'
+    make_docx(
+        draft_path,
+        [
+            ('Heading1', 'Archival Methods Final Paper'),
+            'First paragraph with teh minor typo and unclear phrase.',
+            'Second paragraph with a punctuation glitch and extra word.',
+        ],
+    )
+    pass_id = 'prf_11111111111111111111'
+    for edit in (
+        {'edit_id': 'e1', 'category': 'spelling', 'before': 'teh', 'after': 'the'},
+        {'edit_id': 'e2', 'category': 'grammar', 'before': 'unclear phrase', 'after': 'clearer phrase'},
+        {'edit_id': 'e3', 'category': 'punctuation', 'before': 'glitch', 'after': 'glitch,'},
+        {'edit_id': 'e4', 'category': 'turabian', 'before': 'extra word', 'after': 'word'},
+    ):
+        work_records.record_project_activity(
+            lib,
+            pid,
+            actor=Actor.agent('Studio AI Proofreader', 'reading_room_studio_ai'),
+            entry_type='ai_revision',
+            summary=f"Proposed {edit['category']} edit {edit['edit_id']}.",
+            details={
+                'pass_id': pass_id,
+                'revision_kind': 'mechanics_edit',
+                'edit_id': edit['edit_id'],
+                'category': edit['category'],
+                'before': edit['before'],
+                'after': edit['after'],
+                'provider': 'openai',
+                'model': 'gpt-5.2',
+                'level': 'careful',
+            },
+            producer='reading_room_studio_ai',
+            category='ai_assistance',
+            attestation='system_recorded',
+        )
+    for edit_id, decision in (('e1', 'accepted'), ('e2', 'rewrite'), ('e3', 'rejected')):
+        work_records.record_project_activity(
+            lib,
+            pid,
+            actor=Actor.user(),
+            entry_type='editorial_decision',
+            summary=f'Studio decision {decision} for {edit_id}.',
+            details={
+                'pass_id': pass_id,
+                'decision_kind': 'proofread_proposal_decision',
+                'edit_id': edit_id,
+                'decision': decision,
+            },
+            producer='reading_room_studio',
+            category='author_work',
+            attestation='user_attested',
+        )
+
+    return lib, {
+        'project': project,
+        'course': course,
+        'pending_note_id': pending_note_res['details']['note_id'],
+        'pass_id': pass_id,
+    }, draft_path
+
+
+def test_disclosure_template_deterministic_author_first_and_zero_ai_calls(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lib, info, draft_path = _seed_synthetic_project(tmp_path)
+    pid = str(info['project']['id'])
+
+    # Guard against any accidental AI provider or HTTP network call
+    def _forbid_network(*args, **kwargs):
+        raise AssertionError('Finish and submit must NEVER invoke an AI provider or live network.')
+
+    import httpx
+    monkeypatch.setattr(httpx.Client, 'send', _forbid_network)
+    monkeypatch.setattr(httpx.AsyncClient, 'send', _forbid_network)
+
+    state1 = finish_submit_page_data(lib, pid)
+    state2 = finish_submit_page_data(lib, pid)
+    tpl = state1['disclosure']['template']
+    assert tpl['text'] == state2['disclosure']['template']['text']
+    assert tpl['template_sha256'] == state2['disclosure']['template']['template_sha256']
+    assert tpl['author_work_first'] is True
+    assert tpl['record_limits_included'] is True
+
+    text_out = tpl['text']
+    # Author's own work opens the statement BEFORE AI assistance
+    author_idx = text_out.find('My recorded work for this project includes')
+    ai_idx = text_out.find('Recorded AI assistance covered')
+    assert author_idx >= 0
+    assert ai_idx > author_idx
+
+    # Recorded facts: activities, chat count, providers/models/levels, proofreading counts
+    assert 'in-app assistant chats' in text_out
+    assert 'in-app proofreading' in text_out
+    assert '2 recorded assistant chats' in text_out
+    assert 'OpenAI gpt-5.2 (Everyday)' in text_out
+    assert 'Claude claude-sonnet-4-6 (Careful)' in text_out
+    assert 'OpenAI gpt-5.2 (Careful)' in text_out
+    assert '1 accepted, 1 rewritten, 1 rejected, and 1 still undecided' in text_out
+    # Course policy level echoed verbatim
+    assert 'Level 2' in text_out
+    # Record limits explicitly stated
+    assert 'Record limits:' in text_out
+    assert 'cannot prove that no other AI was used' in text_out
+    # Assistive technology (read-aloud) is NEVER listed as AI assistance
+    assert 'read-aloud' not in text_out.lower()
+    assert 'read_aloud' not in text_out.lower()
+    # Optional assistive-tech sentence is OFF by default
+    assert ASSISTIVE_TECHNOLOGY_DISCLOSURE_SENTENCE not in text_out
+
+    # When opted in, neutral assistive-technology sentence appears with zero disability terms
+    entries = work_records.work_record_store(lib).entries(pid)
+    opted_in = build_guided_disclosure_template(
+        project=info['project'],
+        entries=entries,
+        work_record_enabled=True,
+        include_assistive_technology_disclosure=True,
+    )
+    assert ASSISTIVE_TECHNOLOGY_DISCLOSURE_SENTENCE in opted_in['text']
+    for forbidden in ('blind', 'disability', 'low vision', 'screen reader', 'voiceover'):
+        assert forbidden not in opted_in['text'].lower()
+
+
+def test_disclosure_template_never_overclaims_empty_or_work_record_off(tmp_path: Path) -> None:
+    books = tmp_path / 'books'
+    src = make_docx(books / 'Synthetic' / 'Note.docx', [('Heading1', 'Note'), 'Synthetic note text.'])
+    lib = seed(books, [{'title': 'Note Book', 'author': 'A. Writer', 'paths': [src]}])
+
+    # Empty work-record-on project
+    p_on = lib.create_project(title='Quiet Essay', work_record_enabled=True)
+    s_on = finish_submit_page_data(lib, p_on['id'])
+    tpl_on = s_on['disclosure']['template']['text']
+    assert 'No generative AI assistance is recorded in this project work record' in tpl_on
+    assert 'cannot prove that no other AI was used' in tpl_on
+
+    # Work-record-off project
+    p_off = lib.create_project(title='Unrecorded Essay', work_record_enabled=False)
+    s_off = finish_submit_page_data(lib, p_off['id'])
+    tpl_off = s_off['disclosure']['template']['text']
+    assert 'work record is turned off' in tpl_off
+    assert 'cannot summarize unrecorded work or AI use' in tpl_off
+
+
+def test_disclosure_save_records_final_wording_idempotency_and_resume(tmp_path: Path) -> None:
+    lib, info, _draft_path = _seed_synthetic_project(tmp_path)
+    pid = str(info['project']['id'])
+
+    custom_wording = (
+        'I wrote and verified every section of this archival essay myself. '
+        'I used OpenAI and Claude for outline brainstorming and proofreading review, '
+        'accepting 1 edit, rewriting 1, and rejecting 1. '
+        'This summary covers only activity recorded in this project work record.'
+    )
+    res1 = finish_submit_save_disclosure(
+        lib,
+        pid,
+        disclosure_text=custom_wording,
+        include_assistive_tech=True,
+        request_id='disc_req_001',
+    )
+    assert res1['ok'] is True
+    assert res1['duplicate'] is False
+    assert res1['entry'] is not None
+    assert res1['entry']['entry_type'] == 'ai_disclosure_finalized'
+    assert res1['entry']['details']['disclosure_text'] == custom_wording
+    assert res1['entry']['details']['customized'] is True
+    assert res1['state']['disclosure']['saved'] is True
+    assert res1['state']['disclosure']['final_text'] == custom_wording
+    step2 = next(s for s in res1['state']['steps'] if s['id'] == 'disclosure')
+    assert step2['status'] == 'done'
+    assert step2['status_label'] == 'done'
+
+    # Idempotent replay with same request_id
+    res2 = finish_submit_save_disclosure(
+        lib,
+        pid,
+        disclosure_text=custom_wording,
+        include_assistive_tech=True,
+        request_id='disc_req_001',
+    )
+    assert res2['duplicate'] is True
+    assert res2['entry']['entry_id'] == res1['entry']['entry_id']
+
+    # Conflicting payload with same request_id raises and MUST NOT flip assistive-tech pref
+    with pytest.raises(ValueError, match='request_id'):
+        finish_submit_save_disclosure(
+            lib,
+            pid,
+            disclosure_text='Completely different wording.',
+            include_assistive_tech=False,
+            request_id='disc_req_001',
+        )
+    assert lib.project(pid)['include_assistive_technology_disclosure'] is True
+
+    # Fresh Library instance resumes exact saved wording and step status
+    fresh_lib = Library(lib.root)
+    resumed = finish_submit_page_data(fresh_lib, pid)
+    assert resumed['disclosure']['saved'] is True
+    assert resumed['disclosure']['draft_text'] == custom_wording
+    assert resumed['disclosure']['final_text'] == custom_wording
+    assert resumed['disclosure']['customized'] is True
+    assert next(s for s in resumed['steps'] if s['id'] == 'disclosure')['status'] == 'done'
+
+
+def test_resumable_checklist_statuses_skip_corrupt_isolation_and_generation_reset(
+    tmp_path: Path,
+) -> None:
+    lib, info, draft_path = _seed_synthetic_project(tmp_path)
+    pid = str(info['project']['id'])
+    other = lib.create_project(title='Second Independent Project', work_record_enabled=True)
+
+    initial = finish_submit_page_data(lib, pid)
+    assert [s['id'] for s in initial['steps']] == [
+        'ready_check',
+        'disclosure',
+        'stamp',
+        'seal',
+        'packet',
+    ]
+    step1 = initial['steps'][0]
+    assert step1['status'] == 'needs_attention'
+    assert step1['status_label'] == 'needs attention'
+    assert '1 proofreading suggestion is still undecided' in step1['status_reason']
+    assert '1 agent-dictated Work note is still unconfirmed' in step1['status_reason']
+
+    # Resolve Step 1 items: confirm pending note, decide e4, run draft check
+    lib.confirm_work_note(pid, str(info['pending_note_id']))
+    work_records.record_project_activity(
+        lib,
+        pid,
+        actor=Actor.user(),
+        entry_type='editorial_decision',
+        summary='Resolved final Studio proofreading suggestion.',
+        details={
+            'pass_id': info['pass_id'],
+            'decision_kind': 'proofread_proposal_decision',
+            'edit_id': 'e4',
+            'decision': 'accepted',
+        },
+        producer='reading_room_studio',
+        category='author_work',
+        attestation='user_attested',
+    )
+    clean_draft = tmp_path / 'clean_draft.md'
+    clean_draft.write_text('# Essay\n\nOriginal prose with no direct quotes.\n', encoding='utf-8')
+    chk = finish_submit_run_check(
+        lib,
+        pid,
+        draft_source='upload',
+        raw_bytes=clean_draft.read_bytes(),
+        filename='clean_draft.md',
+        fmt='md',
+    )
+    assert chk['ok'] is True
+    assert chk['state']['steps'][0]['status'] == 'done'
+    assert chk['state']['steps'][0]['status_label'] == 'done'
+
+    # Skip and unskip Step 3 (optional timing) persists across fresh Library reload
+    skipped = finish_submit_update_step(lib, pid, step_id='stamp', action='skip')
+    assert skipped['state']['steps'][2]['status'] == 'skipped'
+    assert skipped['state']['steps'][2]['status_label'] == 'skipped'
+    reloaded = finish_submit_page_data(Library(lib.root), pid)
+    assert reloaded['steps'][2]['status'] == 'skipped'
+
+    unskipped = finish_submit_update_step(lib, pid, step_id='stamp', action='unskip')
+    assert unskipped['state']['steps'][2]['status'] == 'needs_attention'
+
+    # Corrupt finish-submit state isolates other projects and fails closed BEFORE mutating work record
+    state_file = finish_submit_state_path(lib, pid)
+    state_file.write_text('{not valid json', encoding='utf-8')
+    corrupt_view = finish_submit_page_data(lib, pid)
+    assert corrupt_view['state_unavailable'] is True
+    assert corrupt_view['state_error']
+    # Other project stays completely healthy
+    other_view = finish_submit_page_data(lib, other['id'])
+    assert other_view['state_unavailable'] is False
+
+    head_before = work_records.work_record_store(lib).verify(pid).head_seq
+    with pytest.raises(PolicyConfigurationError):
+        finish_submit_create_stamp(lib, pid)
+    assert work_records.work_record_store(lib).verify(pid).head_seq == head_before
+
+    # Remove corrupt file, save disclosure & create stamp, then delete work record -> generation resets stale state
+    state_file.unlink()
+    finish_submit_save_disclosure(lib, pid, disclosure_text='Disclosure before work record deletion.')
+    finish_submit_create_stamp(lib, pid)
+    assert finish_submit_page_data(lib, pid)['stamp']['latest_pre_seal'] is not None
+    assert finish_submit_page_data(lib, pid)['disclosure']['saved'] is True
+
+    lib.delete_work_record(pid, confirm=True, confirm_project_id=pid, acknowledge_retention_risk=True)
+    after_del = finish_submit_page_data(lib, pid)
+    assert after_del['stamp']['latest_pre_seal'] is None
+    assert after_del['steps'][2]['status'] == 'needs_attention'
+    assert after_del['disclosure']['saved'] is False
+    assert after_del['steps'][1]['status'] == 'needs_attention'
+
+
+def test_stamp_copy_line_mailto_and_stamp_paste_export_seal_order_plus_reseal(
+    tmp_path: Path,
+) -> None:
+    lib, info, _draft_path = _seed_synthetic_project(tmp_path)
+    pid = str(info['project']['id'])
+
+    # Step 2: Save final disclosure
+    init = finish_submit_page_data(lib, pid)
+    base_disclosure = init['disclosure']['template']['text']
+    finish_submit_save_disclosure(lib, pid, disclosure_text=base_disclosure)
+
+    # Step 3: Create pre-seal Record stamp
+    stamped = finish_submit_create_stamp(lib, pid, note='Before final export')
+    assert stamped['ok'] is True
+    stamp_info = stamped['state']['stamp']['latest_pre_seal']
+    assert stamp_info is not None
+    assert stamped['state']['stamp']['explanation'] == STAMP_TIMING_ONE_SENTENCE
+    assert stamp_info['copy_line'].startswith(DISCLOSURE_REFERENCE_PREFIX)
+    assert '\n' not in stamp_info['copy_line']
+    assert '\r' not in stamp_info['copy_line']
+    assert stamp_info['copy_line'] == format_disclosure_reference_line(stamp_info['fingerprint'])
+
+    mailto = stamp_info['mailto_href']
+    assert mailto.startswith('mailto:?')
+    parsed_mailto = urllib.parse.parse_qs(urllib.parse.urlparse(mailto).query)
+    assert 'subject' in parsed_mailto
+    assert 'body' in parsed_mailto
+    assert stamp_info['copy_line'] in parsed_mailto['body'][0]
+    assert STAMP_TIMING_ONE_SENTENCE in parsed_mailto['body'][0]
+    assert build_mailto_stamp_href(
+        project_title=str(info['project']['title']),
+        stamp_line=stamp_info['fingerprint'],
+        spoken_summary=stamp_info['spoken_summary'],
+    ) == mailto
+
+    # Step 4: Paste stamp into final exported .docx and seal THAT exact file (stamp -> paste -> export -> seal)
+    final_v1 = tmp_path / 'final_submission_v1.docx'
+    make_docx(
+        final_v1,
+        [
+            ('Heading1', 'Archival Methods Final Paper'),
+            'Body of the final essay written by the author.',
+            f'AI Disclosure: {base_disclosure} {stamp_info["copy_line"]}',
+        ],
+    )
+    sealed1 = finish_submit_seal_submission(
+        lib,
+        pid,
+        file_bytes=final_v1.read_bytes(),
+        filename='final_submission_v1.docx',
+        note='First final export',
+    )
+    assert sealed1['ok'] is True
+    assert sealed1['state']['seal']['upload_exact_notice'] == SEAL_UPLOAD_EXACT_FILE_NOTICE
+    assert SEAL_UPLOAD_EXACT_FILE_NOTICE in sealed1['message']
+    seal1_seq = sealed1['state']['seal']['latest_submission']['seq']
+    assert stamp_info['seq'] < seal1_seq
+    assert sealed1['state']['seal']['reseal_recommended'] is False
+    assert sealed1['state']['steps'][3]['status'] == 'done'
+
+    # Mark Step 5 packet saved
+    pkt_marked = finish_submit_update_step(lib, pid, step_id='packet', action='mark_packet_saved')
+    assert pkt_marked['state']['steps'][4]['status'] == 'done'
+    assert pkt_marked['state']['packet']['outdated'] is False
+
+    # Edit disclosure after sealing -> reseal_recommended becomes True, Step 4 -> needs attention, Step 5 -> outdated
+    updated_disclosure = base_disclosure + '\n\nClarified final editing review note.'
+    after_edit = finish_submit_save_disclosure(lib, pid, disclosure_text=updated_disclosure)
+    assert after_edit['state']['seal']['reseal_recommended'] is True
+    assert after_edit['state']['steps'][3]['status'] == 'needs_attention'
+    assert after_edit['state']['packet']['outdated'] is True
+    assert after_edit['state']['steps'][4]['status'] == 'needs_attention'
+
+    # Reseal updated .docx -> preserves seal history (count == 2), clears reseal_recommended
+    final_v2 = tmp_path / 'final_submission_v2.docx'
+    make_docx(
+        final_v2,
+        [
+            ('Heading1', 'Archival Methods Final Paper (Revised)'),
+            'Revised final essay text.',
+            f'AI Disclosure: {updated_disclosure} {stamp_info["copy_line"]}',
+        ],
+    )
+    sealed2 = finish_submit_seal_submission(
+        lib,
+        pid,
+        file_bytes=final_v2.read_bytes(),
+        filename='final_submission_v2.docx',
+        note='Resealed after wording update',
+    )
+    assert sealed2['state']['seal']['submission_count'] == 2
+    assert sealed2['state']['seal']['reseal_recommended'] is False
+    assert sealed2['state']['steps'][3]['status'] == 'done'
+    assert sealed2['state']['seal']['latest_submission']['raw_filename'] == 'final_submission_v2.docx'
+
+
+def test_record_packet_includes_how_to_check_zero_scripts_and_verifies_against_stamps(
+    tmp_path: Path,
+) -> None:
+    lib, info, _draft_path = _seed_synthetic_project(tmp_path)
+    pid = str(info['project']['id'])
+
+    init = finish_submit_page_data(lib, pid)
+    finish_submit_save_disclosure(lib, pid, disclosure_text=init['disclosure']['template']['text'])
+    stamped = finish_submit_create_stamp(lib, pid)
+    pre_seal_fp = stamped['state']['stamp']['latest_pre_seal']['fingerprint']
+
+    final_docx = tmp_path / 'paper_final.docx'
+    make_docx(final_docx, [('Heading1', 'Final Paper'), 'Author text.', stamped['state']['stamp']['latest_pre_seal']['copy_line']])
+    sealed = finish_submit_seal_submission(
+        lib,
+        pid,
+        file_bytes=final_docx.read_bytes(),
+        filename='paper_final.docx',
+    )
+    post_seal_fp = sealed['sealed']['fingerprint']
+
+    zip_path = tmp_path / 'record-packet.zip'
+    exported = lib.export_submission_bundle(pid, fmt='zip')
+    zip_path.write_bytes(exported['zip_bytes'])
+
+    with zipfile.ZipFile(zip_path, 'r') as zf:
+        names = set(zf.namelist())
+        assert BUNDLE_HTML_FILENAME in names
+        assert BUNDLE_MARKDOWN_FILENAME in names
+        assert BUNDLE_HOW_TO_CHECK_FILENAME in names
+        assert BUNDLE_MANIFEST_FILENAME in names
+        # Verifier is NEVER included inside the Record packet
+        assert all('work-record-verifier.html' not in name for name in names)
+
+        manifest = json.loads(zf.read(BUNDLE_MANIFEST_FILENAME).decode('utf-8'))
+        roles = {item['path']: item['role'] for item in manifest['files']}
+        assert roles[BUNDLE_HOW_TO_CHECK_FILENAME] == 'how_to_check'
+
+        how_to_check = zf.read(BUNDLE_HOW_TO_CHECK_FILENAME).decode('utf-8')
+        inspector = _SafeHtmlInspector()
+        inspector.feed(how_to_check)
+        assert inspector.script_count == 0
+        assert inspector.external_urls == []
+        assert any("default-src 'none'" in csp for csp in inspector.csp_values)
+
+        # Plain-language content & limitations
+        assert 'How to check: Archival Methods Final Paper' in how_to_check
+        assert 'work record reference' in how_to_check.lower()
+        assert 'work-record-verifier.html' in how_to_check
+        assert FIXED_BUNDLE_LIMITATIONS_STATEMENT in how_to_check
+
+        # Also inspect index.html links to how-to-check.html and has 0 scripts
+        index_html = zf.read(BUNDLE_HTML_FILENAME).decode('utf-8')
+        assert BUNDLE_HOW_TO_CHECK_FILENAME in index_html
+        idx_inspector = _SafeHtmlInspector()
+        idx_inspector.feed(index_html)
+        assert idx_inspector.script_count == 0
+        assert idx_inspector.external_urls == []
+
+    # Verify packet against BOTH pre-seal and post-seal Record stamps
+    ver_pre = verify_bundle_zip(zip_path, fingerprint=pre_seal_fp)
+    assert ver_pre['valid'] is True
+    assert ver_pre['fingerprint_verification']['valid'] is True
+
+    ver_post = verify_bundle_zip(zip_path, fingerprint=post_seal_fp)
+    assert ver_post['valid'] is True
+    assert ver_post['fingerprint_verification']['valid'] is True
+
+    # Tampering with how-to-check.html (or injecting <script>) MUST fail verification
+    extract_dir = tmp_path / 'unzipped'
+    with zipfile.ZipFile(zip_path, 'r') as zf:
+        zf.extractall(extract_dir)
+    assert verify_bundle_directory(extract_dir)['valid'] is True
+
+    how_path = extract_dir / BUNDLE_HOW_TO_CHECK_FILENAME
+    tampered_bytes = (how_path.read_text(encoding='utf-8') + '<script>alert(1)</script>').encode('utf-8')
+    how_path.write_bytes(tampered_bytes)
+    tampered_ver = verify_bundle_directory(extract_dir)
+    assert tampered_ver['valid'] is False
+    codes = {issue['code'] for issue in tampered_ver['issues']}
+    assert codes & {'bundled_file_size_mismatch', 'bundled_file_hash_mismatch', 'unsafe_html'}
+
+    # Even if an attacker recomputes manifest.json size & sha256, unsafe <script> in how-to-check.html fails!
+    import hashlib
+    manifest_path = extract_dir / BUNDLE_MANIFEST_FILENAME
+    m_obj = json.loads(manifest_path.read_text(encoding='utf-8'))
+    for f_entry in m_obj['files']:
+        if f_entry['path'] == BUNDLE_HOW_TO_CHECK_FILENAME:
+            f_entry['byte_size'] = len(tampered_bytes)
+            f_entry['sha256'] = hashlib.sha256(tampered_bytes).hexdigest()
+    manifest_path.write_text(json.dumps(m_obj, indent=2), encoding='utf-8')
+    script_ver = verify_bundle_directory(extract_dir)
+    assert script_ver['valid'] is False
+    assert any('script' in issue['message'].lower() or 'html' in issue['code'] for issue in script_ver['issues'])
+
+    # Tampered source record export withholds private title/stamps in how-to-check.html
+    wr_log = work_records.work_record_store(lib)._record_dir(pid) / 'entries.jsonl'
+    raw_log = wr_log.read_text(encoding='utf-8')
+    assert 'Marked chapter 1' in raw_log
+    wr_log.write_text(raw_log.replace('Marked chapter 1', 'Tampered chapter 1', 1), encoding='utf-8')
+    tampered_zip = tmp_path / 'tampered-packet.zip'
+    tampered_zip.write_bytes(lib.export_submission_bundle(pid, fmt='zip')['zip_bytes'])
+    with zipfile.ZipFile(tampered_zip, 'r') as zf:
+        withheld_how = zf.read(BUNDLE_HOW_TO_CHECK_FILENAME).decode('utf-8')
+        assert pre_seal_fp not in withheld_how
+        assert post_seal_fp not in withheld_how
+        assert 'Archival Methods Final Paper' not in withheld_how
+
+
+def test_finish_submit_http_api_routes_and_verifier_download(tmp_path: Path) -> None:
+    """CI-no-dist safe HTTP tests: exercise /api/ui/... and /api/... JSON routes + verifier download."""
+    lib, info, _draft_path = _seed_synthetic_project(tmp_path)
+    pid = str(info['project']['id'])
+    app = create_app(lib)
+
+    with TestClient(app, base_url=ORIGIN) as client:
+        # Typed UI page payload (never asserts SPA HTML 200 without frontend_dist)
+        ui_res = client.get(f'/api/ui/projects/{pid}/finish')
+        assert ui_res.status_code == 200
+        ui_payload = ui_res.json()
+        assert ui_payload['page'] == 'finish_submit'
+        assert len(ui_payload['data']['steps']) == 5
+
+        api_res = client.get(f'/api/projects/{pid}/finish')
+        assert api_res.status_code == 200
+        assert api_res.json()['project']['id'] == pid
+        assert api_res.json()['upload_limits']['submission_bytes'] == 20 * 1024 * 1024
+
+        # 404 on unknown project
+        assert client.get('/api/projects/proj_does_not_exist/finish').status_code == 404
+
+        # CSRF enforced on POST mutations
+        no_csrf = client.post(
+            f'/api/projects/{pid}/finish/disclosure',
+            json={'fields': {'disclosure_text': 'Test disclosure.'}},
+        )
+        assert no_csrf.status_code == 403
+
+        headers = _csrf_headers(client)
+
+        # Step 1: check pasted text via API
+        chk_res = client.post(
+            f'/api/projects/{pid}/finish/check',
+            headers=headers,
+            json={
+                'fields': {
+                    'draft_source': 'text',
+                    'draft_format': 'md',
+                    'draft_filename': 'draft.md',
+                    'draft_text': '# Title\n\nClean synthetic essay text without direct quotes.\n',
+                }
+            },
+        )
+        assert chk_res.status_code == 200
+        assert chk_res.json()['ok'] is True
+        assert chk_res.json()['state']['ready_check']['quotations']['checked'] is True
+
+        # Step 2: save disclosure via API (idempotent + conflict 400)
+        disc_text = 'Author wrote this work and used recorded AI brainstorming and proofreading.'
+        d1 = client.post(
+            f'/api/projects/{pid}/finish/disclosure',
+            headers=headers,
+            json={
+                'fields': {
+                    'disclosure_text': disc_text,
+                    'include_assistive_tech': 'false',
+                    'request_id': 'api_disc_1',
+                }
+            },
+        )
+        assert d1.status_code == 200
+        assert d1.json()['duplicate'] is False
+        d2 = client.post(
+            f'/api/projects/{pid}/finish/disclosure',
+            headers=headers,
+            json={
+                'fields': {
+                    'disclosure_text': disc_text,
+                    'include_assistive_tech': 'false',
+                    'request_id': 'api_disc_1',
+                }
+            },
+        )
+        assert d2.status_code == 200
+        assert d2.json()['duplicate'] is True
+        d_conflict = client.post(
+            f'/api/projects/{pid}/finish/disclosure',
+            headers=headers,
+            json={
+                'fields': {
+                    'disclosure_text': 'Different wording for same request_id.',
+                    'request_id': 'api_disc_1',
+                }
+            },
+        )
+        assert d_conflict.status_code == 400
+
+        # Step 3: create Record stamp via API
+        st_res = client.post(
+            f'/api/projects/{pid}/finish/stamp',
+            headers=headers,
+            json={'fields': {'note': 'API pre-seal stamp'}},
+        )
+        assert st_res.status_code == 200
+        st_json = st_res.json()
+        assert st_json['stamp']['copy_line'].startswith(DISCLOSURE_REFERENCE_PREFIX)
+        assert st_json['stamp']['mailto_href'].startswith('mailto:?')
+
+        # Invalid no_file value rejected cleanly with 400
+        bad_seal = client.post(
+            f'/api/projects/{pid}/finish/seal',
+            headers=headers,
+            json={'fields': {'no_file': 'maybe'}},
+        )
+        assert bad_seal.status_code == 400
+
+        # Step 4: seal uploaded .docx via API
+        seal_docx = tmp_path / 'api_final.docx'
+        make_docx(seal_docx, [('Heading1', 'Final Paper'), 'Author prose.', st_json['stamp']['copy_line']])
+        seal_res = client.post(
+            f'/api/projects/{pid}/finish/seal',
+            headers=headers,
+            json={
+                'fields': {
+                    'submitted_base64': base64.b64encode(seal_docx.read_bytes()).decode('ascii'),
+                    'submitted_filename': 'api_final.docx',
+                    'note': 'Submitted to LMS',
+                    'no_file': 'false',
+                }
+            },
+        )
+        assert seal_res.status_code == 200
+        assert seal_res.json()['state']['steps'][3]['status'] == 'done'
+
+        # Step 5: mark packet saved & download standalone no-install verifier HTML
+        pkt_res = client.post(
+            f'/api/projects/{pid}/finish/step',
+            headers=headers,
+            json={'fields': {'step_id': 'packet', 'action': 'mark_packet_saved', 'export_scope': 'all'}},
+        )
+        assert pkt_res.status_code == 200
+        assert pkt_res.json()['state']['steps'][4]['status'] == 'done'
+
+        ver_res = client.get(f'/projects/{pid}/finish/verifier')
+        assert ver_res.status_code == 200
+        assert 'attachment; filename="work-record-verifier.html"' in ver_res.headers.get('content-disposition', '')
+        assert ver_res.headers.get('cache-control') == 'no-store'
+        assert ver_res.headers.get('x-content-type-options') == 'nosniff'
+        assert '<!DOCTYPE html>' in ver_res.text
+        assert 'work-record-verifier' in ver_res.text.lower() or 'record packet' in ver_res.text.lower()
