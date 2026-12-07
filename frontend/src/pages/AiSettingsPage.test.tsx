@@ -1304,4 +1304,124 @@ describe('AiSettingsPage', () => {
       expect(screen.getByRole('status')).toHaveTextContent(/AI assistant turned off/i),
     );
   });
+
+  it('blocks concurrent budget saves during an in-flight raise and rejects stale raise responses after a newer limit update', async () => {
+    const user = userEvent.setup();
+    let resolveRaise: ((response: Response) => void) | null = null;
+    let budgetPostCount = 0;
+
+    const acceptedTen = makeAiSettingsPage({
+      budget: {
+        accepted: true,
+        accepted_at: '2026-12-07T01:00:00+00:00',
+        base_monthly_usd: '10',
+        effective_limit_usd: '10',
+        limit_display: '$10',
+        spent_or_reserved_usd: '1.00',
+        spent_display: '$1.00',
+        remaining_usd: '9.00',
+        remaining_display: '$9.00',
+        summary_text: 'AI assistant this month: $1.00 of $10',
+        can_spend: true,
+        can_raise: true,
+        paused_reason: null,
+      },
+    });
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/ui/bootstrap') return jsonResponse({ csrf: 'a'.repeat(64) });
+      if (url === '/api/ui/settings/ai') return jsonResponse(acceptedTen);
+      if (url === '/api/ui/settings/ai/budget' && init?.method === 'POST') {
+        budgetPostCount += 1;
+        return jsonResponse(acceptedTen);
+      }
+      if (url === '/api/assistant/budget/raise' && init?.method === 'POST') {
+        return new Promise<Response>((resolve) => {
+          resolveRaise = resolve;
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    const { queryClient } = renderPage();
+    await screen.findByRole('heading', { level: 1, name: /AI assistant settings/i });
+
+    await user.click(screen.getByText('Change ongoing monthly budget or accounting timezone'));
+    const saveBudgetBtn = screen.getByRole('button', { name: 'Save monthly budget' });
+
+    // Start a one-click raise ($10 -> $15)
+    await user.click(
+      screen.getByRole('button', { name: /Raise this month's limit by \$5 \(to \$15\)/i }),
+    );
+    await waitFor(() => expect(resolveRaise).not.toBeNull());
+
+    // While raise is in flight, page-level budget save is blocked via shared busy guard
+    expect(saveBudgetBtn).toHaveAttribute('aria-disabled', 'true');
+    await user.click(saveBudgetBtn);
+    expect(budgetPostCount).toBe(0);
+
+    // Now simulate a newer $25 budget arriving on the page (e.g. from another tab/refetch)
+    act(() => {
+      queryClient.setQueryData(
+        pageKey('/settings/ai'),
+        makeAiSettingsPage({
+          budget: {
+            accepted: true,
+            accepted_at: '2026-12-07T01:00:00+00:00',
+            base_monthly_usd: '25',
+            effective_limit_usd: '25',
+            limit_display: '$25',
+            spent_or_reserved_usd: '1.00',
+            spent_display: '$1.00',
+            remaining_usd: '24.00',
+            remaining_display: '$24.00',
+            summary_text: 'AI assistant this month: $1.00 of $25',
+            can_spend: true,
+            can_raise: true,
+            paused_reason: null,
+          },
+        }),
+      );
+    });
+    await waitFor(() => {
+      expect(screen.getAllByText('AI assistant this month: $1.00 of $25').length).toBeGreaterThan(
+        0,
+      );
+      expect(saveBudgetBtn).not.toHaveAttribute('aria-disabled');
+    });
+
+    // Late resolution of the older $10 -> $15 raise MUST NOT revert the displayed $25 limit
+    await act(async () => {
+      resolveRaise?.(
+        jsonResponse({
+          ok: true,
+          message: "Raised this month's AI assistant limit by $5 to $15.",
+          raise_record: {
+            raise_id: 'asst_raise_late',
+            period: '2026-12',
+            amount_usd: '5',
+            previous_limit_usd: '10',
+            new_limit_usd: '15',
+            reason: "One-click increase of this month's AI assistant limit",
+            created_at: '2026-12-07T02:00:00+00:00',
+            request_id: 'late_raise_1',
+          },
+          meter: {
+            ...acceptedTen.data.budget,
+            effective_limit_usd: '15',
+            raised_this_month_usd: '5',
+            limit_display: '$15',
+            remaining_usd: '14.00',
+            remaining_display: '$14.00',
+            summary_text: 'AI assistant this month: $1.00 of $15',
+          },
+        }),
+      );
+      await new Promise((r) => setTimeout(r, 40));
+    });
+
+    expect(screen.getAllByText('AI assistant this month: $1.00 of $25').length).toBeGreaterThan(0);
+    expect(screen.queryByText('AI assistant this month: $1.00 of $15')).toBeNull();
+  });
 });

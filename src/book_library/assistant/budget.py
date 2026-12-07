@@ -72,6 +72,7 @@ DEFAULT_RAISE_USD = Decimal('5')
 MAX_MONTHLY_USD = Decimal('10000')
 ASSISTANT_COSTS_FILENAME = 'assistant-costs.jsonl'
 _MAX_LEDGER_LINE_BYTES = 64 * 1024
+_CLAUDE_CACHE_WRITE_MULTIPLIER = Decimal('1.25')
 _PERIOD_RE = re.compile(r'^\d{4}-(?:0[1-9]|1[0-2])$')
 _SAFE_ID_RE = re.compile(r'^[A-Za-z0-9_.:-]{1,160}$')
 
@@ -948,7 +949,11 @@ def calculate_settlement_dollars(
     if not usage.complete:
         return reserved_dollars, 'uncertain_incomplete_usage', True, False
 
-    if usage.cached_input_tokens > usage.input_tokens:
+    cache_create_tokens = usage.cache_creation_input_tokens
+    if usage.cached_input_tokens + cache_create_tokens > usage.input_tokens:
+        return reserved_dollars, 'uncertain_incomplete_usage', True, False
+
+    if cache_create_tokens > 0 and pricing.provider != 'claude':
         return reserved_dollars, 'uncertain_incomplete_usage', True, False
 
     if pricing.input_usd_per_million is None or pricing.output_usd_per_million is None:
@@ -963,14 +968,18 @@ def calculate_settlement_dollars(
         in_mult = pricing.long_context_input_multiplier
         out_mult = pricing.long_context_output_multiplier
 
-    if pricing.cached_input_usd_per_million is not None and usage.cached_input_tokens > 0:
-        uncached_input = usage.input_tokens - usage.cached_input_tokens
-        input_cost = (
-            Decimal(uncached_input) * pricing.input_usd_per_million
-            + Decimal(usage.cached_input_tokens) * pricing.cached_input_usd_per_million
-        ) * in_mult / Decimal(1_000_000)
-    else:
-        input_cost = Decimal(usage.input_tokens) * pricing.input_usd_per_million * in_mult / Decimal(1_000_000)
+    uncached_input = usage.input_tokens - usage.cached_input_tokens - cache_create_tokens
+    cached_rate = (
+        pricing.cached_input_usd_per_million
+        if pricing.cached_input_usd_per_million is not None
+        else pricing.input_usd_per_million
+    )
+    cache_create_rate = pricing.input_usd_per_million * _CLAUDE_CACHE_WRITE_MULTIPLIER
+    input_cost = (
+        Decimal(uncached_input) * pricing.input_usd_per_million
+        + Decimal(usage.cached_input_tokens) * cached_rate
+        + Decimal(cache_create_tokens) * cache_create_rate
+    ) * in_mult / Decimal(1_000_000)
 
     output_cost = Decimal(usage.output_tokens) * pricing.output_usd_per_million * out_mult / Decimal(1_000_000)
     return input_cost + output_cost, 'actual', False, False

@@ -710,6 +710,10 @@ class ClaudeAdapter:
             }
         return payload
 
+    def validate_request(self, request: CompletionRequest) -> None:
+        """Validate locally that ``request`` can be serialized for Claude without network calls."""
+        self._build_messages_payload(request)
+
     def complete(
         self,
         request: CompletionRequest,

@@ -16,6 +16,7 @@ import sys
 import threading
 
 from fastapi.testclient import TestClient
+import httpx
 import pytest
 
 from book_library import cli, onboarding, public_config
@@ -31,9 +32,11 @@ from book_library.assistant import (
     AssistantDisabledError,
     CatalogModel,
     ChatMessage,
+    ClaudeAdapter,
     CompletionRequest,
     CompletionResponse,
     FakeAssistantProvider,
+    GeminiAdapter,
     MemoryKeychainBackend,
     OpenAIAdapter,
     ProviderAuthError,
@@ -76,8 +79,15 @@ ORIGIN = {'Origin': LOCAL_BASE}
 
 
 def _clear_provider_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv('OPENAI_API_KEY', raising=False)
-    monkeypatch.delenv('LIBRARY_OPENAI_ENV', raising=False)
+    for var in (
+        'OPENAI_API_KEY',
+        'LIBRARY_OPENAI_ENV',
+        'ANTHROPIC_API_KEY',
+        'LIBRARY_ANTHROPIC_ENV',
+        'GEMINI_API_KEY',
+        'LIBRARY_GEMINI_ENV',
+    ):
+        monkeypatch.delenv(var, raising=False)
 
 
 def _fresh_enabled_library(
@@ -1372,13 +1382,14 @@ def test_corrupt_ledger_fault_isolated_in_settings_view_and_disable_delete_key(t
     assert view['budget']['can_raise'] is False
     assert view['budget']['error']
 
-    # 2. Web GET /settings/ai and GET /api/ui/settings/ai succeed; disable & delete-key stay operable!
+    # 2. Web GET /api/ui/settings/ai succeeds (even without built frontend_dist); disable & delete-key stay operable!
     app = create_app(lib, enable_intake_worker=False)
     with TestClient(app, base_url=LOCAL_BASE) as client:
-        assert client.get('/settings/ai').status_code == 200
         ui_resp = client.get('/api/ui/settings/ai')
         assert ui_resp.status_code == 200
-        assert ui_resp.json()['data']['budget']['unavailable'] is True
+        ui_body = ui_resp.json()
+        assert ui_body['page'] == 'ai_settings'
+        assert ui_body['data']['budget']['unavailable'] is True
 
         # Fail-closed meter and raise routes still reject corrupt ledger (HTTP 400)
         assert client.get('/api/assistant/meter').status_code == 400
@@ -1565,3 +1576,143 @@ def test_pre_dispatch_validation_on_event_failure_zero_priced_pause_and_shortfal
     assert 'would not cover this request' in str(exc_headroom.value)
     assert 'Shorten the prompt' in str(exc_headroom.value)
     assert fake_max.calls == []
+
+
+def test_claude_and_gemini_curated_pricing_cache_creation_and_pre_send_validation(tmp_path, monkeypatch):
+    _clear_provider_env(monkeypatch)
+    # 1. Derived Careful relative cost notes across all 3 curated providers
+    assert careful_cost_note_for_provider('openai') == 'about 4× the cost per message'
+    assert careful_cost_note_for_provider('claude') == 'about 2× the cost per message'
+    assert careful_cost_note_for_provider('gemini') == 'about 2.7× the cost per message'
+
+    # 2. Claude curated reservation + settlement with 5m cache_creation_input_tokens (1.25x) & cache reads
+    lib_c = Library(tmp_path / 'claude_books')
+    onboarding.initialize(lib_c, 'UTC')
+    kc_c = MemoryKeychainBackend({'claude': SYNTH_KEY})
+    fake_c = FakeAssistantProvider(provider_id='claude', valid_keys={SYNTH_KEY})
+    configure_assistant_model(lib_c, provider='claude', default_level='everyday', keychain=kc_c)
+    set_assistant_enabled(
+        lib_c,
+        True,
+        consent_evidence='Synthetic Claude opt-in',
+        expected_provider='claude',
+        keychain=kc_c,
+    )
+    accept_assistant_budget(lib_c, monthly_usd='10', timezone='UTC')
+
+    # Pre-send Claude validation rejects unsupported temperature on Claude 5.5 BEFORE reserving (0 ledger rows)
+    no_net_transport = httpx.MockTransport(
+        lambda _request: (_ for _ in ()).throw(AssertionError('no network'))
+    )
+    claude_adapter = ClaudeAdapter(transport=no_net_transport)
+    bad_temp_req = CompletionRequest(
+        model='claude-sonnet-5-5',
+        messages=(ChatMessage(role='user', content='Hello Claude'),),
+        temperature=0.5,
+    )
+    with pytest.raises(ValueError, match='temperature'):
+        complete_assistant_request(lib_c, bad_temp_req, keychain=kc_c, adapter=claude_adapter)
+    assert not (lib_c.state / ASSISTANT_COSTS_FILENAME).exists()
+
+    # Claude Sonnet 5.5: $2.00/1M input, $10.00/1M output, $0.10/1M cache read, 1.25x ($2.50/1M) 5m cache write
+    claude_req = CompletionRequest(
+        model='claude-sonnet-5-5',
+        messages=(ChatMessage(role='user', content='Summarize the reading.'),),
+        max_output_tokens=1000,
+    )
+    fake_c.queue_response(
+        CompletionResponse(
+            provider='claude',
+            model='claude-sonnet-5-5',
+            requested_model='claude-sonnet-5-5',
+            text='Synthetic Claude answer.',
+            usage=TokenUsage(
+                input_tokens=1000,  # 500 uncached + 300 cache_create + 200 cache_read
+                output_tokens=400,
+                total_tokens=1400,
+                cached_input_tokens=200,
+                cache_creation_input_tokens=300,
+                complete=True,
+            ),
+        )
+    )
+    complete_assistant_request(lib_c, claude_req, keychain=kc_c, adapter=fake_c)
+    expected_claude = (
+        Decimal(500) * Decimal('2.00')
+        + Decimal(200) * Decimal('0.10')
+        + Decimal(300) * Decimal('2.50')
+        + Decimal(400) * Decimal('10.00')
+    ) / Decimal(1_000_000)
+    meter_c = assistant_budget_meter(lib_c)
+    assert Decimal(meter_c['spent_or_reserved_usd']) == expected_claude
+    assert meter_c['uncertain_reservations'] == 0
+
+    # HTTP 504 timeout (uncertain_cost=True) retains full conservative reservation
+    fake_c.queue_response(
+        ProviderTimeoutError(
+            'Gateway timeout.',
+            provider='claude',
+            model='claude-sonnet-5-5',
+            http_status=504,
+            uncertain_cost=True,
+        )
+    )
+    with pytest.raises(ProviderTimeoutError):
+        complete_assistant_request(lib_c, claude_req, keychain=kc_c, adapter=fake_c)
+    assert assistant_budget_meter(lib_c)['uncertain_reservations'] == 1
+
+    # 3. Gemini curated reservation + settlement & pre-send validation
+    lib_g = Library(tmp_path / 'gemini_books')
+    onboarding.initialize(lib_g, 'UTC')
+    kc_g = MemoryKeychainBackend({'gemini': SYNTH_KEY})
+    fake_g = FakeAssistantProvider(provider_id='gemini', valid_keys={SYNTH_KEY})
+    configure_assistant_model(lib_g, provider='gemini', default_level='careful', keychain=kc_g)
+    set_assistant_enabled(
+        lib_g,
+        True,
+        consent_evidence='Synthetic Gemini opt-in',
+        expected_provider='gemini',
+        keychain=kc_g,
+    )
+    accept_assistant_budget(lib_g, monthly_usd='10', timezone='UTC')
+
+    gemini_adapter = GeminiAdapter(transport=no_net_transport)
+    sys_only_g = CompletionRequest(
+        model='gemini-4-carbon',
+        messages=(ChatMessage(role='system', content='Only system'),),
+    )
+    with pytest.raises(ValueError, match='non-system message'):
+        complete_assistant_request(lib_g, sys_only_g, keychain=kc_g, adapter=gemini_adapter)
+    assert not (lib_g.state / ASSISTANT_COSTS_FILENAME).exists()
+
+    # Gemini 4 Carbon: $4.00/1M input, $20.00/1M output, $0.20/1M cached input
+    gemini_req = CompletionRequest(
+        model='gemini-4-carbon',
+        messages=(ChatMessage(role='user', content='Compare the two editions.'),),
+        max_output_tokens=1000,
+    )
+    fake_g.queue_response(
+        CompletionResponse(
+            provider='gemini',
+            model='gemini-4-carbon',
+            requested_model='gemini-4-carbon',
+            text='Synthetic Gemini answer.',
+            usage=TokenUsage(
+                input_tokens=1000,
+                output_tokens=500,
+                total_tokens=1500,
+                cached_input_tokens=400,
+                reasoning_tokens=100,
+                complete=True,
+            ),
+        )
+    )
+    complete_assistant_request(lib_g, gemini_req, keychain=kc_g, adapter=fake_g)
+    expected_gemini = (
+        Decimal(600) * Decimal('4.00')
+        + Decimal(400) * Decimal('0.20')
+        + Decimal(500) * Decimal('20.00')
+    ) / Decimal(1_000_000)
+    meter_g = assistant_budget_meter(lib_g)
+    assert Decimal(meter_g['spent_or_reserved_usd']) == expected_gemini
+    assert meter_g['uncertain_reservations'] == 0

@@ -474,4 +474,91 @@ describe('AssistantBudgetMeter', () => {
     };
     expect(() => parseAssistantBudgetRaiseResponse(badRaiseResp)).toThrow(ApiError);
   });
+
+  it('ignores stale in-flight raise responses and clears busy state when stateEpoch advances', async () => {
+    const user = userEvent.setup();
+    let resolveRaise: ((response: Response) => void) | null = null;
+    const onMeterUpdated = vi.fn();
+    const onActionStatus = vi.fn();
+    const onBusyChange = vi.fn();
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/ui/bootstrap') return jsonResponse({ csrf: 'e'.repeat(64) });
+      if (url === '/api/assistant/budget/raise' && init?.method === 'POST') {
+        return new Promise<Response>((resolve) => {
+          resolveRaise = resolve;
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    const initial = makeMeter({ effective_limit_usd: '10', limit_display: '$10' });
+    const newerLimit = makeMeter({
+      base_monthly_usd: '25',
+      effective_limit_usd: '25',
+      limit_display: '$25',
+      summary_text: 'AI assistant this month: $1.24 of $25',
+    });
+    const staleRaised = makeMeter({
+      effective_limit_usd: '15',
+      raised_this_month_usd: '5',
+      limit_display: '$15',
+      summary_text: 'AI assistant this month: $1.24 of $15',
+    });
+
+    const { rerender } = render(
+      <AssistantBudgetMeter
+        meter={initial}
+        stateEpoch={0}
+        onBusyChange={onBusyChange}
+        onMeterUpdated={onMeterUpdated}
+        onActionStatus={onActionStatus}
+      />,
+    );
+
+    await user.click(
+      screen.getByRole('button', { name: /Raise this month's limit by \$5 \(to \$15\)/i }),
+    );
+    await waitFor(() => expect(resolveRaise).not.toBeNull());
+    expect(onBusyChange).toHaveBeenCalledWith(true);
+
+    // Host updates budget to $25 and bumps stateEpoch before the $10->$15 raise resolves
+    rerender(
+      <AssistantBudgetMeter
+        meter={newerLimit}
+        stateEpoch={1}
+        onBusyChange={onBusyChange}
+        onMeterUpdated={onMeterUpdated}
+        onActionStatus={onActionStatus}
+      />,
+    );
+    expect(onBusyChange).toHaveBeenLastCalledWith(false);
+
+    // Late resolution of the older $15 raise MUST be ignored completely
+    await act(async () => {
+      resolveRaise?.(
+        jsonResponse({
+          ok: true,
+          message: "Raised this month's AI assistant limit by $5 to $15.",
+          raise_record: {
+            raise_id: 'asst_raise_stale',
+            period: '2026-12',
+            amount_usd: '5',
+            previous_limit_usd: '10',
+            new_limit_usd: '15',
+            reason: 'Stale raise',
+            created_at: '2026-12-07T02:00:00+00:00',
+            request_id: 'stale_1',
+          },
+          meter: staleRaised,
+        }),
+      );
+      await new Promise((r) => setTimeout(r, 40));
+    });
+
+    expect(onMeterUpdated).not.toHaveBeenCalled();
+    expect(onActionStatus).not.toHaveBeenCalled();
+    expect(screen.getByText('AI assistant this month: $1.24 of $25')).toBeInTheDocument();
+  });
 });

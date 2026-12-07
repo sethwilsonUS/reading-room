@@ -102,6 +102,16 @@ export interface AssistantBudgetMeterProps {
    */
   onThresholdAnnouncement?: (message: string) => void;
   busy?: boolean;
+  /**
+   * Notifies a host page when this meter starts or finishes its own refresh/raise
+   * request so page-level settings saves cannot run concurrently with meter mutations.
+   */
+  onBusyChange?: (busy: boolean) => void;
+  /**
+   * Monotonic host state epoch. Advancing this invalidates and aborts any in-flight
+   * refresh/raise response so an older meter payload can never revert newer saved state.
+   */
+  stateEpoch?: number;
   showRaiseControls?: boolean;
   showRefreshButton?: boolean;
   showRaiseHistory?: boolean;
@@ -114,6 +124,8 @@ export function AssistantBudgetMeter({
   onActionError,
   onThresholdAnnouncement,
   busy = false,
+  onBusyChange,
+  stateEpoch = 0,
   showRaiseControls = true,
   showRefreshButton = true,
   showRaiseHistory = true,
@@ -136,6 +148,11 @@ export function AssistantBudgetMeter({
   const ownErrorTimerRef = useRef<number | null>(null);
   const thresholdHandlerRef = useRef(onThresholdAnnouncement);
   thresholdHandlerRef.current = onThresholdAnnouncement;
+  const busyChangeHandlerRef = useRef(onBusyChange);
+  busyChangeHandlerRef.current = onBusyChange;
+  const stateEpochRef = useRef(stateEpoch);
+  stateEpochRef.current = stateEpoch;
+  const prevStateEpochRef = useRef(stateEpoch);
 
   const customAmountId = useId();
   const customReasonId = useId();
@@ -145,11 +162,28 @@ export function AssistantBudgetMeter({
     return () => {
       mountedRef.current = false;
       abortRef.current?.abort();
+      if (busyRef.current) {
+        busyRef.current = false;
+        busyChangeHandlerRef.current?.(false);
+      }
       if (thresholdTimerRef.current !== null) window.clearTimeout(thresholdTimerRef.current);
       if (ownStatusTimerRef.current !== null) window.clearTimeout(ownStatusTimerRef.current);
       if (ownErrorTimerRef.current !== null) window.clearTimeout(ownErrorTimerRef.current);
     };
   }, []);
+
+  useEffect(() => {
+    if (prevStateEpochRef.current === stateEpoch) return;
+    prevStateEpochRef.current = stateEpoch;
+    requestIdRef.current += 1;
+    abortRef.current?.abort();
+    abortRef.current = null;
+    if (busyRef.current) {
+      busyRef.current = false;
+      setLocalBusy(null);
+      busyChangeHandlerRef.current?.(false);
+    }
+  }, [stateEpoch]);
 
   function announceOwnStatus(message: string) {
     if (ownStatusTimerRef.current !== null) window.clearTimeout(ownStatusTimerRef.current);
@@ -236,16 +270,24 @@ export function AssistantBudgetMeter({
     if (busyRef.current || busy) return;
     busyRef.current = true;
     setLocalBusy('refresh');
+    busyChangeHandlerRef.current?.(true);
     if (onActionError) onActionError('');
     else announceOwnError('');
     const controller = new AbortController();
     abortRef.current?.abort();
     abortRef.current = controller;
     const myReq = ++requestIdRef.current;
+    const startEpoch = stateEpochRef.current;
 
     try {
       const fresh = await apiGetAssistantMeter(controller.signal);
-      if (!mountedRef.current || requestIdRef.current !== myReq) return;
+      if (
+        !mountedRef.current ||
+        requestIdRef.current !== myReq ||
+        stateEpochRef.current !== startEpoch
+      ) {
+        return;
+      }
       pendingRaiseAttemptRef.current = null;
       const newThreshold = unannouncedThresholdFor(fresh);
       if (newThreshold) {
@@ -264,7 +306,13 @@ export function AssistantBudgetMeter({
         else announceOwnStatus(confirmation);
       }
     } catch (error) {
-      if (!mountedRef.current || requestIdRef.current !== myReq) return;
+      if (
+        !mountedRef.current ||
+        requestIdRef.current !== myReq ||
+        stateEpochRef.current !== startEpoch
+      ) {
+        return;
+      }
       if (error instanceof DOMException && error.name === 'AbortError') return;
       const msg = error instanceof Error ? error.message : String(error);
       if (onActionError) onActionError(msg);
@@ -273,6 +321,7 @@ export function AssistantBudgetMeter({
       if (requestIdRef.current === myReq) {
         busyRef.current = false;
         if (mountedRef.current) setLocalBusy(null);
+        busyChangeHandlerRef.current?.(false);
       }
     }
   }
@@ -281,6 +330,7 @@ export function AssistantBudgetMeter({
     if (busyRef.current || busy) return;
     busyRef.current = true;
     setLocalBusy('raise');
+    busyChangeHandlerRef.current?.(true);
     if (onActionError) onActionError('');
     else announceOwnError('');
     const submittedEditSeq = customRaiseEditSeqRef.current;
@@ -304,6 +354,7 @@ export function AssistantBudgetMeter({
     abortRef.current?.abort();
     abortRef.current = controller;
     const myReq = ++requestIdRef.current;
+    const startEpoch = stateEpochRef.current;
 
     try {
       const result = await apiRaiseAssistantBudget(
@@ -316,7 +367,13 @@ export function AssistantBudgetMeter({
         },
         controller.signal,
       );
-      if (!mountedRef.current || requestIdRef.current !== myReq) return;
+      if (
+        !mountedRef.current ||
+        requestIdRef.current !== myReq ||
+        stateEpochRef.current !== startEpoch
+      ) {
+        return;
+      }
       pendingRaiseAttemptRef.current = null;
       const newThreshold = unannouncedThresholdFor(result.meter);
       if (newThreshold) {
@@ -334,7 +391,13 @@ export function AssistantBudgetMeter({
         setCustomOpen(false);
       }
     } catch (error) {
-      if (!mountedRef.current || requestIdRef.current !== myReq) return;
+      if (
+        !mountedRef.current ||
+        requestIdRef.current !== myReq ||
+        stateEpochRef.current !== startEpoch
+      ) {
+        return;
+      }
       if (error instanceof DOMException && error.name === 'AbortError') return;
       // Clear pending idempotency key on terminal 4xx rejections; retain it across network/5xx
       // failures so clicking retry hits server-side idempotency instead of double-raising.
@@ -348,6 +411,7 @@ export function AssistantBudgetMeter({
       if (requestIdRef.current === myReq) {
         busyRef.current = false;
         if (mountedRef.current) setLocalBusy(null);
+        busyChangeHandlerRef.current?.(false);
       }
     }
   }

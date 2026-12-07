@@ -20,7 +20,15 @@ type AiCatalogModel = components['schemas']['AiCatalogModel'];
 type AiConnectionTestResult = components['schemas']['AiConnectionTestResult'];
 
 type BusyAction =
-  null | 'provider' | 'save_key' | 'delete_key' | 'consent' | 'budget' | 'step_cap' | 'model' | 'test';
+  | null
+  | 'provider'
+  | 'save_key'
+  | 'delete_key'
+  | 'consent'
+  | 'budget'
+  | 'step_cap'
+  | 'model'
+  | 'test';
 type PendingFocus = null | 'api_key_input' | 'consent_button' | 'model_save_button';
 
 const PREFERRED_PROVIDER_ORDER = ['openai', 'claude', 'gemini'] as const;
@@ -181,7 +189,13 @@ export function AiSettingsPage() {
 
   // Request lifecycle, live-region announcements, and focus refs
   const [busyAction, setBusyAction] = useState<BusyAction>(null);
+  const [meterBusy, setMeterBusy] = useState(false);
+  const [budgetStateEpoch, setBudgetStateEpoch] = useState(0);
   const busyRef = useRef(false);
+  const meterBusyRef = useRef(false);
+  const budgetStateEpochRef = useRef(0);
+  const lastMeterFromChildRef = useRef<AssistantBudgetMeterData | null>(null);
+  const lastSeenBudgetRef = useRef<AssistantBudgetMeterData | null>(null);
   const requestIdRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
   const mountedRef = useRef(false);
@@ -343,8 +357,34 @@ export function AiSettingsPage() {
     }, 20);
   }, []);
 
+  useEffect(() => {
+    const nextBudget = pageData?.budget ?? null;
+    if (!nextBudget) return;
+    if (lastSeenBudgetRef.current === null) {
+      lastSeenBudgetRef.current = nextBudget;
+      return;
+    }
+    if (nextBudget === lastSeenBudgetRef.current) return;
+    lastSeenBudgetRef.current = nextBudget;
+    if (nextBudget === lastMeterFromChildRef.current) return;
+    // External/page-level budget update (save or background refetch): advance epoch so any
+    // older in-flight meter refresh or raise response can never overwrite newer saved state.
+    budgetStateEpochRef.current += 1;
+    setBudgetStateEpoch(budgetStateEpochRef.current);
+    if (meterBusyRef.current) {
+      meterBusyRef.current = false;
+      setMeterBusy(false);
+    }
+  }, [pageData?.budget]);
+
+  const handleMeterBusyChange = useCallback((nextBusy: boolean) => {
+    meterBusyRef.current = nextBusy;
+    setMeterBusy(nextBusy);
+  }, []);
+
   const handleMeterUpdated = useCallback(
     (nextMeter: AssistantBudgetMeterData) => {
+      lastMeterFromChildRef.current = nextMeter;
       queryClient.setQueryData(pageKey(address), (current: unknown) => {
         if (!isAiSettingsPage(current)) return current;
         return {
@@ -369,9 +409,11 @@ export function AiSettingsPage() {
       focusAfter?: PendingFocus;
     },
   ) {
-    if (busyRef.current) return;
+    if (busyRef.current || meterBusyRef.current) return;
     busyRef.current = true;
     setBusyAction(actionKind);
+    budgetStateEpochRef.current += 1;
+    setBudgetStateEpoch(budgetStateEpochRef.current);
     announceStatus('');
     announceError('');
     focusOriginRef.current = document.activeElement;
@@ -444,7 +486,7 @@ export function AiSettingsPage() {
   const dataTermsUrl = safeHttpsUrl(providerInfo?.data_use_terms_url);
   const pricingUrl = safeHttpsUrl(providerInfo?.pricing_url);
   const defaultHoldUsd = catalog.custom_model_default_hold_usd || '0.50';
-  const isBusy = busyAction !== null;
+  const isBusy = busyAction !== null || meterBusy;
   const isSwitchingProvider = busyAction === 'provider';
   const apiKeyInput = keyDraft.provider === providerId ? keyDraft.value : '';
   const showKey = showKeyForProvider === providerId;
@@ -735,7 +777,9 @@ export function AiSettingsPage() {
 
         <AssistantBudgetMeter
           meter={budget}
-          busy={isBusy}
+          busy={busyAction !== null}
+          stateEpoch={budgetStateEpoch}
+          onBusyChange={handleMeterBusyChange}
           onMeterUpdated={handleMeterUpdated}
           onActionStatus={announceStatus}
           onActionError={announceError}
