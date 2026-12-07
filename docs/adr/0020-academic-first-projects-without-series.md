@@ -1,15 +1,18 @@
 # ADR 0020: Academic-first projects without Series
 
-Status: accepted
+Status: accepted (planned; not yet implemented in this release, aside from updating the glossary)
 
 The Reading Room is built first for academic research and writing: courses, papers, and the
 provenance of their AI assistance. Series existed for recurring non-course work such as
 lesson series and study groups, which their author now prefers to do in external agent hosts
-without work records, and every extra grouping is a concept a new user must learn. Series is
-therefore removed. Courses group term-bound projects, and standalone projects cover any other
-work where provenance matters, such as a church workshop.
+without work records, and every extra grouping is a concept a new user must learn. Series
+will therefore be removed. Courses group term-bound projects, and standalone projects cover
+any other work where provenance matters, such as a church workshop.
 
 ## Decision
+
+Planned for future releases (not yet implemented in code, web interface, CLI, or tests in
+this release; the glossary entry is removed now):
 
 - Remove Series from the data model, web interface, CLI, glossary, and tests.
 - Preserve existing data on migration: each Series' projects become standalone projects with

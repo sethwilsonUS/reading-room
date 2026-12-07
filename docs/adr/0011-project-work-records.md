@@ -46,6 +46,10 @@ format.
   `.docx`/`.pdf` exports with paired post-seal **Record fingerprints**, and
   self-contained script-free submission bundles with data-only `manifest.json`
   honoring redactions as hash-only gaps.
+- **Planned (December 2026 amendment; not yet implemented in this release):** removing
+  Series, native in-app assistant chats, plain-language interface renames (**Record
+  stamp** / "work record reference", **Record packet**, and "Ready-to-submit check"),
+  and the guided finish-and-submit flow.
 
 ## Decision
 
@@ -167,23 +171,28 @@ Integrity, retention, and export:
 
 ## Amendment (December 2026)
 
+The changes below are accepted and planned; they are not yet implemented in this release:
+
 - **Academic first.** Coursework is the lead use case
   ([ADR 0020](0020-academic-first-projects-without-series.md)); standalone projects cover
-  other work where provenance matters. Series no longer exist, so the record is enabled per
-  course default or per standalone project.
-- **Native assistant chats** from the in-app assistant are a primary producer, recorded turn
-  by turn as they happen ([ADR 0019](0019-native-assistant-chats-in-work-records.md)).
-  Imports and evidence attachments remain for external tools.
-- **Plain names.** The Record fingerprint is renamed the **Record stamp** and appears in the
-  interface as a "work record reference"; the shareable export is the **Record packet**. The
-  `RRFP1` line format and bundle format are unchanged.
-- **Where the stamp goes.** The guided finish flow suggests one line at the end of the AI
-  disclosure in the submitted paper, so the submission system's own clock anchors it, with
-  emailing it to oneself as the alternative. The stamp is taken before sealing, so it covers
-  the work that led to the submission; the seal then records the file turned in. Pasting a
-  bare stamp into a submission comment is no longer suggested.
-- **Disclosure drafts** are filled locally from recorded facts by a template, without an AI
-  call; the author edits the final wording.
-- **Redaction** keeps its existing backend, CLI, and web form, but the first release adds no
-  new redaction interface; per-sentence commitments that would keep the rest of a partly
-  hidden turn checkable are deferred ([deferred work](../deferred.md)).
+  other work where provenance matters. Once Series is removed, the record will be enabled
+  by default for course projects or optionally per standalone project.
+- **Native assistant chats** from the in-app assistant will become a primary producer,
+  recorded turn by turn as they happen when a project's work record is enabled
+  ([ADR 0019](0019-native-assistant-chats-in-work-records.md)). Imports and evidence
+  attachments remain for external tools.
+- **Plain names.** The Record fingerprint will be renamed the **Record stamp** and appear
+  in the interface as a "work record reference"; the shareable submission bundle will be
+  called the **Record packet**; and the pre-submission check will be labeled
+  "Ready-to-submit check". The `RRFP1` line format and bundle format remain unchanged.
+- **Where the stamp goes.** The planned guided finish flow will suggest one line at the end
+  of the AI disclosure in the submitted paper, so the submission system's own clock anchors
+  it, with emailing it to oneself as the alternative. The stamp will be taken before
+  sealing, so it covers the work that led to the submission; the seal then records the file
+  turned in. Pasting a bare stamp into a submission comment will no longer be suggested.
+- **Disclosure drafts** continue to be filled locally from recorded facts by a template,
+  without an AI call; the author edits the final wording.
+- **Redaction** keeps its existing backend, CLI, and web form, and the first release of the
+  in-app assistant will add no new redaction interface; per-sentence commitments that would
+  keep the rest of a partly hidden turn checkable are deferred
+  ([deferred work](../deferred.md)).

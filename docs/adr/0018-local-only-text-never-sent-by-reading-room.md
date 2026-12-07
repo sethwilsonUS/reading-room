@@ -1,6 +1,6 @@
 # ADR 0018: The Reading Room never sends Local only text
 
-Status: accepted
+Status: accepted (planned for the in-app assistant; not yet implemented in this release)
 
 A source marked **Local only** carries a license, platform term, or personal choice that
 keeps its text away from external AI providers, and the privacy guide promises that it is
@@ -12,6 +12,9 @@ contain no wording from Local only sources. Starting strict and loosening later 
 is easier to defend than the reverse.
 
 ## Decision
+
+Planned for the in-app assistant (not yet implemented in this release; the Agent CLI lane is
+already implemented):
 
 - **Passage pointers instead of text.** The assistant searches locally across every source,
   but for Local only sources it receives only a **Passage pointer**—source, heading, citation
@@ -27,8 +30,9 @@ is easier to defend than the reverse.
   out [ADR 0015](0015-local-snapshot-diff-proofreading-byo-agent.md)'s "omit or redact
   restricted source text before the handoff" automatically.
 - **Two lanes, two plain sentences.** The privacy guide states that the Reading Room itself
-  never sends Local only text, and separately that the Agent CLI hands bounded excerpts to the
-  user's agent host, which may send them. The Agent CLI lane is unchanged.
+  never sends Local only text (including in the planned in-app assistant), and separately
+  that the Agent CLI hands bounded excerpts to the user's agent host, which may send them.
+  The Agent CLI lane is unchanged.
 
 ## Considered options
 

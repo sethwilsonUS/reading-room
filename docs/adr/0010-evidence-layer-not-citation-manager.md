@@ -1,6 +1,6 @@
 # ADR 0010: Evidence layer, not citation manager
 
-Status: accepted
+Status: accepted (amended in December 2026; see below)
 
 The Reading Room is the authority on what a library source says and exactly where:
 verified quotations, locators, edition and format evidence, and scoped contributor
@@ -25,8 +25,10 @@ Chicago drafts remain useful previews, but exported records, not pasted text, ar
 intended route into papers. The Reading Room's distinctive obligation becomes checking
 quotations and locators, which no citation manager performs against source text.
 
-**Amended (December 2026):** Courses and standalone projects record a required citation
-style so that the proofreading pass can check style as reviewable notes
-([ADR 0021](0021-writing-stays-in-authors-editor-studio.md)). Styles are data profiles for
-that check, not formatters: the Chicago drafter remains the only formatter, Zotero formats
-every other style, and this decision stands.
+**Amended (December 2026; planned, not yet implemented in this release):** Courses and
+standalone projects will record a required citation style so that the planned in-app
+proofreading pass can check style as reviewable notes
+([ADR 0021](0021-writing-stays-in-authors-editor-studio.md)). Styles will be data profiles
+for that check, not formatters: the existing Chicago drafter remains the only built-in
+citation drafter, Zotero handles style formatting in the author's editor, and this decision
+stands.

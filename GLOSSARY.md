@@ -140,27 +140,29 @@ the record behind it, not that the submission was received or graded.
 **Record stamp**: A shared fingerprint of the project work record's state at a
 moment. Kept somewhere with its own clock, such as a submitted paper or a sent
 email, it shows the record existed in that state by then, and anyone holding the
-record packet can recompute it to confirm the match. It does not prove what the
-record contains or that it is complete. Labeled a "work record reference" in the
-app.
+record packet can verify it to confirm the match. It does not prove what the
+record contains or that it is complete. Planned app label: "work record reference"
+(currently "Record fingerprint" in this release).
 _Avoid_: Record fingerprint (former name), checkpoint (the internal head record),
 commitment, anchor, timestamp.
 
 **Record packet**: A shareable copy of a project work record for a reader such as
-an instructor: a readable report honoring visible redactions, the submitted file
-and its seal, and what a reader needs to check them. A packet shows hidden material
-only as marked gaps and leaves the private record unchanged.
+an instructor: a readable report honoring visible redactions, any submission seal
+and submitted file, and what a reader needs to check them. A packet shows hidden
+material only as marked gaps and leaves the private record unchanged.
 _Avoid_: Bundle, export (in user-facing language).
 
 **Assistant chat**: A conversation with the Reading Room's own AI assistant, kept
 whole and attributed turn by turn to the author or the assistant. A chat started in
-a project becomes part of its work record as it happens; one started in a course is
-kept for that course's retention period until linked to a project.
+a project with an enabled work record becomes part of that record as it happens;
+one started in a course is kept for that course's retention period until linked to
+a project.
 _Avoid_: Linked conversation (an imported chat from another tool), session.
 
 **Private chat**: An assistant chat outside any course or project. It is not part
 of any work record and remains deletable until the author links it to a project,
-after which the whole chat belongs to that record.
+after which the whole chat belongs to that project (and its work record, when
+enabled).
 
 **Manual AI entry**: A person's own account of AI use on a platform that left no
 importable record. It is attested by the person, not verified by the library.
@@ -174,7 +176,7 @@ establishes what the draft contained, not that every word was unassisted.
 
 **Pre-submission check**: The combined review of a draft before it is submitted:
 its quotation check, AI revisions, project work record, and disclosure draft.
-Labeled "Ready-to-submit check" in the app.
+Planned app label: "Ready-to-submit check".
 
 **Course**: A term-bound class with its own reading list. Its required and
 recommended readings are expectations to satisfy, not evidence that the library
@@ -183,8 +185,8 @@ holds or has inspected them.
 **Project**: A single piece of work being produced, such as a paper or a workshop.
 It may belong to a course or stand alone, and is the scope of its drafts,
 quotation checks, and research-use history.
-_Avoid_: Free-text project labels that vary by path or spelling; series (no longer
-a grouping for projects).
+_Avoid_: Free-text project labels that vary by path or spelling; series (deprecated
+grouping; removal planned).
 
 **Structural review**: A check of supported boundaries and relationships in a
 book. Readable text, complete semantic coverage, and verified bibliography do

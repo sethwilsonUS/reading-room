@@ -1,6 +1,6 @@
 # ADR 0017: In-app AI assistant on the user's own provider keys
 
-Status: accepted
+Status: accepted (planned; not yet implemented in this release)
 
 Amends [ADR 0015](0015-local-snapshot-diff-proofreading-byo-agent.md) (reverses its rejected
 in-app AI client option) and extends [ADR 0007](0007-optional-paid-processing.md).
@@ -8,13 +8,15 @@ in-app AI client option) and extends [ADR 0007](0007-optional-paid-processing.md
 Running an AI-assisted paper from ideation to submission currently means juggling an external
 agent host, Agent CLI flags, transcript imports, and the web interface. That is too much
 machinery for daily coursework and impossible to hand to a non-technical user. The Reading
-Room therefore becomes an AI client itself: an in-app assistant calls the provider with the
-user's own API key, and its only tools are the Reading Room's own service calls—the same
-checks the Agent CLI passes through. Because the model has no shell or file access, the
+Room will therefore become an AI client itself: a planned in-app assistant calls the provider
+with the user's own API key, and its only tools are the Reading Room's own service calls—the
+same checks the Agent CLI passes through. Because the model has no shell or file access, the
 policy and source-permission checks are stronger in the app than in the Agent CLI, and every
 turn can be captured natively in the project work record.
 
 ## Decision
+
+Planned for future releases (not yet implemented in this release):
 
 - **Provider parity.** Claude, Gemini, and OpenAI keys are interchangeable for everything the
   assistant does: chat, tool calls into Reading Room checks, and structured proposals. Only
@@ -35,7 +37,8 @@ turn can be captured natively in the project work record.
   the assistant ready, not allowed: enabling it is a separate explicit opt-in.
 - **A separate assistant budget.** Chat and proofreading share a monthly assistant budget kept
   apart from the semantic and review budget, with a suggested $10 that the user accepts or
-  edits. Each request reserves its curated price times its maximum response length and
+  edits. Each request reserves conservatively using its curated prices and maximum response
+  length (or, for a custom model, the entered price or a conservative per-request hold) and
   settles to actual cost. Each question has a tool-step cap (for example, eight) and asks
   before continuing. A plain-language meter announces 80% and 100%; at the limit the chat
   pauses and offers a recorded, never-automatic limit increase. Switching to Careful states

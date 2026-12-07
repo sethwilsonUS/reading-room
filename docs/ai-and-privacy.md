@@ -17,8 +17,8 @@ The application is a local service, not a cloud library account. Review the prov
 
 **Planned in-app assistant (not yet available).** A future release adds an assistant inside the Reading Room that uses your own Claude, Gemini, or OpenAI API key, with its own explicitly accepted monthly budget ([ADR 0017](adr/0017-in-app-ai-assistant-byo-provider-keys.md)). The two AI lanes will then handle **Local only** sources differently ([ADR 0018](adr/0018-local-only-text-never-sent-by-reading-room.md)):
 
-- **In-app assistant:** the Reading Room itself never sends wording from a **Local only** source. The assistant receives only passage pointers (source, heading, and citation locator), messages and drafts are checked for restricted quotations before they leave your computer, and quoted restricted text in drafts is withheld and restored afterward.
-- **Agent CLI with an external agent host:** the bounded excerpts described above are returned to your agent host, which may send them to its provider.
+- **In-app assistant (planned):** the Reading Room itself will never send wording from a **Local only** source. The assistant will receive only passage pointers (source, heading, and citation locator), messages and drafts will be checked for restricted quotations before they leave your computer, and quoted restricted text in drafts will be withheld and restored afterward.
+- **Agent CLI with an external agent host (current and continuing):** the bounded excerpts described above continue to be returned to your agent host, which may send them to its provider.
 
 ## Per-source AI processing permission
 

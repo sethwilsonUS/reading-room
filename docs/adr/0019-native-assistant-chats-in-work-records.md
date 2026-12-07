@@ -1,6 +1,6 @@
 # ADR 0019: Native assistant chats in project work records
 
-Status: accepted
+Status: accepted (planned; not yet implemented in this release)
 
 Extends [ADR 0011](0011-project-work-records.md).
 
@@ -13,10 +13,14 @@ history is never rewritten, and nothing inside a project is off the record.
 
 ## Decision
 
+Planned for future releases (not yet implemented in this release):
+
 - **Three homes.**
-  - A **project chat** follows the effective Course and Project AI policy, and each turn is
-    appended to the project's work record as it happens. It is deleted only by explicit
-    deletion of the record.
+  - A **project chat** follows the effective Course and Project AI policy. When the project's
+    work record is enabled, each turn is appended to the record as it happens and is deleted
+    only by explicit deletion of the record; in a standalone project without an enabled work
+    record, project chats stay with the project unrecorded and deletable, and the interface
+    states that plainly.
   - A **course chat** covers ideation before a project exists. It follows the Course policy,
     is kept privately, cannot be deleted during the course's record retention period, and is
     offered for linking when a project is created in that course.
@@ -43,7 +47,7 @@ history is never rewritten, and nothing inside a project is off the record.
 - **Honest enforcement labels.** Tool rules are enforced in code. Activity rules are
   instructions the assistant follows, which a determined prompt can sometimes defeat; the
   interface and documentation say so, declines are recorded as policy refusals, and every
-  turn is recorded either way. Agent CLI hosts see activity rules in `agent context` as
+  turn is recorded either way. Agent CLI hosts will see activity rules in `agent context` as
   instructions only.
 - **Suggested, not made, selections.** The assistant proposes selections; the author confirms
   each one, and the record shows it as assistant-suggested and author-accepted.
@@ -61,5 +65,6 @@ history is never rewritten, and nothing inside a project is off the record.
 ## Consequences
 
 - Visible export redaction keeps its existing backend, CLI, and web form, but the first
-  release adds no new redaction interface; see [deferred work](../deferred.md).
+  release of the in-app assistant adds no new redaction interface; see
+  [deferred work](../deferred.md).
 - A course chat can outlive the paper it inspired; its retention follows the course.

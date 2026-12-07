@@ -95,17 +95,18 @@ keeps its built-in reader focused on PDFs and citation spot-checking:
   elsewhere in the Google account may be importable instead of entered by hand. Revisit
   if a stable, inspectable export format becomes available and attachments prove
   insufficient.
-- **External cryptographic timestamping (RFC 3161 / OpenTimestamps).** Planned
-  **Record stamps** (formerly Record fingerprints) placed in systems that already carry
-  independent clocks (such as the AI disclosure in a submitted paper or an email) establish
-  timing without network calls from the library. Revisit if a reader questions timing
-  that a shared stamp cannot answer.
+- **External cryptographic timestamping (RFC 3161 / OpenTimestamps).** **Record stamps**
+  (currently shipped as **Record fingerprints**, with a planned rename and guided placement
+  into the AI disclosure of a submitted paper or an email) establish timing without network
+  calls from the library. Revisit if a reader questions timing that a shared stamp cannot
+  answer.
 - **A standalone work-record package.** Keeping the work-record engine inside this
   repository serves single-author use without separate packaging and release overhead.
   The public format specification, test vectors, and no-install verifier already let an
-  instructor or school IT office recompute a Record stamp from a Record packet. Revisit
-  when someone other than the author uses work records regularly or a reader asks for an
-  independently released verifier.
+  instructor or school IT office verify a Record stamp against a Record packet (currently
+  labeled Record fingerprint and submission bundle in this release). Revisit when someone
+  other than the author uses work records regularly or a reader asks for an independently
+  released verifier.
 - **Per-vendor chat importers and browser chat capture.** Planned byte-identical
   **Evidence attachments** preserve external chats and process receipts without
   chasing brittle vendor export formats or browser DOM changes. Revisit if attaching
@@ -121,8 +122,9 @@ keeps its built-in reader focused on PDFs and citation spot-checking:
   commitment (so a short hidden sentence cannot be guessed), letting a Record packet verify
   every visible sentence of a partly hidden turn. Commitments must be computed when a turn is
   written, so they would cover only chats recorded after they ship. Today, redacted entries
-  are withheld whole as hash-only gaps labelled as not checkable in that packet. Revisit if
-  packets with redactions prove hard for readers to trust or redaction becomes common.
+  are withheld whole as hash-only gaps labelled as not checkable in that packet (currently
+  exported as a submission bundle). Revisit if packets with redactions prove hard for
+  readers to trust or redaction becomes common.
 - **A Review for sharing interface for visible redaction.** The December 2026 review
   settled its shape so it need not be redesigned: one screen for assistant chats, imported
   conversations, and text attachments, each turn a headed section; sentence-level hiding as
@@ -131,10 +133,10 @@ keeps its built-in reader focused on PDFs and citation spot-checking:
   this project, someone else's private information, or custom); hiding applied to every
   export; and a preview of exactly what an instructor will see. Find-and-hide, local
   personal-detail suggestions, per-export scope, sub-sentence selection, and AI-suggested
-  redactions were set aside as further refinements. Deferred because project chats happen
-  where the focus is already research and personal material belongs in private chats; the
-  existing redaction backend, CLI, and web form remain. Revisit when redacting from the
-  existing form becomes a regular chore.
+  redactions were set aside as further refinements. Deferred because planned project chats
+  will happen where the focus is already research and personal material belongs in planned
+  private chats; the existing redaction backend, CLI, and web form remain. Revisit when
+  redacting from the existing form becomes a regular chore.
 
 ## In-app AI assistant
 
@@ -156,9 +158,9 @@ Deferred from the first release of the in-app assistant
   awkward for non-technical users.
 - **Local models as a built-in provider.** On-device models avoid cost and could read
   restricted sources in full, but downloads, memory limits, and research quality make them a
-  poor default. They can be reached through the advanced custom-model setting with an
-  OpenAI-compatible local endpoint. Revisit if local model quality and setup improve enough
-  for non-technical users.
+  poor default. Once the in-app assistant ships, they will be reachable through its planned
+  advanced custom-model setting with an OpenAI-compatible local endpoint. Revisit if local
+  model quality and setup improve enough for non-technical users.
 - **Polishing the AI disclosure with AI.** The disclosure draft is filled from recorded facts
   without an AI call. Revisit if authors regularly want wording help.
 
@@ -169,15 +171,16 @@ Deferred from the first release of the in-app assistant
   the cost of editor accessibility work, academic formatting, and `.docx` export
   ([ADR 0021](adr/0021-writing-stays-in-authors-editor-studio.md)). Revisit if Google Docs
   proves painful for serious academic work or reconciling AI suggestions is often ambiguous.
-- **Citation styles beyond Chicago 18 notes-bibliography.** Each style is a data profile
-  (name, rule links, style-check guidance, and synthetic test examples) for the proofreading
-  style check; Zotero does the formatting. Add Turabian, SBL, or another style when a course
-  requires it.
+- **Citation styles beyond Chicago 18 notes-bibliography.** Under
+  [ADR 0021](adr/0021-writing-stays-in-authors-editor-studio.md), each style is planned as a
+  data profile (name, rule links, style-check guidance, and synthetic test examples) for the
+  planned in-app proofreading style check; Zotero does the formatting. Add Turabian, SBL, or
+  another style when a course requires it.
 
 ## Distribution
 
 - **A signed, notarized macOS application with automatic updates.** It needs an Apple
   Developer account, a packaging toolchain, update infrastructure, and a new home for
-  checkout-local state ([ADR 0008](adr/0008-native-desktop-window.md)). The one-paste guided
-  install serves the current goal. Revisit when people other than the author install the
-  Reading Room regularly.
+  checkout-local state ([ADR 0008](adr/0008-native-desktop-window.md)). The planned one-paste
+  guided install ([ADR 0006](adr/0006-public-distribution-boundary.md)) will serve the
+  current goal. Revisit when people other than the author install the Reading Room regularly.

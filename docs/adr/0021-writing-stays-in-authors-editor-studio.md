@@ -1,6 +1,6 @@
 # ADR 0021: Writing stays in the author's editor, checked in a studio
 
-Status: accepted
+Status: accepted (planned; not yet implemented in this release)
 
 Builds on [ADR 0015](0015-local-snapshot-diff-proofreading-byo-agent.md) and keeps
 [ADR 0010](0010-evidence-layer-not-citation-manager.md).
@@ -11,9 +11,13 @@ an accessible rich-text editor in WebKit, academic footnote formatting, and `.do
 fidelity would make it the largest and riskiest item on the roadmap, and final formatting
 would still happen in a word processor. Drafting therefore stays in the author's editor
 (Google Docs, with its version history and Zotero integration, or Word or Markdown), and the
-Reading Room adds a **Check & Proofread Studio** for exported drafts.
+Reading Room will add a **Check & Proofread Studio** for exported drafts.
 
 ## Decision
+
+Planned for future releases (not yet implemented in this release; the underlying quotation
+check, draft snapshots, BYO-agent proofreading reconciliation, Chicago citation drafter, and
+Zotero export are already delivered):
 
 - **Studio flow.** The author drops in an exported `.docx` or `.md` (or picks the latest one
   in Downloads). The studio runs the quotation check, takes a draft snapshot, runs in-app
@@ -30,7 +34,8 @@ Reading Room adds a **Check & Proofread Studio** for exported drafts.
   choose their own) that ships with Chicago 18 notes-bibliography only. Each style is a data
   profile—name, rule links, style-check guidance, and synthetic test examples—so adding
   Turabian, SBL, or another style requires no new interface and no new formatter: the
-  existing Chicago drafter remains the only formatter, and Zotero formats everything else.
+  existing Chicago drafter remains the only built-in citation drafter, and Zotero handles
+  style formatting in the author's editor.
 - **Citation generation** stays evidence-led: the assistant drafts notes with the Chicago
   drafter and offers export to Zotero for insertion through its word-processor plugin.
 

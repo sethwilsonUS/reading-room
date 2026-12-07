@@ -77,10 +77,13 @@ scraping with a **local snapshot-and-diff proofreading workflow** via a bring-yo
 
 ## Amendment (December 2026)
 
-Proofreading gains a second lane. The **Check & Proofread Studio**
-([ADR 0021](0021-writing-stays-in-authors-editor-studio.md)) runs the same
+Proofreading will gain a second lane (planned; not yet implemented in this release). The
+planned **Check & Proofread Studio**
+([ADR 0021](0021-writing-stays-in-authors-editor-studio.md)) will run the same
 snapshot-and-diff workflow in the web interface with the in-app assistant at the Careful
-level, replacing quoted text from **Local only** sources with withheld-quotation
-placeholders automatically ([ADR 0018](0018-local-only-text-never-sent-by-reading-room.md)).
-The BYO-agent lane described above remains available. Drafting still happens in the
-author's chosen editor.
+level (using the user's own provider key under the explicitly accepted assistant budget,
+[ADR 0017](0017-in-app-ai-assistant-byo-provider-keys.md)), replacing quoted text from
+**Local only** sources with withheld-quotation placeholders automatically
+([ADR 0018](0018-local-only-text-never-sent-by-reading-room.md)). The BYO-agent lane
+described above (delivered in this release, with zero Reading Room LLM charges) remains
+available. Drafting still happens in the author's chosen editor.
