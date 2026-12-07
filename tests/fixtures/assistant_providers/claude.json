@@ -1,0 +1,257 @@
+{
+  "_synthetic_fixture": true,
+  "_note": "Recorded synthetic Anthropic Claude Messages API wire fixtures. Zero real keys, zero book text.",
+  "provider": "claude",
+  "everyday_model": "claude-sonnet-5-5",
+  "careful_model": "claude-opus-5-5",
+  "models_list_ok": {
+    "data": [
+      {"type": "model", "id": "claude-sonnet-5-5", "display_name": "Claude Sonnet 5.5"},
+      {"type": "model", "id": "claude-opus-5-5", "display_name": "Claude Opus 5.5"}
+    ],
+    "has_more": false,
+    "first_id": "claude-sonnet-5-5",
+    "last_id": "claude-opus-5-5"
+  },
+  "models_list_missing_everyday": {
+    "data": [
+      {"type": "model", "id": "claude-opus-5-5", "display_name": "Claude Opus 5.5"}
+    ],
+    "has_more": false,
+    "first_id": "claude-opus-5-5",
+    "last_id": "claude-opus-5-5"
+  },
+  "model_retrieve_ok": {
+    "type": "model",
+    "id": "claude-sonnet-5-5",
+    "display_name": "Claude Sonnet 5.5"
+  },
+  "model_retrieve_not_found": {
+    "type": "error",
+    "error": {
+      "type": "not_found_error",
+      "message": "model: claude-sonnet-5-5"
+    }
+  },
+  "model_retrieve_forbidden": {
+    "type": "error",
+    "error": {
+      "type": "permission_error",
+      "message": "Workspace does not have access to this model."
+    }
+  },
+  "plain_turn": {
+    "id": "msg_synth_plain_001",
+    "type": "message",
+    "role": "assistant",
+    "model": "claude-sonnet-5-5-20261015",
+    "stop_reason": "end_turn",
+    "stop_sequence": null,
+    "content": [
+      {
+        "type": "text",
+        "text": "North Pier lights its cedar lantern at dusk."
+      }
+    ],
+    "usage": {
+      "input_tokens": 70,
+      "cache_creation_input_tokens": 20,
+      "cache_read_input_tokens": 30,
+      "output_tokens": 45
+    }
+  },
+  "tool_step_1": {
+    "id": "msg_synth_tool_001",
+    "type": "message",
+    "role": "assistant",
+    "model": "claude-sonnet-5-5",
+    "stop_reason": "tool_use",
+    "stop_sequence": null,
+    "content": [
+      {
+        "type": "thinking",
+        "thinking": "Checking two synthetic harbor records.",
+        "signature": "synthetic_claude_thinking_sig_v1"
+      },
+      {
+        "type": "tool_use",
+        "id": "toolu_harbor_1",
+        "name": "lookup_harbor_note",
+        "input": {"pier": "north"}
+      },
+      {
+        "type": "tool_use",
+        "id": "toolu_harbor_2",
+        "name": "lookup_pier_hours",
+        "input": {"pier": "south"}
+      }
+    ],
+    "usage": {
+      "input_tokens": 90,
+      "output_tokens": 35
+    }
+  },
+  "tool_step_2": {
+    "id": "msg_synth_tool_002",
+    "type": "message",
+    "role": "assistant",
+    "model": "claude-sonnet-5-5",
+    "stop_reason": "tool_use",
+    "stop_sequence": null,
+    "content": [
+      {
+        "type": "tool_use",
+        "id": "toolu_harbor_3",
+        "name": "lookup_pier_hours",
+        "input": {"pier": "north"}
+      }
+    ],
+    "usage": {
+      "input_tokens": 140,
+      "output_tokens": 22
+    }
+  },
+  "tool_step_3_final": {
+    "id": "msg_synth_tool_003",
+    "type": "message",
+    "role": "assistant",
+    "model": "claude-sonnet-5-5",
+    "stop_reason": "end_turn",
+    "stop_sequence": null,
+    "content": [
+      {
+        "type": "text",
+        "text": "North Pier opens at 06:00 with a brass lantern; South Pier closes at 21:00."
+      }
+    ],
+    "usage": {
+      "input_tokens": 180,
+      "output_tokens": 28
+    }
+  },
+  "structured_output_ok": {
+    "id": "msg_synth_struct_001",
+    "type": "message",
+    "role": "assistant",
+    "model": "claude-sonnet-5-5",
+    "stop_reason": "end_turn",
+    "stop_sequence": null,
+    "content": [
+      {
+        "type": "text",
+        "text": "{\"harbor\": \"Cedar Wharf\", \"lantern_count\": 4, \"verified\": true}"
+      }
+    ],
+    "usage": {
+      "input_tokens": 64,
+      "output_tokens": 19
+    }
+  },
+  "structured_output_malformed": {
+    "id": "msg_synth_struct_bad",
+    "type": "message",
+    "role": "assistant",
+    "model": "claude-sonnet-5-5",
+    "stop_reason": "end_turn",
+    "content": [
+      {"type": "text", "text": "{not valid json"}
+    ],
+    "usage": {"input_tokens": 40, "output_tokens": 8}
+  },
+  "structured_output_non_object": {
+    "id": "msg_synth_struct_arr",
+    "type": "message",
+    "role": "assistant",
+    "model": "claude-sonnet-5-5",
+    "stop_reason": "end_turn",
+    "content": [
+      {"type": "text", "text": "[\"not\", \"an\", \"object\"]"}
+    ],
+    "usage": {"input_tokens": 40, "output_tokens": 8}
+  },
+  "usage_missing": {
+    "id": "msg_synth_no_usage",
+    "type": "message",
+    "role": "assistant",
+    "model": "claude-sonnet-5-5",
+    "stop_reason": "end_turn",
+    "content": [{"type": "text", "text": "Usage omitted."}]
+  },
+  "truncated_with_tool_call": {
+    "id": "msg_synth_trunc",
+    "type": "message",
+    "role": "assistant",
+    "model": "claude-sonnet-5-5",
+    "stop_reason": "max_tokens",
+    "content": [
+      {
+        "type": "tool_use",
+        "id": "toolu_trunc_1",
+        "name": "lookup_harbor_note",
+        "input": {"pier": "north"}
+      }
+    ],
+    "usage": {"input_tokens": 55, "output_tokens": 64}
+  },
+  "refusal_or_filter": {
+    "id": "msg_synth_refusal",
+    "type": "message",
+    "role": "assistant",
+    "model": "claude-sonnet-5-5",
+    "stop_reason": "refusal",
+    "stop_details": {"category": "safety", "explanation": "Synthetic policy refusal."},
+    "content": [],
+    "usage": {"input_tokens": 25, "output_tokens": 7}
+  },
+  "malformed_tool_call": {
+    "id": "msg_synth_bad_tool",
+    "type": "message",
+    "role": "assistant",
+    "model": "claude-sonnet-5-5",
+    "stop_reason": "tool_use",
+    "content": [
+      {
+        "type": "tool_use",
+        "id": "toolu_bad_1",
+        "name": "lookup_harbor_note",
+        "input": ["not", "object"]
+      }
+    ],
+    "usage": {"input_tokens": 30, "output_tokens": 10}
+  },
+  "error_auth": {
+    "type": "error",
+    "error": {
+      "type": "authentication_error",
+      "message": "invalid x-api-key"
+    }
+  },
+  "error_rate_limit": {
+    "type": "error",
+    "error": {
+      "type": "rate_limit_error",
+      "message": "Number of request tokens has exceeded your per-minute rate limit."
+    }
+  },
+  "error_model_unavailable": {
+    "type": "error",
+    "error": {
+      "type": "not_found_error",
+      "message": "model: claude-sonnet-5-5"
+    }
+  },
+  "error_context_too_long": {
+    "type": "error",
+    "error": {
+      "type": "invalid_request_error",
+      "message": "prompt is too long: 1050000 tokens > 1000000 maximum"
+    }
+  },
+  "error_server_500": {
+    "type": "error",
+    "error": {
+      "type": "api_error",
+      "message": "Synthetic upstream failure."
+    }
+  }
+}

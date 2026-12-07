@@ -13,13 +13,17 @@ from __future__ import annotations
 
 import copy
 import json
-import logging
-import socket
 from typing import Any, Callable
 
 import httpx
 
 from ..storage import now
+from ._http import (
+    close_client_safely,
+    infer_curated_level,
+    is_confirmed_pre_connect_error,
+    parse_retry_after_header,
+)
 from .catalog import get_provider_info
 from .keychain import redact_secret
 from .provider import (
@@ -42,9 +46,6 @@ from .provider import (
     loads_strict_json,
     suggest_alternative_model,
 )
-
-LOG = logging.getLogger(__name__)
-
 
 def _plain(value: Any) -> Any:
     if isinstance(value, dict):
@@ -76,17 +77,7 @@ def _error_code_and_text(exc: Exception) -> tuple[str, str]:
 
 def _retry_after_seconds(exc: Exception) -> float | None:
     response = getattr(exc, 'response', None)
-    headers = getattr(response, 'headers', None)
-    if headers is None:
-        return None
-    raw = headers.get('retry-after') if hasattr(headers, 'get') else None
-    if not isinstance(raw, str):
-        return None
-    try:
-        val = float(raw.strip())
-    except ValueError:
-        return None
-    return val if val >= 0 else None
+    return parse_retry_after_header(getattr(response, 'headers', None))
 
 
 def _is_model_unavailable_error(status: int | None, code: str, text: str) -> bool:
@@ -130,15 +121,35 @@ def _is_context_length_error(status: int | None, code: str, text: str) -> bool:
     return False
 
 
-def _default_openai_client_factory(api_key: str, base_url: str, timeout: float) -> Any:
+def _default_openai_client_factory(
+    api_key: str,
+    base_url: str,
+    timeout: float,
+    *,
+    transport: httpx.BaseTransport | None = None,
+) -> tuple[Any, httpx.Client | None]:
     from openai import OpenAI
 
-    return OpenAI(
-        api_key=api_key,
-        base_url=base_url,
-        max_retries=0,
-        timeout=timeout,
-    )
+    http_client: httpx.Client | None = None
+    if transport is not None:
+        http_client = httpx.Client(
+            transport=transport,
+            timeout=timeout,
+            follow_redirects=False,
+        )
+    try:
+        client = OpenAI(
+            api_key=api_key,
+            base_url=base_url,
+            max_retries=0,
+            timeout=timeout,
+            http_client=http_client,
+        )
+    except Exception:
+        if http_client is not None:
+            close_client_safely(http_client, label='OpenAI HTTP')
+        raise
+    return client, http_client
 
 
 def _extract_listed_model_ids(page: Any) -> set[str]:
@@ -187,49 +198,10 @@ def _extract_usage(raw_usage: Any) -> TokenUsage:
     )
 
 
-def _close_client_safely(client: Any) -> None:
-    close = getattr(client, 'close', None)
-    if callable(close):
-        try:
-            close()
-        except Exception as exc:
-            LOG.warning('OpenAI assistant client cleanup failed (%s).', type(exc).__name__)
-
-
-def _is_confirmed_pre_connect_error(exc: Exception) -> bool:
-    """Return True only when the failure occurred strictly before sending the HTTP request."""
-    seen: set[int] = set()
-    current: BaseException | None = exc
-    while current is not None and id(current) not in seen:
-        seen.add(id(current))
-        if isinstance(
-            current,
-            (
-                httpx.ConnectError,
-                httpx.ConnectTimeout,
-                httpx.PoolTimeout,
-                httpx.ProxyError,
-                httpx.UnsupportedProtocol,
-                ConnectionRefusedError,
-                socket.gaierror,
-            ),
-        ):
-            return True
-        if isinstance(
-            current,
-            (
-                httpx.ReadError,
-                httpx.WriteError,
-                httpx.CloseError,
-                httpx.ReadTimeout,
-                httpx.WriteTimeout,
-                httpx.RemoteProtocolError,
-                httpx.LocalProtocolError,
-            ),
-        ):
-            return False
-        current = current.__cause__ if current.__cause__ is not None else current.__context__
-    return False
+def _close_client_safely(client: Any, http_client: httpx.Client | None = None) -> None:
+    close_client_safely(client, label='OpenAI')
+    if http_client is not None:
+        close_client_safely(http_client, label='OpenAI HTTP')
 
 
 class OpenAIAdapter:
@@ -242,10 +214,22 @@ class OpenAIAdapter:
         *,
         base_url: str | None = None,
         client_factory: Callable[[str, str, float], Any] | None = None,
+        transport: httpx.BaseTransport | None = None,
     ) -> None:
         info = get_provider_info(self.provider_id)
         self.base_url = base_url or info.api_base_url
-        self._client_factory = client_factory or _default_openai_client_factory
+        self._client_factory = client_factory
+        self._transport = transport
+
+    def _open_client(self, api_key: str, timeout: float) -> tuple[Any, httpx.Client | None]:
+        if self._client_factory is not None:
+            return self._client_factory(api_key, self.base_url, float(timeout)), None
+        return _default_openai_client_factory(
+            api_key,
+            self.base_url,
+            float(timeout),
+            transport=self._transport,
+        )
 
     def _map_exception(
         self,
@@ -261,7 +245,7 @@ class OpenAIAdapter:
         if isinstance(exc, ProviderError):
             return exc
         if isinstance(exc, (openai.APITimeoutError, TimeoutError, httpx.TimeoutException)):
-            uncertain = bool(billable) and not _is_confirmed_pre_connect_error(exc)
+            uncertain = bool(billable) and not is_confirmed_pre_connect_error(exc)
             return ProviderTimeoutError(
                 'The request to OpenAI timed out before a complete reply arrived.',
                 provider=self.provider_id,
@@ -269,7 +253,7 @@ class OpenAIAdapter:
                 uncertain_cost=uncertain,
             )
         if isinstance(exc, (openai.APIConnectionError, httpx.TransportError, OSError)):
-            uncertain = bool(billable) and not _is_confirmed_pre_connect_error(exc)
+            uncertain = bool(billable) and not is_confirmed_pre_connect_error(exc)
             return ProviderNetworkError(
                 'Could not reach OpenAI over the network. Check your internet connection and try again.',
                 provider=self.provider_id,
@@ -324,8 +308,22 @@ class OpenAIAdapter:
                 model=model,
                 http_status=status if isinstance(status, int) else 400,
             )
+        if isinstance(exc, json.JSONDecodeError):
+            return ProviderResponseError(
+                'OpenAI returned an unreadable response payload.',
+                provider=self.provider_id,
+                model=model,
+            )
         if isinstance(exc, openai.APIStatusError):
             safe_status = status if isinstance(status, int) else None
+            if safe_status in (408, 504):
+                return ProviderTimeoutError(
+                    'The request to OpenAI timed out before a complete reply arrived.',
+                    provider=self.provider_id,
+                    model=model,
+                    http_status=safe_status,
+                    uncertain_cost=bool(billable),
+                )
             msg = redact_secret(
                 f'OpenAI returned an unexpected error (HTTP {safe_status}).'
                 if safe_status is not None
@@ -355,7 +353,7 @@ class OpenAIAdapter:
     ) -> ConnectionTestResult:
         """Non-billable connection and model-availability check via GET /v1/models."""
         checked_at = now()
-        client = self._client_factory(api_key, self.base_url, float(timeout_seconds))
+        client, http_client = self._open_client(api_key, float(timeout_seconds))
         try:
             try:
                 page = client.models.list(timeout=timeout_seconds)
@@ -552,7 +550,7 @@ class OpenAIAdapter:
                 checked_at=checked_at,
             )
         finally:
-            _close_client_safely(client)
+            _close_client_safely(client, http_client)
 
     def _build_responses_payload(self, request: CompletionRequest) -> dict[str, Any]:
         instructions_parts: list[str] = []
@@ -652,15 +650,9 @@ class OpenAIAdapter:
     ) -> CompletionResponse:
         """Execute one cross-provider chat/tool/structured turn against OpenAI Responses API."""
         payload = self._build_responses_payload(request)
-        client = self._client_factory(api_key, self.base_url, float(request.timeout_seconds))
+        client, http_client = self._open_client(api_key, float(request.timeout_seconds))
         info = get_provider_info(self.provider_id)
-        inferred_level = (
-            'everyday'
-            if request.model == info.levels['everyday'].model_id
-            else 'careful'
-            if request.model == info.levels['careful'].model_id
-            else 'custom'
-        )
+        inferred_level = infer_curated_level(info, request.model)
         try:
             try:
                 raw_response = client.responses.create(**payload)
@@ -673,7 +665,7 @@ class OpenAIAdapter:
                     billable=True,
                 ) from None
         finally:
-            _close_client_safely(client)
+            _close_client_safely(client, http_client)
 
         data = _plain(raw_response)
         if not isinstance(data, dict):

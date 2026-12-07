@@ -24,6 +24,7 @@ from .catalog import (
     get_curated_model,
     get_provider_info,
     load_catalog,
+    provider_article,
     validate_custom_model_id,
     validate_price_per_million,
 )
@@ -336,11 +337,22 @@ def delete_provider_key(
     return assistant_settings_view(lib, keychain=backend), removed
 
 
+def _provider_changed_consent_error(expected_id: str, actual_id: str) -> ValueError:
+    expected_name = get_provider_info(expected_id).display_name
+    actual_name = get_provider_info(actual_id).display_name
+    return ValueError(
+        f'The selected AI provider changed from {expected_name} to {actual_name}. '
+        f'Reload the page and review {actual_name}’s billing and data-use terms '
+        'before turning the AI assistant on.'
+    )
+
+
 def set_assistant_enabled(
     lib: Any,
     enabled: bool,
     *,
     consent_evidence: str = 'Explicit choice in AI assistant settings',
+    expected_provider: str | None = None,
     keychain: KeychainBackend | None = None,
 ) -> dict[str, Any]:
     """Record explicit opt-in or opt-out for the optional in-app AI assistant."""
@@ -349,6 +361,9 @@ def set_assistant_enabled(
     cleaned_evidence = _validate_optional_text(consent_evidence, 'consent_evidence', max_len=1000)
     if not cleaned_evidence:
         raise ValueError('Provide brief explicit consent evidence (1–1000 characters).')
+    expected_id: str | None = None
+    if enabled and expected_provider is not None:
+        expected_id = get_provider_info(expected_provider).id
     backend = _resolve_keychain(lib, keychain)
     # Resolve credentials before taking writer.lock so turning the assistant off
     # never blocks behind a slow Keychain lookup.
@@ -356,31 +371,28 @@ def set_assistant_enabled(
     checked_provider: str | None = None
     if enabled:
         checked_provider = initial_cfg['provider']
+        if expected_id is not None and checked_provider != expected_id:
+            raise _provider_changed_consent_error(expected_id, checked_provider)
         cred = resolve_provider_credential(checked_provider, lib.state, keychain=backend)
         if not cred.present:
             if cred.keychain_error:
                 raise ValueError(
                     f'{cred.keychain_error} Unlock macOS Keychain before turning the AI assistant on.'
                 )
+            display_name = get_provider_info(checked_provider).display_name
+            article = provider_article(display_name)
             raise ValueError(
-                'Add an OpenAI API key to macOS Keychain (or configure a fallback key) '
+                f'Add {article} {display_name} API key to macOS Keychain (or configure a fallback key) '
                 'before turning the AI assistant on.'
             )
     with writer(lib.state):
         config = read_settings(lib.state)
         current = validate_assistant_config(config.get('assistant'))
         if enabled:
-            if current['provider'] != checked_provider:
-                cred = resolve_provider_credential(current['provider'], lib.state, keychain=backend)
-                if not cred.present:
-                    if cred.keychain_error:
-                        raise ValueError(
-                            f'{cred.keychain_error} Unlock macOS Keychain before turning the AI assistant on.'
-                        )
-                    raise ValueError(
-                        'Add an OpenAI API key to macOS Keychain (or configure a fallback key) '
-                        'before turning the AI assistant on.'
-                    )
+            if expected_id is not None and current['provider'] != expected_id:
+                raise _provider_changed_consent_error(expected_id, current['provider'])
+            if checked_provider is not None and current['provider'] != checked_provider:
+                raise _provider_changed_consent_error(checked_provider, current['provider'])
             timestamp = now()
             updated = {
                 **current,
@@ -448,13 +460,21 @@ def configure_assistant_model(
                 candidate['conservative_hold_usd'] = format(catalog.custom_model_default_hold_usd, 'f')
             next_custom = _validate_custom_model_dict(candidate)
 
+        timestamp = now()
+        provider_changed = next_provider != current['provider']
         updated = {
             **current,
             'provider': next_provider,
             'default_level': next_level,
             'custom_model': next_custom,
-            'updated_at': now(),
+            'updated_at': timestamp,
         }
+        # Switching to a different provider turns the assistant off so the user
+        # explicitly reviews and accepts the new provider's billing and data-use
+        # terms (such as Gemini's free-tier training caveat) before requests run.
+        if provider_changed and current['enabled'] is True:
+            updated['enabled'] = False
+            updated['disabled_at'] = timestamp
         initialize_public_config(lib, locked=True)
         config = read_settings(lib.state)
         config['assistant'] = updated
@@ -541,14 +561,9 @@ def require_assistant_allowed(
             'before sending assistant requests.'
         )
     if fresh_cfg['provider'] != cfg['provider']:
-        cred = resolve_provider_credential(fresh_cfg['provider'], lib.state, keychain=backend)
-        with writer(lib.state):
-            fresh_cfg = read_assistant_config(lib.state)
-        if fresh_cfg['enabled'] is not True:
-            raise AssistantDisabledError(
-                'The in-app AI assistant is turned off. Turn it on in AI assistant settings '
-                'before sending assistant requests.'
-            )
+        raise AssistantDisabledError(
+            'The configured AI provider changed before this request started. Retry with the active provider.'
+        )
     require_paid_requests_allowed('In-app AI assistant request')
 
     secret = cred.secret_value()
@@ -594,6 +609,10 @@ def complete_assistant_request(
             raise AssistantDisabledError(
                 'The in-app AI assistant is turned off. Turn it on in AI assistant settings '
                 'before sending assistant requests.'
+            )
+        if latest_cfg['provider'] != cfg['provider']:
+            raise AssistantDisabledError(
+                'The configured AI provider changed before this request started. Retry with the active provider.'
             )
         require_paid_requests_allowed('In-app AI assistant request')
         return provider_adapter.complete(request, api_key=secret)

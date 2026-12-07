@@ -102,7 +102,7 @@ def test_curated_catalog_ships_verified_openai_models_and_pricing():
     catalog = load_catalog()
     assert catalog.schema_version == 1
     assert catalog.catalog_version
-    assert catalog.price_check_date == '2026-12-06'
+    assert catalog.price_check_date == '2026-12-07'
     assert str(catalog.custom_model_default_hold_usd) == '0.50'
 
     openai_info = get_provider_info('openai')
@@ -1576,6 +1576,8 @@ def test_browser_fixture_script_isolates_host_provider_env_vars():
         'data = resp.json()["data"]; '
         'print(json.dumps({"env_key": os.environ.get("OPENAI_API_KEY"), '
         '"env_file": os.environ.get("LIBRARY_OPENAI_ENV"), '
+        '"anthropic_key": os.environ.get("ANTHROPIC_API_KEY"), '
+        '"gemini_key": os.environ.get("GEMINI_API_KEY"), '
         '"present": data["credential"]["present"], '
         '"raw": resp.text}))'
     )
@@ -1583,6 +1585,8 @@ def test_browser_fixture_script_isolates_host_provider_env_vars():
         **dict(subprocess.os.environ),
         'OPENAI_API_KEY': 'synthetic-host-machine-key-9999',
         'LIBRARY_OPENAI_ENV': '/nonexistent/host/openai.env',
+        'ANTHROPIC_API_KEY': 'synthetic-host-claude-key-8888',
+        'GEMINI_API_KEY': 'synthetic-host-gemini-key-7777',
     }
     proc = subprocess.run(
         [sys.executable, '-c', script_code],
@@ -1595,8 +1599,12 @@ def test_browser_fixture_script_isolates_host_provider_env_vars():
     payload = json.loads(proc.stdout.strip().splitlines()[-1])
     assert payload['env_key'] is None
     assert payload['env_file'] is None
+    assert payload['anthropic_key'] is None
+    assert payload['gemini_key'] is None
     assert payload['present'] is False
     assert '9999' not in payload['raw']
+    assert '8888' not in payload['raw']
+    assert '7777' not in payload['raw']
 
 
 def test_openai_adapter_response_errors_preserve_usage_and_uncertain_cost():

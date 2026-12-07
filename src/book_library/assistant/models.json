@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "catalog_version": "2026-12-06.1",
-  "price_check_date": "2026-12-06",
+  "catalog_version": "2026-12-07.1",
+  "price_check_date": "2026-12-07",
   "custom_model_default_hold_usd": "0.50",
   "providers": {
     "openai": {
@@ -53,6 +53,110 @@
           "tool_support_confirmed": true,
           "structured_output_confirmed": true,
           "price_check_date": "2026-12-06"
+        }
+      }
+    },
+    "claude": {
+      "id": "claude",
+      "display_name": "Claude",
+      "api_base_url": "https://api.anthropic.com/v1",
+      "data_use_terms_url": "https://www.anthropic.com/legal/commercial-terms",
+      "pricing_url": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "free_tier_training_warning": "Some AI providers use requests on free or promotional API tiers to train their models. Anthropic’s Commercial Terms state that Claude API traffic is not used to train generative models by default. Review Anthropic’s current commercial terms before sending notes or drafts.",
+      "billing_note": "API billing is pay-as-you-go through Claude Console and separate from a consumer Claude Pro or Max subscription.",
+      "env_var": "ANTHROPIC_API_KEY",
+      "env_file_var": "LIBRARY_ANTHROPIC_ENV",
+      "config_env_file_key": "anthropic_env_file",
+      "levels": {
+        "everyday": {
+          "level": "everyday",
+          "label": "Everyday",
+          "description": "Balanced speed and reasoning for daily research questions and library tool lookups.",
+          "model_id": "claude-sonnet-5-5",
+          "display_name": "Claude Sonnet 5.5",
+          "input_usd_per_million": "2.00",
+          "output_usd_per_million": "10.00",
+          "cached_input_usd_per_million": "0.10",
+          "long_context_threshold_tokens": null,
+          "long_context_input_multiplier": "1",
+          "long_context_output_multiplier": "1",
+          "context_window_tokens": 1000000,
+          "default_max_output_tokens": 4096,
+          "max_output_tokens": 128000,
+          "tool_support_confirmed": true,
+          "structured_output_confirmed": true,
+          "price_check_date": "2026-12-07"
+        },
+        "careful": {
+          "level": "careful",
+          "label": "Careful",
+          "description": "Flagship reasoning model for complex multi-source analysis and careful proofreading.",
+          "model_id": "claude-opus-5-5",
+          "display_name": "Claude Opus 5.5",
+          "input_usd_per_million": "4.00",
+          "output_usd_per_million": "20.00",
+          "cached_input_usd_per_million": "0.20",
+          "long_context_threshold_tokens": null,
+          "long_context_input_multiplier": "1",
+          "long_context_output_multiplier": "1",
+          "context_window_tokens": 1000000,
+          "default_max_output_tokens": 8192,
+          "max_output_tokens": 128000,
+          "tool_support_confirmed": true,
+          "structured_output_confirmed": true,
+          "price_check_date": "2026-12-07"
+        }
+      }
+    },
+    "gemini": {
+      "id": "gemini",
+      "display_name": "Gemini",
+      "api_base_url": "https://generativelanguage.googleapis.com/v1beta",
+      "data_use_terms_url": "https://ai.google.dev/gemini-api/terms",
+      "pricing_url": "https://ai.google.dev/gemini-api/docs/pricing",
+      "free_tier_training_warning": "Free-tier training caveat for Gemini: under Google’s Gemini API Terms of Service, requests sent on the unpaid free tier may be used by Google to improve products and train machine learning models (including human review) outside regions covered by paid-service terms (EEA, Switzerland, UK). Paid-tier API projects are not used to train models. Use a paid billing tier for private research notes or drafts, and review Google’s terms before enabling.",
+      "billing_note": "API billing is pay-as-you-go through Google AI Studio or Google Cloud Billing and separate from a consumer Google AI Pro or Ultra subscription.",
+      "env_var": "GEMINI_API_KEY",
+      "env_file_var": "LIBRARY_GEMINI_ENV",
+      "config_env_file_key": "gemini_env_file",
+      "levels": {
+        "everyday": {
+          "level": "everyday",
+          "label": "Everyday",
+          "description": "Fast, lower-cost model for daily research questions and library tool lookups.",
+          "model_id": "gemini-4-hydrogen",
+          "display_name": "Gemini 4 Hydrogen",
+          "input_usd_per_million": "1.50",
+          "output_usd_per_million": "7.50",
+          "cached_input_usd_per_million": "0.075",
+          "long_context_threshold_tokens": null,
+          "long_context_input_multiplier": "1",
+          "long_context_output_multiplier": "1",
+          "context_window_tokens": 1048576,
+          "default_max_output_tokens": 4096,
+          "max_output_tokens": 65536,
+          "tool_support_confirmed": true,
+          "structured_output_confirmed": true,
+          "price_check_date": "2026-12-07"
+        },
+        "careful": {
+          "level": "careful",
+          "label": "Careful",
+          "description": "Strongest reasoning model for complex multi-source analysis and careful proofreading (paid API tier required).",
+          "model_id": "gemini-4-carbon",
+          "display_name": "Gemini 4 Carbon",
+          "input_usd_per_million": "4.00",
+          "output_usd_per_million": "20.00",
+          "cached_input_usd_per_million": "0.20",
+          "long_context_threshold_tokens": null,
+          "long_context_input_multiplier": "1",
+          "long_context_output_multiplier": "1",
+          "context_window_tokens": 1048576,
+          "default_max_output_tokens": 8192,
+          "max_output_tokens": 65536,
+          "tool_support_confirmed": true,
+          "structured_output_confirmed": true,
+          "price_check_date": "2026-12-07"
         }
       }
     }

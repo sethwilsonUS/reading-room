@@ -26,8 +26,12 @@ A configured missing directory is an error for ordinary commands; it does not si
 | `LIBRARY_ROOT` | Book directory. Overrides the checkout binding; `--root` takes priority. |
 | `LIBRARY_PROJECT` | Active Project ID for Agent CLI work-record logging and Project AI policy enforcement. Explicit `--project` takes priority, except an active `LIBRARY_PROJECT` enforcing `forbid_all_ai` cannot be bypassed with another `--project`. |
 | `LIBRARY_AGENT_NAME` | Agent host/identity name (for example `antigravity`, `codex`, or `claude-code`) enabling Agent CLI safeguards (exact-by-default search, `local_only` bounded excerpts, Project AI policy enforcement, author-only governance guards, and agent work-record attribution). Explicit `--agent-name` takes priority on commands that accept it; `LIBRARY_AGENT_NAME` also governs `status`, `books`, `browse`, `book`, `project show`, `work-record show|list-conversations`, `correction`, and author-only CLI mutations. |
-| `OPENAI_API_KEY` | Optional server-side API key. If nonempty, takes precedence over credential files. It does not enable paid features. |
+| `OPENAI_API_KEY` | Optional server-side OpenAI API key. If nonempty, takes precedence over credential files. It does not enable paid features. |
 | `LIBRARY_OPENAI_ENV` | Path to a private environment file containing `OPENAI_API_KEY`. Used when the direct key is absent; overrides `openai_env_file`. |
+| `ANTHROPIC_API_KEY` | Optional fallback Anthropic Claude API key for the in-app AI assistant when no Keychain entry is stored for `claude`. Does not enable the assistant. |
+| `LIBRARY_ANTHROPIC_ENV` | Path to a private environment file containing `ANTHROPIC_API_KEY`. Used when `ANTHROPIC_API_KEY` and Keychain are absent; overrides `anthropic_env_file`. |
+| `GEMINI_API_KEY` | Optional fallback Google Gemini API key for the in-app AI assistant when no Keychain entry is stored for `gemini`. Does not enable the assistant. |
+| `LIBRARY_GEMINI_ENV` | Path to a private environment file containing `GEMINI_API_KEY`. Used when `GEMINI_API_KEY` and Keychain are absent; overrides `gemini_env_file`. |
 
 There are no required application environment variables for the local quickstart and no frontend API-key variables. The root `.env.example` is documentation, not a file the application automatically sources. Do not put secrets in `frontend/.env` or `VITE_*` variables; frontend values can become browser code.
 
@@ -55,22 +59,30 @@ Credential precedence for semantic search and metadata review is direct `OPENAI_
 
 ### In-app AI assistant credentials (macOS Keychain + fallback)
 
-For the optional in-app AI assistant (`/settings/ai`), credentials live in the **macOS Keychain** (one entry per provider under service `com.reading-room.ai-provider`, account `openai`). Saving a key writes it directly to Keychain without passing the key in process arguments, and Reading Room exposes only presence, active source, and the last four characters. Deleting a key removes the Keychain item.
+For the optional in-app AI assistant (`/settings/ai`), credentials live in the **macOS Keychain** (one entry per provider under service `com.reading-room.ai-provider`, accounts `openai`, `claude`, and `gemini`). Saving a key writes it directly to Keychain without passing the key in process arguments, and Reading Room exposes only presence, active source, and the last four characters. Deleting a key removes only that provider’s Keychain item.
 
-If no Keychain entry is present (or on platforms without macOS Keychain), the assistant falls back to the same power-user credential chain: `OPENAI_API_KEY` → `LIBRARY_OPENAI_ENV` → `openai_env_file`. The **AI assistant settings** page and `./bin/library assistant status --json` always show which source is active. Saving or configuring a key never enables the assistant on its own; turning the assistant on is a separate recorded consent. API keys are never stored in `.library/config.json` and never accepted as CLI flags.
+If no Keychain entry is present for the selected provider (or on platforms without macOS Keychain), the assistant falls back to the power-user credential chain for that provider:
+
+- **OpenAI:** `OPENAI_API_KEY` → `LIBRARY_OPENAI_ENV` → `openai_env_file`
+- **Claude (Anthropic):** `ANTHROPIC_API_KEY` → `LIBRARY_ANTHROPIC_ENV` → `anthropic_env_file`
+- **Gemini (Google):** `GEMINI_API_KEY` → `LIBRARY_GEMINI_ENV` → `gemini_env_file`
+
+The **AI assistant settings** page and `./bin/library assistant status --json` always show which source is active. Saving or configuring a key never enables the assistant on its own; turning the assistant on is a separate recorded consent, and switching providers turns the assistant off until you review the new provider’s terms and turn it back on. API keys are never stored in `.library/config.json` and never accepted as CLI flags.
 
 ## Supported settings
 
 | Setting | Meaning / how to change it |
 | --- | --- |
 | `local_base_url` | HTTP loopback address, default `http://127.0.0.1:18765`. Controls listener and citation links. |
-| `openai_env_file` | Optional absolute credential-file reference; no key value. |
+| `openai_env_file` | Optional absolute OpenAI credential-file reference; no key value. |
+| `anthropic_env_file` | Optional absolute Anthropic Claude credential-file reference for the in-app AI assistant; no key value. |
+| `gemini_env_file` | Optional absolute Google Gemini credential-file reference for the in-app AI assistant; no key value. |
 | `budget.initial_usd` | Accepted limit for the initial full-library embedding build; use `budget configure`. |
 | `budget.monthly_usd` | Accepted shared monthly limit; use `budget configure`. |
 | `budget.timezone` | IANA timezone for calendar-month accounting. New initialization detects the system zone when possible, otherwise UTC; review or choose it explicitly at opt-in. |
 | `semantic.enabled` and `semantic.engine` | Semantic authorization and selected engine; use `semantic enable` / `disable`. Public setup supports OpenAI. |
 | `metadata_review.enabled` | Remembered automatic-review default for future intake; use `review enable` / `disable`. |
-| `assistant` | Optional in-app AI assistant consent (`enabled`, recorded timestamp/evidence), selected provider (`openai`), default curated level (`everyday` or `careful`), and optional custom model pricing settings. Never stores API keys; change via `/settings/ai` or `library assistant ...`. |
+| `assistant` | Optional in-app AI assistant consent (`enabled`, recorded timestamp/evidence), selected provider (`openai`, `claude`, or `gemini`), default curated level (`everyday` or `careful`), and optional custom model pricing settings. Never stores API keys; change via `/settings/ai` or `library assistant ...`. |
 | `agent_policy.local_only_max_excerpt_chars` | Maximum excerpt characters returned per Agent CLI call for `local_only` sources (default `600`, allowed range `100`–`4000`); author-only change via `agent policy configure --local-only-max-excerpt-chars N`. |
 | `agent_policy.local_only_max_blocks` | Maximum source blocks returned per Agent CLI reading call for `local_only` sources (default `3`, allowed range `1`–`10`); author-only change via `agent policy configure --local-only-max-blocks N`. |
 

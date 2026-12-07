@@ -2,6 +2,8 @@ import { expect, test } from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
 
 const SYNTHETIC_BROWSER_KEY = 'synthetic-browser-test-key-7890';
+const SYNTHETIC_CLAUDE_KEY = 'synthetic-claude-browser-val-2468';
+const SYNTHETIC_GEMINI_KEY = 'synthetic-gemini-browser-val-1357';
 
 test('AI assistant settings: Keychain save/delete, separate consent, model levels, non-billable connection checks, themes, and zoom reflow', async ({
   page,
@@ -173,13 +175,87 @@ test('AI assistant settings: Keychain save/delete, separate consent, model level
   await expect(page.getByRole('button', { name: 'Test connection' })).toBeHidden();
   await page.emulateMedia({ media: 'screen' });
 
-  // 7. Delete saved Keychain key and turn assistant off cleanly (restore fixture state)
+  // 7. Switch to Claude and Gemini: verify provider parity, Gemini free-tier training caveat + terms link,
+  // independent Keychain keys, consent reset on provider switch, and non-billable connection checks
+  await page.getByRole('button', { name: /Claude/i }).click();
+  await expect(page.getByRole('status')).toContainText(/Switched provider to Claude/i);
+  await expect(page.getByRole('button', { name: /Claude/i })).toHaveAttribute(
+    'aria-pressed',
+    'true',
+  );
+  // Switching provider turns the assistant off until explicit consent for the new provider
+  await expect(page.getByRole('button', { name: 'Turn assistant on' })).toBeVisible();
+  await expect(page.getByRole('radio', { name: /Everyday.*claude-sonnet-5-5/i })).toBeVisible();
+  await expect(page.getByRole('radio', { name: /Careful.*claude-opus-5-5/i })).toBeVisible();
+  await expect(page.getByRole('link', { name: /Read Claude’s data-use terms/i })).toHaveAttribute(
+    'href',
+    'https://www.anthropic.com/legal/commercial-terms',
+  );
+  await page.getByLabel('Claude API key', { exact: true }).fill(SYNTHETIC_CLAUDE_KEY);
+  await page.getByRole('button', { name: 'Save key to Keychain' }).click();
+  await expect(page.getByRole('status')).toContainText(/ending in 2468/i);
+  await expect(page.locator('body')).not.toContainText(SYNTHETIC_CLAUDE_KEY);
+  await page.getByRole('button', { name: 'Test connection' }).click();
+  await expect(page.getByRole('status')).toContainText(/Your Claude key is valid/i);
+
+  await page.getByRole('button', { name: /Gemini/i }).click();
+  await expect(page.getByRole('status')).toContainText(/Switched provider to Gemini/i);
+  await expect(page.getByRole('button', { name: /Gemini/i })).toHaveAttribute(
+    'aria-pressed',
+    'true',
+  );
+  await expect(page.getByText(/Free-tier training caveat for Gemini/i)).toBeVisible();
+  const geminiTermsLink = page.getByRole('link', { name: /Read Gemini’s data-use terms/i });
+  await expect(geminiTermsLink).toHaveAttribute('href', 'https://ai.google.dev/gemini-api/terms');
+  await expect(geminiTermsLink).toHaveAttribute('target', '_blank');
+  await expect(geminiTermsLink).toHaveAttribute('rel', 'noopener noreferrer');
+  await expect(page.getByRole('radio', { name: /Everyday.*gemini-4-hydrogen/i })).toBeVisible();
+  await expect(page.getByRole('radio', { name: /Careful.*gemini-4-carbon/i })).toBeVisible();
+  await page.getByLabel('Gemini API key', { exact: true }).fill(SYNTHETIC_GEMINI_KEY);
+  await page.getByRole('button', { name: 'Save key to Keychain' }).click();
+  await expect(page.getByRole('status')).toContainText(/ending in 1357/i);
+  await expect(page.locator('body')).not.toContainText(SYNTHETIC_GEMINI_KEY);
+  await page.getByRole('button', { name: 'Test connection' }).click();
+  await expect(page.getByRole('status')).toContainText(/Your Gemini key is valid/i);
+  await page.getByLabel(/I want to turn on the optional in-app AI assistant/i).check();
+  await page.getByRole('button', { name: 'Turn assistant on' }).click();
+  await expect(page.getByRole('status')).toContainText(/AI assistant enabled/i);
+  await page.getByRole('button', { name: 'Turn assistant off' }).click();
+  await expect(page.getByRole('status')).toContainText(/AI assistant turned off/i);
+
+  // Axe pass on Gemini provider view across themes
+  for (const theme of ['paper', 'dark', 'high-contrast']) {
+    await page.getByLabel('Appearance').selectOption(theme);
+    const axe = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa', 'wcag21aa'])
+      .analyze();
+    expect(
+      axe.violations.map((v) => `${v.id}: ${v.description}`),
+      `${theme} gemini`,
+    ).toEqual([]);
+  }
+  await page.getByLabel('Appearance').selectOption('system');
+
+  // Delete Gemini key, switch back to OpenAI and confirm OpenAI's independent Keychain entry is still present
+  await page.getByRole('button', { name: 'Delete saved Keychain key' }).click();
+  await expect(page.getByRole('status')).toContainText(/Removed the Gemini API key/i);
+  await expect(page.getByLabel('Gemini API key', { exact: true })).toBeFocused();
+
+  await page.getByRole('button', { name: /OpenAI/i }).click();
+  await expect(page.getByRole('status')).toContainText(/Switched provider to OpenAI/i);
   await page.getByRole('button', { name: 'Delete saved Keychain key' }).click();
   await expect(page.getByRole('status')).toContainText(/Removed the OpenAI API key/i);
   await expect(page.getByLabel('OpenAI API key', { exact: true })).toBeFocused();
 
-  await page.getByRole('button', { name: 'Turn assistant off' }).click();
-  await expect(page.getByRole('status')).toContainText(/AI assistant turned off/i);
+  // Reset fixture state cleanly
+  expect(
+    (
+      await request.post('/__testing/assistant', {
+        headers: LOCAL_ORIGIN_HEADERS,
+        data: { mode: 'ok', reset: true },
+      })
+    ).ok(),
+  ).toBe(true);
 
   expect(cspOrConsoleErrors).toEqual([]);
 });

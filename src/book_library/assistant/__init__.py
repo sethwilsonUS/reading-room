@@ -1,6 +1,8 @@
 """In-app AI assistant provider setup, Keychain credentials, and adapter interface."""
 from __future__ import annotations
 
+from typing import TYPE_CHECKING, Any
+
 from .catalog import (
     LEVELS,
     CatalogModel,
@@ -31,7 +33,6 @@ from .keychain import (
     use_keychain_backend,
     validate_api_key,
 )
-from .openai_adapter import OpenAIAdapter
 from .provider import (
     AssistantBudgetRequiredError,
     AssistantDisabledError,
@@ -75,10 +76,36 @@ from .settings import (
     validate_assistant_config,
 )
 
+if TYPE_CHECKING:
+    from .claude_adapter import ClaudeAdapter
+    from .gemini_adapter import GeminiAdapter
+    from .openai_adapter import OpenAIAdapter
+
+_LAZY_ADAPTERS: dict[str, tuple[str, str]] = {
+    'ClaudeAdapter': ('.claude_adapter', 'ClaudeAdapter'),
+    'GeminiAdapter': ('.gemini_adapter', 'GeminiAdapter'),
+    'OpenAIAdapter': ('.openai_adapter', 'OpenAIAdapter'),
+}
+
+
+def __getattr__(name: str) -> Any:
+    target = _LAZY_ADAPTERS.get(name)
+    if target is not None:
+        from importlib import import_module
+
+        module_name, attr_name = target
+        mod = import_module(module_name, __name__)
+        value = getattr(mod, attr_name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
+
+
 __all__ = [
     'ASSISTANT_CONFIG_VERSION',
     'CatalogModel',
     'ChatMessage',
+    'ClaudeAdapter',
     'CompletionRequest',
     'CompletionResponse',
     'ConnectionTestResult',
@@ -86,6 +113,7 @@ __all__ = [
     'DEFAULT_LEVEL',
     'DEFAULT_PROVIDER',
     'FakeAssistantProvider',
+    'GeminiAdapter',
     'KEYCHAIN_SERVICE',
     'KeychainBackend',
     'KeychainError',

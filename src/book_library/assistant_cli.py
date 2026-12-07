@@ -13,6 +13,7 @@ from .assistant.settings import (
     assistant_settings_view,
     configure_assistant_model,
     delete_provider_key,
+    read_assistant_config,
     set_assistant_enabled,
     test_assistant_connection,
 )
@@ -29,7 +30,7 @@ def add_parsers(subparsers: Any) -> Any:
         nargs='?',
         default='status',
     )
-    cmd.add_argument('--provider', default=None, help='AI provider identifier (default: openai)')
+    cmd.add_argument('--provider', default=None, help='AI provider identifier (openai, claude, or gemini)')
     cmd.add_argument(
         '--level',
         choices=['everyday', 'careful'],
@@ -113,7 +114,7 @@ def run(lib: Any, args: Any) -> dict[str, Any]:
             args.clear_custom_model,
         )):
             raise ValueError('`library assistant delete-key` accepts only --provider.')
-        provider = args.provider or 'openai'
+        provider = args.provider or read_assistant_config(lib.state)['provider']
         view, removed = delete_provider_key(lib, provider)
         return {**view, 'removed': removed}
 
