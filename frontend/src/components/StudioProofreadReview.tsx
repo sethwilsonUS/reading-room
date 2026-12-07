@@ -7,7 +7,7 @@ import {
   type RefObject,
 } from 'react';
 import { type JsonObject } from '../api';
-import { humanize, number, object, records, text } from '../pages/AdminShared';
+import { humanize, number, object, records, strings, text } from '../pages/AdminShared';
 import { isEditableEventTarget, loadReadAloudPreferences, resolveSpeechVoice } from '../readAloud';
 
 export type ProofreadReviewDecisionValue = 'accepted' | 'rejected' | 'rewrite' | 'reviewed';
@@ -227,6 +227,7 @@ export function StudioProofreadReview({
   const level = text(pass.level);
   const instructionVersion = text(pass.instruction_version);
   const withheldCount = number(pass.withheld_quotation_count);
+  const passWarnings = strings(pass.warnings);
 
   const items = buildReviewQueue(pass);
   const decidedCount = items.filter((it) =>
@@ -620,6 +621,20 @@ export function StudioProofreadReview({
             {liveError}
           </p>
         </>
+      ) : null}
+
+      {passWarnings.length > 0 ? (
+        <aside
+          className="notice policy-box studio-review-warnings"
+          aria-labelledby="studio-review-warnings-heading"
+        >
+          <h3 id="studio-review-warnings-heading">Proofreading pass notices</h3>
+          <ul className="compact-list">
+            {passWarnings.map((warning, idx) => (
+              <li key={`${idx}-${warning}`}>{warning}</li>
+            ))}
+          </ul>
+        </aside>
       ) : null}
 
       {items.length === 0 ? (

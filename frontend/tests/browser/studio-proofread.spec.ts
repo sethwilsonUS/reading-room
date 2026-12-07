@@ -238,13 +238,19 @@ test('In-app proofreading pass: withholding round-trip, one-at-a-time keyboard/S
       '[Quotation 1, kept on this computer]',
     );
 
-    // 7. Reload page -> verify Resume review banner appears and lands right back on Item 2 of 3!
+    // 7. Reload page -> verify Resume review banner AND persisted pass notices survive reload!
     await page.reload();
     await expect(page.locator('.studio-resume-banner')).toBeVisible();
+    await expect(page.locator('.studio-pass-warnings')).toContainText(
+      /attempted to edit inside a quotation/i,
+    );
     await page
       .locator('.studio-resume-banner')
       .getByRole('button', { name: /Resume review \(2 remaining\)/i })
       .click();
+    await expect(page.locator('.studio-review-warnings')).toContainText(
+      /attempted to edit inside a quotation/i,
+    );
     await expect(page.locator('.studio-review-progress-text')).toContainText(
       'Item 2 of 3 · 1 of 3 decided (2 remaining)',
     );

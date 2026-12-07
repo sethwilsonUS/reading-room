@@ -1295,7 +1295,9 @@ def derive_proofreading_passes(entries: Sequence[WorkRecordEntry]) -> list[dict[
             'citation_style': '',
             'citation_style_profile_version': '',
             'withheld_quotation_count': 0,
+            'dropped_quotation_edits_count': 0,
             'chunk_count': 0,
+            'warnings': [],
             'token_usage': None,
             'cost_usd': '',
             'timestamp': '',
@@ -1342,9 +1344,19 @@ def derive_proofreading_passes(entries: Sequence[WorkRecordEntry]) -> list[dict[
         raw_withheld = details.get('withheld_quotation_count')
         if is_strict_int(raw_withheld) and raw_withheld >= 0 and item['withheld_quotation_count'] == 0:
             item['withheld_quotation_count'] = raw_withheld
+        raw_dropped = details.get('dropped_quotation_edits_count')
+        if is_strict_int(raw_dropped) and raw_dropped >= 0 and item['dropped_quotation_edits_count'] == 0:
+            item['dropped_quotation_edits_count'] = raw_dropped
         raw_chunks = details.get('chunk_count')
         if is_strict_int(raw_chunks) and raw_chunks >= 1 and item['chunk_count'] == 0:
             item['chunk_count'] = raw_chunks
+        raw_warnings = details.get('warnings')
+        if isinstance(raw_warnings, list) and not item['warnings']:
+            cleaned_w: list[str] = []
+            for w in raw_warnings:
+                if isinstance(w, str) and w.strip() and w.strip() not in cleaned_w:
+                    cleaned_w.append(w.strip())
+            item['warnings'] = cleaned_w
         raw_usage = details.get('token_usage')
         if item['token_usage'] is None and isinstance(raw_usage, dict):
             item['token_usage'] = dict(raw_usage)

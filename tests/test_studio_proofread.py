@@ -8,15 +8,17 @@ from __future__ import annotations
 import base64
 from dataclasses import dataclass, field
 from decimal import Decimal
+import fcntl
 import json
 import os
 from pathlib import Path
 import stat
+import threading
 
 from fastapi.testclient import TestClient
 import pytest
 
-from book_library import citation_styles, studio_proofread
+from book_library import citation_styles, outgoing_check, studio_proofread
 from book_library.agent_checkpoint import (
     DISPATCH_MODE_IN_APP_POINTER,
     AgentCheckpoint,
@@ -2396,3 +2398,404 @@ def test_oversized_sentence_falls_back_to_whitespace_and_duplicate_note_labels_d
     joined = '\n'.join(c.text for c in chunks)
     assert fn1a in joined
     assert fn1b in joined
+
+
+def test_concurrent_proofread_retry_blocked_with_409_and_never_double_charges(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lib, project, keychain, _ = _build_proofread_library(tmp_path, monkeypatch)
+    draft_bytes = b'Paragraph 1 has teh first spelling error for concurrent retry safety.\n'
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    @dataclass
+    class _BlockingFakeProvider(_RecordingFakeProvider):
+        def complete(self, request: CompletionRequest, *, api_key: str) -> CompletionResponse:
+            entered.set()
+            assert release.wait(timeout=10.0), 'Timed out waiting to release blocked provider call'
+            return super().complete(request, api_key=api_key)
+
+    fake = _BlockingFakeProvider(provider_id='openai')
+    fake.enqueue_response(
+        structured_data={
+            'edits': [
+                {
+                    'category': 'spelling',
+                    'before': 'has teh first',
+                    'after': 'has the first',
+                    'anchor': 'Body, paragraph 1',
+                    'context': 'Paragraph 1 has teh first spelling error.',
+                    'note': 'Fix transposed letters.',
+                }
+            ],
+            'substantive_notes': [],
+            'citation_style_notes': [],
+        },
+        model='gpt-6.2-astra',
+        usage=TokenUsage(input_tokens=160, output_tokens=50, total_tokens=210, complete=True),
+    )
+    lib._assistant_adapters = {'openai': fake}  # type: ignore[attr-defined]
+    client, headers = _http_client(lib)
+
+    result_box: dict[str, object] = {}
+
+    def _run_first() -> None:
+        try:
+            result_box['result'] = studio_proofread.run_studio_proofread_pass(
+                lib,
+                project['id'],
+                draft_source='upload',
+                raw_bytes=draft_bytes,
+                filename='concurrent.md',
+                request_id='req_concurrent_1',
+                keychain=keychain,
+                adapter=fake,
+            )
+        except BaseException as exc:  # pragma: no cover - surfaced by assertion below
+            result_box['error'] = exc
+
+    worker = threading.Thread(target=_run_first, daemon=True)
+    worker.start()
+    try:
+        assert entered.wait(timeout=10.0), 'First pass did not reach provider call'
+
+        # Overlapping HTTP retry with SAME request_id fails immediately with HTTP 409.
+        resp_same = client.post(
+            f'/api/projects/{project["id"]}/studio/proofread',
+            headers=headers,
+            json={
+                'fields': {
+                    'draft_source': 'upload',
+                    'draft_filename': 'concurrent.md',
+                    'draft_format': 'md',
+                    'draft_base64': _b64(draft_bytes),
+                    'request_id': 'req_concurrent_1',
+                }
+            },
+        )
+        assert resp_same.status_code == 409
+        assert 'already running' in resp_same.json()['error'].lower()
+
+        # Overlapping HTTP retry with DIFFERENT request_id on the SAME draft also fails with 409.
+        resp_diff = client.post(
+            f'/api/projects/{project["id"]}/studio/proofread',
+            headers=headers,
+            json={
+                'fields': {
+                    'draft_source': 'upload',
+                    'draft_filename': 'concurrent.md',
+                    'draft_format': 'md',
+                    'draft_base64': _b64(draft_bytes),
+                    'request_id': 'req_concurrent_2',
+                }
+            },
+        )
+        assert resp_diff.status_code == 409
+        assert 'already running' in resp_diff.json()['error'].lower()
+    finally:
+        release.set()
+        worker.join(timeout=10.0)
+
+    assert not worker.is_alive()
+    assert 'error' not in result_box, f'Unexpected worker error: {result_box.get("error")!r}'
+    first_res = result_box['result']
+    assert isinstance(first_res, dict)
+    assert first_res['replayed'] is False
+
+    # Only ONE provider call and ONE reserve/settle pair occurred (zero double-charge).
+    assert len(fake.recorded_requests) == 1
+    ledger_events = [
+        json.loads(line)
+        for line in (Path(lib.state) / 'assistant-costs.jsonl').read_text(encoding='utf-8').splitlines()
+        if line.strip()
+    ]
+    assert sum(1 for ev in ledger_events if ev.get('kind') == 'reserve') == 1
+    assert sum(1 for ev in ledger_events if ev.get('kind') == 'settle') == 1
+
+    # Sequential retry after completion replays cleanly with zero extra provider calls or charges.
+    replay = client.post(
+        f'/api/projects/{project["id"]}/studio/proofread',
+        headers=headers,
+        json={
+            'fields': {
+                'draft_source': 'upload',
+                'draft_filename': 'concurrent.md',
+                'draft_format': 'md',
+                'draft_base64': _b64(draft_bytes),
+                'request_id': 'req_concurrent_1',
+            }
+        },
+    )
+    assert replay.status_code == 200
+    assert replay.json()['replayed'] is True
+    assert replay.json()['pass_id'] == first_res['pass_id']
+    assert len(fake.recorded_requests) == 1
+
+    # Verify cross-process flock contention also raises ProofreadInProgressError cleanly.
+    cp_dir = Path(lib.state) / studio_proofread.PROOFREAD_CHECKPOINTS_DIRNAME
+    cp_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    ext_lock_path = cp_dir / 'cp_external_proc_test.lock'
+    ext_fd = os.open(ext_lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(ext_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(studio_proofread.ProofreadInProgressError):
+            with studio_proofread._acquire_proofread_execution_lock(
+                lib,
+                'cp_external_proc_test',
+                project_id=project['id'],
+                request_id=None,
+            ):
+                pass  # pragma: no cover
+    finally:
+        fcntl.flock(ext_fd, fcntl.LOCK_UN)
+        os.close(ext_fd)
+
+
+def test_mid_pass_permission_change_blocks_later_chunk_before_restricted_text_leaves(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lib, project, keychain, _ = _build_proofread_library(tmp_path, monkeypatch)
+    harbor_work = next(w for w in lib.books() if 'Harbor Notes' in w['title'])
+
+    # Chunk 1 contains ordinary prose; Chunk 2 quotes Harbor Notes (initially external-allowed).
+    draft_md = (
+        'Paragraph 1 examines teh maritime archive. '
+        + ' '.join(f'alpha{i}' for i in range(75))
+        + '.\n\n'
+        + f'Paragraph 2 quotes Reed directly: "{EXTERNAL_ALLOWED_QUOTE}" '
+        + ' '.join(f'beta{i}' for i in range(75))
+        + '.\n'
+    ).encode('utf-8')
+
+    flipped = {'done': False}
+
+    @dataclass
+    class _PermissionFlippingProvider(_RecordingFakeProvider):
+        def complete(self, request: CompletionRequest, *, api_key: str) -> CompletionResponse:
+            resp = super().complete(request, api_key=api_key)
+            if not flipped['done']:
+                flipped['done'] = True
+                lib.set_ai_permission(
+                    harbor_work['id'],
+                    'local-only',
+                    reason='Author switched Harbor Notes to Local only mid-pass',
+                )
+            return resp
+
+    fake = _PermissionFlippingProvider(provider_id='openai')
+    for _ in range(4):
+        fake.enqueue_response(
+            structured_data={'edits': [], 'substantive_notes': [], 'citation_style_notes': []},
+            model='gpt-6.2-astra',
+            usage=TokenUsage(input_tokens=180, output_tokens=40, total_tokens=220, complete=True),
+        )
+    lib._assistant_adapters = {'openai': fake}  # type: ignore[attr-defined]
+
+    # Direct call fails closed with OutgoingCheckPermissionError before chunk 2 is sent.
+    with pytest.raises(outgoing_check.OutgoingCheckPermissionError):
+        studio_proofread.run_studio_proofread_pass(
+            lib,
+            project['id'],
+            draft_source='upload',
+            raw_bytes=draft_md,
+            filename='mid-perm.md',
+            keychain=keychain,
+            adapter=fake,
+            max_chunk_tokens=220,
+        )
+
+    assert len(fake.recorded_requests) == 1
+    sent_chunk1 = '\n'.join(m.content for m in fake.recorded_requests[0].messages)
+    assert EXTERNAL_ALLOWED_QUOTE not in sent_chunk1
+
+    # Budget ledger charged chunk 1 only (zero chunk 2 reservation or spend).
+    ledger_after_abort = [
+        json.loads(line)
+        for line in (Path(lib.state) / 'assistant-costs.jsonl').read_text(encoding='utf-8').splitlines()
+        if line.strip()
+    ]
+    assert sum(1 for ev in ledger_after_abort if ev.get('kind') == 'reserve') == 1
+    assert sum(1 for ev in ledger_after_abort if ev.get('kind') == 'settle') == 1
+
+    # Retrying after the permission change succeeds with Harbor Notes withheld cleanly!
+    retry_fake = _RecordingFakeProvider(provider_id='openai')
+    for _ in range(3):
+        retry_fake.enqueue_response(
+            structured_data={'edits': [], 'substantive_notes': [], 'citation_style_notes': []},
+            model='gpt-6.2-astra',
+            usage=TokenUsage(input_tokens=180, output_tokens=40, total_tokens=220, complete=True),
+        )
+    res_retry = studio_proofread.run_studio_proofread_pass(
+        lib,
+        project['id'],
+        draft_source='upload',
+        raw_bytes=draft_md,
+        filename='mid-perm.md',
+        keychain=keychain,
+        adapter=retry_fake,
+        max_chunk_tokens=220,
+    )
+    assert res_retry['ok'] is True
+    assert res_retry['withheld_quotation_count'] == 1
+    assert len(retry_fake.recorded_requests) >= 2
+    all_sent_retry = '\n'.join(
+        m.content for req in retry_fake.recorded_requests for m in req.messages
+    )
+    assert EXTERNAL_ALLOWED_QUOTE not in all_sent_retry
+    assert '[Quotation 1, kept on this computer]' in all_sent_retry
+
+    # Also verify HTTP route maps mid-pass OutgoingCheckPermissionError to HTTP 409.
+    lib2, proj2, _kc2, _ = _build_proofread_library(tmp_path / 'http_perm', monkeypatch)
+    harbor2 = next(w for w in lib2.books() if 'Harbor Notes' in w['title'])
+    flipped2 = {'done': False}
+
+    @dataclass
+    class _HttpFlipProvider(_RecordingFakeProvider):
+        def complete(self, request: CompletionRequest, *, api_key: str) -> CompletionResponse:
+            resp = super().complete(request, api_key=api_key)
+            if not flipped2['done']:
+                flipped2['done'] = True
+                lib2.set_ai_permission(
+                    harbor2['id'],
+                    'local-only',
+                    reason='Mid-pass HTTP restriction change',
+                )
+            return resp
+
+    fake_http = _HttpFlipProvider(provider_id='openai')
+    for _ in range(4):
+        fake_http.enqueue_response(
+            structured_data={'edits': [], 'substantive_notes': [], 'citation_style_notes': []},
+            model='gpt-6.2-astra',
+            usage=TokenUsage(input_tokens=180, output_tokens=40, total_tokens=220, complete=True),
+        )
+    lib2._assistant_adapters = {'openai': fake_http}  # type: ignore[attr-defined]
+    monkeypatch.setattr(studio_proofread, '_resolve_chunk_token_limit', lambda *a, **kw: (220, 4096))
+    client2, headers2 = _http_client(lib2)
+    resp_409 = client2.post(
+        f'/api/projects/{proj2["id"]}/studio/proofread',
+        headers=headers2,
+        json={
+            'fields': {
+                'draft_source': 'upload',
+                'draft_filename': 'mid-perm-http.md',
+                'draft_format': 'md',
+                'draft_base64': _b64(draft_md),
+            }
+        },
+    )
+    assert resp_409.status_code == 409
+    assert 'permissions changed' in resp_409.json()['error'].lower()
+    assert len(fake_http.recorded_requests) == 1
+
+
+def test_saved_proofread_pass_warnings_persist_across_reload_and_request_replay(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lib, project, _keychain, _ = _build_proofread_library(tmp_path, monkeypatch)
+
+    # Modify the Local-only source on disk after sync so outgoing-check emits a coverage warning.
+    winter_path = Path(lib.root) / 'Winter River' / 'WinterRiver.docx'
+    docx(
+        winter_path,
+        [
+            ('Heading1', 'Publication'),
+            'The Winter River',
+            'Jane Doe',
+            'North Press, 2024',
+            ('Heading1', 'Chapter 1'),
+            LOCAL_ONLY_QUOTE + ' Additional revised paragraph on disk after last sync.',
+        ],
+    )
+
+    draft_bytes = (
+        f'In teh note, Doe writes "{LOCAL_ONLY_QUOTE}" clearly.\n'
+    ).encode('utf-8')
+
+    fake = _RecordingFakeProvider(provider_id='openai')
+    fake.enqueue_response(
+        structured_data={
+            'edits': [
+                {
+                    'category': 'spelling',
+                    'before': 'In teh note',
+                    'after': 'In the note',
+                    'anchor': 'Body, paragraph 1',
+                    'context': 'In teh note, Doe writes "[Quotation 1, kept on this computer]" clearly.',
+                    'note': 'Fix transposed letters.',
+                },
+                {
+                    'category': 'punctuation',
+                    'before': '"[Quotation 1, kept on this computer]"',
+                    'after': '"[Quotation 1, kept on this computer]!"',
+                    'anchor': 'Body, paragraph 1',
+                    'context': 'Attempted edit inside withheld quotation.',
+                    'note': 'Must be filtered and warned.',
+                },
+            ],
+            'substantive_notes': [],
+            'citation_style_notes': [],
+        },
+        model='gpt-6.2-astra',
+        usage=TokenUsage(input_tokens=150, output_tokens=60, total_tokens=210, complete=True),
+    )
+    lib._assistant_adapters = {'openai': fake}  # type: ignore[attr-defined]
+    client, headers = _http_client(lib)
+
+    resp = client.post(
+        f'/api/projects/{project["id"]}/studio/proofread',
+        headers=headers,
+        json={
+            'fields': {
+                'draft_source': 'upload',
+                'draft_filename': 'warn-persist.md',
+                'draft_format': 'md',
+                'draft_base64': _b64(draft_bytes),
+                'request_id': 'req_warn_persist_1',
+            }
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    expected_warnings = body['warnings']
+    assert len(expected_warnings) >= 2
+    assert any('changed on disk since the last sync' in w for w in expected_warnings)
+    assert any('attempted to edit inside a quotation' in w.lower() for w in expected_warnings)
+    assert all(LOCAL_ONLY_QUOTE not in w for w in expected_warnings)
+    assert body['dropped_quotation_edits_count'] == 1
+    assert body['proofread_pass']['warnings'] == expected_warnings
+    assert body['proofread_pass']['dropped_quotation_edits_count'] == 1
+
+    # Reloading Studio page preserves all saved pass warnings and dropped count.
+    reloaded = client.get(f'/api/ui/projects/{project["id"]}/studio')
+    assert reloaded.status_code == 200
+    saved_passes = reloaded.json()['data']['proofreading_passes']
+    assert len(saved_passes) == 1
+    assert saved_passes[0]['warnings'] == expected_warnings
+    assert saved_passes[0]['dropped_quotation_edits_count'] == 1
+
+    # Replaying the same request_id returns persisted warnings and dropped count (zero extra calls).
+    replay = client.post(
+        f'/api/projects/{project["id"]}/studio/proofread',
+        headers=headers,
+        json={
+            'fields': {
+                'draft_source': 'upload',
+                'draft_filename': 'warn-persist.md',
+                'draft_format': 'md',
+                'draft_base64': _b64(draft_bytes),
+                'request_id': 'req_warn_persist_1',
+            }
+        },
+    )
+    assert replay.status_code == 200
+    replay_body = replay.json()
+    assert replay_body['replayed'] is True
+    assert replay_body['warnings'] == expected_warnings
+    assert replay_body['dropped_quotation_edits_count'] == 1
+    assert replay_body['proofread_pass']['warnings'] == expected_warnings
+    assert len(fake.recorded_requests) == 1

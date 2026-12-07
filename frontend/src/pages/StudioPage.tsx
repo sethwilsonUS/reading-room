@@ -47,7 +47,7 @@ import {
   StudioProofreadReview,
   type StudioReviewDecisionInput,
 } from '../components/StudioProofreadReview';
-import { humanize, number, object, records, text } from './AdminShared';
+import { humanize, number, object, records, strings, text } from './AdminShared';
 
 type StudioSelectedDraft =
   | {
@@ -1818,6 +1818,10 @@ function StudioContent({
   const activeReviewPass = activeReviewPassId
     ? (proofreadingPasses.find((item) => text(item.pass_id) === activeReviewPassId) ?? null)
     : null;
+  const activeReviewPassWarnings = activeReviewPass ? strings(activeReviewPass.warnings) : [];
+  const unshownProofreadWarnings = proofreadWarnings.filter(
+    (warning) => !activeReviewPassWarnings.includes(warning),
+  );
 
   const resumablePass = !activeReviewPass
     ? (proofreadingPasses.find((item) => {
@@ -2367,11 +2371,11 @@ function StudioContent({
         ) : null}
       </section>
 
-      {proofreadWarnings.length > 0 ? (
+      {unshownProofreadWarnings.length > 0 ? (
         <aside className="notice policy-box" aria-labelledby="studio-proofread-warnings-heading">
           <h2 id="studio-proofread-warnings-heading">Proofreading pass notices</h2>
           <ul className="compact-list">
-            {proofreadWarnings.map((warning, idx) => (
+            {unshownProofreadWarnings.map((warning, idx) => (
               <li key={`${idx}-${warning}`}>{warning}</li>
             ))}
           </ul>
@@ -2395,6 +2399,7 @@ function StudioContent({
           onClose={() => {
             pendingFocusTargetRef.current = 'passes-heading';
             setActiveReviewPassId('');
+            setProofreadWarnings([]);
           }}
         />
       ) : null}
@@ -2661,6 +2666,7 @@ function StudioContent({
                   const passLevel = text(pass.level);
                   const passInstructionVersion = text(pass.instruction_version);
                   const withheldCount = number(pass.withheld_quotation_count);
+                  const passWarnings = strings(pass.warnings);
                   const edits = records(pass.edits);
                   const comments = records(pass.comments);
                   const citationNotes = comments.filter(
@@ -2779,6 +2785,20 @@ function StudioContent({
                             <dd>{reconciliations.length}</dd>
                           </div>
                         </dl>
+
+                        {passWarnings.length > 0 ? (
+                          <aside
+                            className="notice policy-box studio-pass-warnings"
+                            aria-labelledby={`studio-pass-warnings-heading-${passId}`}
+                          >
+                            <h4 id={`studio-pass-warnings-heading-${passId}`}>Pass notices</h4>
+                            <ul className="compact-list">
+                              {passWarnings.map((warning, wIdx) => (
+                                <li key={`${wIdx}-${warning}`}>{warning}</li>
+                              ))}
+                            </ul>
+                          </aside>
+                        ) : null}
 
                         {reviewProgress.total > 0 && pass.incomplete_batch !== true ? (
                           <div className="form-actions studio-pass-actions">

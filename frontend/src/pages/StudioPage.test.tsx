@@ -1595,4 +1595,72 @@ describe('StudioPage', () => {
     await expect(apiStudioReconcileProofread('proj_1', {})).rejects.toThrow(/incomplete/i);
     await expect(apiStudioConfirmProofread('proj_1', {})).rejects.toThrow(/incomplete/i);
   });
+
+  it('displays persisted pass warnings on reload and resume without duplicating top-level notices', async () => {
+    const savedWarning =
+      '1 Local only source changed on disk since the last sync; checked using the last indexed text—run sync to update coverage.';
+    const savedPass = {
+      pass_id: 'prpass_saved_warn_1',
+      filename: 'reloaded-essay.md',
+      draft_format: 'md',
+      snapshot_id: 'dsnap_saved_1',
+      snapshot_date: '2026-12-07',
+      timestamp: '2026-12-07T08:00:00Z',
+      agent_name: 'Reading Room Studio AI',
+      actor: { kind: 'ai_assistant', name: 'Reading Room Studio AI' },
+      producer: 'reading_room_studio_ai',
+      provider: 'openai',
+      model: 'gpt-6.2-astra',
+      level: 'careful',
+      instruction_version: 'proofread-v1',
+      withheld_quotation_count: 1,
+      dropped_quotation_edits_count: 1,
+      warnings: [savedWarning],
+      edits: [
+        {
+          edit_id: 'edit_001',
+          category: 'spelling',
+          before: 'teh note',
+          after: 'the note',
+          anchor: 'Body, paragraph 1',
+          context: 'Inspect teh note.',
+          note: 'Fix typo.',
+          review_decision: '',
+          classification: 'pending',
+          confirmed: false,
+          needs_author_confirmation: false,
+        },
+      ],
+      comments: [],
+      review_progress: {
+        total_items: 1,
+        decided_items: 0,
+        remaining_items: 1,
+        next_undecided_index: 0,
+        completed: false,
+      },
+      reconciliations: [],
+      latest_reconciliation: {},
+    };
+
+    const reloadedPage = makeBaseStudioPage({
+      proofreading_passes: [savedPass],
+    });
+
+    const { unmount } = renderStudioPage(<StudioPage />, reloadedPage, '/projects/proj_1/studio');
+
+    // Immediately visible on the saved pass card after page reload (before opening review).
+    expect(screen.getByRole('heading', { name: 'Pass notices' })).toBeInTheDocument();
+    expect(screen.getByText(savedWarning)).toBeInTheDocument();
+
+    // Opening the saved pass displays the persisted notices inside StudioProofreadReview too.
+    const reviewButtons = screen.getAllByRole('button', { name: /Review proposals \(1\)/i });
+    fireEvent.click(reviewButtons[0]);
+    await screen.findByRole('heading', {
+      name: /Review proofreading proposals — Pass prpass_saved_warn_1/i,
+    });
+    expect(screen.getByRole('heading', { name: 'Proofreading pass notices' })).toBeInTheDocument();
+    expect(screen.getAllByText(savedWarning)).toHaveLength(2);
+    unmount();
+  });
 });

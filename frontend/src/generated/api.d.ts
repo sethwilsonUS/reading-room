@@ -11447,7 +11447,7 @@ export interface operations {
                     "application/json": components["schemas"]["UiError"];
                 };
             };
-            /** @description Tampered work record, assistant budget not accepted or limit reached, permission check failed, or Downloads draft changed */
+            /** @description Tampered work record, pass already in progress, assistant budget not accepted or limit reached, permission check failed, or Downloads draft changed */
             409: {
                 headers: {
                     [name: string]: unknown;

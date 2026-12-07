@@ -32,6 +32,7 @@ from .studio import (
     size_limit_for_format,
     validate_studio_filename,
 )
+from .studio_proofread import ProofreadInProgressError
 from .ui_models import (
     StudioLatestDownloadResponse,
     StudioProofreadConfirmResponse,
@@ -80,7 +81,7 @@ _STUDIO_PROOFREAD_RESPONSES: dict[int | str, dict[str, Any]] = {
     400: {'model': UiError, 'description': 'Invalid draft, paused work record, assistant off, or request conflict'},
     403: {'model': UiError, 'description': 'CSRF/origin failure, Project AI policy refusal, or Downloads permission denied'},
     404: {'model': UiError, 'description': 'Unknown project or draft missing from Downloads'},
-    409: {'model': UiError, 'description': 'Tampered work record, assistant budget not accepted or limit reached, permission check failed, or Downloads draft changed'},
+    409: {'model': UiError, 'description': 'Tampered work record, pass already in progress, assistant budget not accepted or limit reached, permission check failed, or Downloads draft changed'},
     413: {'model': UiError, 'description': 'Submitted draft exceeds safety size limit'},
     415: {'model': UiError, 'description': 'Unsupported request content type'},
     429: {'model': UiError, 'description': 'AI provider rate limit reached'},
@@ -295,6 +296,7 @@ def register_studio_routes(app: Any, library: Any, page: Any, form: Any, call: A
         except (
             WorkRecordIntegrityError,
             DraftChangedError,
+            ProofreadInProgressError,
             OutgoingCheckPermissionError,
             AssistantBudgetRequiredError,
             AssistantBudgetExceededError,

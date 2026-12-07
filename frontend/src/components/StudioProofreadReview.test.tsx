@@ -341,4 +341,42 @@ describe('StudioProofreadReview', () => {
     fireEvent.keyDown(reviewSection!, { key: 'm', repeat: true });
     expect(onRecordDecision).not.toHaveBeenCalled();
   });
+
+  it('renders persisted proofreading pass notices on reload/resume even when no proposals remain', () => {
+    const passWithWarnings = makeSamplePass({
+      edits: [],
+      comments: [],
+      warnings: [
+        '1 Local only source changed on disk since the last sync; checked using the last indexed text—run sync to update coverage.',
+        'Filtered 1 AI proposal that attempted to edit inside a quotation or withheld-quotation placeholder.',
+      ],
+      review_progress: {
+        total_items: 0,
+        decided_items: 0,
+        remaining_items: 0,
+        next_undecided_index: null,
+        completed: false,
+      },
+    });
+
+    render(
+      <StudioProofreadReview
+        pass={passWithWarnings}
+        disabled={false}
+        busy={false}
+        onRecordDecision={async () => null}
+      />,
+    );
+
+    expect(screen.getByRole('heading', { name: /Proofreading pass notices/i })).toBeInTheDocument();
+    expect(
+      screen.getByText(/1 Local only source changed on disk since the last sync/i),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/Filtered 1 AI proposal that attempted to edit inside a quotation/i),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/This proofreading pass proposed no mechanics edits or reviewable notes/i),
+    ).toBeInTheDocument();
+  });
 });

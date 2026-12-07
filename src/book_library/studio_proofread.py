@@ -23,10 +23,12 @@ confirmation) with a new in-app AI producer:
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+import contextlib
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 import errno
+import fcntl
 import hashlib
 import json
 import os
@@ -34,6 +36,7 @@ from pathlib import Path
 import re
 import stat
 import tempfile
+import threading
 from typing import Any, Literal
 
 from . import outgoing_check, quotation_check
@@ -123,6 +126,15 @@ _SYSTEM_OVERHEAD_RESERVE_TOKENS = 2_500
 _FALLBACK_CUSTOM_CONTEXT_TOKENS = 32_000
 _DEFAULT_PROOFREAD_MAX_OUTPUT_TOKENS = 4_096
 PROOFREAD_CHECKPOINTS_DIRNAME = 'studio_proofread_checkpoints'
+MAX_PERSISTED_PASS_WARNINGS = 20
+MAX_PERSISTED_WARNING_CHARS = 500
+
+_ACTIVE_PROOFREAD_LOCKS_GUARD = threading.Lock()
+_ACTIVE_PROOFREAD_LOCKS: set[tuple[str, str]] = set()
+
+
+class ProofreadInProgressError(RuntimeError):
+    """Raised when an overlapping request tries to run the same proofreading pass concurrently."""
 
 _MD_FOOTNOTE_REF_RE = re.compile(r'\[\^([^\s\]]+)\]')
 _PLACEHOLDER_ANY_RE = re.compile(r'\[Quotation\s+[1-9][0-9]*,\s*kept on this computer\]')
@@ -1729,6 +1741,181 @@ def _clear_proofread_checkpoint(lib: Any, checkpoint_key: str) -> None:
         pass
 
 
+@contextlib.contextmanager
+def _acquire_proofread_execution_lock(
+    lib: Any,
+    checkpoint_key: str,
+    *,
+    project_id: str,
+    request_id: str | None = None,
+) -> Iterator[None]:
+    """Acquire non-blocking exclusive in-process + cross-process locks for one proofreading pass.
+
+    Lock order is strictly outer-to-inner: optional ``req_*.lock`` -> ``<checkpoint_key>.lock``
+    (and only inside this context may callers acquire ``writer(lib.state)``). Raises
+    ``ProofreadInProgressError`` (mapped to HTTP 409) immediately if an overlapping request is
+    already running so retries can never concurrently execute or double-charge the same chunk.
+    """
+    state_dir = Path(lib.state)
+    if state_dir.is_symlink():
+        raise ValueError('Library state directory must not be a symlink.')
+    cp_dir = state_dir / PROOFREAD_CHECKPOINTS_DIRNAME
+    if cp_dir.is_symlink():
+        raise ValueError('Proofreading checkpoint directory must not be a symlink.')
+    cp_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if cp_dir.is_symlink():
+        raise ValueError('Proofreading checkpoint directory must not be a symlink.')
+    os.chmod(cp_dir, 0o700)
+
+    resolved_state = str(state_dir.resolve())
+    lock_names: list[str] = []
+    if request_id is not None:
+        lock_names.append(f'req_{stable("prlck", project_id, request_id)}.lock')
+    lock_names.append(f'{checkpoint_key}.lock')
+
+    claimed_keys: list[tuple[str, str]] = []
+    open_fds: list[int] = []
+    try:
+        with _ACTIVE_PROOFREAD_LOCKS_GUARD:
+            for lname in lock_names:
+                key = (resolved_state, lname)
+                if key in _ACTIVE_PROOFREAD_LOCKS:
+                    raise ProofreadInProgressError(
+                        'An in-app proofreading pass for this draft is already running. '
+                        'Wait for it to finish before retrying.'
+                    )
+            for lname in lock_names:
+                key = (resolved_state, lname)
+                _ACTIVE_PROOFREAD_LOCKS.add(key)
+                claimed_keys.append(key)
+
+        open_flags = os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0)
+        for lname in lock_names:
+            lpath = cp_dir / lname
+            if lpath.is_symlink():
+                raise ValueError('Proofreading lock file must not be a symlink.')
+            try:
+                fd = os.open(lpath, open_flags, 0o600)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.EMLINK):
+                    raise ValueError('Proofreading lock file must not be a symlink.') from None
+                raise
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise ValueError('Proofreading lock file must be an ordinary file.')
+                os.fchmod(fd, 0o600)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                os.close(fd)
+                raise ProofreadInProgressError(
+                    'An in-app proofreading pass for this draft is already running. '
+                    'Wait for it to finish before retrying.'
+                ) from None
+            except OSError as exc:
+                os.close(fd)
+                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    raise ProofreadInProgressError(
+                        'An in-app proofreading pass for this draft is already running. '
+                        'Wait for it to finish before retrying.'
+                    ) from None
+                raise
+            except BaseException:
+                os.close(fd)
+                raise
+            open_fds.append(fd)
+
+        yield
+    finally:
+        for fd in reversed(open_fds):
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if claimed_keys:
+            with _ACTIVE_PROOFREAD_LOCKS_GUARD:
+                for key in claimed_keys:
+                    _ACTIVE_PROOFREAD_LOCKS.discard(key)
+
+
+def _recheck_live_outgoing_permissions(
+    lib: Any,
+    *,
+    raw_bytes: bytes,
+    ogc_fmt: str,
+    clean_name: str,
+    project_id: str,
+    initial_withheld_sha256: str,
+    initial_unindexed_local_only: int,
+    initial_stale_local_only: int,
+    initial_index_available: bool,
+    initial_incomplete: bool,
+) -> list[str]:
+    """Re-verify live Local only permissions and outgoing withholding right before sending a chunk.
+
+    Fails closed with ``OutgoingCheckPermissionError`` (HTTP 409) if source AI permissions or
+    local index coverage changed in a way that alters the sanitized draft text or leaves a newly
+    restricted Local only source unchecked, preventing restricted text from leaving on later chunks.
+    """
+    live_prepared = outgoing_check.prepare_outgoing_text(
+        lib,
+        raw_bytes=raw_bytes,
+        fmt=ogc_fmt,
+        filename=clean_name,
+        input_kind='draft',
+        decision='withhold',
+        project_id=project_id,
+        record_events=False,
+        request_id=None,
+        producer=IN_APP_PROOFREAD_PRODUCER,
+    )
+    if not live_prepared.get('ready_to_send') or live_prepared.get('allow_send_anyway') is not False:
+        raise outgoing_check.OutgoingCheckPermissionError(
+            'Source AI processing permissions or local index coverage changed while this proofreading '
+            'pass was running. Retry the proofreading pass so updated Local only protections apply.'
+        )
+    live_text = str(live_prepared.get('prepared_text') or '')
+    live_sha = hashlib.sha256(live_text.encode('utf-8')).hexdigest()
+    live_check = live_prepared.get('check') if isinstance(live_prepared.get('check'), Mapping) else {}
+    live_cov = live_check.get('coverage') if isinstance(live_check.get('coverage'), Mapping) else {}
+    live_unindexed = int(live_cov.get('unindexed_local_only_work_count') or 0)
+    live_stale = int(live_cov.get('stale_local_only_work_count') or 0)
+    live_index_avail = bool(live_cov.get('index_available', True))
+    live_incomplete = bool(live_cov.get('incomplete', False))
+    if (
+        live_sha != initial_withheld_sha256
+        or live_unindexed > initial_unindexed_local_only
+        or live_stale > initial_stale_local_only
+        or (initial_index_available and not live_index_avail)
+        or (not initial_incomplete and live_incomplete)
+    ):
+        raise outgoing_check.OutgoingCheckPermissionError(
+            'Source AI processing permissions changed while this proofreading pass was running. '
+            'Retry the proofreading pass so the updated Local only protections apply across the draft.'
+        )
+    extra_warnings: list[str] = []
+    for raw_w in list(live_cov.get('warnings') or []) + list(live_check.get('warnings') or []):
+        if isinstance(raw_w, str) and raw_w.strip() and raw_w not in extra_warnings:
+            extra_warnings.append(raw_w)
+    return extra_warnings
+
+
+def _sanitize_persisted_pass_warnings(warnings: Sequence[str]) -> list[str]:
+    cleaned: list[str] = []
+    for raw_w in warnings:
+        if not isinstance(raw_w, str):
+            continue
+        item = _clip_line(raw_w, MAX_PERSISTED_WARNING_CHARS)
+        if item and item not in cleaned:
+            cleaned.append(item)
+            if len(cleaned) >= MAX_PERSISTED_PASS_WARNINGS:
+                break
+    return cleaned
+
+
 def _resolve_optional_gate_override(
     lib: Any,
     explicit_gate: Callable[
@@ -1856,13 +2043,13 @@ def run_studio_proofread_pass(
 
     wr_store = work_record_store(lib)
 
-    # 3. Check idempotent replay & require enabled, verified Project work record (ADR 0021)
-    # BEFORE touching provider credentials, outgoing-check events, or spending budget.
-    with _work_records_writer(lib):
-        from .usage_migration import recover_pending_migrations_if_needed_locked
+    def _lookup_replayed_pass_if_committed() -> dict[str, Any] | None:
+        if snap_entry_id is None:
+            return None
+        with _work_records_writer(lib):
+            from .usage_migration import recover_pending_migrations_if_needed_locked
 
-        recover_pending_migrations_if_needed_locked(lib)
-        if snap_entry_id is not None:
+            recover_pending_migrations_if_needed_locked(lib)
             store = load_store(lib)
             raw_project = _require_project(store, clean_pid)
             if raw_project.get('work_record_pending_delete'):
@@ -1872,58 +2059,72 @@ def run_studio_proofread_pass(
             if not raw_project.get('archived'):
                 _flush_pending_activities_locked(lib, wr_store, project_id=clean_pid)
             existing_entry = _find_committed_entry_locked(wr_store, clean_pid, snap_entry_id)
-            if existing_entry is not None:
-                existing_details = existing_entry.get('details')
-                if (
-                    existing_entry.get('entry_type') != 'draft_snapshot'
-                    or not isinstance(existing_details, dict)
-                    or not isinstance(existing_details.get('pass_id'), str)
-                ):
+            if existing_entry is None:
+                return None
+            existing_details = existing_entry.get('details')
+            if (
+                existing_entry.get('entry_type') != 'draft_snapshot'
+                or not isinstance(existing_details, dict)
+                or not isinstance(existing_details.get('pass_id'), str)
+            ):
+                raise ValueError('That request_id was already used for a different proofreading pass.')
+            if (
+                draft_source == 'downloads'
+                and parsed_expected_mtime_ns is not None
+                and existing_details.get('source_mtime_ns') != str(parsed_expected_mtime_ns)
+            ):
+                raise ValueError('That request_id was already used for a different proofreading pass.')
+            saved_fp = existing_details.get('request_fingerprint')
+            if request_fingerprint is not None and isinstance(saved_fp, str) and saved_fp:
+                if saved_fp != request_fingerprint:
                     raise ValueError('That request_id was already used for a different proofreading pass.')
-                if (
-                    draft_source == 'downloads'
-                    and parsed_expected_mtime_ns is not None
-                    and existing_details.get('source_mtime_ns') != str(parsed_expected_mtime_ns)
-                ):
-                    raise ValueError('That request_id was already used for a different proofreading pass.')
-                saved_fp = existing_details.get('request_fingerprint')
-                if request_fingerprint is not None and isinstance(saved_fp, str) and saved_fp:
-                    if saved_fp != request_fingerprint:
-                        raise ValueError('That request_id was already used for a different proofreading pass.')
-                elif (
-                    existing_details.get('filename') != clean_name
-                    or existing_details.get('draft_format') != file_fmt
-                    or existing_details.get('source_origin', '') != draft_source
-                    or existing_details.get('level', '') != resolved_level
-                    or (parsed_expected_size is not None and existing_details.get('byte_size') != parsed_expected_size)
-                    or (sha256_hex is not None and existing_details.get('content_sha256') != sha256_hex)
-                ):
-                    raise ValueError('That request_id was already used for a different proofreading pass.')
-                replayed_pass_id = existing_details['pass_id']
-                wr_state = _extract_work_record_studio_state(lib, clean_pid)
-                replayed_pass = next(
-                    (p for p in wr_state['proofreading_passes'] if p.get('pass_id') == replayed_pass_id),
-                    None,
-                )
-                if replayed_pass is None:
-                    raise ValueError('Could not reload the previously recorded proofreading pass.')
-                return {
-                    'ok': True,
-                    'replayed': True,
-                    'refresh_failed': False,
-                    'message': f'Proofreading pass {replayed_pass_id} for “{clean_name}” was already recorded.',
-                    'pass_id': replayed_pass_id,
-                    'proofread_pass': replayed_pass,
-                    'withheld_quotation_count': int(replayed_pass.get('withheld_quotation_count') or 0),
-                    'dropped_quotation_edits_count': 0,
-                    'chunk_count': int(replayed_pass.get('chunk_count') or 1),
-                    'warnings': [],
-                    'token_usage': replayed_pass.get('token_usage') or TokenUsage().to_dict(),
-                    'cost_usd': str(replayed_pass.get('cost_usd') or ''),
-                    'draft_snapshots': wr_state['draft_snapshots'],
-                    'proofreading_passes': wr_state['proofreading_passes'],
-                }
+            elif (
+                existing_details.get('filename') != clean_name
+                or existing_details.get('draft_format') != file_fmt
+                or existing_details.get('source_origin', '') != draft_source
+                or existing_details.get('level', '') != resolved_level
+                or (parsed_expected_size is not None and existing_details.get('byte_size') != parsed_expected_size)
+                or (sha256_hex is not None and existing_details.get('content_sha256') != sha256_hex)
+            ):
+                raise ValueError('That request_id was already used for a different proofreading pass.')
+            replayed_pass_id = existing_details['pass_id']
+            wr_state = _extract_work_record_studio_state(lib, clean_pid)
+            replayed_pass = next(
+                (p for p in wr_state['proofreading_passes'] if p.get('pass_id') == replayed_pass_id),
+                None,
+            )
+            if replayed_pass is None:
+                raise ValueError('Could not reload the previously recorded proofreading pass.')
+            persisted_warnings = [
+                str(w) for w in (replayed_pass.get('warnings') or []) if isinstance(w, str) and w.strip()
+            ]
+            return {
+                'ok': True,
+                'replayed': True,
+                'refresh_failed': False,
+                'message': f'Proofreading pass {replayed_pass_id} for “{clean_name}” was already recorded.',
+                'pass_id': replayed_pass_id,
+                'proofread_pass': replayed_pass,
+                'withheld_quotation_count': int(replayed_pass.get('withheld_quotation_count') or 0),
+                'dropped_quotation_edits_count': int(replayed_pass.get('dropped_quotation_edits_count') or 0),
+                'chunk_count': int(replayed_pass.get('chunk_count') or 1),
+                'warnings': persisted_warnings,
+                'token_usage': replayed_pass.get('token_usage') or TokenUsage().to_dict(),
+                'cost_usd': str(replayed_pass.get('cost_usd') or ''),
+                'draft_snapshots': wr_state['draft_snapshots'],
+                'proofreading_passes': wr_state['proofreading_passes'],
+            }
 
+    # 3. Check idempotent replay & require enabled, verified Project work record (ADR 0021)
+    # BEFORE touching provider credentials, outgoing-check events, or spending budget.
+    replayed_result = _lookup_replayed_pass_if_committed()
+    if replayed_result is not None:
+        return replayed_result
+
+    with _work_records_writer(lib):
+        from .usage_migration import recover_pending_migrations_if_needed_locked
+
+        recover_pending_migrations_if_needed_locked(lib)
         if deferred_downloads_error is not None:
             raise deferred_downloads_error
         _preflight_project_activity_locked(
@@ -1982,6 +2183,11 @@ def run_studio_proofread_pass(
     outgoing_matches = list(check_info.get('matches') or [])
     outgoing_events = list(prepared.get('events') or [])
     coverage_info = check_info.get('coverage') if isinstance(check_info.get('coverage'), Mapping) else {}
+    initial_withheld_sha256 = hashlib.sha256(prepared_text.encode('utf-8')).hexdigest()
+    initial_unindexed_local_only = int(coverage_info.get('unindexed_local_only_work_count') or 0)
+    initial_stale_local_only = int(coverage_info.get('stale_local_only_work_count') or 0)
+    initial_index_available = bool(coverage_info.get('index_available', True))
+    initial_incomplete = bool(coverage_info.get('incomplete', False))
     warnings: list[str] = []
     for raw_w in list(coverage_info.get('warnings') or []) + list(check_info.get('warnings') or []):
         if isinstance(raw_w, str) and raw_w.strip() and raw_w not in warnings:
@@ -2001,9 +2207,9 @@ def run_studio_proofread_pass(
         dict.fromkeys(m for c in chunks for m in c.injected_callout_markers)
     )
 
-    # 7. Dispatch each chunk through the shared assistant provider + budget reservation gate,
-    # persisting completed chunk results privately (0o600) so partial multi-chunk failures
-    # resume at the first unfinished chunk without double-charging or reservation collisions.
+    # 7. Dispatch each chunk under an exclusive per-pass/per-request execution lock,
+    # persisting completed chunk results privately (0o600) so retries never run concurrently
+    # or double-charge, and re-verifying live policy + Local only permissions before every chunk.
     system_prompt = _build_proofread_system_prompt(style_profile)
     schema = StructuredOutputSchema(
         name='reading_room_proofread_pass',
@@ -2023,418 +2229,449 @@ def run_studio_proofread_pass(
         prepared_text=prepared_text,
         chunks=chunks,
     )
-    checkpoint_state = _load_proofread_checkpoint(lib, checkpoint_key, clean_pid)
 
-    all_raw_edits: list[Any] = []
-    all_raw_substantive: list[Any] = []
-    all_raw_style_notes: list[Any] = []
-    total_in = 0
-    total_out = 0
-    total_tok = 0
-    total_cached = 0
-    total_reasoning = 0
-    usage_complete = True
-    reported_model = requested_model
-    base_req_key = cleaned_req_id or uid('prreq')
-    dispatched_any_chunk = False
-    resumed_chunk_count = 0
-    settled_cost_total = Decimal('0')
-    saw_settled_cost = False
-    gate_override = _resolve_optional_gate_override(lib, budget_gate)
+    with _acquire_proofread_execution_lock(
+        lib,
+        checkpoint_key,
+        project_id=clean_pid,
+        request_id=cleaned_req_id,
+    ):
+        # Re-check committed replay once the exclusive execution lock is held so a retry
+        # arriving immediately after a sibling commits replays cleanly with zero charges.
+        replayed_under_lock = _lookup_replayed_pass_if_committed()
+        if replayed_under_lock is not None:
+            return replayed_under_lock
 
-    def _record_outgoing_events_if_needed() -> None:
-        if checkpoint_state.get('outgoing_events_recorded'):
-            return
-        if not outgoing_events or not outgoing_matches:
-            return
-        for ev in outgoing_events:
-            ev_type = str(ev.get('event_type') or '')
-            ev_details = ev.get('details') if isinstance(ev.get('details'), dict) else {}
-            ev_req_id = (
-                stable('ogcreq', ogc_req_id, ev_type)
-                if ogc_req_id is not None
-                else None
-            )
-            outgoing_check.record_outgoing_check_event(
-                lib,
-                clean_pid,
-                event_type=ev_type,
-                check_id=str(ev_details.get('check_id') or check_info.get('check_id') or ''),
-                input_kind=str(ev_details.get('input_kind') or 'draft'),
-                matches=outgoing_matches,
-                total_match_count=int(ev_details.get('match_count') or len(outgoing_matches)),
-                handled_count=ev_details.get('handled_count'),
-                matches_truncated=bool(ev_details.get('matches_truncated', False)),
-                draft_name=str(check_info.get('draft_name') or clean_name),
-                request_id=ev_req_id,
-                producer=IN_APP_PROOFREAD_PRODUCER,
-                _fingerprint_extra={'resolution_mode': 'withhold'},
-            )
-        checkpoint_state['outgoing_events_recorded'] = True
+        checkpoint_state = _load_proofread_checkpoint(lib, checkpoint_key, clean_pid)
 
-    try:
-        for chunk in chunks:
-            c_key = str(chunk.chunk_index)
-            cached = checkpoint_state['completed_chunks'].get(c_key)
-            if isinstance(cached, dict) and isinstance(cached.get('edits'), list):
-                all_raw_edits.extend(cached.get('edits') or [])
-                all_raw_substantive.extend(cached.get('substantive_notes') or [])
-                all_raw_style_notes.extend(cached.get('citation_style_notes') or [])
-                c_model = str(cached.get('reported_model') or '').strip()
-                if c_model:
-                    reported_model = c_model
-                c_usage = cached.get('usage') if isinstance(cached.get('usage'), dict) else {}
-                total_in += int(c_usage.get('input_tokens') or 0)
-                total_out += int(c_usage.get('output_tokens') or 0)
-                total_tok += int(c_usage.get('total_tokens') or 0)
-                total_cached += int(c_usage.get('cached_input_tokens') or 0)
-                total_reasoning += int(c_usage.get('reasoning_tokens') or 0)
-                if c_usage.get('complete') is False:
-                    usage_complete = False
-                c_cost = str(cached.get('cost_usd') or '').strip()
-                if c_cost:
-                    try:
-                        settled_cost_total += Decimal(c_cost)
-                        saw_settled_cost = True
-                    except (InvalidOperation, ValueError):
-                        pass
+        all_raw_edits: list[Any] = []
+        all_raw_substantive: list[Any] = []
+        all_raw_style_notes: list[Any] = []
+        total_in = 0
+        total_out = 0
+        total_tok = 0
+        total_cached = 0
+        total_reasoning = 0
+        usage_complete = True
+        reported_model = requested_model
+        base_req_key = cleaned_req_id or uid('prreq')
+        dispatched_any_chunk = False
+        resumed_chunk_count = 0
+        settled_cost_total = Decimal('0')
+        saw_settled_cost = False
+        gate_override = _resolve_optional_gate_override(lib, budget_gate)
+
+        def _record_outgoing_events_if_needed() -> None:
+            if checkpoint_state.get('outgoing_events_recorded'):
+                return
+            if not outgoing_events or not outgoing_matches:
+                return
+            for ev in outgoing_events:
+                ev_type = str(ev.get('event_type') or '')
+                ev_details = ev.get('details') if isinstance(ev.get('details'), dict) else {}
+                ev_req_id = (
+                    stable('ogcreq', ogc_req_id, ev_type)
+                    if ogc_req_id is not None
+                    else None
+                )
+                outgoing_check.record_outgoing_check_event(
+                    lib,
+                    clean_pid,
+                    event_type=ev_type,
+                    check_id=str(ev_details.get('check_id') or check_info.get('check_id') or ''),
+                    input_kind=str(ev_details.get('input_kind') or 'draft'),
+                    matches=outgoing_matches,
+                    total_match_count=int(ev_details.get('match_count') or len(outgoing_matches)),
+                    handled_count=ev_details.get('handled_count'),
+                    matches_truncated=bool(ev_details.get('matches_truncated', False)),
+                    draft_name=str(check_info.get('draft_name') or clean_name),
+                    request_id=ev_req_id,
+                    producer=IN_APP_PROOFREAD_PRODUCER,
+                    _fingerprint_extra={'resolution_mode': 'withhold'},
+                )
+            checkpoint_state['outgoing_events_recorded'] = True
+
+        try:
+            for chunk in chunks:
+                c_key = str(chunk.chunk_index)
+                cached = checkpoint_state['completed_chunks'].get(c_key)
+                if isinstance(cached, dict) and isinstance(cached.get('edits'), list):
+                    all_raw_edits.extend(cached.get('edits') or [])
+                    all_raw_substantive.extend(cached.get('substantive_notes') or [])
+                    all_raw_style_notes.extend(cached.get('citation_style_notes') or [])
+                    c_model = str(cached.get('reported_model') or '').strip()
+                    if c_model:
+                        reported_model = c_model
+                    c_usage = cached.get('usage') if isinstance(cached.get('usage'), dict) else {}
+                    total_in += int(c_usage.get('input_tokens') or 0)
+                    total_out += int(c_usage.get('output_tokens') or 0)
+                    total_tok += int(c_usage.get('total_tokens') or 0)
+                    total_cached += int(c_usage.get('cached_input_tokens') or 0)
+                    total_reasoning += int(c_usage.get('reasoning_tokens') or 0)
+                    if c_usage.get('complete') is False:
+                        usage_complete = False
+                    c_cost = str(cached.get('cost_usd') or '').strip()
+                    if c_cost:
+                        try:
+                            settled_cost_total += Decimal(c_cost)
+                            saw_settled_cost = True
+                        except (InvalidOperation, ValueError):
+                            pass
+                    dispatched_any_chunk = True
+                    resumed_chunk_count += 1
+                    continue
+
+                # Re-verify live project policy, archive status, and enabled/verified work record
+                # AND live source AI processing permissions before every paid chunk dispatch.
+                _recheck_live_proofread_chunk_eligibility(
+                    lib,
+                    clean_pid,
+                    wr_store,
+                    producer=IN_APP_PROOFREAD_PRODUCER,
+                )
+                live_perm_warnings = _recheck_live_outgoing_permissions(
+                    lib,
+                    raw_bytes=payload_bytes,
+                    ogc_fmt=ogc_fmt,
+                    clean_name=clean_name,
+                    project_id=clean_pid,
+                    initial_withheld_sha256=initial_withheld_sha256,
+                    initial_unindexed_local_only=initial_unindexed_local_only,
+                    initial_stale_local_only=initial_stale_local_only,
+                    initial_index_available=initial_index_available,
+                    initial_incomplete=initial_incomplete,
+                )
+                for lw in live_perm_warnings:
+                    if lw not in warnings:
+                        warnings.append(lw)
+
+                attempt_num = int(checkpoint_state['attempts'].get(c_key, 0)) + 1
+                checkpoint_state['attempts'][c_key] = attempt_num
+                _save_proofread_checkpoint(lib, checkpoint_key, checkpoint_state)
+
+                chunk_req_id = stable(
+                    'prchk',
+                    clean_pid,
+                    checkpoint_key[:24],
+                    base_req_key,
+                    c_key,
+                    str(attempt_num),
+                )
+                chunk_settled_cost = Decimal('0')
+                chunk_saw_settled = False
+
+                def _on_chunk_budget_event(ev: dict[str, Any]) -> None:
+                    nonlocal dispatched_any_chunk, settled_cost_total, saw_settled_cost
+                    nonlocal chunk_settled_cost, chunk_saw_settled
+                    kind = ev.get('event')
+                    if kind in ('settled', 'uncertain'):
+                        dispatched_any_chunk = True
+                    if kind == 'settled':
+                        sett = ev.get('settlement')
+                        if isinstance(sett, dict) and isinstance(sett.get('dollars'), str):
+                            try:
+                                amt = Decimal(sett['dollars'])
+                                settled_cost_total += amt
+                                chunk_settled_cost += amt
+                                saw_settled_cost = True
+                                chunk_saw_settled = True
+                            except (InvalidOperation, ValueError):
+                                pass
+
+                # Never send unchecked local filenames to the external provider; keep clean_name local only.
+                user_header = (
+                    f'Draft excerpt (chunk {chunk.chunk_index} of {chunk.total_chunks}, .{file_fmt} format).\n'
+                    f'Withheld Local only quotations in draft: {withheld_count}.\n'
+                    'Review the following draft text carefully and return structured JSON proposals.\n\n'
+                )
+                completion_req = CompletionRequest(
+                    model=requested_model,
+                    messages=(ChatMessage(role='user', content=user_header + chunk.text),),
+                    system_prompt=system_prompt,
+                    tools=(),
+                    structured_output=schema,
+                    max_output_tokens=max_output_tokens,
+                )
+                response = complete_assistant_request(
+                    lib,
+                    completion_req,
+                    keychain=keychain,
+                    adapter=adapter,
+                    budget_gate=gate_override,
+                    request_id=chunk_req_id,
+                    on_budget_event=_on_chunk_budget_event,
+                    level=resolved_level,
+                )
                 dispatched_any_chunk = True
-                resumed_chunk_count += 1
-                continue
+                chunk_reported_model = reported_model
+                if response.model and response.model.strip():
+                    reported_model = response.model.strip()
+                    chunk_reported_model = reported_model
+                if response.refusal:
+                    raise ProviderResponseError(
+                        f'The AI provider declined to proofread this draft: {response.refusal}',
+                        provider=response.provider,
+                        model=reported_model,
+                        usage=response.usage,
+                    )
+                chunk_data = _extract_structured_chunk_output(response)
+                all_raw_edits.extend(chunk_data['edits'])
+                all_raw_substantive.extend(chunk_data['substantive_notes'])
+                all_raw_style_notes.extend(chunk_data['citation_style_notes'])
 
-            # Re-verify live project policy, archive status, and enabled/verified work record
-            # at every chunk boundary before reserving budget or sending draft text.
-            _recheck_live_proofread_chunk_eligibility(
+                u = response.usage
+                total_in += u.input_tokens
+                total_out += u.output_tokens
+                total_tok += u.total_tokens
+                total_cached += u.cached_input_tokens
+                total_reasoning += u.reasoning_tokens
+                if not u.complete:
+                    usage_complete = False
+
+                _record_outgoing_events_if_needed()
+                checkpoint_state['completed_chunks'][c_key] = {
+                    'edits': chunk_data['edits'],
+                    'substantive_notes': chunk_data['substantive_notes'],
+                    'citation_style_notes': chunk_data['citation_style_notes'],
+                    'usage': u.to_dict(),
+                    'reported_model': chunk_reported_model,
+                    'cost_usd': format(chunk_settled_cost, 'f') if chunk_saw_settled else '',
+                }
+                _save_proofread_checkpoint(lib, checkpoint_key, checkpoint_state)
+        except Exception:
+            if dispatched_any_chunk and not checkpoint_state.get('outgoing_events_recorded'):
+                try:
+                    _record_outgoing_events_if_needed()
+                    _save_proofread_checkpoint(lib, checkpoint_key, checkpoint_state)
+                except Exception:
+                    pass
+            raise
+
+        if dispatched_any_chunk:
+            _record_outgoing_events_if_needed()
+        if resumed_chunk_count > 0:
+            word = 'chunk' if resumed_chunk_count == 1 else 'chunks'
+            warnings.append(
+                f'Resumed {resumed_chunk_count} previously completed {word} from saved local progress without re-charging.'
+            )
+
+        aggregate_usage = TokenUsage(
+            input_tokens=total_in,
+            output_tokens=total_out,
+            total_tokens=max(total_tok, total_in + total_out),
+            cached_input_tokens=total_cached,
+            reasoning_tokens=total_reasoning,
+            complete=usage_complete,
+        ).to_dict()
+        settled_cost_usd = (
+            format(settled_cost_total.quantize(Decimal('0.0001')), 'f')
+            if saw_settled_cost
+            else ''
+        )
+
+        # 8. Restore withheld quotation placeholders & deterministically filter edits inside quotations.
+        edits, comments, dropped_quotation_edits, filter_warnings = _restore_and_filter_proposals(
+            raw_edits=all_raw_edits,
+            raw_substantive_notes=all_raw_substantive,
+            raw_citation_style_notes=all_raw_style_notes,
+            restore_map=restore_map,
+            original_extracted=original_extracted,
+            segments=outgoing_segments,
+            style_profile=style_profile,
+            injected_docx_markers=all_injected_docx_markers,
+        )
+        warnings.extend(filter_warnings)
+        warnings = _sanitize_persisted_pass_warnings(warnings)
+
+        # 9. Persist draft snapshot + AI revision entries atomically inside the work record.
+        pass_id = (
+            stable('prpass', clean_pid, cleaned_req_id)
+            if cleaned_req_id is not None
+            else uid('prpass')
+        )
+        author_actor = Actor.user()
+        assistant_actor = Actor.agent(IN_APP_PROOFREAD_ACTOR_NAME)
+
+        with _work_records_writer(lib):
+            from .usage_migration import recover_pending_migrations_if_needed_locked
+
+            recover_pending_migrations_if_needed_locked(lib)
+            live_project = _preflight_project_activity_locked(
                 lib,
                 clean_pid,
                 wr_store,
+                require_enabled=True,
+            )
+            assert live_project is not None
+            _recheck_proofread_policy_locked(
+                lib,
+                live_project,
+                actor=assistant_actor,
+                command_name='studio-proofread',
                 producer=IN_APP_PROOFREAD_PRODUCER,
             )
 
-            attempt_num = int(checkpoint_state['attempts'].get(c_key, 0)) + 1
-            checkpoint_state['attempts'][c_key] = attempt_num
-            _save_proofread_checkpoint(lib, checkpoint_key, checkpoint_state)
-
-            chunk_req_id = stable(
-                'prchk',
-                clean_pid,
-                checkpoint_key[:24],
-                base_req_key,
-                c_key,
-                str(attempt_num),
+            archived = wr_store.archive_draft_snapshot_bytes(
+                payload_bytes,
+                draft_format=file_fmt,
+                filename=clean_name,
+                source_path=f'studio:{draft_source}',
+                extracted=extracted_draft,
             )
-            chunk_settled_cost = Decimal('0')
-            chunk_saw_settled = False
+            snap = archived['snapshot']
+            wr_store.record_draft_capture(live_project['id'], snap)
 
-            def _on_chunk_budget_event(ev: dict[str, Any]) -> None:
-                nonlocal dispatched_any_chunk, settled_cost_total, saw_settled_cost
-                nonlocal chunk_settled_cost, chunk_saw_settled
-                kind = ev.get('event')
-                if kind in ('settled', 'uncertain'):
-                    dispatched_any_chunk = True
-                if kind == 'settled':
-                    sett = ev.get('settlement')
-                    if isinstance(sett, dict) and isinstance(sett.get('dollars'), str):
-                        try:
-                            amt = Decimal(sett['dollars'])
-                            settled_cost_total += amt
-                            chunk_settled_cost += amt
-                            saw_settled_cost = True
-                            chunk_saw_settled = True
-                        except (InvalidOperation, ValueError):
-                            pass
+            captured_at = str(snap['archived_at'])
+            snapshot_date = captured_at[:10]
+            archive_relpath = f"{SNAPSHOTS_DIRNAME}/{snap['snapshot_id']}/{snap['archive_filename']}"
+            expected_revision_count = max(1, len(edits) + len(comments))
 
-            # Never send unchecked local filenames to the external provider; keep clean_name local only.
-            user_header = (
-                f'Draft excerpt (chunk {chunk.chunk_index} of {chunk.total_chunks}, .{file_fmt} format).\n'
-                f'Withheld Local only quotations in draft: {withheld_count}.\n'
-                'Review the following draft text carefully and return structured JSON proposals.\n\n'
-            )
-            completion_req = CompletionRequest(
-                model=requested_model,
-                messages=(ChatMessage(role='user', content=user_header + chunk.text),),
-                system_prompt=system_prompt,
-                tools=(),
-                structured_output=schema,
-                max_output_tokens=max_output_tokens,
-            )
-            response = complete_assistant_request(
-                lib,
-                completion_req,
-                keychain=keychain,
-                adapter=adapter,
-                budget_gate=gate_override,
-                request_id=chunk_req_id,
-                on_budget_event=_on_chunk_budget_event,
-                level=resolved_level,
-            )
-            dispatched_any_chunk = True
-            chunk_reported_model = reported_model
-            if response.model and response.model.strip():
-                reported_model = response.model.strip()
-                chunk_reported_model = reported_model
-            if response.refusal:
-                raise ProviderResponseError(
-                    f'The AI provider declined to proofread this draft: {response.refusal}',
-                    provider=response.provider,
-                    model=reported_model,
-                    usage=response.usage,
-                )
-            chunk_data = _extract_structured_chunk_output(response)
-            all_raw_edits.extend(chunk_data['edits'])
-            all_raw_substantive.extend(chunk_data['substantive_notes'])
-            all_raw_style_notes.extend(chunk_data['citation_style_notes'])
-
-            u = response.usage
-            total_in += u.input_tokens
-            total_out += u.output_tokens
-            total_tok += u.total_tokens
-            total_cached += u.cached_input_tokens
-            total_reasoning += u.reasoning_tokens
-            if not u.complete:
-                usage_complete = False
-
-            _record_outgoing_events_if_needed()
-            checkpoint_state['completed_chunks'][c_key] = {
-                'edits': chunk_data['edits'],
-                'substantive_notes': chunk_data['substantive_notes'],
-                'citation_style_notes': chunk_data['citation_style_notes'],
-                'usage': u.to_dict(),
-                'reported_model': chunk_reported_model,
-                'cost_usd': format(chunk_settled_cost, 'f') if chunk_saw_settled else '',
+            pass_ai_meta: dict[str, Any] = {
+                'provider': provider_id,
+                'model': reported_model,
+                'requested_model': requested_model,
+                'level': resolved_level,
+                'instruction_version': PROOFREAD_INSTRUCTION_VERSION,
+                'withheld_quotation_count': withheld_count,
+                'dropped_quotation_edits_count': dropped_quotation_edits,
+                'chunk_count': len(chunks),
             }
-            _save_proofread_checkpoint(lib, checkpoint_key, checkpoint_state)
-    except Exception:
-        if dispatched_any_chunk and not checkpoint_state.get('outgoing_events_recorded'):
-            try:
-                _record_outgoing_events_if_needed()
-                _save_proofread_checkpoint(lib, checkpoint_key, checkpoint_state)
-            except Exception:
-                pass
-        raise
+            if style_profile is not None:
+                pass_ai_meta['citation_style'] = style_profile.id
+                pass_ai_meta['citation_style_profile_version'] = style_profile.profile_version
+            if settled_cost_usd:
+                pass_ai_meta['cost_usd'] = settled_cost_usd
 
-    if dispatched_any_chunk:
-        _record_outgoing_events_if_needed()
-    if resumed_chunk_count > 0:
-        word = 'chunk' if resumed_chunk_count == 1 else 'chunks'
-        warnings.append(
-            f'Resumed {resumed_chunk_count} previously completed {word} from saved local progress without re-charging.'
-        )
-
-    aggregate_usage = TokenUsage(
-        input_tokens=total_in,
-        output_tokens=total_out,
-        total_tokens=max(total_tok, total_in + total_out),
-        cached_input_tokens=total_cached,
-        reasoning_tokens=total_reasoning,
-        complete=usage_complete,
-    ).to_dict()
-    settled_cost_usd = (
-        format(settled_cost_total.quantize(Decimal('0.0001')), 'f')
-        if saw_settled_cost
-        else ''
-    )
-
-    # 8. Restore withheld quotation placeholders & deterministically filter edits inside quotations.
-    edits, comments, dropped_quotation_edits, filter_warnings = _restore_and_filter_proposals(
-        raw_edits=all_raw_edits,
-        raw_substantive_notes=all_raw_substantive,
-        raw_citation_style_notes=all_raw_style_notes,
-        restore_map=restore_map,
-        original_extracted=original_extracted,
-        segments=outgoing_segments,
-        style_profile=style_profile,
-        injected_docx_markers=all_injected_docx_markers,
-    )
-    warnings.extend(filter_warnings)
-    warnings = list(dict.fromkeys(warnings))
-
-    # 9. Persist draft snapshot + AI revision entries atomically inside the work record.
-    pass_id = (
-        stable('prpass', clean_pid, cleaned_req_id)
-        if cleaned_req_id is not None
-        else uid('prpass')
-    )
-    author_actor = Actor.user()
-    assistant_actor = Actor.agent(IN_APP_PROOFREAD_ACTOR_NAME)
-
-    with _work_records_writer(lib):
-        from .usage_migration import recover_pending_migrations_if_needed_locked
-
-        recover_pending_migrations_if_needed_locked(lib)
-        live_project = _preflight_project_activity_locked(
-            lib,
-            clean_pid,
-            wr_store,
-            require_enabled=True,
-        )
-        assert live_project is not None
-        _recheck_proofread_policy_locked(
-            lib,
-            live_project,
-            actor=assistant_actor,
-            command_name='studio-proofread',
-            producer=IN_APP_PROOFREAD_PRODUCER,
-        )
-
-        archived = wr_store.archive_draft_snapshot_bytes(
-            payload_bytes,
-            draft_format=file_fmt,
-            filename=clean_name,
-            source_path=f'studio:{draft_source}',
-            extracted=extracted_draft,
-        )
-        snap = archived['snapshot']
-        wr_store.record_draft_capture(live_project['id'], snap)
-
-        captured_at = str(snap['archived_at'])
-        snapshot_date = captured_at[:10]
-        archive_relpath = f"{SNAPSHOTS_DIRNAME}/{snap['snapshot_id']}/{snap['archive_filename']}"
-        expected_revision_count = max(1, len(edits) + len(comments))
-
-        pass_ai_meta: dict[str, Any] = {
-            'provider': provider_id,
-            'model': reported_model,
-            'requested_model': requested_model,
-            'level': resolved_level,
-            'instruction_version': PROOFREAD_INSTRUCTION_VERSION,
-            'withheld_quotation_count': withheld_count,
-            'chunk_count': len(chunks),
-        }
-        if style_profile is not None:
-            pass_ai_meta['citation_style'] = style_profile.id
-            pass_ai_meta['citation_style_profile_version'] = style_profile.profile_version
-        if settled_cost_usd:
-            pass_ai_meta['cost_usd'] = settled_cost_usd
-
-        snap_details: dict[str, Any] = {
-            'pass_id': pass_id,
-            'snapshot_id': snap['snapshot_id'],
-            'snapshot_date': snapshot_date,
-            'captured_at': captured_at,
-            'draft_format': snap['draft_format'],
-            'filename': snap['raw_filename'],
-            'source_origin': draft_source,
-            'source_path': snap['source_path'],
-            'content_sha256': snap['content_sha256'],
-            'byte_size': snap['byte_size'],
-            'archive_relpath': archive_relpath,
-            'managed_snapshot_archive': True,
-            'expected_revision_count': expected_revision_count,
-            'extracted_text_sha256': snap['extracted_text_sha256'],
-            'body_paragraph_count': snap['body_paragraph_count'],
-            'footnote_count': snap['footnote_count'],
-            'char_count': snap['char_count'],
-            'token_usage': aggregate_usage,
-            **pass_ai_meta,
-        }
-        if draft_source == 'downloads' and resolved_mtime_ns_str:
-            snap_details['source_mtime_ns'] = resolved_mtime_ns_str
-        if cleaned_note:
-            snap_details['note'] = cleaned_note
-        if request_fingerprint is not None:
-            snap_details['request_fingerprint'] = request_fingerprint
-
-        specs: list[dict[str, Any]] = [
-            {
-                'actor': author_actor,
-                'entry_type': 'draft_snapshot',
-                'category': 'author_work',
-                'attestation': 'system_recorded',
-                'producer': IN_APP_PROOFREAD_PRODUCER,
-                'summary': _clip_line(
-                    f"Captured .{snap['draft_format']} draft snapshot ({snap['byte_size']:,} bytes) "
-                    f'before in-app proofreading pass {pass_id}.'
-                ),
-                'details': snap_details,
-                **({'entry_id': snap_entry_id} if snap_entry_id is not None else {}),
-            }
-        ]
-
-        for edit in edits:
-            edit_details: dict[str, Any] = {
+            snap_details: dict[str, Any] = {
                 'pass_id': pass_id,
                 'snapshot_id': snap['snapshot_id'],
-                'revision_kind': 'mechanics_edit',
-                'edit_id': edit['edit_id'],
-                'category': edit['category'],
-                'before': edit['before'],
-                'after': edit['after'],
+                'snapshot_date': snapshot_date,
+                'captured_at': captured_at,
+                'draft_format': snap['draft_format'],
+                'filename': snap['raw_filename'],
+                'source_origin': draft_source,
+                'source_path': snap['source_path'],
+                'content_sha256': snap['content_sha256'],
+                'byte_size': snap['byte_size'],
+                'archive_relpath': archive_relpath,
+                'managed_snapshot_archive': True,
+                'expected_revision_count': expected_revision_count,
+                'extracted_text_sha256': snap['extracted_text_sha256'],
+                'body_paragraph_count': snap['body_paragraph_count'],
+                'footnote_count': snap['footnote_count'],
+                'char_count': snap['char_count'],
+                'token_usage': aggregate_usage,
                 **pass_ai_meta,
             }
-            if edit['anchor']:
-                edit_details['anchor'] = edit['anchor']
-            if edit['context']:
-                edit_details['context'] = edit['context']
-            if edit['note']:
-                edit_details['note'] = edit['note']
-            specs.append({
-                'actor': assistant_actor,
-                'entry_type': 'ai_revision',
-                'category': 'ai_assistance',
-                'attestation': 'system_recorded',
-                'producer': IN_APP_PROOFREAD_PRODUCER,
-                'summary': _clip_line(
-                    f"Proposed {edit['category']} revision ({edit['edit_id']}) in in-app pass {pass_id}."
-                ),
-                'details': edit_details,
-            })
+            if warnings:
+                snap_details['warnings'] = list(warnings)
+            if draft_source == 'downloads' and resolved_mtime_ns_str:
+                snap_details['source_mtime_ns'] = resolved_mtime_ns_str
+            if cleaned_note:
+                snap_details['note'] = cleaned_note
+            if request_fingerprint is not None:
+                snap_details['request_fingerprint'] = request_fingerprint
 
-        for comment in comments:
-            comment_details: dict[str, Any] = {
-                'pass_id': pass_id,
-                'snapshot_id': snap['snapshot_id'],
-                'revision_kind': 'substantive_comment',
-                'comment_id': comment['comment_id'],
-                'comment': comment['comment'],
-                'note_kind': comment.get('note_kind', 'substantive'),
-                **pass_ai_meta,
-            }
-            if comment.get('anchor'):
-                comment_details['anchor'] = comment['anchor']
-            if comment.get('topic'):
-                comment_details['topic'] = comment['topic']
-            for extra_key in ('style_id', 'rule_id', 'rule_title', 'rule_url'):
-                if comment.get(extra_key):
-                    comment_details[extra_key] = comment[extra_key]
-            kind_desc = (
-                f'{style_profile.short_name} style note'
-                if comment.get('note_kind') == 'citation_style' and style_profile is not None
-                else 'Substantive proofreading note'
-            )
-            specs.append({
-                'actor': assistant_actor,
-                'entry_type': 'ai_revision',
-                'category': 'ai_assistance',
-                'attestation': 'system_recorded',
-                'producer': IN_APP_PROOFREAD_PRODUCER,
-                'summary': _clip_line(
-                    f"{kind_desc} ({comment['comment_id']}) in in-app pass {pass_id}."
-                ),
-                'details': comment_details,
-            })
+            specs: list[dict[str, Any]] = [
+                {
+                    'actor': author_actor,
+                    'entry_type': 'draft_snapshot',
+                    'category': 'author_work',
+                    'attestation': 'system_recorded',
+                    'producer': IN_APP_PROOFREAD_PRODUCER,
+                    'summary': _clip_line(
+                        f"Captured .{snap['draft_format']} draft snapshot ({snap['byte_size']:,} bytes) "
+                        f'before in-app proofreading pass {pass_id}.'
+                    ),
+                    'details': snap_details,
+                    **({'entry_id': snap_entry_id} if snap_entry_id is not None else {}),
+                }
+            ]
 
-        if not edits and not comments:
-            specs.append({
-                'actor': assistant_actor,
-                'entry_type': 'ai_revision',
-                'category': 'ai_assistance',
-                'attestation': 'system_recorded',
-                'producer': IN_APP_PROOFREAD_PRODUCER,
-                'summary': _clip_line(
-                    f'Completed in-app proofreading pass {pass_id} with no proposed edits or notes.'
-                ),
-                'details': {
+            for edit in edits:
+                edit_details: dict[str, Any] = {
                     'pass_id': pass_id,
                     'snapshot_id': snap['snapshot_id'],
-                    'revision_kind': 'clean_pass',
+                    'revision_kind': 'mechanics_edit',
+                    'edit_id': edit['edit_id'],
+                    'category': edit['category'],
+                    'before': edit['before'],
+                    'after': edit['after'],
                     **pass_ai_meta,
-                },
-            })
+                }
+                if edit['anchor']:
+                    edit_details['anchor'] = edit['anchor']
+                if edit['context']:
+                    edit_details['context'] = edit['context']
+                if edit['note']:
+                    edit_details['note'] = edit['note']
+                specs.append({
+                    'actor': assistant_actor,
+                    'entry_type': 'ai_revision',
+                    'category': 'ai_assistance',
+                    'attestation': 'system_recorded',
+                    'producer': IN_APP_PROOFREAD_PRODUCER,
+                    'summary': _clip_line(
+                        f"Proposed {edit['category']} revision ({edit['edit_id']}) in in-app pass {pass_id}."
+                    ),
+                    'details': edit_details,
+                })
 
-        wr_store.append_batch(live_project['id'], specs)
+            for comment in comments:
+                comment_details: dict[str, Any] = {
+                    'pass_id': pass_id,
+                    'snapshot_id': snap['snapshot_id'],
+                    'revision_kind': 'substantive_comment',
+                    'comment_id': comment['comment_id'],
+                    'comment': comment['comment'],
+                    'note_kind': comment.get('note_kind', 'substantive'),
+                    **pass_ai_meta,
+                }
+                if comment.get('anchor'):
+                    comment_details['anchor'] = comment['anchor']
+                if comment.get('topic'):
+                    comment_details['topic'] = comment['topic']
+                for extra_key in ('style_id', 'rule_id', 'rule_title', 'rule_url'):
+                    if comment.get(extra_key):
+                        comment_details[extra_key] = comment[extra_key]
+                kind_desc = (
+                    f'{style_profile.short_name} style note'
+                    if comment.get('note_kind') == 'citation_style' and style_profile is not None
+                    else 'Substantive proofreading note'
+                )
+                specs.append({
+                    'actor': assistant_actor,
+                    'entry_type': 'ai_revision',
+                    'category': 'ai_assistance',
+                    'attestation': 'system_recorded',
+                    'producer': IN_APP_PROOFREAD_PRODUCER,
+                    'summary': _clip_line(
+                        f"{kind_desc} ({comment['comment_id']}) in in-app pass {pass_id}."
+                    ),
+                    'details': comment_details,
+                })
 
-    _clear_proofread_checkpoint(lib, checkpoint_key)
+            if not edits and not comments:
+                specs.append({
+                    'actor': assistant_actor,
+                    'entry_type': 'ai_revision',
+                    'category': 'ai_assistance',
+                    'attestation': 'system_recorded',
+                    'producer': IN_APP_PROOFREAD_PRODUCER,
+                    'summary': _clip_line(
+                        f'Completed in-app proofreading pass {pass_id} with no proposed edits or notes.'
+                    ),
+                    'details': {
+                        'pass_id': pass_id,
+                        'snapshot_id': snap['snapshot_id'],
+                        'revision_kind': 'clean_pass',
+                        **pass_ai_meta,
+                    },
+                })
+
+            wr_store.append_batch(live_project['id'], specs)
+
+        _clear_proofread_checkpoint(lib, checkpoint_key)
 
     refresh_failed = False
     draft_snapshots: list[dict[str, Any]] = []
@@ -2466,7 +2703,9 @@ def run_studio_proofread_pass(
             'instruction_version': PROOFREAD_INSTRUCTION_VERSION,
             'citation_style': style_profile.id if style_profile is not None else '',
             'withheld_quotation_count': withheld_count,
+            'dropped_quotation_edits_count': dropped_quotation_edits,
             'chunk_count': len(chunks),
+            'warnings': list(warnings),
             'token_usage': aggregate_usage,
             'cost_usd': settled_cost_usd,
             'edits': edits,
@@ -3032,6 +3271,7 @@ __all__ = [
     'PROOFREAD_RESPONSE_SCHEMA',
     'PROOFREAD_REVIEW_DECISIONS',
     'ProofreadChunk',
+    'ProofreadInProgressError',
     'confirm_studio_proofread',
     'estimate_text_tokens',
     'plan_proofread_chunks',
