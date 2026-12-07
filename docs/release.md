@@ -1,6 +1,6 @@
 # Release procedure and verification record
 
-The public preview is a source release of `sethwilsonUS/reading-room`. A release is ready when the documented clean installation works, private material is absent from the actual published tree and archives, and known limitations are stated accurately.
+The public release of `sethwilsonUS/reading-room` publishes a verified source archive (`reading-room-v<version>-source.tar.gz`), a prebuilt web-interface archive (`reading-room-frontend-v<version>.tar.gz`), and `SHA256SUMS.txt` through [`.github/workflows/release.yml`](../.github/workflows/release.yml). A release is ready when the documented guided and source installations work, private material is absent from the actual published tree and every release artifact, and known limitations are stated accurately.
 
 ## Before tagging
 
@@ -11,10 +11,10 @@ The public preview is a source release of `sethwilsonUS/reading-room`. A release
 5. Check cross-project skill invocation without an activated environment. Test installer conflicts, idempotent install/uninstall, and missing/moved checkouts.
 6. Exercise the primary workflow with the keyboard and record any screen-reader verification separately. VoiceOver listening is an explicitly accepted follow-up for this technical preview; do not infer a listening result from an accessibility tree or automated audit.
 7. Verify the supported provider models, request/usage contracts, and current price table against official documentation. Account-access failures must preserve local features and must not cause model substitution.
-8. Review all staged files and built archive members. Exclude original books, extracted text, private screenshots/reports, state, credentials, personal paths, and local curation tooling. Review dependency/asset licenses and notices.
-9. Publish the reviewed commit and tag `v0.1.0`, with source-only release notes linking to this record and the [known limitations](limitations.md).
+8. Review all staged files and built archive members (source archive, prebuilt frontend archive, sdist, and wheel) using `scripts/check_public_release.py` (`default`, `--candidates`, and `--archive`). Exclude original books, extracted text, private screenshots/reports, state, credentials, personal paths, and local curation tooling. Review dependency/asset licenses and notices.
+9. Publish the reviewed commit and tag `v<version>` (triggering `.github/workflows/release.yml` to build, audit, checksum, and upload `reading-room-v<version>-source.tar.gz`, `reading-room-frontend-v<version>.tar.gz`, and `SHA256SUMS.txt`), with release notes linking to this record and the [known limitations](limitations.md).
 
-The release tag and source archives must identify the same reviewed commit. Generated UI assets are built during source setup; no prebuilt installer or hosted service is promised.
+The release tag, source archive, and prebuilt frontend archive must identify the same reviewed commit. End users can install verified prebuilt frontend assets without Node.js; developers keep the local `--frontend build` source path. No hosted service or signed/notarized `.app` bundle is promised.
 
 ## Verification record
 

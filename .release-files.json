@@ -29,6 +29,8 @@
     "scripts/test_web_server.py",
     "scripts/manage_skills.py",
     "scripts/build_mac_app.py",
+    "scripts/install.sh",
+    "scripts/package_release.py",
     "scripts/setup.py",
     "scripts/check_public_release.py",
     "scripts/check_docs.py",

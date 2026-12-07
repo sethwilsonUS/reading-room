@@ -134,7 +134,11 @@ def test_setup_main_skips_mac_app_on_experimental_linux(tmp_path, monkeypatch, c
     books = tmp_path / 'books'
     monkeypatch.setattr(setup, 'CHECKOUT', checkout)
     monkeypatch.setattr(setup.sys, 'platform', 'linux')
-    monkeypatch.setattr(setup.sys, 'argv', ['setup.py', '--root', str(books), '--non-interactive', '--allow-experimental-platform'])
+    monkeypatch.setattr(
+        setup.sys,
+        'argv',
+        ['setup.py', '--root', str(books), '--non-interactive', '--confirm-downloads', '--allow-experimental-platform', '--frontend', 'build'],
+    )
     monkeypatch.setattr(setup.shutil, 'which', lambda name: f'/usr/bin/{name}')
     commands = []
 
@@ -166,12 +170,21 @@ def test_supported_python_range(version, expected):
 
 def test_python_range_matches_package_metadata_and_launcher():
     import tomllib
-    from book_library.install_defaults import MAX_PYTHON, MIN_PYTHON
-    requires = tomllib.loads((CHECKOUT / 'pyproject.toml').read_text())['project']['requires-python']
-    assert requires == f'>={MIN_PYTHON[0]}.{MIN_PYTHON[1]},<{MAX_PYTHON[0]}.{MAX_PYTHON[1] + 1}'
-    launcher = (CHECKOUT / 'bin' / 'setup').read_text()
-    expected = ' '.join(f'python3.{minor}' for minor in range(MAX_PYTHON[1], MIN_PYTHON[1] - 1, -1))
+    from book_library.install_defaults import MAX_PYTHON, MIN_PYTHON, PINNED_PYTHON_SPEC
+
+    pyproject = tomllib.loads((CHECKOUT / 'pyproject.toml').read_text(encoding='utf-8'))['project']
+    assert pyproject['requires-python'] == f'>={MIN_PYTHON[0]}.{MIN_PYTHON[1]},<{MAX_PYTHON[0]}.{MAX_PYTHON[1] + 1}'
+    launcher = (CHECKOUT / 'bin' / 'setup').read_text(encoding='utf-8')
+    assert f'PINNED_PYTHON="{PINNED_PYTHON_SPEC}"' in launcher
+    expected = ' '.join(f'python3.{minor}' for minor in range(MIN_PYTHON[1], MAX_PYTHON[1] + 1))
     assert f'for candidate in {expected}; do' in launcher
+    installer = (CHECKOUT / 'scripts' / 'install.sh').read_text(encoding='utf-8')
+    assert f'PINNED_PYTHON="{PINNED_PYTHON_SPEC}"' in installer
+    assert 'releases/latest' in installer
+    assert 'DEFAULT_RELEASE_TAG="v0.1.0"' not in installer
+    verify_wf = (CHECKOUT / '.github' / 'workflows' / 'verify.yml').read_text(encoding='utf-8')
+    assert 'reading-room-v0.1.0' not in verify_wf
+    assert 'reading_room_library-0.1.0' not in verify_wf
 
 
 def test_default_library_root_is_documents_folder_after_explicit_choices(tmp_path, monkeypatch):

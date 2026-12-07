@@ -1,6 +1,6 @@
 # Development
 
-The supported development environment is macOS, Python 3.12–3.15, and Node.js 24.15.0 or newer within 24.x (recommended). The locked frontend also permits 22.22.2+ within 22.x or 26.0.0 and newer, matching the package engine range. Start with [setup](quickstart.md), then install the locked development dependencies using the commands below.
+The supported development environment is macOS, Python 3.12–3.15 (Python 3.12 avoids source builds such as Python 3.15's `numkong`), and Node.js 24.15.0 or newer within 24.x (recommended). The locked frontend also permits 22.22.2+ within 22.x or 26.0.0 and newer, matching the package engine range. Start with [developer setup](quickstart.md#for-developers-build-from-source) (`./bin/setup --frontend build`), then install the locked development dependencies using the commands below.
 
 ## Architecture
 
@@ -42,7 +42,7 @@ To replace that environment, first stop the Reading Room window/server and any [
 mkdir -p _work/environment-backup &&
 test ! -e _work/environment-backup/.venv &&
 mv .venv _work/environment-backup/.venv &&
-./bin/setup --non-interactive &&
+./bin/setup --non-interactive --confirm-downloads --frontend build &&
 .venv/bin/python -m pip install -r requirements-dev.lock.txt &&
 ./bin/library doctor --json
 ```
@@ -74,7 +74,7 @@ API type generation is offline: it exports the FastAPI schema without opening a 
 
 ### Continuous integration
 
-The Verify workflow runs on `ubuntu-latest` for Python 3.12 and 3.15, the oldest and newest supported interpreters, executing the Python test suite in parallel (`pytest -n auto`). `Linux source release (Python 3.12)` runs source setup (`scripts/setup.py --allow-experimental-platform`, including `npm run types` and `npm run build` with typecheck), public boundary and documentation checks, the Python suite, frontend lint/unit/OpenAPI-drift checks, headless Playwright browser checks (`--with-deps chromium --only-shell`), the installed-source smoke test, and sdist/wheel archive checks. `Linux Python compatibility (Python 3.15)` installs the Python dependencies and runs the Python suite without repeating that shared release work. Because GitHub Actions runs on Linux, macOS-only launcher and applet checks (`Reading Room.app`, `tests/test_mac_app.py`, desktop window checks, and VoiceOver checks) run locally on macOS. Pip downloads and built wheels are cached per OS, architecture, interpreter, and lockfiles (with prefix fallback so dev-only lock updates keep compiled runtime wheels), npm downloads by the frontend lockfile, and Playwright's headless shell (`~/.cache/ms-playwright`) by Playwright version; installed environments are recreated for every job. New pushes cancel superseded runs for the same branch or pull request.
+The Verify workflow runs on `ubuntu-latest` for Python 3.12 and 3.15, the oldest and newest supported interpreters, executing the Python test suite in parallel (`pytest -n auto`). `Linux source release (Python 3.12)` runs developer source setup (`scripts/setup.py --allow-experimental-platform --confirm-downloads --frontend build --no-uv`, including `npm run types` and `npm run build` with typecheck), public boundary and documentation checks, the Python suite, frontend lint/unit/OpenAPI-drift checks, headless Playwright browser checks (`--with-deps chromium --only-shell`), the installed-source smoke test, and release-archive (`scripts/package_release.py` source + prebuilt frontend + `SHA256SUMS.txt`), sdist, and wheel content checks. The [Release workflow](../.github/workflows/release.yml) runs on `v*` tags to build, audit, verify, and publish the source archive, prebuilt frontend archive, and `SHA256SUMS.txt` to GitHub Releases. `Linux Python compatibility (Python 3.15)` installs the Python dependencies and runs the Python suite without repeating that shared release work. Because GitHub Actions runs on Linux, macOS-only launcher and applet checks (`Reading Room.app`, `tests/test_mac_app.py`, desktop window checks, and VoiceOver checks) run locally on macOS. Pip downloads and built wheels are cached per OS, architecture, interpreter, and lockfiles (with prefix fallback so dev-only lock updates keep compiled runtime wheels), npm downloads by the frontend lockfile, and Playwright's headless shell (`~/.cache/ms-playwright`) by Playwright version; installed environments are recreated for every job. New pushes cancel superseded runs for the same branch or pull request.
 
 ## Run the development servers
 

@@ -50,17 +50,20 @@ This leaves books and library state intact. A pre-existing service from an older
 
 1. Make a current backup as described below.
 2. Stop the foreground server, or remove this installation's optional login service.
-3. Update the checkout and rebuild, supplying the same library location:
+3. Update the application while keeping your existing books folder and settings:
 
-   ```sh
-   git pull --ff-only
-   ./bin/setup --root "/absolute/path/to/your/books" --non-interactive
-   ./bin/library doctor --json
-   ```
+   - **Guided installation:** re-run the one-line installer from the [quickstart](quickstart.md#1-install-with-one-command). It preserves your books folder, `.library` settings and records, `.reading-room/local.json`, and unchanged `Reading Room.app` permissions.
+   - **Developer Git checkout:** pull and rebuild from source:
+
+     ```sh
+     git pull --ff-only
+     ./bin/setup --root "/absolute/path/to/your/books" --non-interactive --confirm-downloads --frontend build
+     ./bin/library doctor --json
+     ```
 
 4. Restart manually, verify the shelves and status, then reinstall login startup if you use it.
 
-If Git reports local modifications or divergent history, stop and review them; do not reset away your work. Source releases require rebuilding the frontend after updates. The skill symlinks follow the updated checkout automatically, but Codex may need to refresh discovery.
+If Git reports local modifications or divergent history, stop and review them; do not reset away your work. Developer source checkouts rebuild the frontend with `--frontend build` after frontend edits; guided installs verify and unpack the release's prebuilt frontend archive. The skill symlinks follow the updated checkout automatically, but Codex may need to refresh discovery.
 
 Read release notes before restoring an older application version against newer private state. Rebuilding an index is not the same as rolling back a state-format migration.
 
@@ -190,7 +193,7 @@ The exact rebuild preserves original books and durable editorial history. Do not
 | Symptom | What to check |
 | --- | --- |
 | `bin/library` cannot find Python | Run setup and check that `.venv/bin/python` exists. A moved or deleted checkout also breaks installed skill links. |
-| UI says the frontend is missing | Run `npm --prefix frontend ci` and `npm --prefix frontend run build`, then restart. |
+| UI says the frontend is missing | Run `./bin/setup --confirm-downloads` to install the verified prebuilt release assets, or `npm --prefix frontend ci` and `npm --prefix frontend run build` in a developer checkout, then restart. |
 | Library path is missing or wrong | Run `doctor`; check `--root`, `LIBRARY_ROOT`, and `.reading-room/local.json` in that precedence order. |
 | Address already in use | Check `autostart status`; stop the intended process or choose another loopback port. Do not kill an unknown process blindly. `library app` reuses a server already running for the same library. |
 | Reading Room.app does nothing or shows an alert | Read `.reading-room/app.log`. If the log says “Operation not permitted”, allow **Reading Room** under Privacy & Security → Files and Folders. Rerun `./bin/setup` if the app is missing. |

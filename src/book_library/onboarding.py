@@ -84,7 +84,7 @@ def doctor(lib, *, explicit_root=False):
     for module in ('fastapi', 'uvicorn', 'lxml', 'numpy', 'usearch', 'httpx', 'tiktoken', 'PIL', 'openai'):
         check(f'dependency:{module}', importlib.util.find_spec(module) is not None, 'Installed' if importlib.util.find_spec(module) else 'Run bin/setup to install dependencies.')
     built = Path(__file__).parent / 'frontend_dist' / 'index.html'
-    check('frontend', built.is_file(), 'Built UI found' if built.is_file() else 'Run npm --prefix frontend ci and npm --prefix frontend run build.')
+    check('frontend', built.is_file(), 'Built UI found' if built.is_file() else 'Run ./bin/setup --confirm-downloads (or npm --prefix frontend ci && npm --prefix frontend run build for local builds).')
     try:
         host, port, address = server_address(lib)
         check('local_address', True, address)

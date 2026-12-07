@@ -182,6 +182,6 @@ Deferred from the first release of the in-app assistant
 
 - **A signed, notarized macOS application with automatic updates.** It needs an Apple
   Developer account, a packaging toolchain, update infrastructure, and a new home for
-  checkout-local state ([ADR 0008](adr/0008-native-desktop-window.md)). The planned one-paste
-  guided install ([ADR 0006](adr/0006-public-distribution-boundary.md)) will serve the
+  checkout-local state ([ADR 0008](adr/0008-native-desktop-window.md)). The one-paste
+  guided install ([ADR 0006](adr/0006-public-distribution-boundary.md)) serves the
   current goal. Revisit when people other than the author install the Reading Room regularly.
