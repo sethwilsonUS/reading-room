@@ -1019,30 +1019,24 @@ try:
                     if tmp_m_path.exists():
                         tmp_m_path.unlink()
         else:
-            for artifact_rel in ('src/book_library/frontend_dist', '.venv', '.agents', 'Reading Room.app', '.reading-room'):
-                artifact = app_dir / artifact_rel
-                try:
-                    st = os.lstat(artifact)
-                except FileNotFoundError:
-                    continue
-                if stat.S_ISLNK(st.st_mode):
-                    continue
-                if stat.S_ISDIR(st.st_mode):
-                    shutil.rmtree(artifact)
-                else:
-                    artifact.unlink()
-                parent = artifact.parent
-                while parent != app_dir:
+            # Since app_dir was nonexistent or empty before this fresh install started,
+            # every entry now inside app_dir was created by this failed attempt (including
+            # Python __pycache__, .egg-info, .venv, frontend_dist, .agents, Reading Room.app,
+            # and .reading-room). Remove them cleanly without following symlinks so retries
+            # are never blocked by leftover files.
+            reject_symlink(app_dir, 'Application directory')
+            if app_dir.is_dir():
+                for child in list(app_dir.iterdir()):
+                    st = os.lstat(child)
+                    if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+                        shutil.rmtree(child)
+                    else:
+                        child.unlink()
+                if not existed_before:
                     try:
-                        parent.rmdir()
+                        app_dir.rmdir()
                     except OSError:
-                        break
-                    parent = parent.parent
-            if not existed_before:
-                try:
-                    app_dir.rmdir()
-                except OSError:
-                    pass
+                        pass
 
     # Commit validated source files into app_dir (rolling back on any partial write failure).
     app_dir.mkdir(parents=True, exist_ok=True)
@@ -1259,30 +1253,23 @@ if plan.get('was_existing_install'):
             if tmp_m_path.exists():
                 tmp_m_path.unlink()
 else:
-    for artifact_rel in ('src/book_library/frontend_dist', '.venv', '.agents', 'Reading Room.app', '.reading-room'):
-        artifact = app_dir / artifact_rel
-        try:
-            st = os.lstat(artifact)
-        except FileNotFoundError:
-            continue
-        if stat.S_ISLNK(st.st_mode):
-            continue
-        if stat.S_ISDIR(st.st_mode):
-            shutil.rmtree(artifact)
-        else:
-            artifact.unlink()
-        parent = artifact.parent
-        while parent != app_dir:
+    # Since app_dir was nonexistent or empty before this fresh install started,
+    # remove every entry created by this failed attempt (including __pycache__,
+    # .egg-info, .venv, frontend_dist, .agents, Reading Room.app, and .reading-room)
+    # without following symlinks so retrying the same install command succeeds cleanly.
+    reject_symlink(app_dir, 'Application directory')
+    if app_dir.is_dir():
+        for child in list(app_dir.iterdir()):
+            st = os.lstat(child)
+            if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+                shutil.rmtree(child)
+            else:
+                child.unlink()
+        if not plan.get('existed_before'):
             try:
-                parent.rmdir()
+                app_dir.rmdir()
             except OSError:
-                break
-            parent = parent.parent
-    if not plan.get('existed_before'):
-        try:
-            app_dir.rmdir()
-        except OSError:
-            pass
+                pass
 ROLLBACK_PY
   exit "$SETUP_RC"
 fi

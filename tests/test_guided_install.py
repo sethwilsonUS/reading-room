@@ -934,31 +934,41 @@ def test_install_sh_end_to_end_isolated_home_dual_verify_collision_and_rerun(tmp
     env = {'HOME': str(home), 'PATH': '/usr/bin:/bin'}
     platform_flag = ['--allow-experimental-platform'] if sys.platform != 'darwin' else []
 
-    # 0. Fresh install that fails inside bin/setup after creating .venv/.agents/frontend_dist/Reading Room.app
-    # must clean up completely so re-running the exact same install command succeeds.
+    # 0. Fresh install that runs real Python (creating src/book_library/__pycache__ via setup.py's
+    # _install_defaults() loader plus .venv/.agents/frontend_dist/Reading Room.app) and then fails
+    # mid-setup must clean up completely so re-running the exact same install command succeeds.
     rel_fresh_fail = write_release(
         tmp_path / 'rel-fresh-fail',
         'v0.1.0',
         {'docs/old.txt': b'v1-old'},
         fail_setup_after_ui_write=True,
     )
-    # Enhance failing setup stub to also create .venv, .agents, and Reading Room.app before exiting 42.
     fresh_fail_src = rel_fresh_fail / 'reading-room-v0.1.0-source.tar.gz'
     fresh_fail_fe = rel_fresh_fail / 'reading-room-frontend-v0.1.0.tar.gz'
-    fresh_fail_stub = (
+    pycache_canary = tmp_path / 'pycache-created.txt'
+    # Run the real scripts/setup.py with real Python so importlib.util.spec_from_file_location +
+    # exec_module() actually writes src/book_library/__pycache__, then fails at manage_skills/uv.
+    fresh_fail_setup_wrapper = (
         '#!/bin/sh\n'
         'set -eu\n'
         'APP=$(CDPATH= cd -P -- "$(dirname -- "$0")/.." && pwd)\n'
         'mkdir -p "$APP/.venv/bin" "$APP/.agents/skills" "$APP/Reading Room.app" "$APP/src/book_library/frontend_dist" "$APP/.reading-room"\n'
         ': > "$APP/.venv/bin/python"\n'
         'printf "partial" > "$APP/src/book_library/frontend_dist/index.html"\n'
-        'echo "Simulated fresh setup network drop" >&2\n'
-        'exit 42\n'
+        f'{shlex.quote(sys.executable)} "$APP/scripts/setup.py" --root "$HOME/Documents/Reading Room" --non-interactive --confirm-downloads --allow-experimental-platform --frontend prebuilt --frontend-release-dir "$APP/missing-release-dir" || rc=$?\n'
+        f'test -d "$APP/src/book_library/__pycache__" && printf "yes" > {shlex.quote(str(pycache_canary))}\n'
+        'exit "${rc:-42}"\n'
     ).encode('utf-8')
     fresh_buf = io.BytesIO()
     with tarfile.open(fileobj=fresh_buf, mode='w:gz') as tar:
         for name, (data, mode) in (
-            ('reading-room-v0.1.0/bin/setup', (fresh_fail_stub, 0o755)),
+            ('reading-room-v0.1.0/bin/setup', (fresh_fail_setup_wrapper, 0o755)),
+            ('reading-room-v0.1.0/scripts/setup.py', ((CHECKOUT / 'scripts' / 'setup.py').read_bytes(), 0o644)),
+            ('reading-room-v0.1.0/scripts/manage_skills.py', (b'raise SystemExit(0)\n', 0o644)),
+            (
+                'reading-room-v0.1.0/src/book_library/install_defaults.py',
+                ((CHECKOUT / 'src' / 'book_library' / 'install_defaults.py').read_bytes(), 0o644),
+            ),
             ('reading-room-v0.1.0/pyproject.toml', (b'[project]\nversion = "0.1.0"\n', 0o644)),
             ('reading-room-v0.1.0/docs/old.txt', (b'v1-old', 0o644)),
         ):
@@ -993,8 +1003,36 @@ def test_install_sh_end_to_end_isolated_home_dual_verify_collision_and_rerun(tmp
         capture_output=True,
         check=False,
     )
-    assert fresh_failed.returncode == 42
-    assert not app_dir.exists(), f'Fresh failed install left artifacts behind: {list(app_dir.iterdir()) if app_dir.exists() else []}'
+    assert fresh_failed.returncode != 0
+    assert pycache_canary.read_text(encoding='utf-8') == 'yes', 'Real setup.py must have created src/book_library/__pycache__'
+    assert not app_dir.exists(), f'Fresh failed install left artifacts behind: {list(app_dir.rglob("*")) if app_dir.exists() else []}'
+
+    # 0b. Existing empty app_dir also stays empty (not deleted) after a failed fresh install with __pycache__.
+    empty_app_dir = home / 'Applications' / 'Empty Target'
+    empty_app_dir.mkdir(parents=True)
+    pycache_canary.unlink()
+    empty_failed = subprocess.run(
+        [
+            '/bin/sh',
+            str(installer),
+            *platform_flag,
+            '--app-dir',
+            str(empty_app_dir),
+            '--release-dir',
+            str(rel_fresh_fail),
+            '--non-interactive',
+            '--yes',
+            '--no-open',
+        ],
+        cwd=tmp_path,
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert empty_failed.returncode != 0
+    assert pycache_canary.read_text(encoding='utf-8') == 'yes'
+    assert empty_app_dir.is_dir() and list(empty_app_dir.iterdir()) == []
 
     # 1. Immediately retrying the exact same install with a healthy release succeeds (resolves v0.1.0 from SHA256SUMS.txt).
     res1 = subprocess.run(
