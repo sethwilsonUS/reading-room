@@ -299,6 +299,9 @@ def install_ui_routes(app: FastAPI, bundle_dir: Path) -> None:
             elif name == "ui_ai_settings_page":
                 responses.pop(404, None)
                 responses.pop(409, None)
+            elif name in {"ui_welcome_page", "ui_help_page"}:
+                responses.pop(404, None)
+                responses.pop(409, None)
             elif name in CHAT_UI_GET_ROUTES:
                 if name == "ui_chat_page":
                     responses.pop(404, None)
@@ -518,6 +521,17 @@ def install_ui_routes(app: FastAPI, bundle_dir: Path) -> None:
             ("/api/courses/{course_id}/chats/{chat_id}/messages/stream", "post"),
             ("/api/courses/{course_id}/chats/{chat_id}/regenerate", "post"),
             ("/api/courses/{course_id}/chats/{chat_id}/regenerate/stream", "post"),
+            ("/api/ui/welcome", "get"),
+            ("/api/ui/help", "get"),
+            ("/api/welcome", "get"),
+            ("/api/welcome/progress", "post"),
+            ("/api/welcome/books-folder", "post"),
+            ("/api/welcome/complete", "post"),
+            ("/api/welcome/skip", "post"),
+            ("/api/welcome/demo", "get"),
+            ("/api/welcome/demo/search", "get"),
+            ("/api/welcome/demo/read/{passage_id}", "get"),
+            ("/api/welcome/demo/cite/{passage_id}", "get"),
         ):
             op = schema.get("paths", {}).get(activity_path, {}).get(method)
             if isinstance(op, dict) and isinstance(op.get("responses"), dict):

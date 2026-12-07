@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import argparse
+import csv
+import io
 import json
 from pathlib import Path, PurePosixPath
 import re
@@ -13,9 +15,12 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = json.loads((ROOT / '.release-files.json').read_text(encoding='utf-8'))
 PRIVATE = re.compile(
-    rb'/Users/' + rb'sethwilson(?:/|\b)|(?:sk-proj-|sk-)[A-Za-z0-9_-]{28,}|'
-    rb'gh[pousr]_[A-Za-z0-9]{30,}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----'
+    rb'/Users/' + rb'sethwilson(?:/|\b)|'
+    rb'(?<![A-Za-z0-9_])(?:sk-proj-|sk-)[A-Za-z0-9_-]{28,}|'
+    rb'(?<![A-Za-z0-9_])gh[pousr]_[A-Za-z0-9]{30,}|'
+    rb'-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----'
 )
+_WHEEL_RECORD_DIGEST_RE = re.compile(r'^sha256=[A-Za-z0-9_-]{43}$')
 FRONTEND_ASSET_SUFFIXES = frozenset({
     '.html',
     '.js',
@@ -105,11 +110,49 @@ def check_index() -> list[str]:
     return errors
 
 
+def _is_valid_wheel_record(raw: bytes, record_name: str, member_set: set[str]) -> bool:
+    """Strictly validate a PEP 376 `.dist-info/RECORD` file without false-positiving on SHA-256 digests."""
+    try:
+        text = raw.decode('utf-8')
+    except UnicodeDecodeError:
+        return False
+    if '\x00' in text:
+        return False
+    try:
+        rows = list(csv.reader(io.StringIO(text, newline='')))
+    except csv.Error:
+        return False
+    saw_row = False
+    seen_members: set[str] = set()
+    for row in rows:
+        if not row:
+            continue
+        if len(row) != 3:
+            return False
+        member, digest, size = row
+        if not member or member not in member_set or member in seen_members:
+            return False
+        if PRIVATE.search(member.encode('utf-8')):
+            return False
+        if member == record_name:
+            if digest != '' or size != '':
+                return False
+        else:
+            if not _WHEEL_RECORD_DIGEST_RE.fullmatch(digest):
+                return False
+            if not size.isdigit():
+                return False
+        seen_members.add(member)
+        saw_row = True
+    return saw_row
+
+
 def check_wheel_archive(archive_path: Path) -> list[str]:
     errors = []
     with zipfile.ZipFile(archive_path) as archive:
         names = archive.namelist()
-        if 'book_library/frontend_dist/index.html' not in names:
+        member_set = {name for name in names if not name.endswith('/')}
+        if 'book_library/frontend_dist/index.html' not in member_set:
             errors.append('Wheel lacks the built Reading Room UI')
         for name in names:
             if name.endswith('/'):
@@ -123,7 +166,14 @@ def check_wheel_archive(archive_path: Path) -> list[str]:
                 p in {'__pycache__', '.library', '.catalog', 'reports', '_work'} for p in path.parts
             ):
                 errors.append(f'Unexpected wheel entry: {name}')
-            if PRIVATE.search(archive.read(name)):
+            data = archive.read(name)
+            is_dist_info_record = (
+                len(path.parts) == 2 and path.parts[0].endswith('.dist-info') and path.name == 'RECORD'
+            )
+            if is_dist_info_record:
+                if not _is_valid_wheel_record(data, name, member_set):
+                    errors.append(f'Private content: {name}')
+            elif PRIVATE.search(data):
                 errors.append(f'Private content: {name}')
     return errors
 

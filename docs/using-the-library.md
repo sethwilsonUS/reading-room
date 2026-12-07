@@ -2,6 +2,8 @@
 
 The Reading Room separates finding a passage from verifying what it supports. Search is a starting point: read the surrounding argument, check the actual contributor and edition, and resolve citation warnings before quoting.
 
+On a brand-new library, the first launch opens a short, skippable **Welcome** tour (`/welcome`) for confirming your books folder, choosing a theme and reading text size, reviewing the main places, trying the read-only demonstration book, and optionally linking to **AI assistant** settings (without enabling any paid feature). After completion or skip it does not reappear unprompted, and it can always be reopened from **Help** (`/help`).
+
 ## Search and browse
 
 Open the shelves to browse books by title or recorded creator. Creator search includes book-level authors, editors, and translators; it does not make every chapter contributor a book author.

@@ -841,6 +841,37 @@ async def testing_get_zotero():
         }
 
 
+from book_library import welcome as welcome_module
+
+_welcome_force_fresh = [False]
+_orig_is_existing_configured = welcome_module.is_existing_configured_library
+
+
+def _testing_is_existing_configured(lib):
+    if _welcome_force_fresh[0] and lib is library:
+        return False
+    return _orig_is_existing_configured(lib)
+
+
+welcome_module.is_existing_configured_library = _testing_is_existing_configured
+
+
+@app.post("/__testing/welcome")
+async def testing_welcome_mode(payload: dict):
+    """Toggle synthetic first-run welcome state cleanly for browser E2E tests."""
+    mode = str(payload.get("mode") or "reset")
+    welcome_file = library.state / welcome_module.WELCOME_FILENAME
+    if welcome_file.exists() or welcome_file.is_symlink():
+        welcome_file.unlink()
+    if mode == "fresh":
+        _welcome_force_fresh[0] = True
+    else:
+        _welcome_force_fresh[0] = False
+    if hasattr(library, "_binding_path"):
+        delattr(library, "_binding_path")
+    return {"mode": mode, "welcome": welcome_module.welcome_state(library)}
+
+
 @app.get("/__testing/state")
 def observations():
     books_by_title = {b["title"]: b for b in library.books()}

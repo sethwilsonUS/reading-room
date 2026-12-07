@@ -1,13 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
-import { useMutation } from '@tanstack/react-query';
-import { Link, useLocation, useNavigate } from 'react-router-dom';
-import { apiAction, isPage, usePage } from '../api';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { Link, useLocation, useNavigate, useNavigationType } from 'react-router-dom';
+import { apiAction, isPage, pageKey, usePage } from '../api';
 import type { Fields, JsonObject, UiPage } from '../api';
 import { humanize, object, records, safeHref, strings, text } from '../data';
 import { BookshareReaderLink } from '../components/BookshareReaderLink';
 import { safeBookshareReaderHref } from '../data';
 import { ErrorMessage, FragmentLink, Limitations, ObjectDetails, PageState } from '../ui';
 import { SuggestionInput } from '../components/SuggestionInput';
+import { apiWelcomeSkip, parseWelcomePromptSummary } from '../welcomeApi';
 
 const names = [
   'q',
@@ -67,7 +68,9 @@ export function SearchPage() {
 
 function SearchEntry({ sessionKey }: { sessionKey: string }) {
   const location = useLocation(),
-    navigate = useNavigate();
+    navigate = useNavigate(),
+    navigationType = useNavigationType(),
+    queryClient = useQueryClient();
   const restored = useRef(readSnapshot(location.state));
   const [fields, setFields] = useState<SearchFields>(
     () => restored.current?.fields ?? initialFields(location.search),
@@ -82,6 +85,9 @@ function SearchEntry({ sessionKey }: { sessionKey: string }) {
   // Navigation loads only form metadata. URL fields and saved drafts never
   // execute a search; results come only from a snapshot or an explicit POST.
   const query = usePage('/');
+  const [welcomeBannerDismissed, setWelcomeBannerDismissed] = useState(false);
+  const [welcomeBannerBusy, setWelcomeBannerBusy] = useState(false);
+  const [welcomeBannerError, setWelcomeBannerError] = useState('');
   const [message, setMessage] = useState(() =>
     !restored.current?.result && fields.q
       ? 'This search has no saved results. Choose Search the library to run it.'
@@ -101,7 +107,54 @@ function SearchEntry({ sessionKey }: { sessionKey: string }) {
   const currentResult = result;
   const currentSubmitted = submitted;
 
+  const welcomePrompt =
+    query.data && query.data.page === 'search'
+      ? parseWelcomePromptSummary(object(query.data.data).welcome_prompt)
+      : null;
+  const skipAutoRedirect = Boolean(object(location.state).readingRoomSkipWelcomeAutoOpen);
+  const shouldAutoRedirectWelcome =
+    Boolean(welcomePrompt?.should_auto_open) &&
+    !welcomeBannerDismissed &&
+    location.pathname === '/' &&
+    !location.search &&
+    !location.hash &&
+    !restored.current &&
+    navigationType === 'POP' &&
+    !skipAutoRedirect;
+
   useEffect(() => {
+    if (!shouldAutoRedirectWelcome) return;
+    navigate('/welcome', { replace: true });
+  }, [shouldAutoRedirectWelcome, navigate]);
+
+  async function skipWelcomeFromBanner() {
+    if (welcomeBannerBusy) return;
+    setWelcomeBannerBusy(true);
+    setWelcomeBannerError('');
+    try {
+      await apiWelcomeSkip();
+      if (!mounted.current) return;
+      setWelcomeBannerDismissed(true);
+      setMessage('Welcome tour skipped. You can reopen it anytime from Help.');
+      queryClient.removeQueries({ queryKey: pageKey('/welcome') });
+      queryClient.removeQueries({ queryKey: pageKey('/help') });
+      await queryClient.invalidateQueries({ queryKey: pageKey('/') });
+      if (mounted.current) {
+        document.getElementById('q')?.focus({ preventScroll: true });
+      }
+    } catch {
+      if (mounted.current) {
+        setWelcomeBannerError('Could not save skipping the welcome tour right now.');
+      }
+    } finally {
+      if (mounted.current) {
+        setWelcomeBannerBusy(false);
+      }
+    }
+  }
+
+  useEffect(() => {
+    if (shouldAutoRedirectWelcome) return;
     const snapshot: Snapshot = {
       version: 2,
       fields,
@@ -123,7 +176,7 @@ function SearchEntry({ sessionKey }: { sessionKey: string }) {
     } catch {
       setStorageNotice(true);
     }
-  }, [fields, currentResult, currentSubmitted, disclosures, sessionKey]);
+  }, [fields, currentResult, currentSubmitted, disclosures, sessionKey, shouldAutoRedirectWelcome]);
 
   function update(name: keyof SearchFields, value: string) {
     revision.current++;
@@ -198,10 +251,52 @@ function SearchEntry({ sessionKey }: { sessionKey: string }) {
       open ? [...new Set([...old, name])] : old.filter((item) => item !== name),
     );
   }
+  if (shouldAutoRedirectWelcome) {
+    return (
+      <section className="welcome-shell">
+        <h1>Welcome to The Reading Room</h1>
+        <p role="status" aria-live="polite">
+          Opening welcome tour…
+        </p>
+      </section>
+    );
+  }
+  const welcomeSettledFromNav = Boolean(object(location.state).readingRoomWelcomeSettled);
+  const showWelcomeResumeBanner =
+    Boolean(welcomePrompt?.should_auto_open) && !welcomeBannerDismissed && !welcomeSettledFromNav;
   return (
     <PageState query={query}>
       {(page: UiPage) => (
         <>
+          {showWelcomeResumeBanner && welcomePrompt && (
+            <aside className="notice welcome-resume-banner" aria-label="Welcome tour">
+              <p>
+                {welcomePrompt.status === 'in_progress'
+                  ? `Your welcome tour is paused at step ${welcomePrompt.step_number} of ${welcomePrompt.total_steps}.`
+                  : 'New to The Reading Room? Take a short, skippable welcome tour.'}
+              </p>
+              <div className="welcome-resume-actions">
+                <Link className="button" to="/welcome">
+                  {welcomePrompt.status === 'in_progress'
+                    ? 'Resume welcome tour'
+                    : 'Start welcome tour'}
+                </Link>
+                <button
+                  type="button"
+                  className="secondary"
+                  disabled={welcomeBannerBusy}
+                  onClick={() => void skipWelcomeFromBanner()}
+                >
+                  {welcomeBannerBusy ? 'Skipping…' : 'Skip welcome'}
+                </button>
+              </div>
+              {welcomeBannerError && (
+                <p role="alert" className="hint">
+                  {welcomeBannerError}
+                </p>
+              )}
+            </aside>
+          )}
           <section
             id="search-intro"
             className={`page-intro${currentResult ? ' search-results-intro' : ''}`}

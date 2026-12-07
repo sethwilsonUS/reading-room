@@ -101,6 +101,20 @@ class ReviewField(Record):
     dom_id: str
 
 
+WelcomeStepId = Literal["books-folder", "display", "tour", "demo", "ai-assistant"]
+WelcomeStatusKind = Literal["pending", "in_progress", "completed", "skipped", "unavailable"]
+
+
+class WelcomePromptSummary(Record):
+    should_auto_open: bool = False
+    status: WelcomeStatusKind = "pending"
+    current_step: WelcomeStepId = "books-folder"
+    step_number: int = 1
+    total_steps: int = 5
+    first_run_settled: bool = False
+    unavailable: bool = False
+
+
 class SearchData(Record):
     q: str
     selected_focus: str
@@ -109,6 +123,7 @@ class SearchData(Record):
     focuses: list[Focus]
     result: SearchResult | None
     engine: str
+    welcome_prompt: WelcomePromptSummary | None = None
 
 
 class BooksData(Record):
@@ -1507,6 +1522,140 @@ class IllustrationPage(Page):
     data: IllustrationData
 
 
+class WelcomeStepItem(Record):
+    id: WelcomeStepId
+    number: int
+    title: str
+    short_title: str
+    summary: str
+    completed: bool = False
+    current: bool = False
+
+
+class WelcomeBooksFolderInfo(Record):
+    current_path: str
+    chosen_path: str
+    pending_switch: bool = False
+    exists: bool = False
+    writable: bool = False
+    confirmed: bool = False
+    book_count: int | None = None
+    root_source: str = "default"
+    binding_available: bool = False
+    env_override_active: bool = False
+
+
+class WelcomeAssistantSummary(Record):
+    enabled: bool = False
+    provider: str = "openai"
+    budget_accepted: bool = False
+    unavailable: bool = False
+    all_paid_features_off: bool = True
+    settings_url: str = "/settings/ai"
+
+
+class WelcomeData(Record):
+    status: Literal["pending", "in_progress", "completed", "skipped"] = "pending"
+    first_run_settled: bool = False
+    should_auto_open: bool = False
+    existing_library: bool = False
+    is_demo: bool = False
+    current_step: WelcomeStepId = "books-folder"
+    step_number: int = 1
+    total_steps: int = 5
+    completed_steps: list[WelcomeStepId] = Field(default_factory=list)
+    steps: list[WelcomeStepItem] = Field(default_factory=list)
+    completed_at: str | None = None
+    skipped_at: str | None = None
+    state_unavailable: bool = False
+    state_error: str = ""
+    books_folder: WelcomeBooksFolderInfo
+    assistant: WelcomeAssistantSummary
+
+
+class WelcomePage(Page):
+    page: Literal["welcome"]
+    data: WelcomeData
+
+
+class HelpData(Record):
+    welcome: WelcomeData
+    books_folder_path: str
+    book_count: int | None = None
+    assistant_enabled: bool = False
+    all_paid_features_off: bool = True
+
+
+class HelpPage(Page):
+    page: Literal["help"]
+    data: HelpData
+
+
+class WelcomeMutationResponse(Record):
+    ok: bool = True
+    message: str
+    welcome: WelcomeData
+
+
+class WelcomeDemoBookInfo(Record):
+    id: str = ""
+    title: str
+    author: str
+    description: str
+
+
+class WelcomeDemoOverviewResponse(Record):
+    read_only: Literal[True] = True
+    paid_features_off: Literal[True] = True
+    notice: str
+    book: WelcomeDemoBookInfo
+    sample_queries: list[str] = Field(default_factory=list)
+
+
+class WelcomeDemoMatch(Record):
+    id: str
+    title: str
+    attribution: str = ""
+    location: str = ""
+    text: str
+
+
+class WelcomeDemoSearchResponse(Record):
+    query: str
+    engine: Literal["exact"] = "exact"
+    read_only: Literal[True] = True
+    paid_features_off: Literal[True] = True
+    matches: list[WelcomeDemoMatch] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+
+class WelcomeDemoBlock(Record):
+    id: str = ""
+    kind: str = "paragraph"
+    text: str = ""
+    location: str = ""
+    selected: bool = False
+
+
+class WelcomeDemoReadResponse(Record):
+    passage_id: str
+    title: str = ""
+    attribution: str = ""
+    location: str = ""
+    text: str = ""
+    blocks: list[WelcomeDemoBlock] = Field(default_factory=list)
+    read_only: Literal[True] = True
+
+
+class WelcomeDemoCiteResponse(Record):
+    passage_id: str
+    full_note: str = ""
+    short_note: str = ""
+    bibliography: str = ""
+    warnings: list[str] = Field(default_factory=list)
+    read_only: Literal[True] = True
+
+
 class ErrorPage(Page):
     page: Literal["error"]
     data: ErrorData
@@ -1521,7 +1670,7 @@ UiPage = Annotated[Union[
     HistoryPage, ProjectsPage, CoursePage, ProjectPage,
     QuotationCheckPage, StudioPage, FinishSubmitPage, ScripturePage, AiSettingsPage, ChatPage,
     ProjectChatPage, CourseChatPage,
-    StatusPage, EvaluationPage, IllustrationPage, ErrorPage,
+    StatusPage, EvaluationPage, IllustrationPage, WelcomePage, HelpPage, ErrorPage,
 ], Field(discriminator="page")]
 PAGE_ADAPTER = TypeAdapter(UiPage)
 
