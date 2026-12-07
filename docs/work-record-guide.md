@@ -10,7 +10,7 @@ For technical format details and trust boundaries, see [Record packet format](wo
 
 ### Your privacy and your control
 
-Your stored **Project work record** and any exported **Record packets** stay in private storage on your own computer (inside `.library/work-records/`). The Reading Room never uploads, syncs, or shares your work record or packets unless you choose to export a report or **Record packet** and send it yourself.
+Your stored **Project work record** stays in private storage on your own computer (inside `.library/work-records/`). Exported reports and **Record packets** are saved wherever you choose—such as your browser downloads folder or the path you pass to `--output` or `--output-dir`—so save them in a private, non-synced folder if you do not want a cloud-synced or shared folder to copy them. The Reading Room itself never uploads, syncs, or sends your work record, reports, or **Record packets**; sharing happens only when you choose to send an export yourself.
 
 Only if you explicitly turn on and invoke an optional cloud AI feature—such as an in-app **Assistant chat**, the project-context tool that shares author-confirmed **Work notes**, or a **Check & Proofread Studio** AI proofreading pass—does the checked prompt, confirmed note, or draft text for that specific request leave your computer to your configured AI provider (with matched wording from indexed **Local only** sources withheld locally before sending).
 

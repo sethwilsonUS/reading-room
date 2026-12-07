@@ -141,7 +141,8 @@ def test_guide_structure_accessibility_privacy_glossary_and_cli_examples() -> No
 
     # Privacy, assistive technology, two-minute instructor path, verdicts, and causes.
     lower = guide_text.lower()
-    assert 'stored **project work record** and any exported **record packets** stay in private storage on your own computer' in lower
+    assert 'stored **project work record** stays in private storage on your own computer' in lower
+    assert 'private, non-synced folder' in lower
     assert 'optional cloud ai feature' in lower
     assert '--export-scope all' in students_part
     assert 'select that matching export scope before exporting' in lower
