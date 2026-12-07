@@ -5,6 +5,7 @@ zero live network requests, zero live Keychain access, and synthetic assets only
 """
 from __future__ import annotations
 
+import gc
 import gzip
 import hashlib
 import importlib.util
@@ -284,10 +285,11 @@ def test_setup_https_fetcher_enforces_https_redirects_and_byte_caps():
 
     class NotFoundOpener:
         def open(self, request, timeout=60):
-            raise urllib.error.HTTPError(request.full_url, 404, 'Not Found', {}, None)
+            raise urllib.error.HTTPError(request.full_url, 404, 'Not Found', {}, io.BytesIO(b''))
 
     with pytest.raises(setup.PrebuiltUnavailableError, match='HTTP 404'):
         setup.fetch_https_bytes('https://example.com/missing', max_bytes=1024, opener=NotFoundOpener())
+    gc.collect()
 
 
 def test_setup_auto_falls_back_to_local_build_only_when_supported_node_present(tmp_path, monkeypatch):
@@ -450,6 +452,53 @@ def test_setup_interactive_decline_downloads_nothing(tmp_path, monkeypatch, caps
     assert 'Setup cancelled before downloading.' in out.err
     assert not (checkout / '.venv').exists()
     assert not any('install' in str(arg) for cmd in calls for arg in cmd)
+
+
+def test_setup_offline_missing_local_frontend_never_falls_back_to_npm_without_confirmation(tmp_path, monkeypatch, capsys):
+    setup = _load_script('setup')
+    checkout = tmp_path / 'app'
+    (checkout / '.venv' / 'bin').mkdir(parents=True)
+    (checkout / '.venv' / 'bin' / 'python').touch()
+    (checkout / 'src' / 'book_library').mkdir(parents=True)
+    books = tmp_path / 'books'
+    empty_release_dir = tmp_path / 'empty-release'
+    empty_release_dir.mkdir()
+
+    monkeypatch.setattr(setup, 'CHECKOUT', checkout)
+    monkeypatch.setattr(setup.sys, 'platform', 'darwin')
+    monkeypatch.setattr(setup, 'find_uv', lambda: '/opt/local/uv')
+    monkeypatch.setattr(setup.shutil, 'which', lambda name: f'/usr/bin/{name}')
+    monkeypatch.setenv('UV_OFFLINE', '1')
+    monkeypatch.setattr(
+        setup.sys,
+        'argv',
+        [
+            'setup.py',
+            '--root',
+            str(books),
+            '--non-interactive',
+            '--frontend',
+            'auto',
+            '--frontend-release-dir',
+            str(empty_release_dir),
+        ],
+    )
+
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append([str(c) for c in cmd])
+        if cmd == ['node', '--version']:
+            return SimpleNamespace(returncode=0, stdout='v24.15.0\n')
+        if len(cmd) >= 3 and cmd[1] == '-c' and 'sys.version_info' in cmd[2]:
+            return SimpleNamespace(returncode=0, stdout='3.12\n')
+        return SimpleNamespace(returncode=0, stdout='')
+
+    monkeypatch.setattr(setup.subprocess, 'run', fake_run)
+    assert setup.main() == 1
+    err = capsys.readouterr().err
+    assert 'npm ci requires download confirmation' in err
+    assert not any(cmd[0] == 'npm' for cmd in calls)
 
 
 def test_setup_unattended_requires_confirm_downloads_before_any_network_step(tmp_path, monkeypatch, capsys):
@@ -786,10 +835,12 @@ def test_install_sh_end_to_end_isolated_home_dual_verify_collision_and_rerun(tmp
         *,
         frontend_entries: list[tuple[str, bytes]] | None = None,
         corrupt_frontend_checksum: bool = False,
+        fail_setup_after_ui_write: bool = False,
     ) -> Path:
         rdir.mkdir(parents=True, exist_ok=True)
         src_name = f'reading-room-{tag}-source.tar.gz'
         fe_name = f'reading-room-frontend-{tag}.tar.gz'
+        fail_tail = 'echo "Simulated mid-update setup failure" >&2\nexit 42\n' if fail_setup_after_ui_write else ''
         setup_stub = (
             '#!/bin/sh\n'
             'set -eu\n'
@@ -800,6 +851,7 @@ def test_install_sh_end_to_end_isolated_home_dual_verify_collision_and_rerun(tmp
             'if [ ! -f "$APP/.reading-room/local.json" ]; then\n'
             '  printf \'{"schema_version": 1, "library_root": "%s", "keep_key": "yes"}\\n\' "$HOME/Documents/Reading Room" > "$APP/.reading-room/local.json"\n'
             'fi\n'
+            + fail_tail
         ).encode('utf-8')
         buf = io.BytesIO()
         with tarfile.open(fileobj=buf, mode='w:gz') as tar:
@@ -842,6 +894,12 @@ def test_install_sh_end_to_end_isolated_home_dual_verify_collision_and_rerun(tmp
         {'docs/keep.txt': b'v2', 'docs/new.txt': b'v2-new'},
         frontend_entries=[('frontend_dist/index.html', b'v2'), ('frontend_dist/evil.py', b'bad')],
     )
+    rel_v2_fail_setup = write_release(
+        tmp_path / 'rel-v2-fail-setup',
+        'v0.2.0',
+        {'docs/keep.txt': b'v2', 'docs/new.txt': b'v2-new'},
+        fail_setup_after_ui_write=True,
+    )
     rel_v2_good = write_release(tmp_path / 'rel-v2-good', 'v0.2.0', {'docs/keep.txt': b'v2', 'docs/new.txt': b'v2-new'})
 
     uv_installer = tmp_path / 'fake-uv-install.sh'
@@ -876,7 +934,69 @@ def test_install_sh_end_to_end_isolated_home_dual_verify_collision_and_rerun(tmp
     env = {'HOME': str(home), 'PATH': '/usr/bin:/bin'}
     platform_flag = ['--allow-experimental-platform'] if sys.platform != 'darwin' else []
 
-    # 1. Fresh interactive guided install (note: NO --version flag; resolves v0.1.0 from SHA256SUMS.txt).
+    # 0. Fresh install that fails inside bin/setup after creating .venv/.agents/frontend_dist/Reading Room.app
+    # must clean up completely so re-running the exact same install command succeeds.
+    rel_fresh_fail = write_release(
+        tmp_path / 'rel-fresh-fail',
+        'v0.1.0',
+        {'docs/old.txt': b'v1-old'},
+        fail_setup_after_ui_write=True,
+    )
+    # Enhance failing setup stub to also create .venv, .agents, and Reading Room.app before exiting 42.
+    fresh_fail_src = rel_fresh_fail / 'reading-room-v0.1.0-source.tar.gz'
+    fresh_fail_fe = rel_fresh_fail / 'reading-room-frontend-v0.1.0.tar.gz'
+    fresh_fail_stub = (
+        '#!/bin/sh\n'
+        'set -eu\n'
+        'APP=$(CDPATH= cd -P -- "$(dirname -- "$0")/.." && pwd)\n'
+        'mkdir -p "$APP/.venv/bin" "$APP/.agents/skills" "$APP/Reading Room.app" "$APP/src/book_library/frontend_dist" "$APP/.reading-room"\n'
+        ': > "$APP/.venv/bin/python"\n'
+        'printf "partial" > "$APP/src/book_library/frontend_dist/index.html"\n'
+        'echo "Simulated fresh setup network drop" >&2\n'
+        'exit 42\n'
+    ).encode('utf-8')
+    fresh_buf = io.BytesIO()
+    with tarfile.open(fileobj=fresh_buf, mode='w:gz') as tar:
+        for name, (data, mode) in (
+            ('reading-room-v0.1.0/bin/setup', (fresh_fail_stub, 0o755)),
+            ('reading-room-v0.1.0/pyproject.toml', (b'[project]\nversion = "0.1.0"\n', 0o644)),
+            ('reading-room-v0.1.0/docs/old.txt', (b'v1-old', 0o644)),
+        ):
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            info.mode = mode
+            tar.addfile(info, io.BytesIO(data))
+    fresh_src_bytes = fresh_buf.getvalue()
+    fresh_fail_src.write_bytes(fresh_src_bytes)
+    (rel_fresh_fail / 'SHA256SUMS.txt').write_text(
+        f'{hashlib.sha256(fresh_fail_fe.read_bytes()).hexdigest()}  {fresh_fail_fe.name}\n'
+        f'{hashlib.sha256(fresh_src_bytes).hexdigest()}  {fresh_fail_src.name}\n',
+        encoding='utf-8',
+    )
+    app_dir = home / 'Applications' / 'Reading Room'
+    fresh_failed = subprocess.run(
+        [
+            '/bin/sh',
+            str(installer),
+            *platform_flag,
+            '--release-dir',
+            str(rel_fresh_fail),
+            '--uv-installer-file',
+            str(uv_installer),
+            '--non-interactive',
+            '--yes',
+            '--no-open',
+        ],
+        cwd=tmp_path,
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert fresh_failed.returncode == 42
+    assert not app_dir.exists(), f'Fresh failed install left artifacts behind: {list(app_dir.iterdir()) if app_dir.exists() else []}'
+
+    # 1. Immediately retrying the exact same install with a healthy release succeeds (resolves v0.1.0 from SHA256SUMS.txt).
     res1 = subprocess.run(
         [
             '/bin/sh',
@@ -895,7 +1015,6 @@ def test_install_sh_end_to_end_isolated_home_dual_verify_collision_and_rerun(tmp
         capture_output=True,
         check=True,
     )
-    app_dir = home / 'Applications' / 'Reading Room'
     assert (home / '.local' / 'bin' / 'uv').is_file()
     assert py_installed_marker.is_file()
     assert (app_dir / 'docs' / 'old.txt').read_text(encoding='utf-8') == 'v1-old'
@@ -947,6 +1066,28 @@ def test_install_sh_end_to_end_isolated_home_dual_verify_collision_and_rerun(tmp
     assert (app_dir / 'docs' / 'new.txt').read_text(encoding='utf-8') == 'my custom file'
     assert (app_dir / 'docs' / 'keep.txt').read_text(encoding='utf-8') == 'v1'
     (app_dir / 'docs' / 'new.txt').unlink()
+
+    # 3b. If bin/setup fails mid-update, install.sh rolls back source files, frontend_dist, and release-manifest.json
+    # while leaving user local.json, .venv, and Reading Room.app untouched.
+    setup_fail = subprocess.run(
+        ['/bin/sh', str(installer), *platform_flag, '--release-dir', str(rel_v2_fail_setup), '--non-interactive', '--yes', '--no-open'],
+        cwd=tmp_path,
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert setup_fail.returncode == 42
+    assert 'restoring previous Reading Room installation files' in setup_fail.stderr
+    assert (app_dir / 'docs' / 'old.txt').read_text(encoding='utf-8') == 'v1-old'
+    assert (app_dir / 'docs' / 'keep.txt').read_text(encoding='utf-8') == 'v1'
+    assert not (app_dir / 'docs' / 'new.txt').exists()
+    assert (app_dir / 'src' / 'book_library' / 'frontend_dist' / 'index.html').read_text(encoding='utf-8') == 'v0.1.0-ui'
+    assert (app_dir / '.venv' / 'bin' / 'sentinel').read_text(encoding='utf-8') == 'keep-venv'
+    assert (app_dir / 'Reading Room.app' / 'sentinel').read_text(encoding='utf-8') == 'keep-app'
+    assert json.loads((app_dir / '.reading-room' / 'local.json').read_text(encoding='utf-8'))['keep_key'] == 'yes'
+    manifest_after_rb = json.loads((app_dir / '.reading-room' / 'release-manifest.json').read_text(encoding='utf-8'))
+    assert manifest_after_rb['release_tag'] == 'v0.1.0'
 
     # 4. Clean upgrade to v0.2.0 preserves local.json, .venv, Reading Room.app, and prunes obsolete v0.1.0 file.
     res2 = subprocess.run(

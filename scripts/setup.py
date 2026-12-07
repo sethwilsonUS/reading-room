@@ -238,7 +238,9 @@ def fetch_https_bytes(
     except IntegrityError:
         raise
     except urllib.error.HTTPError as exc:
-        raise PrebuiltUnavailableError(f'Release asset unavailable at {url} (HTTP {exc.code}).') from exc
+        code = exc.code
+        exc.close()
+        raise PrebuiltUnavailableError(f'Release asset unavailable at {url} (HTTP {code}).') from exc
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise PrebuiltUnavailableError(f'Could not download release asset from {url}: {exc}') from exc
 
@@ -472,6 +474,7 @@ def install_frontend(
     release_dir: Path | None = None,
     release_base_url: str | None = None,
     downloads_confirmed: bool = False,
+    allow_interactive_confirm: bool = False,
     run: Callable[..., Any] | None = None,
     fetch_bytes: Callable[..., bytes] | None = None,
 ) -> dict[str, str]:
@@ -509,6 +512,17 @@ def install_frontend(
             raise
         node_ok, node_detail = check_node(run=run)
         if node_ok:
+            if not downloads_confirmed:
+                if allow_interactive_confirm and sys.stdin.isatty():
+                    if not _confirm_prompt(
+                        [f'Frontend build dependencies via npm ci (local fallback after: {exc})']
+                    ):
+                        raise ValueError('Setup cancelled before downloading frontend build dependencies.') from exc
+                else:
+                    raise ValueError(
+                        f'Prebuilt web interface assets were unavailable ({exc}), and local fallback build via '
+                        'npm ci requires download confirmation. Run interactively or pass --confirm-downloads.'
+                    ) from exc
             print(
                 f'Prebuilt web interface assets were not used ({exc}); falling back to a local build with Node {node_detail}.',
                 flush=True,
@@ -803,6 +817,7 @@ def main() -> int:
             release_dir=release_dir,
             release_base_url=release_url,
             downloads_confirmed=downloads_confirmed,
+            allow_interactive_confirm=not args.non_interactive,
             run=subprocess.run,
         )
 

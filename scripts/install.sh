@@ -481,6 +481,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shutil
 import stat
 import sys
 import tarfile
@@ -631,12 +632,14 @@ def resolve_latest_release_tag(latest_url: str) -> str:
         with opener.open(req, timeout=60) as resp:
             final_url = resp.geturl()
     except urllib.error.HTTPError as exc:
-        if exc.code == 405:
+        code = exc.code
+        exc.close()
+        if code == 405:
             req_get = urllib.request.Request(latest_url, headers={'User-Agent': 'reading-room-installer'})
             with opener.open(req_get, timeout=60) as resp:
                 final_url = resp.geturl()
         else:
-            raise ValueError(f'Could not resolve latest release from {latest_url} (HTTP {exc.code}).') from exc
+            raise ValueError(f'Could not resolve latest release from {latest_url} (HTTP {code}).') from exc
     validate_https_url(final_url)
     parsed = urllib.parse.urlsplit(final_url)
     marker = '/releases/tag/'
@@ -800,7 +803,9 @@ try:
         try:
             checksums_bytes = fetch_https(f'{release_base_url}/{CHECKSUMS_NAME}', MAX_CHECKSUMS_BYTES)
         except urllib.error.HTTPError as exc:
-            if exc.code == 404:
+            code = exc.code
+            exc.close()
+            if code == 404:
                 raise ValueError(
                     f'Release {release_tag} does not include guided-install assets ({CHECKSUMS_NAME}). '
                     'Wait for a release with prebuilt assets or specify --version TAG.'
@@ -899,81 +904,230 @@ try:
     (verified_dir / frontend_archive_name).write_bytes(frontend_bytes)
     (work_dir / 'resolved-tag.txt').write_text(release_tag, encoding='utf-8')
 
-    # Commit validated source files into app_dir.
+    # Snapshot existing managed files, frontend_dist, and release-manifest.json BEFORE
+    # modifying app_dir so any failure in extraction or bin/setup rolls back cleanly.
+    rollback_dir = work_dir / 'rollback'
+    rollback_files_dir = rollback_dir / 'files'
+    rollback_dir.mkdir()
+    rollback_files_dir.mkdir()
+    existed_before = app_dir.exists()
+    was_existing_install = manifest_path.is_file()
+    restored_files: list[list[object]] = []
+    if was_existing_install:
+        (rollback_dir / 'release-manifest.json').write_bytes(manifest_path.read_bytes())
+        for prev_rel in sorted(previous_files):
+            prev_path = app_dir / prev_rel
+            try:
+                st = os.lstat(prev_path)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISREG(st.st_mode):
+                backup_target = rollback_files_dir / prev_rel
+                backup_target.parent.mkdir(parents=True, exist_ok=True)
+                backup_target.write_bytes(prev_path.read_bytes())
+                restored_files.append([prev_rel, stat.S_IMODE(st.st_mode)])
+        prev_frontend = app_dir / 'src' / 'book_library' / 'frontend_dist'
+        if prev_frontend.is_dir() and not prev_frontend.is_symlink():
+            shutil.copytree(prev_frontend, rollback_dir / 'frontend_dist', symlinks=False)
+
+    new_rel_set = {rel for rel, _ in rel_files}
+    rollback_plan = {
+        'app_dir': str(app_dir),
+        'existed_before': existed_before,
+        'was_existing_install': was_existing_install,
+        'restored_files': restored_files,
+        'added_files': sorted(new_rel_set - previous_files),
+        'has_frontend_backup': (rollback_dir / 'frontend_dist').is_dir(),
+    }
+    (rollback_dir / 'plan.json').write_text(json.dumps(rollback_plan, indent=2) + '\n', encoding='utf-8')
+
+    def rollback_live_files() -> None:
+        # Remove newly added files from the failed update.
+        for added_rel in sorted(rollback_plan['added_files'], reverse=True):
+            cur = app_dir
+            safe_parent = True
+            for part in PurePosixPath(added_rel).parts[:-1]:
+                cur = cur / part
+                try:
+                    if stat.S_ISLNK(os.lstat(cur).st_mode):
+                        safe_parent = False
+                        break
+                except FileNotFoundError:
+                    safe_parent = False
+                    break
+            if not safe_parent:
+                continue
+            target = app_dir / added_rel
+            try:
+                st = os.lstat(target)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISREG(st.st_mode):
+                target.unlink()
+                parent = target.parent
+                while parent != app_dir:
+                    try:
+                        parent.rmdir()
+                    except OSError:
+                        break
+                    parent = parent.parent
+
+        if was_existing_install:
+            for prev_rel, mode in restored_files:
+                dest = app_dir / str(prev_rel)
+                cur = app_dir
+                for part in PurePosixPath(str(prev_rel)).parts[:-1]:
+                    cur = cur / part
+                    reject_symlink(cur, 'Application subdirectory')
+                    cur.mkdir(exist_ok=True)
+                reject_symlink(dest, 'Application file')
+                fd_rb, tmp_rb = tempfile.mkstemp(prefix='.rollback-', dir=dest.parent)
+                tmp_rb_path = Path(tmp_rb)
+                try:
+                    with os.fdopen(fd_rb, 'wb') as out_stream:
+                        out_stream.write((rollback_files_dir / str(prev_rel)).read_bytes())
+                    tmp_rb_path.chmod(int(mode))
+                    os.replace(tmp_rb_path, dest)
+                finally:
+                    if tmp_rb_path.exists():
+                        tmp_rb_path.unlink()
+            backup_fe = rollback_dir / 'frontend_dist'
+            if backup_fe.is_dir():
+                pkg_dir = app_dir / 'src' / 'book_library'
+                pkg_dir.mkdir(parents=True, exist_ok=True)
+                live_fe = pkg_dir / 'frontend_dist'
+                reject_symlink(live_fe, 'frontend_dist')
+                stage_fe = Path(tempfile.mkdtemp(prefix='.frontend-rb-', dir=pkg_dir))
+                try:
+                    restored_fe = stage_fe / 'frontend_dist'
+                    shutil.copytree(backup_fe, restored_fe, symlinks=False)
+                    if live_fe.exists():
+                        os.replace(live_fe, stage_fe / 'replaced_frontend_dist')
+                    os.replace(restored_fe, live_fe)
+                finally:
+                    shutil.rmtree(stage_fe, ignore_errors=True)
+            backup_manifest = rollback_dir / 'release-manifest.json'
+            if backup_manifest.is_file():
+                state_dir.mkdir(exist_ok=True)
+                fd_m, tmp_m = tempfile.mkstemp(prefix='.manifest-rb-', dir=state_dir)
+                tmp_m_path = Path(tmp_m)
+                try:
+                    with os.fdopen(fd_m, 'wb') as out_stream:
+                        out_stream.write(backup_manifest.read_bytes())
+                    os.replace(tmp_m_path, manifest_path)
+                finally:
+                    if tmp_m_path.exists():
+                        tmp_m_path.unlink()
+        else:
+            for artifact_rel in ('src/book_library/frontend_dist', '.venv', '.agents', 'Reading Room.app', '.reading-room'):
+                artifact = app_dir / artifact_rel
+                try:
+                    st = os.lstat(artifact)
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISLNK(st.st_mode):
+                    continue
+                if stat.S_ISDIR(st.st_mode):
+                    shutil.rmtree(artifact)
+                else:
+                    artifact.unlink()
+                parent = artifact.parent
+                while parent != app_dir:
+                    try:
+                        parent.rmdir()
+                    except OSError:
+                        break
+                    parent = parent.parent
+            if not existed_before:
+                try:
+                    app_dir.rmdir()
+                except OSError:
+                    pass
+
+    # Commit validated source files into app_dir (rolling back on any partial write failure).
     app_dir.mkdir(parents=True, exist_ok=True)
     state_dir.mkdir(exist_ok=True)
 
     new_files: set[str] = set()
-    for rel, executable in sorted(rel_files):
-        dest = app_dir / rel
-        cur = app_dir
-        for part in PurePosixPath(rel).parts[:-1]:
-            cur = cur / part
-            reject_symlink(cur, 'Application subdirectory')
-            cur.mkdir(exist_ok=True)
-        reject_symlink(dest, 'Application file')
-        fd, tmp_name = tempfile.mkstemp(prefix='.install-', dir=dest.parent)
-        tmp_path = Path(tmp_name)
-        try:
-            with os.fdopen(fd, 'wb') as out_stream:
-                out_stream.write((src_root / rel).read_bytes())
-            tmp_path.chmod(0o755 if executable else 0o644)
-            os.replace(tmp_path, dest)
-        finally:
-            if tmp_path.exists():
-                tmp_path.unlink()
-        new_files.add(rel)
-
-    # Remove obsolete files that belonged solely to an earlier release archive.
-    for stale in sorted(previous_files - new_files, reverse=True):
-        cur = app_dir
-        safe_parent = True
-        for part in PurePosixPath(stale).parts[:-1]:
-            cur = cur / part
+    try:
+        for rel, executable in sorted(rel_files):
+            dest = app_dir / rel
+            cur = app_dir
+            for part in PurePosixPath(rel).parts[:-1]:
+                cur = cur / part
+                reject_symlink(cur, 'Application subdirectory')
+                cur.mkdir(exist_ok=True)
+            reject_symlink(dest, 'Application file')
+            fd, tmp_name = tempfile.mkstemp(prefix='.install-', dir=dest.parent)
+            tmp_path = Path(tmp_name)
             try:
-                if stat.S_ISLNK(os.lstat(cur).st_mode):
+                with os.fdopen(fd, 'wb') as out_stream:
+                    out_stream.write((src_root / rel).read_bytes())
+                tmp_path.chmod(0o755 if executable else 0o644)
+                os.replace(tmp_path, dest)
+            finally:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            new_files.add(rel)
+
+        # Remove obsolete files that belonged solely to an earlier release archive.
+        for stale in sorted(previous_files - new_files, reverse=True):
+            cur = app_dir
+            safe_parent = True
+            for part in PurePosixPath(stale).parts[:-1]:
+                cur = cur / part
+                try:
+                    if stat.S_ISLNK(os.lstat(cur).st_mode):
+                        safe_parent = False
+                        break
+                except FileNotFoundError:
                     safe_parent = False
                     break
+            if not safe_parent:
+                continue
+            target = app_dir / stale
+            try:
+                st = os.lstat(target)
             except FileNotFoundError:
-                safe_parent = False
-                break
-        if not safe_parent:
-            continue
-        target = app_dir / stale
-        try:
-            st = os.lstat(target)
-        except FileNotFoundError:
-            continue
-        if stat.S_ISREG(st.st_mode):
-            target.unlink()
-            parent = target.parent
-            while parent != app_dir:
-                try:
-                    parent.rmdir()
-                except OSError:
-                    break
-                parent = parent.parent
+                continue
+            if stat.S_ISREG(st.st_mode):
+                target.unlink()
+                parent = target.parent
+                while parent != app_dir:
+                    try:
+                        parent.rmdir()
+                    except OSError:
+                        break
+                    parent = parent.parent
 
-    fd, tmp_manifest = tempfile.mkstemp(prefix='.manifest-', dir=state_dir)
-    tmp_manifest_path = Path(tmp_manifest)
-    try:
-        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
-            json.dump(
-                {
-                    'schema_version': 1,
-                    'release_tag': release_tag,
-                    'source_sha256': source_sha256,
-                    'frontend_sha256': frontend_sha256,
-                    'files': sorted(new_files),
-                },
-                stream,
-                indent=2,
-            )
-            stream.write('\n')
-        os.replace(tmp_manifest_path, manifest_path)
-    finally:
-        if tmp_manifest_path.exists():
-            tmp_manifest_path.unlink()
+        fd, tmp_manifest = tempfile.mkstemp(prefix='.manifest-', dir=state_dir)
+        tmp_manifest_path = Path(tmp_manifest)
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+                json.dump(
+                    {
+                        'schema_version': 1,
+                        'release_tag': release_tag,
+                        'source_sha256': source_sha256,
+                        'frontend_sha256': frontend_sha256,
+                        'files': sorted(new_files),
+                    },
+                    stream,
+                    indent=2,
+                )
+                stream.write('\n')
+            os.replace(tmp_manifest_path, manifest_path)
+        finally:
+            if tmp_manifest_path.exists():
+                tmp_manifest_path.unlink()
+    except Exception:
+        rollback_live_files()
+        raise
+except urllib.error.HTTPError as exc:
+    code = exc.code
+    exc.close()
+    print(f'Install stopped: HTTP {code} while downloading release files.', file=sys.stderr)
+    raise SystemExit(1)
 except (OSError, ValueError, urllib.error.URLError, tarfile.TarError, gzip.BadGzipFile) as exc:
     print(f'Install stopped: {exc}', file=sys.stderr)
     raise SystemExit(1)
@@ -982,6 +1136,8 @@ PY
 RESOLVED_TAG=$(cat "$WORK_DIR/resolved-tag.txt")
 
 # Step 4: Run setup using uv, pinned Python, and the already-verified prebuilt frontend assets.
+# If bin/setup fails during an update, roll back the managed source files, frontend_dist,
+# and release-manifest.json so the previous working installation remains intact.
 printf '\nFinishing Reading Room setup (%s)...\n' "$RESOLVED_TAG"
 set -- --use-uv --confirm-downloads --non-interactive --python "$PINNED_PYTHON" \
   --frontend prebuilt --release-version "$RESOLVED_TAG" \
@@ -997,7 +1153,139 @@ if [ "$NO_OPEN" -eq 0 ] && [ "$OS_NAME" = "Darwin" ]; then
 fi
 
 unset PYTHONPATH
-READING_ROOM_UV_BIN="$UV_BIN" "$APP_DIR/bin/setup" "$@"
+SETUP_RC=0
+READING_ROOM_UV_BIN="$UV_BIN" "$APP_DIR/bin/setup" "$@" || SETUP_RC=$?
+if [ "$SETUP_RC" -ne 0 ]; then
+  printf '\nSetup failed (exit %s); restoring previous Reading Room installation files...\n' "$SETUP_RC" >&2
+  "$UV_PY" - "$WORK_DIR/rollback" <<'ROLLBACK_PY'
+import json
+import os
+from pathlib import Path, PurePosixPath
+import shutil
+import stat
+import sys
+import tempfile
+
+rollback_dir = Path(sys.argv[1])
+plan = json.loads((rollback_dir / 'plan.json').read_text(encoding='utf-8'))
+app_dir = Path(plan['app_dir'])
+state_dir = app_dir / '.reading-room'
+manifest_path = state_dir / 'release-manifest.json'
+rollback_files_dir = rollback_dir / 'files'
+
+
+def reject_symlink(path: Path, label: str) -> None:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError(f'{label} must not be a symlink: {path}')
+
+
+for added_rel in sorted(plan.get('added_files', []), reverse=True):
+    cur = app_dir
+    safe_parent = True
+    for part in PurePosixPath(added_rel).parts[:-1]:
+        cur = cur / part
+        try:
+            if stat.S_ISLNK(os.lstat(cur).st_mode):
+                safe_parent = False
+                break
+        except FileNotFoundError:
+            safe_parent = False
+            break
+    if not safe_parent:
+        continue
+    target = app_dir / added_rel
+    try:
+        st = os.lstat(target)
+    except FileNotFoundError:
+        continue
+    if stat.S_ISREG(st.st_mode):
+        target.unlink()
+        parent = target.parent
+        while parent != app_dir:
+            try:
+                parent.rmdir()
+            except OSError:
+                break
+            parent = parent.parent
+
+if plan.get('was_existing_install'):
+    for prev_rel, mode in plan.get('restored_files', []):
+        dest = app_dir / str(prev_rel)
+        cur = app_dir
+        for part in PurePosixPath(str(prev_rel)).parts[:-1]:
+            cur = cur / part
+            reject_symlink(cur, 'Application subdirectory')
+            cur.mkdir(exist_ok=True)
+        reject_symlink(dest, 'Application file')
+        fd_rb, tmp_rb = tempfile.mkstemp(prefix='.rollback-', dir=dest.parent)
+        tmp_rb_path = Path(tmp_rb)
+        try:
+            with os.fdopen(fd_rb, 'wb') as out_stream:
+                out_stream.write((rollback_files_dir / str(prev_rel)).read_bytes())
+            tmp_rb_path.chmod(int(mode))
+            os.replace(tmp_rb_path, dest)
+        finally:
+            if tmp_rb_path.exists():
+                tmp_rb_path.unlink()
+    backup_fe = rollback_dir / 'frontend_dist'
+    if plan.get('has_frontend_backup') and backup_fe.is_dir():
+        pkg_dir = app_dir / 'src' / 'book_library'
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        live_fe = pkg_dir / 'frontend_dist'
+        reject_symlink(live_fe, 'frontend_dist')
+        stage_fe = Path(tempfile.mkdtemp(prefix='.frontend-rb-', dir=pkg_dir))
+        try:
+            restored_fe = stage_fe / 'frontend_dist'
+            shutil.copytree(backup_fe, restored_fe, symlinks=False)
+            if live_fe.exists():
+                os.replace(live_fe, stage_fe / 'replaced_frontend_dist')
+            os.replace(restored_fe, live_fe)
+        finally:
+            shutil.rmtree(stage_fe, ignore_errors=True)
+    backup_manifest = rollback_dir / 'release-manifest.json'
+    if backup_manifest.is_file():
+        state_dir.mkdir(exist_ok=True)
+        fd_m, tmp_m = tempfile.mkstemp(prefix='.manifest-rb-', dir=state_dir)
+        tmp_m_path = Path(tmp_m)
+        try:
+            with os.fdopen(fd_m, 'wb') as out_stream:
+                out_stream.write(backup_manifest.read_bytes())
+            os.replace(tmp_m_path, manifest_path)
+        finally:
+            if tmp_m_path.exists():
+                tmp_m_path.unlink()
+else:
+    for artifact_rel in ('src/book_library/frontend_dist', '.venv', '.agents', 'Reading Room.app', '.reading-room'):
+        artifact = app_dir / artifact_rel
+        try:
+            st = os.lstat(artifact)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            continue
+        if stat.S_ISDIR(st.st_mode):
+            shutil.rmtree(artifact)
+        else:
+            artifact.unlink()
+        parent = artifact.parent
+        while parent != app_dir:
+            try:
+                parent.rmdir()
+            except OSError:
+                break
+            parent = parent.parent
+    if not plan.get('existed_before'):
+        try:
+            app_dir.rmdir()
+        except OSError:
+            pass
+ROLLBACK_PY
+  exit "$SETUP_RC"
+fi
 
 if [ "$OS_NAME" = "Darwin" ]; then
   printf '\nThe Reading Room is installed in:\n  %s\n' "$APP_DIR"
