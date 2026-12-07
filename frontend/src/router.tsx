@@ -297,6 +297,12 @@ export const router = createBrowserRouter([
           Component: (await import('./pages/QuotationCheckPage')).QuotationCheckPage,
         }),
       },
+      {
+        path: '/projects/:projectId/finish',
+        lazy: async () => ({
+          Component: (await import('./pages/FinishSubmitPage')).FinishSubmitPage,
+        }),
+      },
       { path: '/history', lazy: admin('HistoryPage') },
       { path: '/status', lazy: admin('StatusPage') },
       {

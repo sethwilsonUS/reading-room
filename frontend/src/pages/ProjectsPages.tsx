@@ -2711,6 +2711,20 @@ function ProjectDetailContent({
         </form>
       </section>
 
+      <section className="projects-section" aria-labelledby="project-finish-submit-heading">
+        <h2 id="project-finish-submit-heading">Finish and submit</h2>
+        <p>
+          Walk through a resumable five-step checklist for this project: run a ready-to-submit
+          check, review and save your local AI disclosure draft, optionally create a Record stamp,
+          seal the exact file you are turning in, and save your Record packet.
+        </p>
+        <p>
+          <Link className="button" to={`/projects/${encodeURIComponent(projectId)}/finish`}>
+            Open Finish and submit
+          </Link>
+        </p>
+      </section>
+
       <section className="projects-section" aria-labelledby="project-chats-heading">
         <h2 id="project-chats-heading">Project chats</h2>
         <p>

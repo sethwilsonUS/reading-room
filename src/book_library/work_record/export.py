@@ -3884,6 +3884,95 @@ def render_markdown(
             '',
         ])
 
+    latest_seal_entry: WorkRecordEntry | None = None
+    latest_disc_entry: WorkRecordEntry | None = None
+    for entry in entries:
+        if (
+            entry.entry_type == 'submission_seal'
+            and isinstance(entry.details, dict)
+            and isinstance(entry.details.get('disclosure_text'), str)
+            and entry.details['disclosure_text'].strip()
+        ):
+            latest_seal_entry = entry
+        elif (
+            entry.entry_type == 'ai_disclosure_finalized'
+            and isinstance(entry.details, dict)
+            and isinstance(entry.details.get('disclosure_text'), str)
+            and entry.details['disclosure_text'].strip()
+        ):
+            latest_disc_entry = entry
+
+    if latest_seal_entry is not None or latest_disc_entry is not None:
+        out.extend([
+            '## Finalized AI disclosure statement',
+            '',
+        ])
+        if latest_seal_entry is not None:
+            out.extend([
+                '### Sealed AI disclosure statement',
+                '',
+                f'- **Recorded entry:** sequence #{latest_seal_entry.seq}',
+                f'- **Sealed (UTC):** {_md_inline(latest_seal_entry.timestamp)}',
+            ])
+            if withhold_content:
+                out.extend([
+                    f'- **Content:** {_TAMPERED_ENTRY_WITHHELD_NOTICE}',
+                    '',
+                ])
+            else:
+                raw_sub_id = str(latest_seal_entry.details.get('submission_id') or '').strip()
+                if raw_sub_id:
+                    sub_id_text = _segments_to_text(
+                        _entry_detail_segments(latest_seal_entry, 'submission_id', raw_sub_id, entry_redactions)
+                    )
+                    out.append(f'- **Submission seal ID:** {_md_code_span(sub_id_text)}')
+                raw_seal_disc = str(latest_seal_entry.details.get('disclosure_text') or '').strip()
+                seal_disc_text = _segments_to_text(
+                    _entry_detail_segments(latest_seal_entry, 'disclosure_text', raw_seal_disc, entry_redactions)
+                )
+                out.extend([
+                    '',
+                    _md_escaped_blockquote(seal_disc_text),
+                    '',
+                ])
+
+        if latest_disc_entry is not None and (
+            latest_seal_entry is None or latest_disc_entry.seq > latest_seal_entry.seq
+        ):
+            saved_md_heading = (
+                '### Saved AI disclosure statement (unsealed)'
+                if latest_seal_entry is None
+                else '### Newer saved AI disclosure statement (unsealed — saved after latest Submission seal)'
+            )
+            saved_md_note = (
+                'Saved by the author in Finish and submit; no Submission seal has been recorded yet.'
+                if latest_seal_entry is None
+                else 'Saved by the author after the latest Submission seal above and not yet resealed.'
+            )
+            out.extend([
+                saved_md_heading,
+                '',
+                saved_md_note,
+                '',
+                f'- **Recorded entry:** sequence #{latest_disc_entry.seq}',
+                f'- **Saved (UTC):** {_md_inline(latest_disc_entry.timestamp)}',
+            ])
+            if withhold_content:
+                out.extend([
+                    f'- **Content:** {_TAMPERED_ENTRY_WITHHELD_NOTICE}',
+                    '',
+                ])
+            else:
+                raw_disc_text = str(latest_disc_entry.details.get('disclosure_text') or '').strip()
+                disc_text = _segments_to_text(
+                    _entry_detail_segments(latest_disc_entry, 'disclosure_text', raw_disc_text, entry_redactions)
+                )
+                out.extend([
+                    '',
+                    _md_escaped_blockquote(disc_text),
+                    '',
+                ])
+
     if assistant_chats:
         out.extend([
             '## Project assistant chats (complete record, all branches)',
@@ -5628,6 +5717,106 @@ def render_html(
     if not ai_body_parts:
         ai_body_parts.append('<p class="muted">No AI-assistance entries have been recorded in this chain.</p>')
 
+    latest_seal_entry: WorkRecordEntry | None = None
+    latest_disc_entry: WorkRecordEntry | None = None
+    for entry in entries:
+        if (
+            entry.entry_type == 'submission_seal'
+            and isinstance(entry.details, dict)
+            and isinstance(entry.details.get('disclosure_text'), str)
+            and entry.details['disclosure_text'].strip()
+        ):
+            latest_seal_entry = entry
+        elif (
+            entry.entry_type == 'ai_disclosure_finalized'
+            and isinstance(entry.details, dict)
+            and isinstance(entry.details.get('disclosure_text'), str)
+            and entry.details['disclosure_text'].strip()
+        ):
+            latest_disc_entry = entry
+
+    disclosure_nav_item = ''
+    disclosure_summary_section = ''
+    if latest_seal_entry is not None or latest_disc_entry is not None:
+        disc_parts: list[str] = []
+        if latest_seal_entry is not None:
+            seal_meta: list[tuple[str, str | _TrustedHtml]] = [
+                ('Recorded entry', f'seq #{latest_seal_entry.seq}'),
+                ('Sealed (UTC)', _html_time(latest_seal_entry.timestamp)),
+            ]
+            if withhold_content:
+                seal_meta.append(('Content', _TAMPERED_ENTRY_WITHHELD_NOTICE))
+                disc_parts.append(
+                    '<section aria-labelledby="sealed-disclosure-heading">'
+                    '<h3 id="sealed-disclosure-heading">Sealed AI disclosure statement</h3>'
+                    f'{_html_dl(seal_meta)}'
+                    '</section>'
+                )
+            else:
+                raw_sub_id = str(latest_seal_entry.details.get('submission_id') or '').strip()
+                if raw_sub_id:
+                    sub_id_segs = _entry_detail_segments(
+                        latest_seal_entry, 'submission_id', raw_sub_id, entry_redactions
+                    )
+                    seal_meta.insert(0, ('Submission seal ID', _html_code_segments(sub_id_segs)))
+                raw_seal_disc = str(latest_seal_entry.details.get('disclosure_text') or '').strip()
+                seal_disc_segs = _entry_detail_segments(
+                    latest_seal_entry, 'disclosure_text', raw_seal_disc, entry_redactions
+                )
+                disc_parts.append(
+                    '<section aria-labelledby="sealed-disclosure-heading">'
+                    '<h3 id="sealed-disclosure-heading">Sealed AI disclosure statement</h3>'
+                    f'{_html_dl(seal_meta)}'
+                    f'<blockquote class="turn-text"><p class="multiline">{_html_segments(seal_disc_segs).html}</p></blockquote>'
+                    '</section>'
+                )
+        if latest_disc_entry is not None and (
+            latest_seal_entry is None or latest_disc_entry.seq > latest_seal_entry.seq
+        ):
+            saved_html_heading = (
+                'Saved AI disclosure statement (unsealed)'
+                if latest_seal_entry is None
+                else 'Newer saved AI disclosure statement (unsealed — saved after latest Submission seal)'
+            )
+            saved_html_note = (
+                'Saved by the author in Finish and submit; no Submission seal has been recorded yet.'
+                if latest_seal_entry is None
+                else 'Saved by the author after the latest Submission seal above and not yet resealed.'
+            )
+            saved_meta: list[tuple[str, str | _TrustedHtml]] = [
+                ('Recorded entry', f'seq #{latest_disc_entry.seq}'),
+                ('Saved (UTC)', _html_time(latest_disc_entry.timestamp)),
+            ]
+            if withhold_content:
+                saved_meta.append(('Content', _TAMPERED_ENTRY_WITHHELD_NOTICE))
+                disc_parts.append(
+                    '<section aria-labelledby="saved-disclosure-heading">'
+                    f'<h3 id="saved-disclosure-heading">{_esc(saved_html_heading)}</h3>'
+                    f'<p class="scope-note">{_esc(saved_html_note)}</p>'
+                    f'{_html_dl(saved_meta)}'
+                    '</section>'
+                )
+            else:
+                raw_disc_text = str(latest_disc_entry.details.get('disclosure_text') or '').strip()
+                disc_segs = _entry_detail_segments(
+                    latest_disc_entry, 'disclosure_text', raw_disc_text, entry_redactions
+                )
+                disc_parts.append(
+                    '<section aria-labelledby="saved-disclosure-heading">'
+                    f'<h3 id="saved-disclosure-heading">{_esc(saved_html_heading)}</h3>'
+                    f'<p class="scope-note">{_esc(saved_html_note)}</p>'
+                    f'{_html_dl(saved_meta)}'
+                    f'<blockquote class="turn-text"><p class="multiline">{_html_segments(disc_segs).html}</p></blockquote>'
+                    '</section>'
+                )
+        disclosure_nav_item = '<li><a href="#finalized-ai-disclosure">Finalized AI disclosure statement</a></li>\n'
+        disclosure_summary_section = (
+            '<section id="finalized-ai-disclosure" aria-labelledby="finalized-ai-disclosure-heading">\n'
+            '<h2 id="finalized-ai-disclosure-heading">Finalized AI disclosure statement</h2>\n'
+            f'{"".join(disc_parts)}\n'
+            '</section>\n'
+        )
+
     assistant_chats_appendix_section = ''
     assistant_chats_nav_item = ''
     if assistant_chats:
@@ -5747,7 +5936,7 @@ def render_html(
 <ul>
 <li><a href="#authors-work">Process summary: Author’s work</a></li>
 <li><a href="#ai-assistance">AI assistance</a></li>
-{assistant_chats_nav_item}<li><a href="#linked-conversations">Linked agent conversations</a></li>
+{disclosure_nav_item}{assistant_chats_nav_item}<li><a href="#linked-conversations">Linked agent conversations</a></li>
 <li><a href="#complete-timeline">Complete evidence timeline</a></li>
 <li><a href="#chain-verification">Integrity and verification</a></li>
 </ul>
@@ -5765,7 +5954,7 @@ def render_html(
 {_html_dl(ai_meta)}
 {''.join(ai_body_parts)}
 </section>
-{assistant_chats_appendix_section}<section id="linked-conversations" aria-labelledby="linked-conversations-heading">
+{disclosure_summary_section}{assistant_chats_appendix_section}<section id="linked-conversations" aria-labelledby="linked-conversations-heading">
 <h2 id="linked-conversations-heading">Linked agent conversations (full transcripts)</h2>
 <p class="scope-note">Each currently linked conversation is included in full from its byte-identical private archive copy, with author prompts visually and structurally distinguished from assistant responses and tool/system events. Unlinking appends an unlink entry without deleting the archived copy.</p>
 {conversations_html}

@@ -160,6 +160,19 @@ export async function apiAction(
   return response.json() as Promise<ActionResponse>;
 }
 
+export async function apiPostFields(
+  path: string,
+  fields: Fields = {},
+  signal?: AbortSignal,
+): Promise<{ status: number; raw: unknown }> {
+  const response = await actionResponse(path, fields, signal);
+  const raw: unknown = await response.json().catch(() => null);
+  if (signal?.aborted) {
+    throw new DOMException('The request was aborted.', 'AbortError');
+  }
+  return { status: response.status, raw };
+}
+
 export interface WorkRecordActivityResult {
   recorded: boolean;
   project_id: string;
@@ -376,7 +389,7 @@ export async function apiDownload(
   fields: Fields,
   signal?: AbortSignal,
   shouldProceed?: () => boolean,
-): Promise<void> {
+): Promise<Headers> {
   const response = await actionResponse(path, fields, signal);
   const blob = await response.blob();
   if (signal?.aborted || (shouldProceed && !shouldProceed())) {
@@ -390,6 +403,7 @@ export async function apiDownload(
     'citation.txt';
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+  return response.headers;
 }
 
 export function usePage(path?: string) {

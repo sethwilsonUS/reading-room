@@ -4158,6 +4158,119 @@ class Library:
             enabled=enabled,
         )
 
+    def finish_submit_page_data(self, project_id):
+        from .finish_submit import finish_submit_page_data
+        return finish_submit_page_data(self, project_id)
+
+    def finish_submit_run_check(
+        self,
+        project_id,
+        *,
+        draft_source='upload',
+        raw_bytes=None,
+        text=None,
+        file_path=None,
+        fmt=None,
+        filename='',
+        download_filename=None,
+        expected_mtime_ns=None,
+        expected_size=None,
+        include_assistive_tech=None,
+        producer='reading_room_ui',
+    ):
+        from .finish_submit import finish_submit_run_check
+        return finish_submit_run_check(
+            self,
+            project_id,
+            draft_source=draft_source,
+            raw_bytes=raw_bytes,
+            text=text,
+            file_path=file_path,
+            fmt=fmt,
+            filename=filename,
+            download_filename=download_filename,
+            expected_mtime_ns=expected_mtime_ns,
+            expected_size=expected_size,
+            include_assistive_tech=include_assistive_tech,
+            producer=producer,
+        )
+
+    def finish_submit_save_disclosure(
+        self,
+        project_id,
+        *,
+        disclosure_text,
+        include_assistive_tech=None,
+        request_id=None,
+        producer='reading_room_ui',
+    ):
+        from .finish_submit import finish_submit_save_disclosure
+        return finish_submit_save_disclosure(
+            self,
+            project_id,
+            disclosure_text=disclosure_text,
+            include_assistive_tech=include_assistive_tech,
+            request_id=request_id,
+            producer=producer,
+        )
+
+    def finish_submit_create_stamp(self, project_id, *, note='', producer='reading_room_ui'):
+        from .finish_submit import finish_submit_create_stamp
+        return finish_submit_create_stamp(
+            self,
+            project_id,
+            note=note,
+            producer=producer,
+        )
+
+    def finish_submit_seal_submission(
+        self,
+        project_id,
+        *,
+        disclosure_text=None,
+        source_path=None,
+        file_bytes=None,
+        filename=None,
+        no_file=False,
+        note='',
+        producer='reading_room_ui',
+    ):
+        from .finish_submit import finish_submit_seal_submission
+        return finish_submit_seal_submission(
+            self,
+            project_id,
+            disclosure_text=disclosure_text,
+            source_path=source_path,
+            file_bytes=file_bytes,
+            filename=filename,
+            no_file=no_file,
+            note=note,
+            producer=producer,
+        )
+
+    def finish_submit_update_step(
+        self,
+        project_id,
+        *,
+        step_id,
+        action,
+        export_scope='all',
+        exported_head_seq=None,
+        exported_submission_id=None,
+        stamp_entry_id=None,
+    ):
+        from .finish_submit import finish_submit_update_step
+        return finish_submit_update_step(
+            self,
+            project_id,
+            step_id=step_id,
+            action=action,
+            export_scope=export_scope,
+            exported_head_seq=exported_head_seq,
+            exported_submission_id=exported_submission_id,
+            stamp_entry_id=stamp_entry_id,
+        )
+
     def usage(self, limit=50, *, project_id=None):
         from .projects import enrich_usage_event, load_store
         events = list(reversed(jsonl(self.state / 'usage.jsonl')))

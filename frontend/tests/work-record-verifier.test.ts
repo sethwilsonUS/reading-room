@@ -388,4 +388,83 @@ describe('standalone HTML verifier shared vectors and parity', () => {
     expect(noManifestRes.issues[0].code).toBe('missing_manifest');
     expect(binaryReadCount).toBe(0);
   });
+
+  it('validates optional how-to-check.html in Record packets and rejects script injection even when hashes match', async () => {
+    const encoder = new TextEncoder();
+    const baseFiles = new Map<string, Uint8Array>();
+    for (const [rel, b64] of Object.entries(vectors.base_bundles.default)) {
+      baseFiles.set(rel, new Uint8Array(Buffer.from(b64, 'base64')));
+    }
+    const safeGuideHtml = [
+      '<!DOCTYPE html>',
+      '<html lang="en">',
+      '<head>',
+      '<meta charset="utf-8">',
+      `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">`,
+      '<title>How to check</title>',
+      '</head>',
+      '<body><h1>How to check this Record packet</h1><p>Paste the work record reference into the offline checker.</p></body>',
+      '</html>',
+    ].join('\n');
+    const safeBytes = encoder.encode(safeGuideHtml);
+    const safeHash = verifier.sha256PureJs(safeBytes);
+
+    const rawManifestText = new TextDecoder().decode(baseFiles.get('manifest.json'));
+    const appendFileToManifestText = (fileObj: Record<string, unknown>): Uint8Array => {
+      const parsed = verifier.parseStrictJson(rawManifestText) as {
+        files: Array<Record<string, unknown>>;
+      };
+      const next = {
+        ...parsed,
+        files: [
+          ...parsed.files,
+          {
+            ...fileObj,
+            byte_size: BigInt(Number(fileObj.byte_size)),
+          },
+        ],
+      };
+      return encoder.encode(verifier.canonicalJson(next));
+    };
+
+    const validFiles = new Map(baseFiles);
+    validFiles.set('how-to-check.html', safeBytes);
+    validFiles.set(
+      'manifest.json',
+      appendFileToManifestText({
+        path: 'how-to-check.html',
+        role: 'how_to_check',
+        media_type: 'text/html; charset=utf-8',
+        byte_size: safeBytes.byteLength,
+        sha256: safeHash,
+      }),
+    );
+    const okRes = await verifier.verifyBundleFiles(validFiles);
+    expect(okRes.issues).toEqual([]);
+    expect(okRes.valid).toBe(true);
+
+    // Inject <script> AND recompute size/hash in manifest -> MUST still fail unsafe HTML check
+    const badGuideBytes = encoder.encode(
+      safeGuideHtml.replace('</body>', '<script>alert(1)</script></body>'),
+    );
+    const badFiles = new Map(baseFiles);
+    badFiles.set('how-to-check.html', badGuideBytes);
+    badFiles.set(
+      'manifest.json',
+      appendFileToManifestText({
+        path: 'how-to-check.html',
+        role: 'how_to_check',
+        media_type: 'text/html; charset=utf-8',
+        byte_size: badGuideBytes.byteLength,
+        sha256: verifier.sha256PureJs(badGuideBytes),
+      }),
+    );
+    const badRes = await verifier.verifyBundleFiles(badFiles);
+    expect(badRes.valid).toBe(false);
+    expect(
+      badRes.issues.some(
+        (i) => i.code === 'unsafe_bundle_html' || i.message.toLowerCase().includes('script'),
+      ),
+    ).toBe(true);
+  });
 });

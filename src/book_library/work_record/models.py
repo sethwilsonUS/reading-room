@@ -41,6 +41,7 @@ ENTRY_TYPES: dict[str, str] = {
     'citation_verified': 'Citation details verified',
     'draft_snapshot': 'Draft snapshot',
     'editorial_decision': 'Editorial decision',
+    'ai_disclosure_finalized': 'Final AI disclosure wording',
     'policy_override_recorded': 'Project AI policy override recorded',
     'policy_override_revoked': 'Project AI policy override revoked',
     'author_action': 'Author action',
@@ -91,6 +92,7 @@ AUTHOR_ONLY_ENTRY_TYPES: frozenset[str] = frozenset({
     'citation_verified',
     'draft_snapshot',
     'editorial_decision',
+    'ai_disclosure_finalized',
     'policy_override_recorded',
     'policy_override_revoked',
     'author_action',
@@ -675,6 +677,20 @@ def validate_entry_semantics(
     if strict_author_types and entry_type == 'editorial_decision':
         if category != 'author_work':
             raise ValueError("An Editorial decision entry must belong to category 'author_work'.")
+    if strict_author_types and entry_type == 'ai_disclosure_finalized':
+        if actor.kind != 'user':
+            raise ValueError('Finalizing AI disclosure wording requires a user actor, not an agent.')
+        if category != 'author_work':
+            raise ValueError("An ai_disclosure_finalized entry must belong to category 'author_work'.")
+        if attestation != 'user_attested':
+            raise ValueError("An ai_disclosure_finalized entry must carry attestation 'user_attested'.")
+        payload = details if isinstance(details, dict) else {}
+        validate_multiline(
+            payload.get('disclosure_text'),
+            'Finalized AI disclosure statement',
+            maximum=MAX_DISCLOSURE_TEXT,
+            required=True,
+        )
     if entry_type == 'redaction':
         payload = details if isinstance(details, dict) else {}
         if not strict_author_types and not (set(payload.keys()) & _STRUCTURED_REDACTION_KEYS):

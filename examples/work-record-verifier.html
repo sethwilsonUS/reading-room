@@ -306,7 +306,7 @@ footer {
       <div class="field-group">
         <label for="bundle-files-input">Or select files from a flat Record packet (no <code>attachments/</code> or <code>submitted/</code> subfolders)</label>
         <input id="bundle-files-input" type="file" multiple aria-describedby="files-hint">
-        <p id="files-hint" class="field-hint">Fallback for flat Record packets containing only top-level files (<code>manifest.json</code>, <code>index.html</code>, <code>index.md</code>). Record packets with <code>submitted/</code> or <code>attachments/</code> subfolders must use folder selection above or drag-and-drop so subfolder paths stay intact.</p>
+        <p id="files-hint" class="field-hint">Fallback for flat Record packets containing only top-level files (<code>manifest.json</code>, <code>index.html</code>, <code>index.md</code>, and optional <code>how-to-check.html</code>). Record packets with <code>submitted/</code> or <code>attachments/</code> subfolders must use folder selection above or drag-and-drop so subfolder paths stay intact.</p>
       </div>
       <div id="bundle-dropzone" class="dropzone" aria-label="Drop an unzipped Record packet folder here">
         <p><strong>Drag and drop option:</strong> drop an unzipped Record packet folder (or its files) here.</p>
@@ -378,6 +378,7 @@ const WorkRecordVerifier = (() => {
   const BUNDLE_MANIFEST_FILENAME = 'manifest.json';
   const BUNDLE_HTML_FILENAME = 'index.html';
   const BUNDLE_MARKDOWN_FILENAME = 'index.md';
+  const BUNDLE_HOW_TO_CHECK_FILENAME = 'how-to-check.html';
   const ATTACHMENTS_BUNDLE_DIR = 'attachments';
   const SUBMITTED_BUNDLE_DIR = 'submitted';
 
@@ -2280,7 +2281,7 @@ const WorkRecordVerifier = (() => {
       case 'duplicate_file_entry':
         return 'This Record packet lists the same included file more than once.';
       case 'unsafe_bundle_html':
-        return 'The included index.html report contains disallowed HTML, script, style, or external-link content.';
+        return 'An included HTML page in this Record packet contains disallowed HTML, script, style, or external-link content.';
       case 'missing_bundle_html':
         return 'This Record packet is missing its required index.html report.';
       case 'missing_bundle_markdown':
@@ -2950,7 +2951,7 @@ const WorkRecordVerifier = (() => {
           issues.push({ code: 'bundled_file_hash_mismatch', message: `Integrity mismatch for '${rel}' (altered).` });
           continue;
         }
-        if (rel === BUNDLE_HTML_FILENAME) {
+        if (rel === BUNDLE_HTML_FILENAME || rel === BUNDLE_HOW_TO_CHECK_FILENAME) {
           const htmlStr = new TextDecoder('utf-8', { fatal: false }).decode(rawBytes);
           const htmlErr = validateBundleHtml(htmlStr);
           if (htmlErr !== null) {

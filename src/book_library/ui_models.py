@@ -377,6 +377,75 @@ class StudioData(Record):
     error: str = ""
 
 
+class FinishSubmitStepItem(Record):
+    id: Literal["ready_check", "disclosure", "stamp", "seal", "packet"]
+    number: int
+    title: str
+    optional: bool = False
+    status: Literal["done", "needs_attention", "skipped"]
+    status_label: Literal["done", "needs attention", "skipped"]
+    status_reason: str = ""
+    skipped: bool = False
+
+
+class FinishSubmitData(Record):
+    project: dict[str, JsonValue]
+    work_record_enabled: bool = False
+    work_record_valid: bool = True
+    work_record_status: str = "empty"
+    work_record_entry_count: int = 0
+    work_record_head_seq: int = 0
+    work_record_verification_unavailable: bool = False
+    work_record_error: str = ""
+    state_unavailable: bool = False
+    state_error: str = ""
+    archived: bool = False
+    steps: list[FinishSubmitStepItem] = Field(default_factory=list)
+    completed_count: int = 0
+    skipped_count: int = 0
+    total_steps: int = 5
+    resume_step: str = "ready_check"
+    last_active_step: str = "ready_check"
+    order_guidance: dict[str, JsonValue] = Field(default_factory=dict)
+    ready_check: dict[str, JsonValue] = Field(default_factory=dict)
+    disclosure: dict[str, JsonValue] = Field(default_factory=dict)
+    stamp: dict[str, JsonValue] = Field(default_factory=dict)
+    seal: dict[str, JsonValue] = Field(default_factory=dict)
+    packet: dict[str, JsonValue] = Field(default_factory=dict)
+    upload_limits: dict[str, int] = Field(default_factory=dict)
+    message: str = ""
+    error: str = ""
+
+
+class FinishSubmitCheckResponse(Record):
+    ok: bool = True
+    message: str = ""
+    report: dict[str, JsonValue]
+    state: FinishSubmitData
+
+
+class FinishSubmitMutationResponse(Record):
+    ok: bool = True
+    duplicate: bool = False
+    message: str = ""
+    entry: dict[str, JsonValue] | None = None
+    state: FinishSubmitData
+
+
+class FinishSubmitStampResponse(Record):
+    ok: bool = True
+    message: str = ""
+    stamp: dict[str, JsonValue]
+    state: FinishSubmitData
+
+
+class FinishSubmitSealResponse(Record):
+    ok: bool = True
+    message: str = ""
+    sealed: dict[str, JsonValue]
+    state: FinishSubmitData
+
+
 class StatusData(Record):
     status: dict[str, JsonValue]
     synced: bool
@@ -544,6 +613,11 @@ class QuotationCheckPage(Page):
 class StudioPage(Page):
     page: Literal["studio"]
     data: StudioData
+
+
+class FinishSubmitPage(Page):
+    page: Literal["finish_submit"]
+    data: FinishSubmitData
 
 
 class ScriptureLocator(Record):
@@ -1126,7 +1200,7 @@ UiPage = Annotated[Union[
     IntakeListPage, IntakeDetailPage, TaxonomyPage, TaxonomyBooksPage,
     TaxonomyTermPage, FocusesPage, FocusPage, FocusBooksPage, MetadataPage,
     HistoryPage, ProjectsPage, CoursePage, ProjectPage,
-    QuotationCheckPage, StudioPage, ScripturePage, AiSettingsPage, ChatPage,
+    QuotationCheckPage, StudioPage, FinishSubmitPage, ScripturePage, AiSettingsPage, ChatPage,
     ProjectChatPage,
     StatusPage, EvaluationPage, IllustrationPage, ErrorPage,
 ], Field(discriminator="page")]
