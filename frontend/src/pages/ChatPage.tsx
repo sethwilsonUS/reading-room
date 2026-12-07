@@ -233,7 +233,11 @@ export function ChatPage() {
   const currentRouteChatIdRef = useRef<string | undefined>(routeChatId);
   currentRouteChatIdRef.current = routeChatId;
   const skipNextRouteLoadChatIdRef = useRef<string | null>(null);
-  const retryRequestRef = useRef<{ signature: string; requestId: string } | null>(null);
+  const retryRequestRef = useRef<{
+    signature: string;
+    requestId: string;
+    outgoingDecision?: OutgoingDecision;
+  } | null>(null);
   const activeTurnNavIndexRef = useRef<number>(-1);
 
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
@@ -572,18 +576,27 @@ export function ChatPage() {
       announceStatus(`Level set to ${levelDesc}.`);
       return;
     }
+    const targetChatId = activeChat.id;
+    const reqRouteEpoch = routeEpochRef.current;
     setMutatingChat(true);
     try {
-      const updated = await apiSetPrivateChatLevel(activeChat.id, nextLevel);
+      const updated = await apiSetPrivateChatLevel(targetChatId, nextLevel);
       if (!mountedRef.current) return;
-      setActiveChat(updated);
       setWorkspace((prev) =>
         prev ? { ...prev, chats: mergeChatIntoList(prev.chats, updated) } : prev,
       );
-      announceStatus(`Switched this chat to ${levelDesc}.`);
+      if (
+        routeEpochRef.current === reqRouteEpoch &&
+        (!currentRouteChatIdRef.current || currentRouteChatIdRef.current === targetChatId)
+      ) {
+        setActiveChat(updated);
+        announceStatus(`Switched this chat to ${levelDesc}.`);
+      }
     } catch (err) {
       if (!mountedRef.current) return;
-      setErrorMessage(err instanceof Error ? err.message : String(err));
+      if (routeEpochRef.current === reqRouteEpoch) {
+        setErrorMessage(err instanceof Error ? err.message : String(err));
+      }
     } finally {
       if (mountedRef.current) setMutatingChat(false);
     }
@@ -604,6 +617,7 @@ export function ChatPage() {
       setErrorMessage('Enter a non-empty title for this private chat.');
       return;
     }
+    const reqRouteEpoch = routeEpochRef.current;
     setMutatingChat(true);
     setErrorMessage('');
     try {
@@ -612,15 +626,20 @@ export function ChatPage() {
       setWorkspace((prev) =>
         prev ? { ...prev, chats: mergeChatIntoList(prev.chats, updated) } : prev,
       );
-      if (activeChat?.id === chatId) {
-        setActiveChat(updated);
+      if (
+        routeEpochRef.current === reqRouteEpoch &&
+        (!currentRouteChatIdRef.current || currentRouteChatIdRef.current === chatId)
+      ) {
+        setActiveChat((prev) => (prev?.id === chatId ? updated : prev));
       }
       setRenamingChatId(null);
       setRenameInput('');
       announceStatus(`Renamed private chat to “${updated.title}”.`);
     } catch (err) {
       if (!mountedRef.current) return;
-      setErrorMessage(err instanceof Error ? err.message : String(err));
+      if (routeEpochRef.current === reqRouteEpoch) {
+        setErrorMessage(err instanceof Error ? err.message : String(err));
+      }
     } finally {
       if (mountedRef.current) setMutatingChat(false);
     }
@@ -628,6 +647,7 @@ export function ChatPage() {
 
   async function handleConfirmDelete(chat: PrivateChatSummary) {
     if (mutatingChat || isSending) return;
+    const reqRouteEpoch = routeEpochRef.current;
     setMutatingChat(true);
     setErrorMessage('');
     try {
@@ -637,7 +657,10 @@ export function ChatPage() {
       const remaining = (workspace?.chats ?? []).filter((item) => item.id !== chat.id);
       setWorkspace((prev) => (prev ? { ...prev, chats: remaining } : prev));
       announceStatus(result.message);
-      if (activeChat?.id === chat.id) {
+      if (
+        routeEpochRef.current === reqRouteEpoch &&
+        (!currentRouteChatIdRef.current || currentRouteChatIdRef.current === chat.id)
+      ) {
         const nextChat = remaining[0];
         if (nextChat) {
           void navigate(`/chat/${encodeURIComponent(nextChat.id)}`, { replace: true });
@@ -645,11 +668,13 @@ export function ChatPage() {
           setActiveChat(null);
           void navigate('/chat', { replace: true });
         }
+        scheduleFocus(() => newChatButtonRef.current?.focus());
       }
-      scheduleFocus(() => newChatButtonRef.current?.focus());
     } catch (err) {
       if (!mountedRef.current) return;
-      setErrorMessage(err instanceof Error ? err.message : String(err));
+      if (routeEpochRef.current === reqRouteEpoch) {
+        setErrorMessage(err instanceof Error ? err.message : String(err));
+      }
     } finally {
       if (mountedRef.current) setMutatingChat(false);
     }
@@ -709,7 +734,13 @@ export function ChatPage() {
   function isAmbiguousTransportError(err: unknown): boolean {
     if (err instanceof DOMException && err.name === 'AbortError') return true;
     if (err instanceof ChatApiError) {
-      return err.status === 0 || err.status === 500 || err.status === 502 || err.status === 504;
+      // Structured backend JSON errors (timeout, network_unavailable, previous_attempt_uncertain,
+      // rate_limited, etc.) carry a specific error code confirming no turns were saved;
+      // only genuinely unheard transport/proxy failures (status 0 or untyped 502/504) are ambiguous.
+      return (
+        err.status === 0 ||
+        (err.code === 'chat_error' && (err.status === 502 || err.status === 504))
+      );
     }
     return true;
   }
@@ -761,21 +792,29 @@ export function ChatPage() {
 
       const chatId = targetChat.id;
       const levelLabel = targetChat.level_label;
-      const retrySignature = JSON.stringify([
-        chatId,
-        trimmed,
-        targetChat.level,
-        options.outgoingDecision ?? '',
-      ]);
+      // Key retry state on (chatId, trimmed, level) so retrying an unchanged draft after
+      // an ambiguous transport drop on a Withhold/Remove attempt carries forward BOTH
+      // the confirmed outgoingDecision and exact request_id (zero double-charge).
+      const retrySignature = JSON.stringify([chatId, trimmed, targetChat.level]);
+      const prevRetry =
+        retryRequestRef.current && retryRequestRef.current.signature === retrySignature
+          ? retryRequestRef.current
+          : null;
+      const effectiveOutgoingDecision: OutgoingDecision | undefined =
+        options.outgoingDecision ?? prevRetry?.outgoingDecision;
       let reqId: string;
       if (options.requestId) {
         reqId = options.requestId;
-      } else if (retryRequestRef.current && retryRequestRef.current.signature === retrySignature) {
-        reqId = retryRequestRef.current.requestId;
+      } else if (prevRetry && prevRetry.outgoingDecision === effectiveOutgoingDecision) {
+        reqId = prevRetry.requestId;
       } else {
         reqId = generateChatRequestId();
       }
-      retryRequestRef.current = { signature: retrySignature, requestId: reqId };
+      retryRequestRef.current = {
+        signature: retrySignature,
+        requestId: reqId,
+        outgoingDecision: effectiveOutgoingDecision,
+      };
 
       const controller = new AbortController();
       sendAbortRef.current = controller;
@@ -798,7 +837,7 @@ export function ChatPage() {
           {
             message: messageText,
             level: targetChat.level,
-            outgoing_decision: options.outgoingDecision,
+            outgoing_decision: effectiveOutgoingDecision,
             request_id: reqId,
           },
           (ev: ChatStreamEvent) => {
@@ -888,7 +927,7 @@ export function ChatPage() {
           {
             message: messageText,
             level: targetChat.level,
-            outgoing_decision: options.outgoingDecision,
+            outgoing_decision: effectiveOutgoingDecision,
             request_id: reqId,
           },
           controller.signal,

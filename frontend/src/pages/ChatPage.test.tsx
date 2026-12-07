@@ -1043,4 +1043,266 @@ describe('ChatPage', () => {
     expect(screen.getByLabelText('Message')).toBeEnabled();
     expect(screen.getByRole('button', { name: 'Send' })).toBeEnabled();
   });
+
+  it('reuses request_id and outgoing_decision on protected ambiguous retry, mints fresh request_id after structured timeout error, and prevents stale level/rename responses from overwriting another chat', async () => {
+    const chatA = makeChatDetail({
+      id: CHAT_ID_1,
+      title: 'Chat Alpha',
+      level: 'everyday',
+      level_label: 'Everyday',
+      turns: [
+        makeTurn({ id: 'turn_a1', turn_index: 1, role: 'user', content: 'Alpha question' }),
+        makeTurn({ id: 'turn_a2', turn_index: 2, role: 'assistant', content: 'Alpha answer' }),
+      ],
+    });
+    const chatB = makeChatDetail({
+      id: CHAT_ID_2,
+      title: 'Chat Beta',
+      level: 'everyday',
+      level_label: 'Everyday',
+      turns: [
+        makeTurn({ id: 'turn_b1', turn_index: 1, role: 'user', content: 'Beta question' }),
+        makeTurn({ id: 'turn_b2', turn_index: 2, role: 'assistant', content: 'Beta answer' }),
+      ],
+    });
+    const ws = makeWorkspace({
+      chats: [
+        {
+          id: CHAT_ID_1,
+          home_kind: 'private',
+          title: 'Chat Alpha',
+          title_custom: true,
+          level: 'everyday',
+          level_label: 'Everyday',
+          turn_count: 2,
+          belongs_to_work_record: false,
+          deletable: true,
+          created_at: '2026-12-07T15:14:00+00:00',
+          updated_at: '2026-12-07T15:15:00+00:00',
+        },
+        {
+          id: CHAT_ID_2,
+          home_kind: 'private',
+          title: 'Chat Beta',
+          title_custom: true,
+          level: 'everyday',
+          level_label: 'Everyday',
+          turn_count: 2,
+          belongs_to_work_record: false,
+          deletable: true,
+          created_at: '2026-12-07T15:10:00+00:00',
+          updated_at: '2026-12-07T15:12:00+00:00',
+        },
+      ],
+      active_chat: chatA,
+    });
+
+    const sentPayloads: Record<string, unknown>[] = [];
+    let attempt = 0;
+    let resolveLevelA: ((res: Response) => void) | null = null;
+    let resolveRenameA: ((res: Response) => void) | null = null;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url === '/api/ui/bootstrap') return jsonResponse({ csrf: 'a'.repeat(64) });
+      if (url === '/api/chat' && method === 'GET') return jsonResponse(ws);
+      if (url === `/api/chat/${CHAT_ID_1}` && method === 'GET') return jsonResponse(chatA);
+      if (url === `/api/chat/${CHAT_ID_2}` && method === 'GET') return jsonResponse(chatB);
+      if (url === `/api/chat/${CHAT_ID_1}/level` && method === 'POST') {
+        return new Promise<Response>((resolve) => {
+          resolveLevelA = resolve;
+        });
+      }
+      if (url === `/api/chat/${CHAT_ID_1}/rename` && method === 'POST') {
+        return new Promise<Response>((resolve) => {
+          resolveRenameA = resolve;
+        });
+      }
+      if (url === `/api/chat/${CHAT_ID_1}/messages` && method === 'POST') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        sentPayloads.push(body);
+        attempt += 1;
+        if (attempt === 1) {
+          return jsonResponse({
+            status: 'outgoing_check_required',
+            allow_send_anyway: false,
+            request_id: body.request_id,
+            outgoing_check: {
+              check_id: 'ogc_prot',
+              match_count: 1,
+              matches: [
+                {
+                  match_id: 'm_prot',
+                  number: 1,
+                  placeholder: '[Quotation 1, kept on this computer]',
+                  match_kind: 'exact',
+                  matched_word_count: 8,
+                  similarity: 1.0,
+                  alterations_tolerated: [],
+                  source: {
+                    work_id: 'w_1',
+                    work_title: 'Protected Book',
+                    author: 'Mira Vance',
+                    editors: '',
+                    contributor_role: 'author',
+                    section_id: 's_1',
+                    section_title: 'Ch 1',
+                    passage_id: 'p_1',
+                    ai_permission: 'local_only',
+                    permission_origin: 'institutional_license',
+                    permission_reason: 'Licensed',
+                  },
+                  locator: {
+                    rung: 'page',
+                    display: 'p. 9',
+                    value: '9',
+                    origin: 'witness',
+                    origin_label: 'page witness',
+                    uses_page_witness: true,
+                    verified: true,
+                  },
+                  additional_sources: [],
+                  span: {
+                    start: 0,
+                    end: 15,
+                    length: 15,
+                    area: 'text',
+                    paragraph_index: 0,
+                    note_id: null,
+                    draft_location: 'Message',
+                    segment_start: 0,
+                    segment_end: 15,
+                    matched_text: 'Protected quote',
+                    matched_text_sha256: 'c'.repeat(64),
+                  },
+                },
+              ],
+              allowed_decisions: ['withhold', 'remove'],
+              allow_send_anyway: false,
+              scope_note: 'Covers indexed Local only sources.',
+              coverage: {
+                local_only_work_count: 1,
+                indexed_local_only_work_count: 1,
+                unindexed_local_only_work_count: 0,
+                index_available: true,
+                scope_note: 'Covers indexed Local only sources.',
+              },
+            },
+            chat: null,
+            user_turn: null,
+            assistant_turn: null,
+            budget: null,
+            settlement: null,
+            message: 'Review matched text.',
+          });
+        }
+        if (attempt === 2) {
+          // Ambiguous transport drop on Withhold send -> must preserve BOTH request_id & outgoing_decision!
+          throw new TypeError('Failed to fetch');
+        }
+        if (attempt === 3) {
+          // Structured backend timeout (502, code='timeout') -> must clear retryRequestRef so attempt 4 mints a fresh request_id!
+          return jsonResponse(
+            {
+              error: 'The request to OpenAI timed out before a complete reply arrived.',
+              code: 'timeout',
+              uncertain_cost: true,
+            },
+            502,
+          );
+        }
+        return jsonResponse({
+          status: 'completed',
+          allow_send_anyway: false,
+          outgoing_check: null,
+          request_id: body.request_id,
+          chat: makeChatDetail({
+            ...chatA,
+            turn_count: 4,
+            turns: [
+              ...chatA.turns,
+              makeTurn({ id: 'turn_a3', turn_index: 3, role: 'user', content: 'Protected quote' }),
+              makeTurn({
+                id: 'turn_a4',
+                turn_index: 4,
+                role: 'assistant',
+                content: 'Succeeded cleanly on fresh retry.',
+              }),
+            ],
+          }),
+          user_turn: makeTurn({
+            id: 'turn_a3',
+            turn_index: 3,
+            role: 'user',
+            content: 'Protected quote',
+          }),
+          assistant_turn: makeTurn({
+            id: 'turn_a4',
+            turn_index: 4,
+            role: 'assistant',
+            content: 'Succeeded cleanly on fresh retry.',
+          }),
+          budget: makeBudget(),
+          settlement: null,
+          message: 'Assistant replied.',
+        });
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const user = userEvent.setup();
+    renderChat(`/chat/${CHAT_ID_1}`);
+    await screen.findByText('Alpha answer');
+
+    // 1. Trigger outgoing prompt, click Withhold -> ambiguous TypeError -> click Send again ->
+    //    MUST reuse exact same request_id AND outgoing_decision: 'withhold'!
+    await user.type(screen.getByLabelText('Message'), 'Protected quote');
+    await user.click(screen.getByRole('button', { name: 'Send' }));
+    await screen.findByText(/Protected Book/i);
+    await user.click(screen.getByRole('button', { name: /Withhold matched quotations and send/i }));
+    await screen.findByText(/Failed to fetch/i);
+
+    const withholdReqId = sentPayloads[1].request_id;
+    expect(sentPayloads[1].outgoing_decision).toBe('withhold');
+
+    await user.click(screen.getByRole('button', { name: 'Send' }));
+    await screen.findByText(/timed out before a complete reply arrived/i);
+    expect(sentPayloads[2].request_id).toBe(withholdReqId);
+    expect(sentPayloads[2].outgoing_decision).toBe('withhold');
+
+    // 2. After structured backend timeout (code='timeout'), clicking Send MUST mint a fresh request_id!
+    await user.click(screen.getByRole('button', { name: 'Send' }));
+    await screen.findByText('Succeeded cleanly on fresh retry.');
+    expect(sentPayloads[3].request_id).not.toBe(withholdReqId);
+
+    // 3. Start an in-flight level change on Chat Alpha, navigate to Chat Beta, then resolve Chat Alpha's level response ->
+    //    Chat Beta MUST stay active (not overwritten by Chat Alpha)!
+    await user.selectOptions(screen.getByLabelText('Model level for this chat'), 'careful');
+    await waitFor(() => expect(resolveLevelA).not.toBeNull());
+    await user.click(screen.getByRole('link', { name: /Chat Beta/i }));
+    await screen.findByText('Beta answer');
+
+    resolveLevelA!(
+      jsonResponse(makeChatDetail({ ...chatA, level: 'careful', level_label: 'Careful' })),
+    );
+    await waitFor(() => {
+      expect(screen.getByText('Beta answer')).toBeInTheDocument();
+      expect(screen.queryByText('Alpha answer')).not.toBeInTheDocument();
+      expect(screen.getByLabelText('Model level for this chat')).toHaveValue('everyday');
+    });
+
+    // Also test stale rename response for Chat Alpha while viewing Chat Beta:
+    await user.click(screen.getByRole('button', { name: 'Rename Chat Alpha' }));
+    const renameInput = screen.getByLabelText('New chat title');
+    await user.clear(renameInput);
+    await user.type(renameInput, 'Alpha Renamed Late');
+    await user.click(screen.getByRole('button', { name: 'Save name' }));
+    await waitFor(() => expect(resolveRenameA).not.toBeNull());
+    resolveRenameA!(jsonResponse(makeChatDetail({ ...chatA, title: 'Alpha Renamed Late' })));
+    await screen.findByText('Alpha Renamed Late');
+    expect(screen.getByText('Beta answer')).toBeInTheDocument();
+    expect(screen.queryByText('Alpha answer')).not.toBeInTheDocument();
+  });
 });

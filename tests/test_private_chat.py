@@ -1274,3 +1274,172 @@ def test_real_sse_stream_complete_across_openai_claude_and_gemini_and_cancellati
     done_ev = next(ev for ev in events if ev.get('type') == 'done')
     assert done_ev['assistant_turn']['content'] == 'OpenAI live SSE reply.'
     assert done_ev['assistant_turn']['cost_basis'] == 'actual'
+
+
+def test_failed_request_retry_handles_released_and_uncertain_ledger_outcomes(tmp_path: Path) -> None:
+    lib, provider, _ = _build_synthetic_library(tmp_path)
+    _enable_assistant(lib, monthly_usd='25')
+    chat = create_private_chat(lib)
+
+    # 1. Confirmed non-billed error (auth rejection -> released_rejected) lets same request_id retry cleanly.
+    provider.reject_all_keys = True
+    with pytest.raises(ProviderAuthError):
+        send_private_chat_message(lib, chat['id'], 'Retry after auth fix', request_id='chat_req_retry_rel')
+    provider.reject_all_keys = False
+    retried_ok = send_private_chat_message(lib, chat['id'], 'Retry after auth fix', request_id='chat_req_retry_rel')
+    assert retried_ok['status'] == 'completed'
+
+    # 2. Uncertain timeout retains conservative hold; reusing the SAME request_id surfaces explicit
+    #    previous_attempt_uncertain conflict (never cryptic 400 "already been reserved"), and a fresh request_id succeeds!
+    provider.timeout_on_connect = True
+    with pytest.raises(ProviderTimeoutError):
+        send_private_chat_message(lib, chat['id'], 'Retry after timeout', request_id='chat_req_retry_unc')
+    provider.timeout_on_connect = False
+    with pytest.raises(PrivateChatConflictError) as exc_info:
+        send_private_chat_message(lib, chat['id'], 'Retry after timeout', request_id='chat_req_retry_unc')
+    assert exc_info.value.code == 'previous_attempt_uncertain'
+
+    fresh_ok = send_private_chat_message(lib, chat['id'], 'Retry after timeout', request_id='chat_req_retry_fresh')
+    assert fresh_ok['status'] == 'completed'
+
+
+def test_partial_match_decisions_omitting_history_match_fails_closed_without_erasing_history(
+    tmp_path: Path,
+) -> None:
+    lib, provider, _ = _build_synthetic_library(tmp_path)
+    _enable_assistant(lib, monthly_usd='25')
+    chat = create_private_chat(lib)
+
+    # Turn 1 quotes External book cleanly.
+    turn1_msg = f'Opening line: "{EXTERNAL_QUOTE}"'
+    res1 = send_private_chat_message(lib, chat['id'], turn1_msg)
+    assert res1['status'] == 'completed'
+
+    # Reclassify Stone Terrace Sketches to Local only before Turn 2.
+    ext_work = next(b for b in lib.books() if b['title'] == 'Stone Terrace Sketches')
+    lib.set_ai_permission(
+        ext_work['id'],
+        permission='local_only',
+        origin='user_choice',
+        reason='Now local only',
+    )
+
+    # Turn 2 also contains a Local only quote. Prompt returns BOTH hist_0_... and new-message match!
+    turn2_msg = f'Second line: "{LOCAL_ONLY_QUOTE}"'
+    prompt = send_private_chat_message(lib, chat['id'], turn2_msg)
+    assert prompt['status'] == 'outgoing_check_required'
+    matches = prompt['outgoing_check']['matches']
+    hist_match = next(m for m in matches if m['match_id'].startswith('hist_0_'))
+    new_match = next(m for m in matches if not m['match_id'].startswith('hist_0_'))
+    assert hist_match and new_match
+
+    # Supplying match_decisions for ONLY new_match MUST raise OutgoingCheckBypassProhibitedError
+    # and MUST NOT modify Turn 1's provider_content or call provider!
+    calls_before = len(provider.calls)
+    with pytest.raises(OutgoingCheckBypassProhibitedError):
+        send_private_chat_message(
+            lib,
+            chat['id'],
+            turn2_msg,
+            match_decisions={new_match['match_id']: 'withhold'},
+        )
+    assert len(provider.calls) == calls_before
+    with open_sqlite(lib.state / PRIVATE_CHAT_DB_FILENAME) as conn:
+        row = conn.execute(
+            "SELECT provider_content FROM chat_turns WHERE chat_id = ? AND role = 'user' ORDER BY turn_index ASC LIMIT 1",
+            (chat['id'],),
+        ).fetchone()
+        assert row is not None
+        assert EXTERNAL_QUOTE in str(row[0])
+
+
+def test_overlapping_send_conflicts_before_loading_history(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lib, _, _ = _build_synthetic_library(tmp_path)
+    _enable_assistant(lib)
+    chat = create_private_chat(lib)
+
+    entered_load = threading.Event()
+    release_load = threading.Event()
+    load_calls = [0]
+    orig_load = chat_module._load_provider_history
+
+    def _holding_load(*args: Any, **kwargs: Any) -> Any:
+        load_calls[0] += 1
+        if load_calls[0] == 1:
+            entered_load.set()
+            release_load.wait(timeout=5.0)
+        return orig_load(*args, **kwargs)
+
+    monkeypatch.setattr(chat_module, '_load_provider_history', _holding_load)
+    box: dict[str, Any] = {}
+
+    def _run_first() -> None:
+        box['first'] = send_private_chat_message(lib, chat['id'], 'First concurrent turn')
+
+    t = threading.Thread(target=_run_first)
+    t.start()
+    assert entered_load.wait(timeout=5.0)
+
+    # Second overlapping send MUST conflict immediately BEFORE calling _load_provider_history!
+    with pytest.raises(PrivateChatConflictError):
+        send_private_chat_message(lib, chat['id'], 'Second overlapping turn')
+    assert load_calls[0] == 1
+
+    release_load.set()
+    t.join(timeout=5.0)
+    assert box['first']['status'] == 'completed'
+
+
+def test_stop_unblocks_streaming_request_waiting_before_response_headers(tmp_path: Path) -> None:
+    import time
+
+    lib, _, _ = _build_synthetic_library(tmp_path)
+    _enable_assistant(lib, monthly_usd='25')
+    chat = create_private_chat(lib)
+
+    entered_transport = threading.Event()
+    release_transport = threading.Event()
+
+    def _stalling_before_headers(request: httpx.Request) -> httpx.Response:
+        del request
+        entered_transport.set()
+        release_transport.wait(timeout=10.0)
+        return httpx.Response(200, headers={'content-type': 'text/event-stream'}, content=b'')
+
+    stalling_adapter = OpenAIAdapter(transport=httpx.MockTransport(_stalling_before_headers))
+    lib._assistant_adapters = {'openai': stalling_adapter}
+
+    req_id = 'chat_req_stop_pre_headers'
+    events_box: list[dict[str, Any]] = []
+
+    def _run_stream() -> None:
+        events_box.extend(
+            stream_private_chat_message(
+                lib,
+                chat['id'],
+                'Stall before response headers',
+                stream=True,
+                request_id=req_id,
+            )
+        )
+
+    worker = threading.Thread(target=_run_stream)
+    worker.start()
+    assert entered_transport.wait(timeout=5.0)
+
+    t0 = time.monotonic()
+    cancelled = cancel_chat_request(chat['id'], req_id)
+    assert cancelled['found'] is True and cancelled['cancelled'] is True
+    worker.join(timeout=2.5)
+    elapsed = time.monotonic() - t0
+    release_transport.set()
+
+    assert not worker.is_alive(), 'Stop must not hang waiting for response headers'
+    assert elapsed < 2.0
+    stopped_ev = next(ev for ev in events_box if ev.get('type') == 'stopped')
+    assert stopped_ev['dispatched'] is True
+    assert stopped_ev['assistant_turn']['status'] == 'stopped'
+    assert AssistantBudget(lib.state).meter()['uncertain_reservations'] == 1

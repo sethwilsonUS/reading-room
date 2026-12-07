@@ -37,6 +37,7 @@ import re
 import sqlite3
 import stat
 import threading
+import time
 from typing import Any, Literal
 
 from ..ai_policy import (
@@ -55,6 +56,7 @@ from .budget import (
     AssistantBudgetSettlement,
     ResolvedRequestPricing,
     _is_confirmed_non_billed_provider_error,
+    _read_ledger_events,
     assistant_budget_meter,
     resolve_request_pricing,
     unavailable_assistant_budget_meter,
@@ -168,7 +170,9 @@ class PrivateChatNotFoundError(LookupError):
 class PrivateChatConflictError(RuntimeError):
     """Raised when a concurrent or conflicting request collides with chat state."""
 
-    code = 'chat_conflict'
+    def __init__(self, message: str, *, code: str = 'chat_conflict') -> None:
+        super().__init__(message)
+        self.code = code
 
 
 class PrivateChatStorageError(RuntimeError):
@@ -1603,6 +1607,43 @@ def _accepts_kwarg(fn: Callable[..., Any], kwarg: str) -> bool:
     return False
 
 
+def _retry_ledger_prefix(request_id: str) -> str:
+    if len(request_id) <= 140:
+        return f'{request_id}:r'
+    digest = hashlib.sha256(request_id.encode('utf-8')).hexdigest()[:24]
+    return f'chat_retry_{digest}:r'
+
+
+def _inspect_prior_ledger_request(state_dir: Path, request_id: str) -> tuple[str | None, int]:
+    """Return ``(status, next_attempt)`` for an earlier ledger reservation without saved turns."""
+    try:
+        events = _read_ledger_events(state_dir)
+    except (ValueError, OSError):
+        return None, 1
+    retry_prefix = _retry_ledger_prefix(request_id)
+    matching = [
+        ev
+        for ev in events
+        if isinstance(ev.get('request_id'), str)
+        and (ev['request_id'] == request_id or ev['request_id'].startswith(retry_prefix))
+    ]
+    if not matching:
+        return None, 1
+    by_rid: dict[str, list[dict[str, Any]]] = {}
+    for ev in matching:
+        by_rid.setdefault(str(ev['request_id']), []).append(ev)
+    for rid_events in by_rid.values():
+        settles = [ev for ev in rid_events if ev.get('kind') == 'settle']
+        if not settles:
+            if any(ev.get('kind') == 'reserve' for ev in rid_events):
+                return 'uncertain', len(by_rid) + 1
+            continue
+        last_basis = str(settles[-1].get('cost_basis') or '')
+        if not last_basis.startswith('released_'):
+            return 'uncertain', len(by_rid) + 1
+    return 'released', len(by_rid) + 1
+
+
 def stream_private_chat_message(
     lib: Any,
     chat_id: str,
@@ -1621,10 +1662,11 @@ def stream_private_chat_message(
     """Run one private chat turn end-to-end, yielding structured progress/delta/result events.
 
     Always enforces:
-    1. Outgoing-text check on BOTH provider-bound history and the new message
-       (remove or withhold on match; zero ``send anyway`` bypass; conversation-unique placeholders).
-    2. Early active-request registration before preflight so Stop works immediately
-       and chat busy ownership stays held until SQLite persistence commits.
+    1. Early active-request registration BEFORE loading history, replay lookup, or preflight
+       so overlapping sends serialize cleanly, Stop works immediately, and busy ownership
+       stays held until SQLite persistence commits.
+    2. Outgoing-text check on BOTH provider-bound history and the new message
+       (remove or withhold on every match; zero ``send anyway`` bypass; conversation-unique placeholders).
     3. Explicit assistant consent + Keychain/fallback credential resolution.
     4. Conservative budget reservation via ``AssistantBudget``.
     5. Exact configured provider & level call (no silent substitution, no tools),
@@ -1665,63 +1707,35 @@ def stream_private_chat_message(
                 )
             normalized_match_decisions[str(k)] = val.strip().lower()
 
-    state_dir = Path(lib.state)
-    chat_meta, history_entries, next_placeholder_num, conversation_restore = _load_provider_history(
-        lib, clean_chat_id
-    )
-    raw_cfg = read_assistant_config(state_dir)
-    target_level: ChatLevel = (
-        validate_chat_level(level, cfg=raw_cfg)
-        if level is not None and str(level).strip()
-        else validate_chat_level(chat_meta['level'], cfg=raw_cfg)
-    )
-    fingerprint = _request_fingerprint(
-        clean_chat_id,
-        clean_message,
-        target_level,
-        outgoing_decision=normalized_decision,
-        match_decisions=normalized_match_decisions,
-    )
-
-    # Idempotent replay check before registering or reserving budget.
-    replayed = _lookup_existing_request_turns(lib, clean_chat_id, clean_req_id, fingerprint)
-    if replayed is not None:
-        user_turn, asst_turn = replayed
-        meter = assistant_budget_meter(lib)
-        if asst_turn.get('status') == 'stopped':
-            yield {
-                'type': 'stopped',
-                'dispatched': True,
-                'replayed': True,
-                'request_id': clean_req_id,
-                'message': 'Stopped early. Budget settlement was already recorded for this request.',
-                'chat': get_private_chat(lib, clean_chat_id),
-                'user_turn': user_turn,
-                'assistant_turn': asst_turn,
-                'budget': meter,
-                'settlement': None,
-            }
-            return
-        yield {
-            'type': 'done',
-            'replayed': True,
-            'request_id': clean_req_id,
-            'chat': get_private_chat(lib, clean_chat_id),
-            'user_turn': user_turn,
-            'assistant_turn': asst_turn,
-            'budget': meter,
-            'settlement': None,
-        }
-        return
-
-    # Register active request BEFORE preflight so Stop works immediately and busy
-    # ownership stays held until SQLite persistence completes in ``finally``.
+    # Register active request FIRST (before history load, replay lookup, or preflight)
+    # so overlapping tabs never read stale history or allocate colliding quotation numbers,
+    # Stop works immediately, and busy ownership stays held until SQLite persistence commits.
     active_req = _register_active_request(clean_chat_id, clean_req_id)
     if cancel_event is not None and cancel_event.is_set():
         active_req.cancel()
 
     def _is_cancelled() -> bool:
         return active_req.cancel_event.is_set() or (cancel_event is not None and cancel_event.is_set())
+
+    state_dir = Path(lib.state)
+    active_budget = budget if budget is not None else AssistantBudget(state_dir)
+    reservation: AssistantBudgetReservation | None = None
+    pricing: ResolvedRequestPricing | None = None
+    streamed_parts: list[str] = []
+    user_created_at = now()
+
+    # Track prepared/local values so cancellation after dispatch can still persist accurately.
+    prepared_text = clean_message
+    local_user_content = clean_message
+    user_outgoing_meta: dict[str, Any] | None = None
+    user_restore_map_compact: dict[str, str] | None = None
+    history_provider_updates: dict[str, str] = {}
+    provider_id = 'openai'
+    requested_model_id = ''
+    level_label = 'Everyday'
+    target_level: ChatLevel = 'everyday'
+    fingerprint = ''
+    conversation_restore: dict[str, str | None] = {}
 
     def _stopped_pre_dispatch_event(
         settlement_obj: AssistantBudgetSettlement | None = None,
@@ -1738,23 +1752,70 @@ def stream_private_chat_message(
             'settlement': settlement_obj.to_dict() if settlement_obj is not None else None,
         }
 
-    active_budget = budget if budget is not None else AssistantBudget(state_dir)
-    reservation: AssistantBudgetReservation | None = None
-    pricing: ResolvedRequestPricing | None = None
-    streamed_parts: list[str] = []
-    user_created_at = now()
-
-    # Track prepared/local values so cancellation after dispatch can still persist accurately.
-    prepared_text = clean_message
-    local_user_content = clean_message
-    user_outgoing_meta: dict[str, Any] | None = None
-    user_restore_map_compact: dict[str, str] | None = None
-    history_provider_updates: dict[str, str] = {}
-    provider_id = str(raw_cfg['provider'])
-    requested_model_id = ''
-    level_label = 'Everyday'
-
     try:
+        chat_meta, history_entries, next_placeholder_num, conversation_restore = _load_provider_history(
+            lib, clean_chat_id
+        )
+        raw_cfg = read_assistant_config(state_dir)
+        provider_id = str(raw_cfg['provider'])
+        target_level = (
+            validate_chat_level(level, cfg=raw_cfg)
+            if level is not None and str(level).strip()
+            else validate_chat_level(chat_meta['level'], cfg=raw_cfg)
+        )
+        fingerprint = _request_fingerprint(
+            clean_chat_id,
+            clean_message,
+            target_level,
+            outgoing_decision=normalized_decision,
+            match_decisions=normalized_match_decisions,
+        )
+
+        # Idempotent replay check (serialized under active_req ownership).
+        replayed = _lookup_existing_request_turns(lib, clean_chat_id, clean_req_id, fingerprint)
+        if replayed is not None:
+            user_turn, asst_turn = replayed
+            meter = assistant_budget_meter(lib)
+            if asst_turn.get('status') == 'stopped':
+                yield {
+                    'type': 'stopped',
+                    'dispatched': True,
+                    'replayed': True,
+                    'request_id': clean_req_id,
+                    'message': 'Stopped early. Budget settlement was already recorded for this request.',
+                    'chat': get_private_chat(lib, clean_chat_id),
+                    'user_turn': user_turn,
+                    'assistant_turn': asst_turn,
+                    'budget': meter,
+                    'settlement': None,
+                }
+                return
+            yield {
+                'type': 'done',
+                'replayed': True,
+                'request_id': clean_req_id,
+                'chat': get_private_chat(lib, clean_chat_id),
+                'user_turn': user_turn,
+                'assistant_turn': asst_turn,
+                'budget': meter,
+                'settlement': None,
+            }
+            return
+
+        # Check whether this request_id already hit the budget ledger without saving turns
+        # (for example, a prior provider timeout or network failure).
+        prior_ledger_outcome, next_attempt = _inspect_prior_ledger_request(state_dir, clean_req_id)
+        budget_request_id = clean_req_id
+        if prior_ledger_outcome == 'released':
+            # Prior attempt failed cleanly before billing ($0); derive a bounded retry ledger ID.
+            budget_request_id = f'{_retry_ledger_prefix(clean_req_id)}{next_attempt}'
+        elif prior_ledger_outcome == 'uncertain':
+            raise PrivateChatConflictError(
+                'The previous attempt for this message did not finish and retained its conservative '
+                'budget reservation. Send again to start a new attempt.',
+                code='previous_attempt_uncertain',
+            )
+
         if _is_cancelled():
             yield _stopped_pre_dispatch_event()
             return
@@ -1852,6 +1913,17 @@ def stream_private_chat_message(
                     raise OutgoingCheckError(
                         f"Unknown match_id(s) in match_decisions: {', '.join(unknown_ids)}."
                     )
+                if normalized_decision is None:
+                    missing_ids = [
+                        str(m['match_id'])
+                        for m in combined_prompt_matches
+                        if str(m['match_id']) not in normalized_match_decisions
+                    ]
+                    if missing_ids:
+                        raise OutgoingCheckBypassProhibitedError(
+                            'Every matched Local only span must be either withheld or removed '
+                            f"(unhandled: {', '.join(missing_ids)})."
+                        )
 
             cursor_placeholder = next_placeholder_num
             total_withheld = 0
@@ -1877,7 +1949,12 @@ def stream_private_chat_message(
                     match_decisions=h_match_decisions,
                     min_placeholder_number=cursor_placeholder,
                 )
-                sanitized_h = str(applied_h['prepared_text'] or '').strip()
+                if applied_h['action_required'] or applied_h['prepared_text'] is None:
+                    raise OutgoingCheckBypassProhibitedError(
+                        'Every matched Local only span in earlier conversation turns must be either '
+                        'withheld or removed before sending.'
+                    )
+                sanitized_h = str(applied_h['prepared_text']).strip()
                 if not sanitized_h:
                     sanitized_h = '[Earlier turn text removed before sending]'
                 outbound_history[hist_idx] = ChatMessage(role=hist_msg.role, content=sanitized_h)
@@ -2011,7 +2088,7 @@ def stream_private_chat_message(
             cfg,
             active_settings_model,
             completion_request,
-            request_id=clean_req_id,
+            request_id=budget_request_id,
             before_reserve=_recheck_under_lock,
         )
 
@@ -2079,14 +2156,26 @@ def stream_private_chat_message(
             worker = threading.Thread(target=stream_ctx.run, args=(_run_stream_worker,), daemon=True)
             worker.start()
             announced_receiving = False
+            cancelled_at: float | None = None
             while True:
-                if _is_cancelled() and not active_req.cancel_event.is_set():
-                    active_req.cancel()
+                if _is_cancelled():
+                    if not active_req.cancel_event.is_set():
+                        active_req.cancel()
+                    if cancelled_at is None:
+                        cancelled_at = time.monotonic()
                 try:
                     ev_kind, ev_val = event_q.get(timeout=0.05)
                 except queue.Empty:
                     if not worker.is_alive():
                         break
+                    if cancelled_at is not None and (time.monotonic() - cancelled_at) >= 0.25:
+                        raise ChatRequestCancelledError(
+                            'Stopped while waiting for the assistant reply.',
+                            dispatched=True,
+                            partial_text=''.join(streamed_parts),
+                            usage=None,
+                            reported_model=requested_model_id,
+                        )
                     continue
                 if ev_kind == 'delta':
                     streamed_parts.append(ev_val)
@@ -2106,7 +2195,7 @@ def stream_private_chat_message(
                     if isinstance(ev_val, Exception):
                         raise ev_val
                     raise RuntimeError('Provider stream stopped unexpectedly.') from ev_val
-            worker.join(timeout=1.0)
+            worker.join(timeout=0.5)
         else:
             result_box: dict[str, Any] = {}
             done_evt = threading.Event()

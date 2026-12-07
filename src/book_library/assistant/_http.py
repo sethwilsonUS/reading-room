@@ -343,6 +343,15 @@ def iter_sse_events(
     """
     if cancel_event is not None and cancel_event.is_set():
         raise StreamCancelledSignal()
+
+    def _close_client() -> None:
+        try:
+            client.close()
+        except Exception:
+            pass
+
+    if register_close_hook is not None:
+        register_close_hook(_close_client)
     try:
         with client.stream(
             method,
