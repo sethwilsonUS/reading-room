@@ -409,6 +409,10 @@ def install_ui_routes(app: FastAPI, bundle_dir: Path) -> None:
             ("/api/projects/{project_id}/studio/latest-download", "get"),
             ("/api/projects/{project_id}/studio/check-quotations", "post"),
             ("/api/projects/{project_id}/studio/snapshot", "post"),
+            ("/api/outgoing-check/check", "post"),
+            ("/api/outgoing-check/prepare", "post"),
+            ("/api/outgoing-check/restore", "post"),
+            ("/api/projects/{project_id}/outgoing-check/events", "post"),
             ("/api/intake/provenance", "get"),
             ("/api/intake/provenance/{work_id}", "post"),
         ):

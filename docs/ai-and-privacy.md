@@ -68,7 +68,15 @@ The shared checkpoint (`agent_checkpoint.py` and `passage_pointers.py`) also sup
 - **External AI allowed size limits:** In pointer-only mode, **External AI allowed** sources are returned in full within documented per-request bounds: at most **12,000 characters** and **40 blocks** per `read` or `read-unit` call (preserving explicit continuation when permitted), and at most **2,000 characters per hit** / **16,000 characters total** across multi-result queries such as `search`.
 - **Project AI policy narrowing:** Project AI policy can narrow either case — for example, `require_local_only` reduces **External AI allowed** results to pointer-only as well, and `max_excerpt_chars` / `max_excerpt_blocks` tighten **External AI allowed** bounds and disable continuation — and never broadens **Local only**.
 
-The in-app assistant interface, provider adapters, and outgoing draft quotation checks are planned in follow-up work; pointer-only mode currently establishes the single checkpoint enforcement layer underneath them.
+The in-app assistant chat and Check & Proofread Studio interfaces are planned in follow-up work; pointer-only mode currently establishes the single checkpoint enforcement layer underneath them.
+
+### Outgoing-text check and withheld quotations
+
+The local outgoing-text check service and HTTP API (`/api/outgoing-check/check`, `/api/outgoing-check/prepare`, `/api/outgoing-check/restore`, and `/api/projects/{project_id}/outgoing-check/events`) prepare the safeguard described in [ADR 0018](adr/0018-local-only-text-never-sent-by-reading-room.md) for the planned in-app assistant chat and Check & Proofread Studio (those interactive screens are not yet available). Before author-supplied text—chat messages, work notes supplied as context, or `.docx` (body and footnotes), `.md`, and `.txt` drafts—leaves the computer, the check compares it locally against indexed **Local only** source text using the quotation-matching engine's normalization and locator ladder.
+
+- **Explicit choice, no bypass:** Each match reports its source, citation locator, and span in the author's supplied text without adding any wording from the **Local only** source. The author must either remove the matched text or withhold it before sending; there is no "send anyway" option.
+- **Withheld quotations and local restore:** Withholding replaces each matched span with a numbered placeholder such as `[Quotation 1, kept on this computer]` and produces a local restore map so returned text and structured proposals (including proposals referencing character positions) round-trip locally. Events (`outgoing_check_match_found`, `outgoing_text_removed`, and `outgoing_text_withheld`) can be recorded in a project work record without storing **Local only** source wording.
+- **Plain scope:** The outgoing-text check covers **indexed sources only**—specifically books marked **Local only** that are present in the local exact index. Books outside the library, books not yet indexed by `sync`, and **External AI allowed** sources are not flagged. It matches **quotation-length exact and near-exact passages, not paraphrase**, summary, or short ordinary phrases, and withholding protects restricted text rather than verifying quotation accuracy.
 
 ## Configure credentials
 
