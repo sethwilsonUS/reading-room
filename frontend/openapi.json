@@ -4746,6 +4746,26 @@
                     ],
                     "title": "Total Match Count"
                   },
+                  "handled_count": {
+                    "anyOf": [
+                      {
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Handled Count"
+                  },
+                  "matches_truncated": {
+                    "default": false,
+                    "title": "Matches Truncated",
+                    "type": "boolean"
+                  },
+                  "receipt": {
+                    "title": "Receipt",
+                    "type": "string"
+                  },
                   "request_id": {
                     "anyOf": [
                       {
@@ -4766,7 +4786,8 @@
                 "required": [
                   "event_type",
                   "check_id",
-                  "matches"
+                  "matches",
+                  "receipt"
                 ],
                 "title": "OutgoingEventRecordRequest",
                 "type": "object"
@@ -60930,6 +60951,32 @@
         "title": "MetadataPage",
         "type": "object"
       },
+      "OutgoingAdditionalSource": {
+        "properties": {
+          "source": {
+            "$ref": "#/components/schemas/OutgoingMatchSource"
+          },
+          "locator": {
+            "$ref": "#/components/schemas/OutgoingMatchLocator"
+          },
+          "span_start": {
+            "type": "integer",
+            "title": "Span Start"
+          },
+          "span_end": {
+            "type": "integer",
+            "title": "Span End"
+          }
+        },
+        "type": "object",
+        "required": [
+          "source",
+          "locator",
+          "span_start",
+          "span_end"
+        ],
+        "title": "OutgoingAdditionalSource"
+      },
       "OutgoingAlteredPlaceholder": {
         "properties": {
           "path": {
@@ -61104,9 +61151,19 @@
             "type": "integer",
             "title": "Unindexed Local Only Work Count"
           },
+          "stale_local_only_work_count": {
+            "type": "integer",
+            "title": "Stale Local Only Work Count",
+            "default": 0
+          },
           "index_available": {
             "type": "boolean",
             "title": "Index Available"
+          },
+          "incomplete": {
+            "type": "boolean",
+            "title": "Incomplete",
+            "default": false
           },
           "matches_paraphrase": {
             "type": "boolean",
@@ -61168,6 +61225,17 @@
             },
             "type": "object",
             "title": "Details"
+          },
+          "receipt": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Receipt"
           }
         },
         "type": "object",
@@ -61280,6 +61348,13 @@
           "locator": {
             "$ref": "#/components/schemas/OutgoingMatchLocator"
           },
+          "additional_sources": {
+            "items": {
+              "$ref": "#/components/schemas/OutgoingAdditionalSource"
+            },
+            "type": "array",
+            "title": "Additional Sources"
+          },
           "span": {
             "$ref": "#/components/schemas/OutgoingMatchSpan"
           }
@@ -61360,6 +61435,21 @@
           "author": {
             "type": "string",
             "title": "Author"
+          },
+          "editors": {
+            "type": "string",
+            "title": "Editors",
+            "default": ""
+          },
+          "contributor_role": {
+            "type": "string",
+            "enum": [
+              "author",
+              "editor",
+              "unknown"
+            ],
+            "title": "Contributor Role",
+            "default": "author"
           },
           "section_id": {
             "type": "string",

@@ -238,6 +238,25 @@ _OUTGOING_CHECK_FORBIDDEN_TEXT_KEYS: frozenset[str] = frozenset({
     'matched_text',
     'original_text',
 })
+_OUTGOING_CHECK_ALLOWED_POINTER_KEYS: frozenset[str] = frozenset({
+    'match_id',
+    'work_id',
+    'work_title',
+    'section_id',
+    'section_title',
+    'passage_id',
+    'locator',
+    'locator_rung',
+    'area',
+    'draft_location',
+    'match_kind',
+    'span_start',
+    'span_end',
+    'matched_text_sha256',
+    'action',
+    'placeholder',
+})
+_OUTGOING_CHECK_PLACEHOLDER_RE = re.compile(r'^\[Quotation [1-9][0-9]*, kept on this computer\]$')
 
 PRE_SUBMISSION_FINDING_KINDS: tuple[str, ...] = (
     'proofread_ambiguous_edit',
@@ -784,26 +803,62 @@ def validate_entry_semantics(
             if raw_decision != 'remove':
                 raise ValueError("An outgoing_text_removed entry must specify details.decision='remove'.")
             raw_handled = payload.get('handled_count')
-            if not is_strict_int(raw_handled) or raw_handled < 1:
-                raise ValueError('An outgoing_text_removed entry requires a positive integer details.handled_count.')
+            if not is_strict_int(raw_handled) or raw_handled < 1 or raw_handled > raw_match_count:
+                raise ValueError(
+                    'An outgoing_text_removed entry requires details.handled_count between 1 and details.match_count.'
+                )
         elif entry_type == 'outgoing_text_withheld':
             if raw_decision != 'withhold':
                 raise ValueError("An outgoing_text_withheld entry must specify details.decision='withhold'.")
             raw_handled = payload.get('handled_count')
-            if not is_strict_int(raw_handled) or raw_handled < 1:
-                raise ValueError('An outgoing_text_withheld entry requires a positive integer details.handled_count.')
+            if not is_strict_int(raw_handled) or raw_handled < 1 or raw_handled > raw_match_count:
+                raise ValueError(
+                    'An outgoing_text_withheld entry requires details.handled_count between 1 and details.match_count.'
+                )
         raw_matches = payload.get('matches')
-        if raw_matches is not None:
-            if not isinstance(raw_matches, list):
-                raise ValueError('Outgoing-check entry details.matches must be a list.')
-            for item in raw_matches:
-                if not isinstance(item, dict):
-                    raise ValueError('Each outgoing-check match pointer must be a JSON object.')
-                for bad_key in sorted(_OUTGOING_CHECK_FORBIDDEN_TEXT_KEYS):
-                    if bad_key in item:
-                        raise ValueError(
-                            f'Outgoing-check match pointer cannot store raw text field {bad_key!r}.'
-                        )
+        if not isinstance(raw_matches, list) or len(raw_matches) == 0:
+            raise ValueError('Outgoing-check entry requires a non-empty details.matches pointer list.')
+        expected_action = (
+            'removed' if entry_type == 'outgoing_text_removed' else
+            'withheld' if entry_type == 'outgoing_text_withheld' else
+            None
+        )
+        for item in raw_matches:
+            if not isinstance(item, dict):
+                raise ValueError('Each outgoing-check match pointer must be a flat JSON object.')
+            for bad_key in sorted(_OUTGOING_CHECK_FORBIDDEN_TEXT_KEYS):
+                if bad_key in item:
+                    raise ValueError(
+                        f'Outgoing-check match pointer cannot store raw text field {bad_key!r}.'
+                    )
+            unknown_keys = sorted(set(item.keys()) - _OUTGOING_CHECK_ALLOWED_POINTER_KEYS)
+            if unknown_keys:
+                raise ValueError(
+                    f"Outgoing-check match pointer contains unsupported field(s): {', '.join(unknown_keys)}."
+                )
+            for k, v in item.items():
+                if isinstance(v, (dict, list)):
+                    raise ValueError(f'Outgoing-check match pointer field {k!r} cannot be nested.')
+            validate_identifier(item.get('match_id'), 'match')
+            validate_identifier(item.get('work_id'), 'work')
+            validate_identifier(item.get('passage_id'), 'passage')
+            if 'span_start' in item or 'span_end' in item:
+                sp_s = item.get('span_start')
+                sp_e = item.get('span_end')
+                if not is_strict_int(sp_s) or not is_strict_int(sp_e) or sp_s < 0 or sp_e <= sp_s:
+                    raise ValueError('Outgoing-check match pointer span_start/span_end must satisfy 0 <= start < end.')
+            if 'matched_text_sha256' in item:
+                validate_hex64(item.get('matched_text_sha256'), 'Matched span SHA-256')
+            if expected_action is None:
+                if item.get('action') is not None:
+                    raise ValueError('Outgoing-check match_found pointer cannot specify action.')
+            else:
+                if item.get('action') != expected_action:
+                    raise ValueError(f'Outgoing-check pointer action must be {expected_action!r}.')
+            if 'placeholder' in item:
+                ph_val = item.get('placeholder')
+                if expected_action != 'withheld' or not isinstance(ph_val, str) or not _OUTGOING_CHECK_PLACEHOLDER_RE.fullmatch(ph_val):
+                    raise ValueError('Outgoing-check pointer placeholder is only valid for withheld matches.')
 
 
 def validate_line(value: Any, label: str, *, maximum: int, required: bool = False) -> str:

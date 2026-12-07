@@ -137,7 +137,11 @@ def _decode_optional_draft_bytes(
         raw_bytes = base64.b64decode(draft_base64, validate=True)
     except (binascii.Error, ValueError):
         raise HTTPException(400, 'The uploaded draft could not be decoded.') from None
-    is_docx = fmt == 'docx' or filename.lower().endswith('.docx') or raw_bytes.startswith(b'PK\x03\x04')
+    clean_fmt = (fmt or '').strip().lower()
+    is_docx = clean_fmt == 'docx' or (
+        clean_fmt in ('', 'auto')
+        and (filename.lower().endswith('.docx') or raw_bytes.startswith(b'PK\x03\x04'))
+    )
     limit = MAX_DOCX_BYTES if is_docx else MAX_TEXT_DRAFT_BYTES
     if len(raw_bytes) > limit:
         raise HTTPException(413, f'The submitted draft exceeds the {limit:,}-byte safety limit.')
@@ -322,7 +326,11 @@ def register_outgoing_check_routes(app, library, call, identifier) -> None:
                 input_kind=payload.input_kind,
                 matches=payload.matches,
                 total_match_count=payload.total_match_count,
+                handled_count=payload.handled_count,
+                matches_truncated=payload.matches_truncated,
                 draft_name=payload.draft_name,
+                receipt=payload.receipt,
+                require_receipt=True,
                 request_id=payload.request_id,
                 producer='reading_room_ui',
                 require_enabled=payload.require_enabled,

@@ -25,14 +25,17 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import difflib
 import hashlib
+import hmac
+import itertools
 import json
-import re
 from pathlib import Path
+import re
+import secrets
 import sqlite3
 from typing import Any
 import unicodedata
 
-from . import ai_permissions, block_records, citations, quotation_check
+from . import ai_permissions, block_records, citations, exact_index, quotation_check
 from .ai_permissions import ExternalAIProhibitedError, _safe_error_detail
 from .ai_policy import (
     MAX_JSON_DEPTH,
@@ -65,7 +68,7 @@ EVENT_TEXT_REMOVED = 'outgoing_text_removed'
 EVENT_TEXT_WITHHELD = 'outgoing_text_withheld'
 
 PLACEHOLDER_RE = re.compile(r'\[Quotation (\d+), kept on this computer\]')
-_SUSPICIOUS_PLACEHOLDER_RE = re.compile(r'\[Quotation[^\]]{0,80}\]', re.I)
+_SUSPICIOUS_PLACEHOLDER_RE = re.compile(r'\[Quotation\s+\d+[^\]\n]{0,80}(?:\]|$)|\[Quotation[^\]\n]{1,80}\]', re.I)
 
 # Tuned quotation-length thresholds so ordinary phrases and paraphrases do not
 # false-trigger while exact and near-exact quotations are reliably caught.
@@ -82,12 +85,16 @@ MIN_NEAR_EXACT_CONTIGUOUS_RUN = 3
 
 MAX_OUTGOING_MATCHES = 2_000
 MAX_EVENT_MATCH_POINTERS = 100
-MAX_BRACKET_WORDS = 6
+MAX_OUTGOING_DRAFT_NAME = 300
+MAX_BRACKET_WORDS = 4
+MAX_RESTORED_OUTPUT_CHARS = 10 * 1024 * 1024
 _BOUNDARY_TYPO_MIN_RATIO = 0.75
 _INTERIOR_TYPO_MIN_RATIO = 0.72
-_FTS_WINDOW_WORDS = 28
-_FTS_WINDOW_STEP = 18
-_FTS_PER_SHARD_LIMIT = 25
+_FTS_PHRASE_BATCH_SIZE = 16
+_FTS_PROBE_BATCH_SIZE = 48
+_FTS_MAX_CANDIDATES_PER_SHARD = 5_000
+_FTS_MAX_TOTAL_CANDIDATES = 20_000
+_CROSS_PASSAGE_LOOKBACK_BLOCKS = 3
 _CROSS_PASSAGE_LOOKAHEAD_BLOCKS = 6
 
 SCOPE_NOTE = (
@@ -95,6 +102,12 @@ SCOPE_NOTE = (
     'near-exact matches, not paraphrase or unindexed books. Withholding protects '
     'restricted text; it does not verify quotation accuracy.'
 )
+
+# Process-scoped HMAC key binding server-emitted outgoing-check event receipts to
+# actual check/prepare executions on a library without mutating disk during checks.
+_EVENT_RECEIPT_KEY = secrets.token_bytes(32)
+_RECEIPT_PREFIX = 'ogcr1.'
+_RECEIPT_RE = re.compile(r'^ogcr1\.[a-f0-9]{64}$')
 
 # Expanded function-word set used strictly for the distinctive-content-word
 # threshold so common English and academic boilerplate phrases do not trigger.
@@ -126,6 +139,14 @@ _DASH_TRANSLATION = str.maketrans({
     '\u2015': '-',
     '\u2212': '-',
 })
+_LIGATURE_SUBS: tuple[tuple[str, str], ...] = (
+    ('ffi', '\ufb03'),
+    ('ffl', '\ufb04'),
+    ('fi', '\ufb01'),
+    ('fl', '\ufb02'),
+    ('ff', '\ufb00'),
+)
+_EOL_RE = re.compile(r'\r\n|\r|\n')
 _INPUT_CHUNK_RE = re.compile(
     r'\[\^[A-Za-z0-9_-]+\]'
     r'|\[\s*(?:\.\s*\.\s*\.|…)\s*\]'
@@ -139,8 +160,17 @@ _MD_FOOTNOTE_DEF_RE = re.compile(r'^\[\^([A-Za-z0-9_-]+)\]:[ \t]*')
 _MD_FENCE_RE = re.compile(r'^[ \t]*(```+|~~~+)')
 _MD_HEADING_RE = re.compile(r'^[ \t]*#{1,6}[ \t]+')
 _MD_ESCAPE_RE = re.compile(r'\\([\\`*_{}\[\]()#+\-.!>])')
+_MD_LINK_TARGET_RE = re.compile(r'\([^\s()]*\)')
+_MD_LINK_REF_RE = re.compile(r'\[[^\[\]\n]{0,120}\]')
 _PLAIN_NOTE_HEADER_RE = re.compile(r'^[ \t]*(?:footnotes|endnotes|notes)[ \t]*:?[ \t]*$', re.I)
 _PLAIN_NOTE_DEF_RE = re.compile(r'^[ \t]*(?:\[\^?([A-Za-z0-9_-]+)\]|\^([A-Za-z0-9_-]+)[:.]?|(\d+)\.)[ \t]+(.+)$')
+_STRUCTURAL_HEADING_PREFIX_RE = re.compile(
+    r'^(?:chapter|chap\.?|part|section|sec\.?|book|appendix|introduction|preface|'
+    r'foreword|afterword|conclusion|epilogue|prologue|act|scene|canto|psalm|'
+    r'letter|sermon|homily|unit|lesson|week|lecture|essay|article|notes|bibliography)\b',
+    re.I,
+)
+_BODY_FLOW_AREAS: frozenset[str] = frozenset({'text', 'heading', 'body', 'blockquote'})
 
 
 class OutgoingCheckError(ValueError):
@@ -152,7 +182,7 @@ class OutgoingCheckBypassProhibitedError(OutgoingCheckError):
 
 
 class OutgoingCheckPermissionError(ExternalAIProhibitedError):
-    """Raised when Local only source permissions cannot be verified safely."""
+    """Raised when Local only source permissions or local index cannot be verified safely."""
 
 
 def format_placeholder(number: int) -> str:
@@ -186,7 +216,6 @@ def _normalize_word_token(raw: str, *, markdown: bool = False) -> str:
         cleaned = _MD_ESCAPE_RE.sub(r'\1', cleaned)
         cleaned = cleaned.strip('*_`')
     cleaned = cleaned.translate(_DASH_TRANSLATION)
-    # Strip outer edge punctuation consistently with quotation_check._strip_edge_punct
     cleaned = quotation_check._strip_edge_punct(cleaned).strip('*_`~<>[]{}')
     return cleaned
 
@@ -235,6 +264,14 @@ def _trim_token_span(raw: str, start: int, end: int, *, markdown: bool = False) 
     return s, e
 
 
+def _row_str(row: Any, key: str, default: str = '') -> str:
+    try:
+        val = row[key]
+    except (KeyError, IndexError, TypeError):
+        return default
+    return str(val or '')
+
+
 @dataclass(frozen=True)
 class _OutgoingSegment:
     area: str  # 'text' | 'heading' | 'body' | 'blockquote' | 'footnote' | 'endnote'
@@ -263,12 +300,20 @@ class _InputToken:
     norm: str
     fold: str
     is_content: bool
-    char_start: int
-    char_end: int
+    char_start: int  # Global offset in extracted_text
+    char_end: int  # Global offset in extracted_text
+    segment_idx: int = 0
     prefix_bracket: str = ''
     suffix_bracket: str = ''
     base_fold: str = ''
     bracket_word_count: int = 0
+
+
+@dataclass(frozen=True)
+class _ScanRun:
+    tokens: tuple[_InputToken, ...]
+    content_set: frozenset[str]
+    has_brackets: bool
 
 
 @dataclass(frozen=True)
@@ -324,7 +369,7 @@ def _detect_format(
 
 
 def _extract_docx_outgoing(raw_bytes: bytes, *, draft_name: str, input_kind: str) -> _ExtractedOutgoingDoc:
-    """Extract .docx headings, body paragraphs, tables, footnotes, and endnotes safely."""
+    """Extract .docx headings, body paragraphs, tables, and referenced footnotes/endnotes safely."""
     try:
         with quotation_check._SafeDocxPackage(raw_bytes) as pkg:
             quotation_check._require('word/document.xml' in pkg.names, 'Missing word/document.xml in DOCX draft.')
@@ -337,15 +382,22 @@ def _extract_docx_outgoing(raw_bytes: bytes, *, draft_name: str, input_kind: str
             doc_rels = pkg.relationships('word/document.xml')
 
             raw_parts: list[tuple[str, int, str | None, str, str]] = []
+            referenced_notes: set[tuple[str, str]] = set()
             body_idx = 0
             heading_idx = 0
+
+            def record_refs(nrefs: Sequence[tuple[int, str, str]]) -> None:
+                for _pos, ntype, nid in nrefs:
+                    if ntype in ('footnote', 'endnote') and nid:
+                        referenced_notes.add((ntype, nid))
 
             def walk_body(node: Any) -> None:
                 nonlocal body_idx, heading_idx
                 for child in node:
                     if child.tag == quotation_check._W + 'p':
                         level, _label, is_quote = quotation_check._docx_paragraph_style(child, styles)
-                        raw_text, _nrefs, _zot = quotation_check._extract_docx_paragraph_runs(child, doc_rels)
+                        raw_text, nrefs, _zot = quotation_check._extract_docx_paragraph_runs(child, doc_rels)
+                        record_refs(nrefs)
                         cleaned = raw_text.strip()
                         if not cleaned:
                             continue
@@ -357,26 +409,21 @@ def _extract_docx_outgoing(raw_bytes: bytes, *, draft_name: str, input_kind: str
                             area = 'blockquote' if is_quote else 'body'
                             loc = f'Body, blockquote paragraph {body_idx}' if is_quote else f'Body, paragraph {body_idx}'
                             raw_parts.append((area, body_idx, None, loc, cleaned))
-                    elif child.tag == quotation_check._W + 'tbl':
-                        for para in child.iter(quotation_check._W + 'p'):
-                            _level, _label, is_quote = quotation_check._docx_paragraph_style(para, styles)
-                            raw_text, _nrefs, _zot = quotation_check._extract_docx_paragraph_runs(para, doc_rels)
-                            cleaned = raw_text.strip()
-                            if cleaned:
-                                body_idx += 1
-                                area = 'blockquote' if is_quote else 'body'
-                                loc = f'Body, blockquote paragraph {body_idx}' if is_quote else f'Body, paragraph {body_idx}'
-                                raw_parts.append((area, body_idx, None, loc, cleaned))
                     elif child.tag not in (
                         quotation_check._W + 'sectPr',
                         quotation_check._W + 'del',
                         quotation_check._W + 'moveFrom',
+                        quotation_check._W + 'tblPr',
+                        quotation_check._W + 'tblGrid',
+                        quotation_check._W + 'trPr',
+                        quotation_check._W + 'tcPr',
                     ):
                         walk_body(child)
 
             walk_body(body)
 
-            notes_list: list[tuple[tuple[int, int, str], str, str, str]] = []
+            # Parse all normal notes, then retain strictly those reachable from visible body refs
+            parsed_notes: dict[tuple[str, str], tuple[str, list[tuple[str, str]]]] = {}
             for note_type in ('footnote', 'endnote'):
                 member = f'word/{note_type}s.xml'
                 if member not in pkg.names:
@@ -390,15 +437,45 @@ def _extract_docx_outgoing(raw_bytes: bytes, *, draft_name: str, input_kind: str
                     if not nid:
                         continue
                     chunks: list[str] = []
-                    for para in note_el.findall('.//' + quotation_check._W + 'p'):
-                        ptxt, _nrefs, _pzot = quotation_check._extract_docx_paragraph_runs(para, note_rels)
-                        cleaned = ptxt.strip()
-                        if cleaned:
-                            chunks.append(cleaned)
+                    nested_refs: list[tuple[str, str]] = []
+
+                    def walk_note(el: Any) -> None:
+                        for nchild in el:
+                            if nchild.tag in (quotation_check._W + 'del', quotation_check._W + 'moveFrom'):
+                                continue
+                            if nchild.tag == quotation_check._W + 'p':
+                                ptxt, p_nrefs, _pzot = quotation_check._extract_docx_paragraph_runs(nchild, note_rels)
+                                for _p, nt, ref_id in p_nrefs:
+                                    if nt in ('footnote', 'endnote') and ref_id:
+                                        nested_refs.append((nt, ref_id))
+                                cleaned = ptxt.strip()
+                                if cleaned:
+                                    chunks.append(cleaned)
+                            else:
+                                walk_note(nchild)
+
+                    walk_note(note_el)
                     note_text = '\n'.join(chunks).strip()
                     if note_text:
-                        sort_key = (0 if note_type == 'footnote' else 1, int(nid) if nid.isdigit() else 999999, nid)
-                        notes_list.append((sort_key, note_type, nid, note_text))
+                        parsed_notes[(note_type, nid)] = (note_text, nested_refs)
+
+            # Transitively include only notes reachable from visible body references
+            included_keys: set[tuple[str, str]] = set()
+            frontier = list(referenced_notes)
+            while frontier:
+                key = frontier.pop()
+                if key in included_keys or key not in parsed_notes:
+                    continue
+                included_keys.add(key)
+                for nested in parsed_notes[key][1]:
+                    if nested not in included_keys:
+                        frontier.append(nested)
+
+            notes_list: list[tuple[tuple[int, int, str], str, str, str]] = []
+            for note_type, nid in included_keys:
+                note_text = parsed_notes[(note_type, nid)][0]
+                sort_key = (0 if note_type == 'footnote' else 1, int(nid) if nid.isdigit() else 999999, nid)
+                notes_list.append((sort_key, note_type, nid, note_text))
             notes_list.sort(key=lambda item: item[0])
     except quotation_check.QuotationCheckError as exc:
         raise OutgoingCheckError(str(exc)) from None
@@ -460,24 +537,15 @@ def _extract_docx_outgoing(raw_bytes: bytes, *, draft_name: str, input_kind: str
 
 
 def _iter_lines_with_offsets(text: str) -> list[tuple[str, int, int]]:
-    """Return `(line_without_eol, start, end)` preserving exact offsets for LF/CRLF/CR."""
+    """Return `(line_without_eol, start, end)` in a single O(N) pass preserving exact LF/CRLF/CR offsets."""
     lines: list[tuple[str, int, int]] = []
-    n = len(text)
     pos = 0
-    while pos < n:
-        nl = text.find('\n', pos)
-        cr = text.find('\r', pos)
-        if cr != -1 and (nl == -1 or cr < nl):
-            end = cr
-            next_pos = cr + 2 if (cr + 1 < n and text[cr + 1] == '\n') else cr + 1
-        elif nl != -1:
-            end = nl
-            next_pos = nl + 1
-        else:
-            end = n
-            next_pos = n
+    for m in _EOL_RE.finditer(text):
+        end = m.start()
         lines.append((text[pos:end], pos, end))
-        pos = next_pos
+        pos = m.end()
+    if pos < len(text):
+        lines.append((text[pos:], pos, len(text)))
     return lines
 
 
@@ -742,7 +810,6 @@ def _extract_plain_outgoing(
         buf_end = lend
     flush_para()
 
-    # For single-paragraph chat messages / work notes / plain text, keep the label crisp.
     if len(segments) == 1 and not note_lines and default_area == 'text':
         only = segments[0]
         segments[0] = _OutgoingSegment(
@@ -755,11 +822,15 @@ def _extract_plain_outgoing(
             end=only.end,
         )
 
-    # Parse trailing footnote/endnote lines with exact offsets
+    # Parse trailing footnote/endnote lines with exact offsets, ALSO scanning any
+    # unnumbered prose lines after a Notes/Footnotes/Endnotes heading so nothing is dropped.
     cur_nid: str | None = None
     cur_start: int = 0
     cur_end: int = 0
     note_count = 0
+    unnumbered_start: int | None = None
+    unnumbered_end: int = 0
+    unnumbered_idx = 0
 
     def flush_note() -> None:
         nonlocal cur_nid, cur_start, cur_end, note_count
@@ -782,21 +853,50 @@ def _extract_plain_outgoing(
         cur_start = 0
         cur_end = 0
 
+    def flush_unnumbered() -> None:
+        nonlocal unnumbered_start, unnumbered_end, unnumbered_idx
+        if unnumbered_start is not None and unnumbered_end > unnumbered_start:
+            slice_text = raw_text[unnumbered_start:unnumbered_end]
+            if slice_text.strip():
+                unnumbered_idx += 1
+                segments.append(
+                    _OutgoingSegment(
+                        area='footnote',
+                        index=unnumbered_idx,
+                        note_id=None,
+                        draft_location=f'Notes, paragraph {unnumbered_idx}',
+                        text=slice_text,
+                        start=unnumbered_start,
+                        end=unnumbered_end,
+                    )
+                )
+        unnumbered_start = None
+        unnumbered_end = 0
+
     for line, lstart, lend in note_lines:
         if not line.strip():
             flush_note()
+            flush_unnumbered()
             continue
         if _PLAIN_NOTE_HEADER_RE.fullmatch(line):
+            flush_note()
+            flush_unnumbered()
             continue
         m = _PLAIN_NOTE_DEF_RE.match(line)
         if m:
             flush_note()
+            flush_unnumbered()
             cur_nid = m.group(1) or m.group(2) or m.group(3)
             cur_start = lstart + m.start(4)
             cur_end = lend
         elif cur_nid is not None:
             cur_end = lend
+        else:
+            if unnumbered_start is None:
+                unnumbered_start = lstart
+            unnumbered_end = lend
     flush_note()
+    flush_unnumbered()
 
     return _ExtractedOutgoingDoc(
         input_kind=input_kind,
@@ -829,13 +929,18 @@ def extract_outgoing_document(
     if sources_provided > 1:
         raise OutgoingCheckError('Provide only one of text, raw_bytes, or file_path.')
 
-    clean_filename = validate_line(filename, 'Draft filename', maximum=300, required=False) if filename else ''
-    draft_name = clean_filename or (path_obj.name if path_obj is not None else (
+    clean_filename = (
+        validate_line(filename, 'Draft filename', maximum=MAX_OUTGOING_DRAFT_NAME, required=False)
+        if filename
+        else ''
+    )
+    fallback_path_name = path_obj.name[:MAX_OUTGOING_DRAFT_NAME] if path_obj is not None else ''
+    draft_name = clean_filename or fallback_path_name or (
         'Chat message' if input_kind == 'chat_message' else
         'Work note' if input_kind == 'work_note' else
         'Draft text' if input_kind == 'draft' else
         'Outgoing text'
-    ))
+    )
     detected_fmt = _detect_format(
         file_path=path_obj,
         raw_bytes=raw_bytes,
@@ -919,8 +1024,68 @@ def _iter_input_chunks(seg_text: str, *, markdown: bool) -> list[tuple[str, int,
     return chunks
 
 
-def _tokenize_input_segment(seg_text: str, *, markdown: bool = False) -> list[_InputToken]:
-    """Tokenize an outgoing segment while keeping exact character spans in `seg_text`."""
+def _emit_prose_word_tokens(
+    raw_text: str,
+    *,
+    base_offset: int,
+    segment_idx: int,
+    markdown: bool,
+    out: list[_InputToken],
+) -> None:
+    """Tokenize plain prose (such as Markdown link labels or long bracketed text) into word tokens."""
+    for m in _SRC_CHUNK_RE.finditer(raw_text):
+        chunk = m.group(0)
+        cstart = base_offset + m.start()
+        cend = base_offset + m.end()
+        if '--' in chunk:
+            sub_pos = 0
+            for part in re.split(r'(--+)', chunk):
+                part_len = len(part)
+                if part and not part.startswith('-'):
+                    w_norm = _normalize_word_token(part, markdown=markdown)
+                    if w_norm:
+                        fold = w_norm.casefold()
+                        ts, te = _trim_token_span(part, cstart + sub_pos, cstart + sub_pos + part_len, markdown=markdown)
+                        out.append(
+                            _InputToken(
+                                kind='word',
+                                raw=part,
+                                norm=w_norm,
+                                fold=fold,
+                                is_content=_is_content_word(fold),
+                                char_start=ts,
+                                char_end=te,
+                                segment_idx=segment_idx,
+                            )
+                        )
+                sub_pos += part_len
+            continue
+        w_norm = _normalize_word_token(chunk, markdown=markdown)
+        if w_norm:
+            fold = w_norm.casefold()
+            ts, te = _trim_token_span(chunk, cstart, cend, markdown=markdown)
+            out.append(
+                _InputToken(
+                    kind='word',
+                    raw=chunk,
+                    norm=w_norm,
+                    fold=fold,
+                    is_content=_is_content_word(fold),
+                    char_start=ts,
+                    char_end=te,
+                    segment_idx=segment_idx,
+                )
+            )
+
+
+def _tokenize_input_segment(
+    seg_text: str,
+    *,
+    base_offset: int = 0,
+    segment_idx: int = 0,
+    markdown: bool = False,
+) -> list[_InputToken]:
+    """Tokenize an outgoing segment while keeping exact global character spans."""
     raw_chunks = _iter_input_chunks(seg_text, markdown=markdown)
     tokens: list[_InputToken] = []
     i = 0
@@ -950,8 +1115,9 @@ def _tokenize_input_segment(seg_text: str, *, markdown: bool = False) -> list[_I
                     norm='...',
                     fold='...',
                     is_content=False,
-                    char_start=cstart,
-                    char_end=e_end,
+                    char_start=base_offset + cstart,
+                    char_end=base_offset + e_end,
+                    segment_idx=segment_idx,
                 )
             )
             i += 3
@@ -965,15 +1131,57 @@ def _tokenize_input_segment(seg_text: str, *, markdown: bool = False) -> list[_I
                     norm='...',
                     fold='...',
                     is_content=False,
-                    char_start=cstart,
-                    char_end=cend,
+                    char_start=base_offset + cstart,
+                    char_end=base_offset + cend,
+                    segment_idx=segment_idx,
                 )
             )
             i += 1
             continue
 
-        # Bracketed scholarly alterations: [C]opper, [the river], [sic]
+        # Square-bracket spans: Markdown links [label](url) / [label][ref] and long [...]
+        # (> MAX_BRACKET_WORDS) are tokenized as prose words so they never hide quotations;
+        # short scholarly brackets ([C]opper, [the], [sic]) remain scholarly alterations.
         if chunk.startswith('[') and chunk.endswith(']'):
+            is_md_inline_link = (
+                markdown
+                and i + 1 < n
+                and raw_chunks[i + 1][1] == cend
+                and bool(_MD_LINK_TARGET_RE.match(raw_chunks[i + 1][0]))
+            )
+            is_md_ref_link = (
+                markdown
+                and i + 1 < n
+                and raw_chunks[i + 1][1] == cend
+                and bool(_MD_LINK_REF_RE.fullmatch(raw_chunks[i + 1][0]))
+            )
+            if is_md_inline_link or is_md_ref_link:
+                _emit_prose_word_tokens(
+                    seg_text[cstart + 1 : cend - 1],
+                    base_offset=base_offset + cstart + 1,
+                    segment_idx=segment_idx,
+                    markdown=markdown,
+                    out=tokens,
+                )
+                if is_md_inline_link:
+                    # Skip the URL target (...) while preserving any trailing punctuation after ')'
+                    nxt_chunk, nxt_start, nxt_end = raw_chunks[i + 1]
+                    m_url = _MD_LINK_TARGET_RE.match(nxt_chunk)
+                    assert m_url is not None
+                    tail = nxt_chunk[m_url.end():]
+                    if tail:
+                        _emit_prose_word_tokens(
+                            tail,
+                            base_offset=base_offset + nxt_start + m_url.end(),
+                            segment_idx=segment_idx,
+                            markdown=markdown,
+                            out=tokens,
+                        )
+                    i += 2
+                else:
+                    i += 2
+                continue
+
             if (
                 i + 1 < n
                 and raw_chunks[i + 1][1] == cend
@@ -987,7 +1195,7 @@ def _tokenize_input_segment(seg_text: str, *, markdown: bool = False) -> list[_I
                 norm = _normalize_word_token(inner + nxt_chunk, markdown=markdown)
                 if norm:
                     fold = norm.casefold()
-                    ts, te = _trim_token_span(combined_raw, cstart, nend, markdown=markdown)
+                    ts, te = _trim_token_span(combined_raw, base_offset + cstart, base_offset + nend, markdown=markdown)
                     tokens.append(
                         _InputToken(
                             kind='affix_bracket',
@@ -997,16 +1205,30 @@ def _tokenize_input_segment(seg_text: str, *, markdown: bool = False) -> list[_I
                             is_content=_is_content_word(fold),
                             char_start=ts,
                             char_end=te,
+                            segment_idx=segment_idx,
                             prefix_bracket=inner,
                         )
                     )
                     i += 2
                     continue
+
+            inner_text = seg_text[cstart + 1 : cend - 1]
             inner_words = [
                 _normalize_word_token(w, markdown=markdown)
-                for w in chunk[1:-1].split()
+                for w in inner_text.split()
             ]
             inner_words = [w for w in inner_words if w]
+            if len(inner_words) > MAX_BRACKET_WORDS:
+                _emit_prose_word_tokens(
+                    inner_text,
+                    base_offset=base_offset + cstart + 1,
+                    segment_idx=segment_idx,
+                    markdown=markdown,
+                    out=tokens,
+                )
+                i += 1
+                continue
+
             norm = ' '.join(inner_words)
             tokens.append(
                 _InputToken(
@@ -1015,8 +1237,9 @@ def _tokenize_input_segment(seg_text: str, *, markdown: bool = False) -> list[_I
                     norm=norm,
                     fold=norm.casefold(),
                     is_content=False,
-                    char_start=cstart,
-                    char_end=cend,
+                    char_start=base_offset + cstart,
+                    char_end=base_offset + cend,
+                    segment_idx=segment_idx,
                     bracket_word_count=len(inner_words),
                 )
             )
@@ -1036,9 +1259,9 @@ def _tokenize_input_segment(seg_text: str, *, markdown: bool = False) -> list[_I
             suffix = nxt_chunk[1:-1]
             base_norm = _normalize_word_token(chunk, markdown=markdown)
             full_norm = _normalize_word_token(chunk + suffix, markdown=markdown)
-            if base_norm and full_norm:
+            if base_norm and full_norm and len(suffix) <= 12:
                 combined_raw = seg_text[cstart:nend]
-                ts, te = _trim_token_span(combined_raw, cstart, nend, markdown=markdown)
+                ts, te = _trim_token_span(combined_raw, base_offset + cstart, base_offset + nend, markdown=markdown)
                 fold = full_norm.casefold()
                 base_fold = base_norm.casefold()
                 tokens.append(
@@ -1050,6 +1273,7 @@ def _tokenize_input_segment(seg_text: str, *, markdown: bool = False) -> list[_I
                         is_content=_is_content_word(fold) or _is_content_word(base_fold),
                         char_start=ts,
                         char_end=te,
+                        segment_idx=segment_idx,
                         suffix_bracket=suffix,
                         base_fold=base_fold,
                     )
@@ -1064,7 +1288,7 @@ def _tokenize_input_segment(seg_text: str, *, markdown: bool = False) -> list[_I
             w_norm = _normalize_word_token(word_part, markdown=markdown)
             if w_norm:
                 fold = w_norm.casefold()
-                ts, te = _trim_token_span(word_part, cstart, cend - ell_len, markdown=markdown)
+                ts, te = _trim_token_span(word_part, base_offset + cstart, base_offset + cend - ell_len, markdown=markdown)
                 tokens.append(
                     _InputToken(
                         kind='word',
@@ -1074,6 +1298,7 @@ def _tokenize_input_segment(seg_text: str, *, markdown: bool = False) -> list[_I
                         is_content=_is_content_word(fold),
                         char_start=ts,
                         char_end=te,
+                        segment_idx=segment_idx,
                     )
                 )
             tokens.append(
@@ -1083,8 +1308,9 @@ def _tokenize_input_segment(seg_text: str, *, markdown: bool = False) -> list[_I
                     norm='...',
                     fold='...',
                     is_content=False,
-                    char_start=cend - ell_len,
-                    char_end=cend,
+                    char_start=base_offset + cend - ell_len,
+                    char_end=base_offset + cend,
+                    segment_idx=segment_idx,
                 )
             )
             i += 1
@@ -1101,14 +1327,15 @@ def _tokenize_input_segment(seg_text: str, *, markdown: bool = False) -> list[_I
                     norm='...',
                     fold='...',
                     is_content=False,
-                    char_start=cstart,
-                    char_end=cstart + ell_len,
+                    char_start=base_offset + cstart,
+                    char_end=base_offset + cstart + ell_len,
+                    segment_idx=segment_idx,
                 )
             )
             w_norm = _normalize_word_token(word_part, markdown=markdown)
             if w_norm:
                 fold = w_norm.casefold()
-                ts, te = _trim_token_span(word_part, cstart + ell_len, cend, markdown=markdown)
+                ts, te = _trim_token_span(word_part, base_offset + cstart + ell_len, base_offset + cend, markdown=markdown)
                 tokens.append(
                     _InputToken(
                         kind='word',
@@ -1118,6 +1345,7 @@ def _tokenize_input_segment(seg_text: str, *, markdown: bool = False) -> list[_I
                         is_content=_is_content_word(fold),
                         char_start=ts,
                         char_end=te,
+                        segment_idx=segment_idx,
                     )
                 )
             i += 1
@@ -1132,7 +1360,12 @@ def _tokenize_input_segment(seg_text: str, *, markdown: bool = False) -> list[_I
                     w_norm = _normalize_word_token(part, markdown=markdown)
                     if w_norm:
                         fold = w_norm.casefold()
-                        ts, te = _trim_token_span(part, cstart + sub_pos, cstart + sub_pos + part_len, markdown=markdown)
+                        ts, te = _trim_token_span(
+                            part,
+                            base_offset + cstart + sub_pos,
+                            base_offset + cstart + sub_pos + part_len,
+                            markdown=markdown,
+                        )
                         tokens.append(
                             _InputToken(
                                 kind='word',
@@ -1142,6 +1375,7 @@ def _tokenize_input_segment(seg_text: str, *, markdown: bool = False) -> list[_I
                                 is_content=_is_content_word(fold),
                                 char_start=ts,
                                 char_end=te,
+                                segment_idx=segment_idx,
                             )
                         )
                 sub_pos += part_len
@@ -1151,7 +1385,7 @@ def _tokenize_input_segment(seg_text: str, *, markdown: bool = False) -> list[_I
         w_norm = _normalize_word_token(chunk, markdown=markdown)
         if w_norm:
             fold = w_norm.casefold()
-            ts, te = _trim_token_span(chunk, cstart, cend, markdown=markdown)
+            ts, te = _trim_token_span(chunk, base_offset + cstart, base_offset + cend, markdown=markdown)
             tokens.append(
                 _InputToken(
                     kind='word',
@@ -1161,11 +1395,64 @@ def _tokenize_input_segment(seg_text: str, *, markdown: bool = False) -> list[_I
                     is_content=_is_content_word(fold),
                     char_start=ts,
                     char_end=te,
+                    segment_idx=segment_idx,
                 )
             )
         i += 1
 
     return tokens
+
+
+def _build_scan_runs(doc: _ExtractedOutgoingDoc) -> list[_ScanRun]:
+    """Group contiguous body/blockquote segments into continuous runs so quotes split across
+    short paragraphs or verse lines are caught, while keeping footnotes/endnotes separate.
+    """
+    runs: list[_ScanRun] = []
+    body_tokens: list[_InputToken] = []
+
+    def make_content_set(toks: Sequence[_InputToken]) -> frozenset[str]:
+        words: set[str] = set()
+        for t in toks:
+            if t.is_content:
+                words.add(t.fold)
+                if t.base_fold and _is_content_word(t.base_fold):
+                    words.add(t.base_fold)
+        return frozenset(words)
+
+    def flush_body() -> None:
+        nonlocal body_tokens
+        if body_tokens:
+            if sum(1 for t in body_tokens if t.is_content) >= MIN_EXACT_CONTENT_WORDS:
+                runs.append(
+                    _ScanRun(
+                        tokens=tuple(body_tokens),
+                        content_set=make_content_set(body_tokens),
+                        has_brackets=any(t.kind == 'bracket' for t in body_tokens),
+                    )
+                )
+            body_tokens = []
+
+    for seg_idx, seg in enumerate(doc.segments):
+        seg_tokens = _tokenize_input_segment(
+            seg.text,
+            base_offset=seg.start,
+            segment_idx=seg_idx,
+            markdown=doc.markdown_mode,
+        )
+        if seg.area in _BODY_FLOW_AREAS:
+            body_tokens.extend(seg_tokens)
+        else:
+            flush_body()
+            if sum(1 for t in seg_tokens if t.is_content) >= MIN_EXACT_CONTENT_WORDS:
+                runs.append(
+                    _ScanRun(
+                        tokens=tuple(seg_tokens),
+                        content_set=make_content_set(seg_tokens),
+                        has_brackets=any(t.kind == 'bracket' for t in seg_tokens),
+                    )
+                )
+    flush_body()
+    return runs
 
 
 def _tokenize_source_blocks_outgoing(blocks: Sequence[dict[str, Any]]) -> list[_SourceToken]:
@@ -1235,10 +1522,9 @@ class _PassageIndex:
     tokens: list[_SourceToken]
     content_set: frozenset[str]
     positions: dict[str, list[int]]
-    extended_tail: bool = False
 
 
-def _build_passage_index(row: Any, blocks: list[dict[str, Any]], *, extended_tail: bool = False) -> _PassageIndex:
+def _build_passage_index(row: Any, blocks: list[dict[str, Any]]) -> _PassageIndex:
     src_tokens = _tokenize_source_blocks_outgoing(blocks)
     positions: dict[str, list[int]] = {}
     content_words: set[str] = set()
@@ -1252,7 +1538,6 @@ def _build_passage_index(row: Any, blocks: list[dict[str, Any]], *, extended_tai
         tokens=src_tokens,
         content_set=frozenset(content_words),
         positions=positions,
-        extended_tail=extended_tail,
     )
 
 
@@ -1269,16 +1554,22 @@ def _source_positions_for_input_token(itok: _InputToken, pindex: _PassageIndex) 
 
 
 def _find_spans_in_passage(
-    in_tokens: Sequence[_InputToken],
-    seg_text: str,
+    run: _ScanRun,
+    extracted_text: str,
     pindex: _PassageIndex,
-    in_content_set: frozenset[str],
 ) -> list[dict[str, Any]]:
-    """Find all quotation-length exact and near-exact matches of `in_tokens` inside `pindex`."""
+    """Find all quotation-length exact and near-exact matches of `run` inside `pindex`."""
+    in_tokens = run.tokens
     if not in_tokens or not pindex.tokens:
         return []
-    # Microsecond pre-filter before running any seed/alignment work
-    if len(in_content_set & pindex.content_set) < MIN_EXACT_CONTENT_WORDS:
+    if not (run.content_set & pindex.content_set):
+        return []
+    matched_content_occ = sum(
+        1
+        for t in in_tokens
+        if t.is_content and (t.fold in pindex.content_set or (t.base_fold and t.base_fold in pindex.content_set))
+    )
+    if matched_content_occ < MIN_EXACT_CONTENT_WORDS:
         return []
 
     src_tokens = pindex.tokens
@@ -1315,8 +1606,6 @@ def _find_spans_in_passage(
         )
 
     def has_nearby_corroboration(i0: int, s0: int) -> bool:
-        # Require at least one second matching token shortly ahead (or across an ellipsis)
-        # so isolated common words never start wasted extensions.
         max_i = min(n, i0 + 7)
         saw_ellipsis = False
         for ii in range(i0 + 1, max_i):
@@ -1346,7 +1635,6 @@ def _find_spans_in_passage(
             if not has_nearby_corroboration(i0, s0):
                 continue
 
-            # Optional 1-token left boundary check for a leading typo or leading bracketed pronoun
             i_start = i0
             s_start = s0
             leading_typo = False
@@ -1368,7 +1656,6 @@ def _find_spans_in_passage(
                     s_start = s0 - 1
                     leading_bracket = True
 
-            # Extend right from (i0, s0)
             i = i0
             s = s0
             segments_in: list[list[str]] = [[]]
@@ -1397,7 +1684,6 @@ def _find_spans_in_passage(
                 if itok.kind == 'bracket':
                     if itok.bracket_word_count > MAX_BRACKET_WORDS:
                         break
-                    # Must bridge to a following matching word inside this span
                     nxt_i = i + 1
                     if nxt_i >= n:
                         break
@@ -1424,7 +1710,6 @@ def _find_spans_in_passage(
                         nxt_i += 1
                     if nxt_i >= n or in_tokens[nxt_i].kind not in ('word', 'affix_bracket'):
                         break
-                    # Require at least 2 words matching after the ellipsis within gap limit
                     gap_limit = min(m, s + quotation_check.MAX_ELLIPSIS_GAP_WORDS)
                     jump_s: int | None = None
                     for cand_next in _source_positions_for_input_token(in_tokens[nxt_i], pindex):
@@ -1471,12 +1756,10 @@ def _find_spans_in_passage(
                     s += 1
                     continue
 
-                # Near-exact single-edit bridging (bounded so paraphrases cannot chain through)
                 max_allowed_edits = max(2, (exact_word_matches + 1) // 4)
                 if edit_count >= max_allowed_edits or exact_word_matches < 1:
                     break
 
-                # 1. Single-word substitution (or typo)
                 if i + 1 < n and s + 1 < m and (
                     two_ahead_match(i + 1, s + 1)
                     or (
@@ -1494,7 +1777,6 @@ def _find_spans_in_passage(
                     s += 1
                     continue
 
-                # 2. Single omitted word from source (deletion in draft)
                 if s + 1 < m and two_ahead_match(i, s + 1):
                     segments_src[-1].append(src_tokens[s].fold)
                     edit_count += 1
@@ -1502,7 +1784,6 @@ def _find_spans_in_passage(
                     s += 1
                     continue
 
-                # 3. Single inserted word in draft
                 if i + 1 < n and two_ahead_match(i + 1, s):
                     segments_in[-1].append(itok.fold)
                     edit_count += 1
@@ -1510,7 +1791,6 @@ def _find_spans_in_passage(
                     i += 1
                     continue
 
-                # 4. Adjacent 2-word substitution only on longer already-anchored quotes
                 if (
                     exact_word_matches >= 5
                     and edit_count + 2 <= max_allowed_edits
@@ -1529,7 +1809,6 @@ def _find_spans_in_passage(
             if not pair_trace:
                 continue
 
-            # Compute unrounded similarity and content overlap across aligned segments
             in_total = sum(len(seg) for seg in segments_in)
             src_total = sum(len(seg) for seg in segments_src)
             if in_total == 0 or src_total == 0:
@@ -1574,13 +1853,12 @@ def _find_spans_in_passage(
             for pair in pair_trace:
                 visited_pairs.add(pair)
 
-            span_start = in_tokens[i_start].char_start
-            span_end = in_tokens[last_matched_i].char_end
-            if span_end <= span_start:
+            g_start = in_tokens[i_start].char_start
+            g_end = in_tokens[last_matched_i].char_end
+            if g_end <= g_start:
                 continue
-            matched_author_slice = seg_text[span_start:span_end]
+            matched_author_slice = extracted_text[g_start:g_end]
 
-            # Cross-check exact scholarly alterations consistently with quotation_check
             if any(ch in matched_author_slice for ch in ('“', '”', '‘', '’', '«', '»')):
                 alterations.append('smart_quotes')
             if has_typography_diff and 'smart_quotes' not in alterations:
@@ -1604,8 +1882,10 @@ def _find_spans_in_passage(
             b_hi = max(matched_b_indices) if matched_b_indices else 0
 
             found.append({
-                'seg_start': span_start,
-                'seg_end': span_end,
+                'global_start': g_start,
+                'global_end': g_end,
+                'start_segment_idx': in_tokens[i_start].segment_idx,
+                'end_segment_idx': in_tokens[last_matched_i].segment_idx,
                 'is_exact': is_exact,
                 'match_kind': 'exact' if is_exact else 'near_exact',
                 'matched_word_count': exact_word_matches,
@@ -1615,103 +1895,199 @@ def _find_spans_in_passage(
                 'alterations_tolerated': list(dict.fromkeys(alterations)),
                 'block_lo': b_lo,
                 'block_hi': b_hi,
-                'reached_passage_tail': (last_matched_s >= m - 3) and (last_matched_i < n - 1),
             })
 
     return found
 
 
 # ---------------------------------------------------------------------------
-# Candidate retrieval scoped strictly to indexed Local only works
+# Selective FTS5 candidate retrieval (phrase-based, zero silent eviction)
 # ---------------------------------------------------------------------------
-
-
-def _query_terms_from_tokens(in_tokens: Sequence[_InputToken]) -> list[str]:
-    terms: list[str] = []
-    seen: set[str] = set()
-    for tok in in_tokens:
-        if tok.kind not in ('word', 'affix_bracket'):
-            continue
-        if not tok.is_content:
-            continue
-        # Preserve Unicode letters/digits (diacritics, Greek, Hebrew, etc.) for FTS5 unicode61
-        pieces = re.findall(r'[^\W_]+', tok.fold)
-        for piece in pieces:
-            if len(piece) >= 3 and piece not in _COMMON_FUNCTION_WORDS and piece not in seen:
-                seen.add(piece)
-                terms.append(piece)
-    return terms
 
 
 def _fts_quote(term: str) -> str:
     return '"' + term.replace('"', '""') + '"'
 
 
+def _ligature_variant(piece: str) -> str | None:
+    replaced = piece
+    for ascii_pair, lig in _LIGATURE_SUBS:
+        if ascii_pair in replaced:
+            replaced = replaced.replace(ascii_pair, lig)
+    return replaced if replaced != piece else None
+
+
+def _build_fts_queries(runs: Sequence[_ScanRun]) -> tuple[list[str], list[str]]:
+    """Build `(shard_probe_terms, selective_fts_expressions)` without dropping tail terms.
+
+    Every exact (>= 6 words) and near-exact (longest_exact_run >= 3) quotation
+    shares at least one contiguous 3-word phrase (or a 2-word/content-AND probe
+    around scholarly brackets or ligatures), so querying selective FTS5 phrases
+    achieves full recall without BM25 top-K eviction on common domain words.
+    """
+    unique_probe_terms: list[str] = []
+    seen_probe: set[str] = set()
+    selective_exprs: list[str] = []
+    seen_exprs: set[str] = set()
+
+    def add_probe(piece: str) -> None:
+        if len(piece) >= 3 and piece not in _COMMON_FUNCTION_WORDS and piece not in seen_probe:
+            seen_probe.add(piece)
+            unique_probe_terms.append(piece)
+            lig = _ligature_variant(piece)
+            if lig is not None and lig not in seen_probe:
+                seen_probe.add(lig)
+                unique_probe_terms.append(lig)
+
+    def add_expr(expr: str) -> None:
+        if expr not in seen_exprs:
+            seen_exprs.add(expr)
+            selective_exprs.append(expr)
+
+    for run in runs:
+        # Split run on ellipsis/bracket boundaries into contiguous word sub-runs
+        sub_runs: list[list[_InputToken]] = []
+        cur: list[_InputToken] = []
+        for tok in run.tokens:
+            if tok.kind in ('word', 'affix_bracket'):
+                cur.append(tok)
+                for p in re.findall(r'[^\W_]+', tok.fold):
+                    add_probe(p)
+                if tok.base_fold and tok.base_fold != tok.fold:
+                    for p in re.findall(r'[^\W_]+', tok.base_fold):
+                        add_probe(p)
+            else:
+                if cur:
+                    sub_runs.append(cur)
+                    cur = []
+        if cur:
+            sub_runs.append(cur)
+
+        for sub in sub_runs:
+            # Flatten each token into its FTS5 word pieces (supporting affix_bracket alternates)
+            stream: list[tuple[str, bool, list[str]]] = []
+            for tok in sub:
+                pieces = re.findall(r'[^\W_]+', tok.fold)
+                alt_pieces = re.findall(r'[^\W_]+', tok.base_fold) if (tok.base_fold and tok.base_fold != tok.fold) else []
+                for idx_p, p in enumerate(pieces):
+                    is_c = len(p) >= 3 and p not in _COMMON_FUNCTION_WORDS
+                    alts: list[str] = []
+                    lig = _ligature_variant(p)
+                    if lig is not None:
+                        alts.append(lig)
+                    if idx_p == 0 and len(pieces) == 1 and len(alt_pieces) == 1 and alt_pieces[0] != p:
+                        alts.append(alt_pieces[0])
+                    stream.append((p, is_c, alts))
+
+            slen = len(stream)
+            if slen >= 3:
+                for i in range(slen - 2):
+                    w0, c0, a0 = stream[i]
+                    w1, c1, a1 = stream[i + 1]
+                    w2, c2, a2 = stream[i + 2]
+                    if not (c0 or c1 or c2):
+                        continue
+                    opts0 = [w0, *a0]
+                    opts1 = [w1, *a1]
+                    opts2 = [w2, *a2]
+                    for p0, p1, p2 in itertools.product(opts0, opts1, opts2):
+                        add_expr(_fts_quote(f'{p0} {p1} {p2}'))
+            elif slen == 2 and (len(sub_runs) > 1):
+                w0, c0, a0 = stream[0]
+                w1, c1, a1 = stream[1]
+                if c0 or c1:
+                    for p0, p1 in itertools.product([w0, *a0], [w1, *a1]):
+                        add_expr(_fts_quote(f'{p0} {p1}'))
+
+        # If a run uses brackets that could break every 3-word run (e.g. w1 [x] w2 [y] w3 ...),
+        # emit selective content-word AND pairs across consecutive content words in the run.
+        if run.has_brackets:
+            content_pieces: list[str] = []
+            for tok in run.tokens:
+                if tok.kind in ('word', 'affix_bracket') and tok.is_content:
+                    pcs = [p for p in re.findall(r'[^\W_]+', tok.fold) if len(p) >= 3 and p not in _COMMON_FUNCTION_WORDS]
+                    if pcs:
+                        content_pieces.append(pcs[0])
+            for i in range(len(content_pieces) - 1):
+                add_expr(f'({_fts_quote(content_pieces[i])} AND {_fts_quote(content_pieces[i + 1])})')
+
+    return unique_probe_terms, selective_exprs
+
+
 def _collect_local_only_candidates(
     db: Any,
     indexed_local_only_work_ids: Sequence[str],
-    all_window_term_groups: Sequence[list[str]],
+    runs: Sequence[_ScanRun],
     *,
     db_works: dict[str, dict[str, Any]],
     lib: Any,
-) -> list[Any]:
-    """Query FTS5 strictly within indexed Local only works using shard-level pre-filtering."""
-    if not indexed_local_only_work_ids or not all_window_term_groups:
-        return []
+) -> tuple[list[Any], set[str], bool]:
+    """Query FTS5 strictly within indexed Local only works with zero silent eviction.
 
-    # Build deduplicated shard-probe chunks (up to 48 terms per probe) so unrelated
-    # Local only shards are skipped in a single fast FTS5 existence check.
-    all_unique_terms: list[str] = []
-    seen_terms: set[str] = set()
-    for group in all_window_term_groups:
-        for term in group:
-            if term not in seen_terms:
-                seen_terms.add(term)
-                all_unique_terms.append(term)
-    if not all_unique_terms:
-        return []
+    Returns `(candidate_rows, stale_work_ids, candidate_limit_hit)`.
+    Never skips indexed Local only passages when a file's mtime changed on disk;
+    instead tracks stale works so coverage warns honestly while still protecting text.
+    """
+    if not indexed_local_only_work_ids or not runs:
+        return [], set(), False
 
-    probe_exprs = [
-        ' OR '.join(_fts_quote(t) for t in all_unique_terms[i : i + 48])
-        for i in range(0, len(all_unique_terms), 48)
+    probe_terms, selective_exprs = _build_fts_queries(runs)
+    if not probe_terms or not selective_exprs:
+        return [], set(), False
+
+    probe_batches = [
+        ' OR '.join(_fts_quote(t) for t in probe_terms[i : i + _FTS_PROBE_BATCH_SIZE])
+        for i in range(0, len(probe_terms), _FTS_PROBE_BATCH_SIZE)
     ]
-    window_exprs: list[str] = []
-    seen_exprs: set[str] = set()
-    for group in all_window_term_groups:
-        if not group:
-            continue
-        expr = ' OR '.join(_fts_quote(t) for t in group[:16])
-        if expr not in seen_exprs:
-            seen_exprs.add(expr)
-            window_exprs.append(expr)
+    query_batches = [
+        ' OR '.join(selective_exprs[i : i + _FTS_PHRASE_BATCH_SIZE])
+        for i in range(0, len(selective_exprs), _FTS_PHRASE_BATCH_SIZE)
+    ]
 
     candidate_rows: list[Any] = []
     seen_pids: set[str] = set()
+    stale_work_ids: set[str] = set()
+    limit_hit = False
     is_sharded = getattr(db, 'is_sharded', False)
+
+    # Check work-level index currency across all indexed Local only works so stale
+    # files are surfaced even when a check finds zero matches.
+    for wid in indexed_local_only_work_ids:
+        db_work = db_works.get(wid)
+        if not isinstance(db_work, dict):
+            continue
+        raw_files = db_work.get('files')
+        file_ids = [f['id'] for f in raw_files if isinstance(f, dict) and isinstance(f.get('id'), str)] if isinstance(raw_files, list) else []
+        if file_ids and not lib._current_files({'file_ids': file_ids}, db_work):
+            stale_work_ids.add(wid)
 
     if is_sharded:
         for wid, sdb in db.iter_work_shards(indexed_local_only_work_ids):
             db_work = db_works.get(wid)
             if db_work is None:
                 continue
-            # Fast shard-level skip when none of the draft's content words appear in this work
             if not any(
                 sdb.execute(
                     'SELECT 1 FROM passage_fts WHERE passage_fts MATCH ? LIMIT 1',
                     (probe,),
                 ).fetchone()
                 is not None
-                for probe in probe_exprs
+                for probe in probe_batches
             ):
                 continue
-            for expr in window_exprs:
+
+            shard_pids: set[str] = set()
+            for expr in query_batches:
                 rows = sdb.execute(
-                    'SELECT p.*, bm25(passage_fts, 1, 2, 1) AS rank '
+                    'SELECT p.* '
                     'FROM passage_fts JOIN passages p ON p.rowid = passage_fts.rowid '
                     'WHERE passage_fts MATCH ? AND p.boilerplate = 0 '
-                    'ORDER BY rank LIMIT ?',
-                    (expr, _FTS_PER_SHARD_LIMIT),
+                    'LIMIT ?',
+                    (expr, _FTS_MAX_CANDIDATES_PER_SHARD + 1),
                 ).fetchall()
+                if len(rows) > _FTS_MAX_CANDIDATES_PER_SHARD:
+                    limit_hit = True
+                    rows = rows[:_FTS_MAX_CANDIDATES_PER_SHARD]
                 for row in rows:
                     pid = row['id']
                     if pid in seen_pids:
@@ -1719,40 +2095,132 @@ def _collect_local_only_candidates(
                     try:
                         row_data = json.loads(row['data'])
                     except ValueError:
-                        continue
+                        row_data = {}
                     if not lib._current_files(row_data, db_work):
-                        continue
+                        stale_work_ids.add(wid)
+                    if len(shard_pids) >= _FTS_MAX_CANDIDATES_PER_SHARD or len(candidate_rows) >= _FTS_MAX_TOTAL_CANDIDATES:
+                        limit_hit = True
+                        break
                     seen_pids.add(pid)
+                    shard_pids.add(pid)
                     candidate_rows.append(row)
+                if limit_hit:
+                    break
+            if len(candidate_rows) >= _FTS_MAX_TOTAL_CANDIDATES:
+                limit_hit = True
+                break
     else:
         for wid_start in range(0, len(indexed_local_only_work_ids), 400):
             wid_chunk = tuple(indexed_local_only_work_ids[wid_start : wid_start + 400])
             placeholders = ','.join('?' for _ in wid_chunk)
-            for expr in window_exprs:
+            for expr in query_batches:
                 rows = db.execute(
-                    'SELECT p.*, bm25(passage_fts, 1, 2, 1) AS rank '
+                    'SELECT p.* '
                     'FROM passage_fts JOIN passages p ON p.rowid = passage_fts.rowid '
                     f'WHERE passage_fts MATCH ? AND p.boilerplate = 0 AND p.work_id IN ({placeholders}) '
-                    'ORDER BY rank LIMIT ?',
-                    (expr, *wid_chunk, _FTS_PER_SHARD_LIMIT * max(1, min(len(wid_chunk), 6))),
+                    'LIMIT ?',
+                    (expr, *wid_chunk, _FTS_MAX_TOTAL_CANDIDATES + 1),
                 ).fetchall()
+                if len(rows) > _FTS_MAX_TOTAL_CANDIDATES:
+                    limit_hit = True
+                    rows = rows[:_FTS_MAX_TOTAL_CANDIDATES]
                 for row in rows:
                     pid = row['id']
                     if pid in seen_pids:
                         continue
-                    db_work = db_works.get(row['work_id'])
+                    wid = row['work_id']
+                    db_work = db_works.get(wid)
                     if db_work is None:
                         continue
                     try:
                         row_data = json.loads(row['data'])
                     except ValueError:
-                        continue
+                        row_data = {}
                     if not lib._current_files(row_data, db_work):
-                        continue
+                        stale_work_ids.add(wid)
+                    if len(candidate_rows) >= _FTS_MAX_TOTAL_CANDIDATES:
+                        limit_hit = True
+                        break
                     seen_pids.add(pid)
                     candidate_rows.append(row)
+                if limit_hit:
+                    break
+            if limit_hit:
+                break
 
-    return candidate_rows
+    return candidate_rows, stale_work_ids, limit_hit
+
+
+# ---------------------------------------------------------------------------
+# Non-structural / body-derived heading sanitization & locator resolution
+# ---------------------------------------------------------------------------
+
+
+def _heading_is_structural(raw_heading: str, passage_blocks: Sequence[dict[str, Any]]) -> bool:
+    """Return False when a heading appears to carry quoted or verbatim body/poem wording (ADR 0018)."""
+    cleaned = re.sub(r'\s+', ' ', str(raw_heading or '')).strip()
+    if not cleaned:
+        return False
+    # Headings with quotation marks may embed source or secondary quotes
+    if any(ch in cleaned for ch in ('"', '“', '”', '«', '»')):
+        return False
+    if len(cleaned) > 80:
+        return False
+    words = [
+        _normalize_word_token(w, markdown=False).casefold()
+        for w in cleaned.split()
+    ]
+    words = [w for w in words if w]
+    if not words or len(words) > 10:
+        return False
+    # Sentence-like prose lines (ending with terminal punctuation and >= 6 words) without structural prefix
+    has_struct_prefix = bool(_STRUCTURAL_HEADING_PREFIX_RE.match(cleaned))
+    if len(words) >= 6 and cleaned[-1] in '.!?' and not has_struct_prefix:
+        return False
+    # Check overlap against non-heading body blocks (e.g. poem opening line or body excerpt used as heading)
+    if len(words) >= 3:
+        heading_phrase = ' '.join(words)
+        for blk in passage_blocks:
+            if blk.get('kind') == 'heading' or blk.get('is_boilerplate'):
+                continue
+            b_words = [
+                _normalize_word_token(w, markdown=False).casefold()
+                for w in str(blk.get('text') or '').split()
+            ]
+            b_words = [w for w in b_words if w]
+            if len(b_words) < 3:
+                continue
+            b_phrase = ' '.join(b_words)
+            if not has_struct_prefix and heading_phrase in b_phrase:
+                return False
+            if len(words) >= 4:
+                if heading_phrase in b_phrase:
+                    return False
+                for k in range(len(words) - 3):
+                    sub4 = ' '.join(words[k : k + 4])
+                    if sub4 in b_phrase:
+                        return False
+    return True
+
+
+def _sanitize_section_for_pointer(
+    section: Mapping[str, Any],
+    *,
+    passage_blocks: Sequence[dict[str, Any]],
+    fallback_heading: str = '',
+    section_ordinal: int | None = None,
+) -> tuple[dict[str, Any], str]:
+    """Return `(sanitized_section_copy, safe_section_title)` withholding body-derived headings."""
+    raw_title = str(section.get('title') or fallback_heading or '').strip()
+    sec_num = section_ordinal if is_strict_int(section_ordinal) and section_ordinal > 0 else (section.get('ordinal') or section.get('number'))
+    fallback_label = f'Section {sec_num}' if is_strict_int(sec_num) and sec_num > 0 else 'Section'
+    if _heading_is_structural(raw_title, passage_blocks):
+        safe_title = raw_title
+    else:
+        safe_title = fallback_label
+    sanitized = dict(section)
+    sanitized['title'] = safe_title
+    return sanitized, safe_title
 
 
 def _resolve_match_locator(
@@ -1762,12 +2230,18 @@ def _resolve_match_locator(
     section: dict[str, Any],
     passage_row: Any,
     matched_blocks: Sequence[dict[str, Any]],
+    passage_blocks: Sequence[dict[str, Any]],
     catalog: dict[str, Any],
     edits: dict[tuple[str, str], dict[str, Any]],
 ) -> dict[str, Any]:
-    """Resolve the citation locator ladder for a matched Local only passage (no source wording)."""
+    """Resolve the citation locator ladder for a matched Local only passage (zero body wording)."""
     passage_id = str(passage_row['id'])
-    section_event, sb = citations._annotation(edits, section['id'], section.get('source_bibliography'))
+    sanitized_section, safe_section_title = _sanitize_section_for_pointer(
+        section,
+        passage_blocks=passage_blocks,
+        fallback_heading=_row_str(passage_row, 'heading'),
+    )
+    section_event, sb = citations._annotation(edits, sanitized_section['id'], sanitized_section.get('source_bibliography'))
     if edits.get((passage_id, 'bibliography')):
         section_event, sb = citations._annotation(edits, passage_id, section_event)
 
@@ -1783,7 +2257,7 @@ def _resolve_match_locator(
     resolved = citations.resolve_locator_ladder(
         lib,
         list(matched_blocks),
-        section,
+        sanitized_section,
         bib_locator=sb.get('locator'),
         bib_standard_reference=sb.get('standard_reference'),
         bib_standard_reference_verified=citations._verified(section_event, 'standard_reference'),
@@ -1792,7 +2266,7 @@ def _resolve_match_locator(
         work_id=work['id'],
         edition_id=work.get('edition_id'),
         source_hashes=source_hashes,
-        witness_targets=[('passage', passage_id), ('section', section['id'])],
+        witness_targets=[('passage', passage_id), ('section', sanitized_section['id'])],
         work=work,
         edits=edits,
     )
@@ -1800,6 +2274,12 @@ def _resolve_match_locator(
     origin = str(resolved.get('origin') or 'unavailable')
     display = str(resolved.get('display') or resolved.get('value') or '').strip()
     value = str(resolved.get('value') or '').strip()
+
+    # Defense in depth: ensure chapter/section fallbacks never leak non-structural heading text
+    if rung == 'chapter_or_section' and value and not _heading_is_structural(value, passage_blocks):
+        value = safe_section_title
+        display = safe_section_title
+
     return {
         'rung': rung,
         'display': display,
@@ -1811,32 +2291,83 @@ def _resolve_match_locator(
     }
 
 
-def _resolve_non_overlapping_candidates(candidates: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Select the strongest non-overlapping matches, then sort strictly in reading order."""
+def _resolve_owner_passage_row(db: Any, work_id: str, target_ordinal: int | None, fallback_row: Any) -> Any:
+    """Resolve the true owning passage row when a lookback/lookahead match starts outside fallback_row."""
+    if not is_strict_int(target_ordinal):
+        return fallback_row
+    first_ord = fallback_row['first_ordinal']
+    last_ord = fallback_row['last_ordinal']
+    if first_ord <= target_ordinal <= last_ord:
+        return fallback_row
+    work_db = exact_index.resolve_work_db(db, work_id)
+    if work_db is None:
+        return fallback_row
+    owner = work_db.execute(
+        'SELECT * FROM passages WHERE work_id = ? AND first_ordinal <= ? AND last_ordinal >= ? '
+        'ORDER BY first_ordinal LIMIT 1',
+        (work_id, target_ordinal, target_ordinal),
+    ).fetchone()
+    return owner if owner is not None else fallback_row
+
+
+def _merge_overlapping_candidates(candidates: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Merge overlapping matched spans into full protected union spans, preserving all source pointers."""
     if not candidates:
         return []
-    ranked = sorted(
+    ordered = sorted(
         candidates,
-        key=lambda c: (
-            -int(c['matched_word_count']),
-            0 if c['is_exact'] else 1,
-            -float(c['similarity']),
-            -int(c['matched_content_word_count']),
-            -(int(c['global_end']) - int(c['global_start'])),
-            int(c['global_start']),
-            str(c['work_id']),
-            str(c['passage_id']),
-        ),
+        key=lambda c: (int(c['global_start']), -int(c['global_end']), str(c['work_id']), str(c['passage_id'])),
     )
-    selected: list[dict[str, Any]] = []
-    for cand in ranked:
+
+    clusters: list[list[dict[str, Any]]] = []
+    cur_cluster: list[dict[str, Any]] = []
+    cur_end = -1
+    for cand in ordered:
         cs = int(cand['global_start'])
         ce = int(cand['global_end'])
-        if any(not (ce <= int(kept['global_start']) or cs >= int(kept['global_end'])) for kept in selected):
-            continue
-        selected.append(cand)
-    selected.sort(key=lambda c: (int(c['global_start']), int(c['global_end'])))
-    return selected
+        if not cur_cluster:
+            cur_cluster = [cand]
+            cur_end = ce
+        elif cs < cur_end:
+            cur_cluster.append(cand)
+            if ce > cur_end:
+                cur_end = ce
+        else:
+            clusters.append(cur_cluster)
+            cur_cluster = [cand]
+            cur_end = ce
+    if cur_cluster:
+        clusters.append(cur_cluster)
+
+    merged: list[dict[str, Any]] = []
+    for cluster in clusters:
+        union_start = min(int(c['global_start']) for c in cluster)
+        union_end = max(int(c['global_end']) for c in cluster)
+        start_seg_idx = min(int(c['start_segment_idx']) for c in cluster)
+        end_seg_idx = max(int(c['end_segment_idx']) for c in cluster)
+        ranked = sorted(
+            cluster,
+            key=lambda c: (
+                -int(c['matched_word_count']),
+                0 if c['is_exact'] else 1,
+                -float(c['similarity']),
+                -int(c['matched_content_word_count']),
+                -(int(c['global_end']) - int(c['global_start'])),
+                int(c['global_start']),
+                str(c['work_id']),
+                str(c['passage_id']),
+            ),
+        )
+        primary = dict(ranked[0])
+        primary['global_start'] = union_start
+        primary['global_end'] = union_end
+        primary['start_segment_idx'] = start_seg_idx
+        primary['end_segment_idx'] = end_seg_idx
+        primary['merged_candidates'] = ranked[1:]
+        merged.append(primary)
+
+    merged.sort(key=lambda c: (int(c['global_start']), int(c['global_end'])))
+    return merged
 
 
 def _next_safe_placeholder_start(text: str) -> int:
@@ -1845,8 +2376,158 @@ def _next_safe_placeholder_start(text: str) -> int:
 
 
 # ---------------------------------------------------------------------------
+# Server-issued HMAC event receipts
+# ---------------------------------------------------------------------------
+
+
+def _library_receipt_scope(lib: Any) -> str:
+    state = getattr(lib, 'state', None)
+    if isinstance(state, Path):
+        return str(state.resolve())
+    return str(state or '')
+
+
+def _sign_outgoing_event_receipt(lib: Any, *, event_type: str, details: Mapping[str, Any]) -> str:
+    canonical = json.dumps(
+        {
+            'scope': _library_receipt_scope(lib),
+            'event_type': event_type,
+            'check_id': details.get('check_id'),
+            'input_kind': details.get('input_kind'),
+            'draft_name': details.get('draft_name', ''),
+            'decision': details.get('decision'),
+            'match_count': details.get('match_count'),
+            'handled_count': details.get('handled_count'),
+            'matches_truncated': bool(details.get('matches_truncated', False)),
+            'matches': details.get('matches', []),
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(',', ':'),
+    ).encode('utf-8')
+    mac = hmac.new(_EVENT_RECEIPT_KEY, canonical, hashlib.sha256).hexdigest()
+    return f'{_RECEIPT_PREFIX}{mac}'
+
+
+def verify_outgoing_event_receipt(
+    lib: Any,
+    *,
+    receipt: Any,
+    event_type: str,
+    details: Mapping[str, Any],
+) -> bool:
+    """Verify a server-issued outgoing-check event receipt."""
+    if not isinstance(receipt, str) or not _RECEIPT_RE.fullmatch(receipt):
+        return False
+    expected = _sign_outgoing_event_receipt(lib, event_type=event_type, details=details)
+    return hmac.compare_digest(receipt, expected)
+
+
+# ---------------------------------------------------------------------------
 # Public check, prepare (withhold/remove), restore, and event recording APIs
 # ---------------------------------------------------------------------------
+
+
+def _build_source_and_locator_for_cand(
+    lib: Any,
+    *,
+    cand: Mapping[str, Any],
+    works: Mapping[str, dict[str, Any]],
+    catalog: dict[str, Any],
+    edits: dict[tuple[str, str], dict[str, Any]],
+    db: Any,
+    sections_cache: dict[str, dict[str, Any]],
+    perm_cache: dict[str, dict[str, Any]],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    wid = str(cand['work_id'])
+    work = works[wid]
+    row = cand['owner_row']
+    pindex = cand['pindex']
+    b_lo = max(0, min(int(cand['block_lo']), len(pindex.blocks) - 1))
+    b_hi = max(b_lo, min(int(cand['block_hi']), len(pindex.blocks) - 1))
+    matched_blocks = pindex.blocks[b_lo : b_hi + 1]
+
+    sid = str(row['section_id'])
+    section = sections_cache.get(sid)
+    if section is None:
+        work_db = exact_index.resolve_work_db(db, wid)
+        srow = work_db.execute('SELECT ordinal, data FROM sections WHERE id = ?', (sid,)).fetchone() if work_db is not None else None
+        if srow:
+            section = json.loads(srow['data'])
+            sec_ord = srow['ordinal']
+            if is_strict_int(sec_ord) and sec_ord > 0 and 'ordinal' not in section:
+                section['ordinal'] = sec_ord
+        else:
+            section = {'id': sid, 'title': _row_str(row, 'heading')}
+        sections_cache[sid] = section
+
+    # Scope passage_blocks cleanly to owner_row when lookback/lookahead shifted ownership
+    owner_blocks = pindex.blocks
+    if str(row['id']) != str(pindex.row['id']):
+        loaded_owner = block_records.blocks_in_range(
+            db,
+            wid,
+            int(row['first_ordinal']),
+            int(row['last_ordinal']),
+        )
+        if loaded_owner:
+            owner_blocks = loaded_owner
+
+    sanitized_section, safe_section_title = _sanitize_section_for_pointer(
+        section,
+        passage_blocks=owner_blocks,
+        fallback_heading=_row_str(row, 'heading'),
+    )
+    locator = _resolve_match_locator(
+        lib,
+        work=work,
+        section=sanitized_section,
+        passage_row=row,
+        matched_blocks=matched_blocks,
+        passage_blocks=owner_blocks,
+        catalog=catalog,
+        edits=edits,
+    )
+    scoped_writers, scope_kind = quotation_check._resolve_scoped_writers(
+        work=work,
+        section=section,
+        passage_row=row,
+        passage_blocks=owner_blocks,
+        matched_blocks=matched_blocks,
+        edits=edits,
+    )
+    if scope_kind == 'work editors' and scoped_writers:
+        author_str = ''
+        editors_str = '; '.join(scoped_writers)
+        contributor_role = 'editor'
+    elif scoped_writers:
+        author_str = '; '.join(scoped_writers)
+        editors_str = ''
+        contributor_role = 'author'
+    else:
+        author_str = ''
+        editors_str = ''
+        contributor_role = 'unknown'
+
+    perm = perm_cache.get(wid)
+    if perm is None:
+        perm = ai_permissions.work_permission(lib, wid, catalog=catalog)
+        perm_cache[wid] = perm
+
+    source_dict = {
+        'work_id': wid,
+        'work_title': str(work.get('title') or ''),
+        'author': author_str,
+        'editors': editors_str,
+        'contributor_role': contributor_role,
+        'section_id': str(sanitized_section.get('id') or sid),
+        'section_title': safe_section_title,
+        'passage_id': str(row['id']),
+        'ai_permission': 'local_only',
+        'permission_origin': str(perm.get('origin') or ''),
+        'permission_reason': str(perm.get('reason') or ''),
+    }
+    return source_dict, locator
 
 
 def check_outgoing_text(
@@ -1909,7 +2590,9 @@ def check_outgoing_text(
     local_only_count = len(restricted_work_ids)
     indexed_local_only_ids: list[str] = []
     unindexed_local_only_count = 0
+    stale_local_only_work_count = 0
     index_available = True
+    incomplete = False
     matches: list[dict[str, Any]] = []
     truncated = False
 
@@ -1925,195 +2608,199 @@ def check_outgoing_text(
                 'The local text index has not been built yet; indexed Local only sources cannot be checked until you run sync.'
             )
         else:
-            # Tokenize each segment once and collect overlapping FTS5 query windows
-            tokenized_segments: list[tuple[_OutgoingSegment, list[_InputToken], frozenset[str]]] = []
-            window_term_groups: list[list[str]] = []
-            for seg in doc.segments:
-                in_tokens = _tokenize_input_segment(seg.text, markdown=doc.markdown_mode)
-                content_set = frozenset(t.fold for t in in_tokens if t.is_content)
-                if len(content_set) < MIN_EXACT_CONTENT_WORDS:
-                    continue
-                tokenized_segments.append((seg, in_tokens, content_set))
-                word_tokens = [t for t in in_tokens if t.kind in ('word', 'affix_bracket')]
-                if len(word_tokens) <= _FTS_WINDOW_WORDS:
-                    terms = _query_terms_from_tokens(word_tokens)
-                    if terms:
-                        window_term_groups.append(terms)
-                else:
-                    for w_start in range(0, len(word_tokens), _FTS_WINDOW_STEP):
-                        win = word_tokens[w_start : w_start + _FTS_WINDOW_WORDS]
-                        terms = _query_terms_from_tokens(win)
-                        if terms:
-                            window_term_groups.append(terms)
-                        if w_start + _FTS_WINDOW_WORDS >= len(word_tokens):
-                            break
-
+            scan_runs = _build_scan_runs(doc)
             try:
-                db_ctx = lib._db()
-            except (OSError, ValueError, sqlite3.Error) as exc:
-                raise OutgoingCheckPermissionError(
-                    f'Cannot open local text index to verify Local only sources: {_safe_error_detail(exc)}'
-                ) from None
+                with lib._db() as db:
+                    db_works = {r['id']: json.loads(r['data']) for r in db.execute('SELECT id, data FROM works')}
+                    indexed_local_only_ids = [wid for wid in sorted(restricted_work_ids) if wid in db_works]
+                    unindexed_local_only_count = local_only_count - len(indexed_local_only_ids)
+                    if unindexed_local_only_count > 0:
+                        warnings.append(
+                            f'{unindexed_local_only_count} Local only '
+                            f'{"source is" if unindexed_local_only_count == 1 else "sources are"} '
+                            'not yet in the local text index and cannot be checked until indexed.'
+                        )
 
-            with db_ctx as db:
-                db_works = {r['id']: json.loads(r['data']) for r in db.execute('SELECT id, data FROM works')}
-                indexed_local_only_ids = [wid for wid in sorted(restricted_work_ids) if wid in db_works]
-                unindexed_local_only_count = local_only_count - len(indexed_local_only_ids)
-                if unindexed_local_only_count > 0:
-                    warnings.append(
-                        f'{unindexed_local_only_count} Local only '
-                        f'{"source is" if unindexed_local_only_count == 1 else "sources are"} '
-                        'not yet in the local text index and cannot be checked until indexed.'
-                    )
-
-                if indexed_local_only_ids and tokenized_segments and window_term_groups:
-                    candidate_rows = _collect_local_only_candidates(
-                        db,
-                        indexed_local_only_ids,
-                        window_term_groups,
-                        db_works=db_works,
-                        lib=lib,
-                    )
-                    passage_cache: dict[str, _PassageIndex] = {}
-                    sections_cache: dict[str, dict[str, Any]] = {}
-                    perm_cache: dict[str, dict[str, Any]] = {}
-                    raw_candidates: list[dict[str, Any]] = []
-
-                    for row in candidate_rows:
-                        pid = row['id']
-                        wid = row['work_id']
-                        if wid not in works:
-                            continue
-                        pindex = passage_cache.get(pid)
-                        if pindex is None:
-                            blocks = block_records.blocks_in_range(
-                                db, wid, row['first_ordinal'], row['last_ordinal']
+                    if indexed_local_only_ids and scan_runs:
+                        candidate_rows, stale_work_ids, candidate_limit_hit = _collect_local_only_candidates(
+                            db,
+                            indexed_local_only_ids,
+                            scan_runs,
+                            db_works=db_works,
+                            lib=lib,
+                        )
+                        stale_local_only_work_count = len(stale_work_ids)
+                        if stale_local_only_work_count > 0:
+                            warnings.append(
+                                f'{stale_local_only_work_count} Local only '
+                                f'{"source changed" if stale_local_only_work_count == 1 else "sources changed"} '
+                                'on disk since the last sync; checked using the last indexed text—run sync to update coverage.'
                             )
-                            pindex = _build_passage_index(row, blocks)
-                            passage_cache[pid] = pindex
-                        if not pindex.tokens:
-                            continue
+                        if candidate_limit_hit:
+                            incomplete = True
+                            warnings.append(
+                                'Candidate search reached the per-check safety limit; split this text before sending so every passage is checked.'
+                            )
 
-                        for seg, in_tokens, in_content_set in tokenized_segments:
-                            hits = _find_spans_in_passage(in_tokens, seg.text, pindex, in_content_set)
-                            if not hits:
+                        passage_cache: dict[str, _PassageIndex] = {}
+                        sections_cache: dict[str, dict[str, Any]] = {}
+                        perm_cache: dict[str, dict[str, Any]] = {}
+                        raw_candidates: list[dict[str, Any]] = []
+
+                        for row in candidate_rows:
+                            pid = row['id']
+                            wid = row['work_id']
+                            if wid not in works:
                                 continue
-                            # Handle quotations crossing the end of a passage into adjacent blocks
-                            if any(h['reached_passage_tail'] for h in hits) and not pindex.extended_tail:
-                                extra_blocks = block_records.blocks_in_range(
+                            pindex = passage_cache.get(pid)
+                            if pindex is None:
+                                # Include boundary context BEFORE thresholding so quotes split across
+                                # passage boundaries (e.g. 4+4 words) are caught on the first pass.
+                                ext_blocks = block_records.blocks_in_range(
                                     db,
                                     wid,
-                                    row['first_ordinal'],
-                                    row['last_ordinal'] + _CROSS_PASSAGE_LOOKAHEAD_BLOCKS,
+                                    max(0, int(row['first_ordinal']) - _CROSS_PASSAGE_LOOKBACK_BLOCKS),
+                                    int(row['last_ordinal']) + _CROSS_PASSAGE_LOOKAHEAD_BLOCKS,
                                 )
-                                if len(extra_blocks) > len(pindex.blocks):
-                                    pindex = _build_passage_index(row, extra_blocks, extended_tail=True)
-                                    passage_cache[pid] = pindex
-                                    hits = _find_spans_in_passage(in_tokens, seg.text, pindex, in_content_set)
+                                pindex = _build_passage_index(row, ext_blocks)
+                                passage_cache[pid] = pindex
+                            if not pindex.tokens:
+                                continue
 
-                            for hit in hits:
-                                raw_candidates.append({
-                                    **hit,
-                                    'work_id': wid,
-                                    'passage_id': pid,
-                                    'row': row,
-                                    'pindex': pindex,
-                                    'segment': seg,
-                                    'global_start': seg.start + hit['seg_start'],
-                                    'global_end': seg.start + hit['seg_end'],
+                            for run in scan_runs:
+                                hits = _find_spans_in_passage(run, checked_text, pindex)
+                                for hit in hits:
+                                    b_lo = max(0, min(int(hit['block_lo']), len(pindex.blocks) - 1))
+                                    first_blk = pindex.blocks[b_lo] if pindex.blocks else {}
+                                    first_matched_ord = first_blk.get('global_ordinal')
+                                    if not is_strict_int(first_matched_ord):
+                                        first_matched_ord = first_blk.get('ordinal')
+                                    owner_row = _resolve_owner_passage_row(db, wid, first_matched_ord, row)
+                                    raw_candidates.append({
+                                        **hit,
+                                        'work_id': wid,
+                                        'passage_id': str(owner_row['id']),
+                                        'owner_row': owner_row,
+                                        'pindex': pindex,
+                                    })
+
+                        chosen = _merge_overlapping_candidates(raw_candidates)
+                        if len(chosen) > MAX_OUTGOING_MATCHES:
+                            truncated = True
+                            incomplete = True
+                            warnings.append(
+                                f'Found {len(chosen)} matches; reporting the first {MAX_OUTGOING_MATCHES}. '
+                                'Split this text before sending so every match is handled.'
+                            )
+                            chosen = chosen[:MAX_OUTGOING_MATCHES]
+
+                        placeholder_start = _next_safe_placeholder_start(checked_text)
+                        for offset_idx, cand in enumerate(chosen):
+                            number = placeholder_start + offset_idx
+                            source_dict, locator = _build_source_and_locator_for_cand(
+                                lib,
+                                cand=cand,
+                                works=works,
+                                catalog=catalog,
+                                edits=edits,
+                                db=db,
+                                sections_cache=sections_cache,
+                                perm_cache=perm_cache,
+                            )
+
+                            # Preserve distinct overlapping source pointers on merged union spans
+                            additional_sources: list[dict[str, Any]] = []
+                            seen_src_keys = {(source_dict['work_id'], source_dict['passage_id'])}
+                            for extra_cand in cand.get('merged_candidates', []):
+                                ekey = (str(extra_cand['work_id']), str(extra_cand['passage_id']))
+                                if ekey in seen_src_keys:
+                                    continue
+                                seen_src_keys.add(ekey)
+                                extra_src, extra_loc = _build_source_and_locator_for_cand(
+                                    lib,
+                                    cand=extra_cand,
+                                    works=works,
+                                    catalog=catalog,
+                                    edits=edits,
+                                    db=db,
+                                    sections_cache=sections_cache,
+                                    perm_cache=perm_cache,
+                                )
+                                additional_sources.append({
+                                    'source': extra_src,
+                                    'locator': extra_loc,
+                                    'span_start': int(extra_cand['global_start']),
+                                    'span_end': int(extra_cand['global_end']),
                                 })
 
-                    chosen = _resolve_non_overlapping_candidates(raw_candidates)
-                    if len(chosen) > MAX_OUTGOING_MATCHES:
-                        truncated = True
-                        warnings.append(
-                            f'Found {len(chosen)} matches; reporting the first {MAX_OUTGOING_MATCHES}. '
-                            'Split this text before sending so every match is handled.'
-                        )
-                        chosen = chosen[:MAX_OUTGOING_MATCHES]
+                            start_seg = doc.segments[int(cand['start_segment_idx'])]
+                            end_seg = doc.segments[int(cand['end_segment_idx'])]
+                            g_start = int(cand['global_start'])
+                            g_end = int(cand['global_end'])
+                            if start_seg is end_seg:
+                                draft_loc = start_seg.draft_location
+                                seg_start = g_start - start_seg.start
+                                seg_end = g_end - start_seg.start
+                            else:
+                                draft_loc = f'{start_seg.draft_location} – {end_seg.draft_location}'
+                                seg_start = max(0, g_start - start_seg.start)
+                                seg_end = max(seg_start, g_end - start_seg.start)
 
-                    placeholder_start = _next_safe_placeholder_start(checked_text)
-                    for offset_idx, cand in enumerate(chosen):
-                        number = placeholder_start + offset_idx
-                        wid = cand['work_id']
-                        work = works[wid]
-                        row = cand['row']
-                        pindex = cand['pindex']
-                        seg = cand['segment']
+                            # Strictly the author's own supplied text slice — zero source wording.
+                            author_slice = checked_text[g_start:g_end]
+                            author_slice_sha = _sha256_text(author_slice)
 
-                        sid = str(row['section_id'])
-                        section = sections_cache.get(sid)
-                        if section is None:
-                            srow = db.execute('SELECT data FROM sections WHERE id = ?', (sid,)).fetchone()
-                            section = json.loads(srow['data']) if srow else {'id': sid, 'title': row['section_title']}
-                            sections_cache[sid] = section
-
-                        b_lo = max(0, min(cand['block_lo'], len(pindex.blocks) - 1))
-                        b_hi = max(b_lo, min(cand['block_hi'], len(pindex.blocks) - 1))
-                        matched_blocks = pindex.blocks[b_lo : b_hi + 1]
-
-                        locator = _resolve_match_locator(
-                            lib,
-                            work=work,
-                            section=section,
-                            passage_row=row,
-                            matched_blocks=matched_blocks,
-                            catalog=catalog,
-                            edits=edits,
-                        )
-                        scoped_writers, _scope_kind = quotation_check._resolve_scoped_writers(
-                            work=work,
-                            section=section,
-                            passage_row=row,
-                            passage_blocks=pindex.blocks,
-                            matched_blocks=matched_blocks,
-                            edits=edits,
-                        )
-                        perm = perm_cache.get(wid)
-                        if perm is None:
-                            perm = ai_permissions.work_permission(lib, wid, catalog=catalog)
-                            perm_cache[wid] = perm
-
-                        g_start = int(cand['global_start'])
-                        g_end = int(cand['global_end'])
-                        # Strictly the author's own supplied text slice — zero source wording.
-                        author_slice = checked_text[g_start:g_end]
-                        author_slice_sha = _sha256_text(author_slice)
-
-                        matches.append({
-                            'match_id': f'match_{number}',
-                            'number': number,
-                            'placeholder': format_placeholder(number),
-                            'match_kind': cand['match_kind'],
-                            'matched_word_count': int(cand['matched_word_count']),
-                            'similarity': round(float(cand['similarity']), 4),
-                            'alterations_tolerated': list(cand['alterations_tolerated']),
-                            'source': {
-                                'work_id': wid,
-                                'work_title': str(work.get('title') or ''),
-                                'author': '; '.join(scoped_writers),
-                                'section_id': str(section.get('id') or sid),
-                                'section_title': str(section.get('title') or row['section_title'] or ''),
-                                'passage_id': str(row['id']),
-                                'ai_permission': 'local_only',
-                                'permission_origin': str(perm.get('origin') or ''),
-                                'permission_reason': str(perm.get('reason') or ''),
-                            },
-                            'locator': locator,
-                            'span': {
-                                'start': g_start,
-                                'end': g_end,
-                                'length': g_end - g_start,
-                                'area': seg.area,
-                                'paragraph_index': seg.index,
-                                'note_id': seg.note_id,
-                                'draft_location': seg.draft_location,
-                                'segment_start': int(cand['seg_start']),
-                                'segment_end': int(cand['seg_end']),
-                                'matched_text': author_slice,
-                                'matched_text_sha256': author_slice_sha,
-                            },
-                        })
+                            matches.append({
+                                'match_id': f'match_{number}',
+                                'number': number,
+                                'placeholder': format_placeholder(number),
+                                'match_kind': cand['match_kind'],
+                                'matched_word_count': int(cand['matched_word_count']),
+                                'similarity': round(float(cand['similarity']), 4),
+                                'alterations_tolerated': list(cand['alterations_tolerated']),
+                                'source': source_dict,
+                                'locator': locator,
+                                'additional_sources': additional_sources,
+                                'span': {
+                                    'start': g_start,
+                                    'end': g_end,
+                                    'length': g_end - g_start,
+                                    'area': start_seg.area,
+                                    'paragraph_index': start_seg.index,
+                                    'note_id': start_seg.note_id,
+                                    'draft_location': draft_loc,
+                                    'segment_start': seg_start,
+                                    'segment_end': seg_end,
+                                    'matched_text': author_slice,
+                                    'matched_text_sha256': author_slice_sha,
+                                },
+                            })
+                    elif indexed_local_only_ids:
+                        # Still check work-level staleness even on short/no-run messages
+                        for wid in indexed_local_only_ids:
+                            db_work = db_works.get(wid)
+                            if not isinstance(db_work, dict):
+                                continue
+                            raw_files = db_work.get('files')
+                            file_ids = (
+                                [f['id'] for f in raw_files if isinstance(f, dict) and isinstance(f.get('id'), str)]
+                                if isinstance(raw_files, list)
+                                else []
+                            )
+                            if file_ids and not lib._current_files({'file_ids': file_ids}, db_work):
+                                stale_local_only_work_count += 1
+                        if stale_local_only_work_count > 0:
+                            warnings.append(
+                                f'{stale_local_only_work_count} Local only '
+                                f'{"source changed" if stale_local_only_work_count == 1 else "sources changed"} '
+                                'on disk since the last sync; checked using the last indexed text—run sync to update coverage.'
+                            )
+            except (OutgoingCheckError, OutgoingCheckPermissionError):
+                raise
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                raise OutgoingCheckPermissionError(
+                    f'Cannot read local text index to verify Local only sources: {_safe_error_detail(exc)}'
+                ) from None
 
     match_sig = [
         (
@@ -2144,6 +2831,7 @@ def check_outgoing_text(
                 draft_name=doc.draft_name,
                 matches=matches,
                 total_match_count=len(matches),
+                receipt_lib=lib,
             )
         )
 
@@ -2166,8 +2854,8 @@ def check_outgoing_text(
                 event_type=ev['event_type'],
                 check_id=ev['details']['check_id'],
                 input_kind=ev['details']['input_kind'],
-                matches=ev['details']['matches'],
-                total_match_count=ev['details']['match_count'],
+                matches=matches,
+                total_match_count=len(matches),
                 draft_name=doc.draft_name,
                 request_id=ev_req_id,
                 producer=producer,
@@ -2196,7 +2884,9 @@ def check_outgoing_text(
             'local_only_work_count': local_only_count,
             'indexed_local_only_work_count': len(indexed_local_only_ids),
             'unindexed_local_only_work_count': unindexed_local_only_count,
+            'stale_local_only_work_count': stale_local_only_work_count,
             'index_available': index_available,
+            'incomplete': incomplete,
             'matches_paraphrase': False,
             'scope_note': SCOPE_NOTE,
             'warnings': warnings,
@@ -2255,7 +2945,6 @@ def apply_outgoing_decisions(
             'restore_map': None,
         }
 
-    # Resolve per-match action strictly in {'withhold', 'remove'} — never allow send_anyway
     resolved_actions: dict[str, str] = {}
     if match_decisions is not None:
         if not isinstance(match_decisions, Mapping):
@@ -2293,7 +2982,6 @@ def apply_outgoing_decisions(
             'restore_map': None,
         }
 
-    # Validate non-overlapping ascending spans
     ordered = sorted(matches, key=lambda m: (int(m['span']['start']), int(m['span']['end'])))
     prev_end = 0
     for m in ordered:
@@ -2303,11 +2991,7 @@ def apply_outgoing_decisions(
             raise OutgoingCheckError('Matched spans must be valid, ascending, and non-overlapping.')
         prev_end = e
 
-    # Step 1: Apply removals first so restore_map's original coordinates match the exact
-    # post-removal baseline (which equals checked_text when zero spans were removed).
     removed_matches: list[dict[str, Any]] = []
-    withheld_matches: list[dict[str, Any]] = []
-
     baseline_parts: list[str] = []
     baseline_cursor = 0
     orig_cursor = 0
@@ -2322,7 +3006,6 @@ def apply_outgoing_decisions(
             rem_s, rem_e = _expand_removal_quotes(checked_text, s, e)
             rem_s = max(orig_cursor, rem_s)
             prefix = checked_text[orig_cursor:rem_s]
-            # Collapse redundant horizontal space at the removal seam without altering newlines
             if prefix.endswith(' ') and (
                 rem_e == len(checked_text)
                 or checked_text[rem_e] in (' ', '\n', '\r', '.', ',', ';', ':', '!', '?')
@@ -2342,13 +3025,10 @@ def apply_outgoing_decisions(
             baseline_cursor += len(orig_slice)
             orig_cursor = e
             withheld_plan.append((m, b_start, baseline_cursor, orig_slice))
-            withheld_matches.append(dict(m))
 
     baseline_parts.append(checked_text[orig_cursor:])
     baseline_text = ''.join(baseline_parts)
 
-    # Step 2: Replace every withheld span in baseline_text with its numbered placeholder
-    # and build the exact local restore_map.
     if not withheld_plan:
         return {
             'ready_to_send': True,
@@ -2371,7 +3051,6 @@ def apply_outgoing_decisions(
     final_withheld_matches: list[dict[str, Any]] = []
 
     for idx, (m, b_start, b_end, orig_slice) in enumerate(withheld_plan):
-        # Preserve original match number when unique and collision-free, else allocate next safe number
         raw_num = m.get('number')
         preferred_num = raw_num if is_strict_int(raw_num) and raw_num >= 1 else (placeholder_start + idx)
         placeholder = format_placeholder(preferred_num)
@@ -2459,7 +3138,6 @@ def prepare_outgoing_text(
     producer: str = 'reading_room',
 ) -> dict[str, Any]:
     """Check outgoing text and apply explicit `withhold` / `remove` choices (never send anyway)."""
-    # Validate any supplied decision upfront so forbidden choices like 'send_anyway' fail immediately
     if decision is not None:
         _validate_decision(decision)
     if match_decisions is not None:
@@ -2467,7 +3145,6 @@ def prepare_outgoing_text(
             raise OutgoingCheckError('match_decisions must be a mapping from match_id to withhold or remove.')
         for _mid, raw_act in match_decisions.items():
             _validate_decision(raw_act)
-
     if record_events and not (project_id is not None and str(project_id).strip()):
         raise OutgoingCheckError('Provide project_id when record_events is true.')
 
@@ -2484,10 +3161,10 @@ def prepare_outgoing_text(
         producer=producer,
     )
 
-    if check_result['truncated'] and (decision is not None or match_decisions is not None):
+    if check_result['coverage'].get('incomplete') or check_result['truncated']:
         raise OutgoingCheckError(
-            'This text exceeded the per-check match limit and cannot be prepared safely as one payload. '
-            'Split the text into smaller parts and re-run the outgoing-text check.'
+            'This outgoing-text check hit a safety limit and could not verify every candidate passage. '
+            'Split the text into smaller parts and re-run the check before sending.'
         )
 
     applied = apply_outgoing_decisions(
@@ -2498,39 +3175,45 @@ def prepare_outgoing_text(
         match_decisions=match_decisions,
     )
 
-    events: list[dict[str, Any]] = list(check_result['events'])
+    events_with_raw: list[tuple[dict[str, Any], Sequence[Mapping[str, Any]]]] = []
+    if check_result['events']:
+        events_with_raw.append((check_result['events'][0], check_result['matches']))
     if applied['removed_matches']:
-        events.append(
-            build_outgoing_event(
-                event_type=EVENT_TEXT_REMOVED,
-                check_id=check_result['check_id'],
-                input_kind=check_result['input_kind'],
-                draft_name=check_result['draft_name'],
-                matches=applied['removed_matches'],
-                total_match_count=check_result['match_count'],
-            )
+        ev_rem = build_outgoing_event(
+            event_type=EVENT_TEXT_REMOVED,
+            check_id=check_result['check_id'],
+            input_kind=check_result['input_kind'],
+            draft_name=check_result['draft_name'],
+            matches=applied['removed_matches'],
+            total_match_count=check_result['match_count'],
+            handled_count=len(applied['removed_matches']),
+            receipt_lib=lib,
         )
+        events_with_raw.append((ev_rem, applied['removed_matches']))
     if applied['withheld_matches']:
-        events.append(
-            build_outgoing_event(
-                event_type=EVENT_TEXT_WITHHELD,
-                check_id=check_result['check_id'],
-                input_kind=check_result['input_kind'],
-                draft_name=check_result['draft_name'],
-                matches=applied['withheld_matches'],
-                total_match_count=check_result['match_count'],
-            )
+        ev_wh = build_outgoing_event(
+            event_type=EVENT_TEXT_WITHHELD,
+            check_id=check_result['check_id'],
+            input_kind=check_result['input_kind'],
+            draft_name=check_result['draft_name'],
+            matches=applied['withheld_matches'],
+            total_match_count=check_result['match_count'],
+            handled_count=len(applied['withheld_matches']),
+            receipt_lib=lib,
         )
+        events_with_raw.append((ev_wh, applied['withheld_matches']))
+
+    events = [ev for ev, _ in events_with_raw]
 
     recorded_entries: list[dict[str, Any]] = []
-    if record_events and project_id is not None and str(project_id).strip() and events:
+    if record_events and project_id is not None and str(project_id).strip() and events_with_raw:
         cleaned_pid = _clean_id(project_id, 'project')
         cleaned_req = (
             validate_identifier(request_id, 'request')
             if request_id is not None and str(request_id).strip()
             else None
         )
-        for ev in events:
+        for ev, raw_match_list in events_with_raw:
             ev_req_id = (
                 stable('ogcreq', cleaned_req, ev['event_type'])
                 if cleaned_req is not None
@@ -2542,8 +3225,10 @@ def prepare_outgoing_text(
                 event_type=ev['event_type'],
                 check_id=ev['details']['check_id'],
                 input_kind=ev['details']['input_kind'],
-                matches=ev['details']['matches'],
+                matches=raw_match_list,
                 total_match_count=ev['details']['match_count'],
+                handled_count=ev['details'].get('handled_count'),
+                matches_truncated=bool(ev['details'].get('matches_truncated', False)),
                 draft_name=check_result['draft_name'],
                 request_id=ev_req_id,
                 producer=producer,
@@ -2568,7 +3253,7 @@ def prepare_outgoing_text(
 
 
 # ---------------------------------------------------------------------------
-# Restore map validation, exact text restore, and structured proposal restore
+# Restore map validation, bounded exact text restore, and proposal restore
 # ---------------------------------------------------------------------------
 
 
@@ -2675,13 +3360,7 @@ def map_withheld_offset_to_original(
     *,
     side: str = 'start',
 ) -> tuple[int, int | None]:
-    """Map a character offset in `withheld_text` back to `original_text`.
-
-    Returns `(original_offset, interior_placeholder_number_or_None)`. When `pos`
-    lies strictly inside a placeholder, snaps cleanly to the enclosing original
-    boundary (`orig_start` for `side='start'`, `orig_end` for `side='end'`) and
-    reports the touched placeholder number so callers can flag it.
-    """
+    """Map a character offset in `withheld_text` back to `original_text`."""
     wh_len = int(validated_map['withheld_length'])
     if not is_strict_int(pos) or pos < 0 or pos > wh_len:
         raise OutgoingCheckError(f'Proposal offset {pos!r} is outside withheld text bounds [0, {wh_len}].')
@@ -2711,19 +3390,46 @@ def _restore_string_single_pass(
     ph_to_entry: Mapping[str, Mapping[str, Any]],
     restored_numbers: set[int],
     unmatched_placeholders: list[str],
+    budget_used: list[int],
 ) -> tuple[str, int]:
-    """Replace all known placeholders in `value` in a single non-reentrant pass."""
+    """Replace all known placeholders in `value` in a single bounded, non-reentrant pass."""
     _check_text_utf8_no_nul(value, 'Text to restore')
-    count = 0
 
-    # Detect any unknown placeholder-shaped tokens before replacing
     for m in PLACEHOLDER_RE.finditer(value):
         token = m.group(0)
         if token not in ph_to_entry and token not in unmatched_placeholders:
             unmatched_placeholders.append(token)
 
     if pattern is None:
+        budget_used[0] += len(value)
+        if budget_used[0] > MAX_RESTORED_OUTPUT_CHARS:
+            raise OutgoingCheckError(
+                f'Restored output exceeds the {MAX_RESTORED_OUTPUT_CHARS:,}-character safety limit.'
+            )
         return value, 0
+
+    # Pre-calculate exact expanded output length BEFORE allocating the replaced string
+    projected_len = len(value)
+    match_count = 0
+    for m in pattern.finditer(value):
+        token = m.group(0)
+        entry = ph_to_entry[token]
+        projected_len += len(str(entry['original_text'])) - len(token)
+        match_count += 1
+        if budget_used[0] + projected_len > MAX_RESTORED_OUTPUT_CHARS:
+            raise OutgoingCheckError(
+                f'Restored output exceeds the {MAX_RESTORED_OUTPUT_CHARS:,}-character safety limit.'
+            )
+
+    budget_used[0] += projected_len
+    if budget_used[0] > MAX_RESTORED_OUTPUT_CHARS:
+        raise OutgoingCheckError(
+            f'Restored output exceeds the {MAX_RESTORED_OUTPUT_CHARS:,}-character safety limit.'
+        )
+    if match_count == 0:
+        return value, 0
+
+    count = 0
 
     def repl(match: re.Match[str]) -> str:
         nonlocal count
@@ -2737,6 +3443,69 @@ def _restore_string_single_pass(
     return restored, count
 
 
+def _check_returned_text_placeholder_integrity(
+    value: str,
+    *,
+    entries: Sequence[Mapping[str, Any]],
+    ph_to_entry: Mapping[str, Mapping[str, Any]],
+    altered_placeholders: list[dict[str, Any]],
+    warnings: list[str],
+) -> None:
+    """Validate returned text for missing, duplicated, reordered, or malformed placeholders."""
+    if not entries:
+        return
+
+    observed_seq: list[str] = []
+    observed_counts: dict[str, int] = {}
+    for m in PLACEHOLDER_RE.finditer(value):
+        tok = m.group(0)
+        if tok in ph_to_entry:
+            observed_seq.append(tok)
+            observed_counts[tok] = observed_counts.get(tok, 0) + 1
+
+    expected_seq = [str(e['placeholder']) for e in entries]
+    for entry in entries:
+        tok = str(entry['placeholder'])
+        cnt = observed_counts.get(tok, 0)
+        if cnt == 0:
+            altered_placeholders.append({
+                'path': 'text',
+                'number': int(entry['number']),
+                'placeholder': tok,
+                'reason': 'placeholder_missing_in_text',
+            })
+            warnings.append(f'Returned text is missing withheld placeholder {tok}.')
+        elif cnt > 1:
+            altered_placeholders.append({
+                'path': 'text',
+                'number': int(entry['number']),
+                'placeholder': tok,
+                'reason': 'placeholder_duplicated_in_text',
+            })
+            warnings.append(f'Returned text duplicated withheld placeholder {tok} ({cnt} times).')
+
+    if len(observed_seq) == len(expected_seq) and all(observed_counts.get(tok, 0) == 1 for tok in expected_seq):
+        if observed_seq != expected_seq:
+            altered_placeholders.append({
+                'path': 'text',
+                'number': None,
+                'placeholder': ', '.join(observed_seq),
+                'reason': 'placeholder_order_changed_in_text',
+            })
+            warnings.append('Returned text reordered withheld quotation placeholders.')
+
+    for m in _SUSPICIOUS_PLACEHOLDER_RE.finditer(value):
+        tok = m.group(0)
+        if tok not in ph_to_entry and PLACEHOLDER_RE.fullmatch(tok) is None:
+            altered_placeholders.append({
+                'path': 'text',
+                'number': None,
+                'placeholder': tok,
+                'reason': 'malformed_placeholder_in_text',
+            })
+            warnings.append(f'Returned text contains a malformed quotation placeholder ({tok}).')
+
+
 def _check_proposal_placeholder_integrity(
     obj: Mapping[str, Any],
     *,
@@ -2745,26 +3514,32 @@ def _check_proposal_placeholder_integrity(
     altered_placeholders: list[dict[str, Any]],
     warnings: list[str],
 ) -> None:
-    """Flag structured edit proposals that drop, corrupt, or alter a withheld placeholder."""
+    """Flag structured edit proposals that drop, corrupt, insert, or reorder withheld placeholders."""
     before = obj.get('before')
     after = obj.get('after')
     if not isinstance(before, str) or not isinstance(after, str):
         return
 
+    before_seq: list[str] = []
     before_counts: dict[str, int] = {}
     for m in PLACEHOLDER_RE.finditer(before):
         tok = m.group(0)
         if tok in ph_to_entry:
+            before_seq.append(tok)
             before_counts[tok] = before_counts.get(tok, 0) + 1
 
+    after_seq: list[str] = []
     after_counts: dict[str, int] = {}
     for m in PLACEHOLDER_RE.finditer(after):
         tok = m.group(0)
         if tok in ph_to_entry:
+            after_seq.append(tok)
             after_counts[tok] = after_counts.get(tok, 0) + 1
 
+    count_mismatch = False
     for tok, cnt in before_counts.items():
         if after_counts.get(tok, 0) != cnt:
+            count_mismatch = True
             entry = ph_to_entry[tok]
             altered_placeholders.append({
                 'path': path_label,
@@ -2778,6 +3553,7 @@ def _check_proposal_placeholder_integrity(
 
     for tok, cnt in after_counts.items():
         if tok not in before_counts and cnt > 0:
+            count_mismatch = True
             entry = ph_to_entry[tok]
             altered_placeholders.append({
                 'path': path_label,
@@ -2789,7 +3565,17 @@ def _check_proposal_placeholder_integrity(
                 f'Proposal at {path_label} inserted {tok} in after where it did not appear in before.'
             )
 
-    # Also detect malformed partial placeholder text introduced in `after`
+    if not count_mismatch and before_seq != after_seq:
+        altered_placeholders.append({
+            'path': path_label,
+            'number': None,
+            'placeholder': ', '.join(after_seq),
+            'reason': 'placeholder_order_changed_in_after',
+        })
+        warnings.append(
+            f'Proposal at {path_label} reordered withheld quotation placeholders between before and after.'
+        )
+
     for m in _SUSPICIOUS_PLACEHOLDER_RE.finditer(after):
         tok = m.group(0)
         if tok not in ph_to_entry and PLACEHOLDER_RE.fullmatch(tok) is None:
@@ -2828,15 +3614,25 @@ def restore_withheld_quotations(
     altered_placeholders: list[dict[str, Any]] = []
     warnings: list[str] = []
     total_restored = 0
+    budget_used = [0]
 
     restored_text: str | None = None
     if text is not None:
+        _check_text_utf8_no_nul(text, 'Text to restore')
+        _check_returned_text_placeholder_integrity(
+            text,
+            entries=entries,
+            ph_to_entry=ph_to_entry,
+            altered_placeholders=altered_placeholders,
+            warnings=warnings,
+        )
         restored_text, text_count = _restore_string_single_pass(
             text,
             pattern=pattern,
             ph_to_entry=ph_to_entry,
             restored_numbers=restored_numbers,
             unmatched_placeholders=unmatched_placeholders,
+            budget_used=budget_used,
         )
         total_restored += text_count
 
@@ -2856,6 +3652,7 @@ def restore_withheld_quotations(
                     ph_to_entry=ph_to_entry,
                     restored_numbers=restored_numbers,
                     unmatched_placeholders=unmatched_placeholders,
+                    budget_used=budget_used,
                 )
                 total_restored += cnt
                 return out_str
@@ -2871,10 +3668,15 @@ def restore_withheld_quotations(
                 )
                 out_dict: dict[str, Any] = {}
                 for key, val in node.items():
-                    _check_text_utf8_no_nul(str(key), 'Proposal key')
+                    key_str = str(key)
+                    _check_text_utf8_no_nul(key_str, 'Proposal key')
+                    budget_used[0] += len(key_str)
+                    if budget_used[0] > MAX_RESTORED_OUTPUT_CHARS:
+                        raise OutgoingCheckError(
+                            f'Restored output exceeds the {MAX_RESTORED_OUTPUT_CHARS:,}-character safety limit.'
+                        )
                     out_dict[key] = transform(val, f'{path_label}.{key}')
 
-                # Remap structured position fields referencing withheld_text coordinates
                 if entries:
                     if is_strict_int(out_dict.get('start')) and is_strict_int(out_dict.get('end')):
                         raw_s = int(out_dict['start'])
@@ -2971,26 +3773,27 @@ def restore_withheld_quotations(
 
 
 # ---------------------------------------------------------------------------
-# Project work-record event builders & idempotent recorder
+# Project work-record event builders & verified idempotent recorder
 # ---------------------------------------------------------------------------
 
 
 def _sanitize_match_pointer(raw: Mapping[str, Any], *, action: str | None) -> dict[str, Any]:
-    """Convert a match (full or pointer form) into a zero-source-text work-record pointer."""
+    """Convert a match (full or pointer form) into a strict flat zero-source-text pointer."""
     if not isinstance(raw, Mapping):
         raise OutgoingCheckError('Each match pointer must be a JSON object.')
     source = raw.get('source') if isinstance(raw.get('source'), Mapping) else {}
     locator = raw.get('locator') if isinstance(raw.get('locator'), Mapping) else {}
     span = raw.get('span') if isinstance(raw.get('span'), Mapping) else {}
 
-    work_id = str(source.get('work_id') or raw.get('work_id') or '').strip()
+    match_id = validate_identifier(raw.get('match_id'), 'match')
+    work_id = validate_identifier(source.get('work_id') or raw.get('work_id'), 'work')
+    passage_id = validate_identifier(source.get('passage_id') or raw.get('passage_id'), 'passage')
+
     work_title = str(source.get('work_title') or raw.get('work_title') or '').strip()[:240]
-    section_id = str(source.get('section_id') or raw.get('section_id') or '').strip()
+    section_id = str(source.get('section_id') or raw.get('section_id') or '').strip()[:160]
     section_title = str(source.get('section_title') or raw.get('section_title') or '').strip()[:240]
-    passage_id = str(source.get('passage_id') or raw.get('passage_id') or '').strip()
     locator_display = str(locator.get('display') or raw.get('locator') or '').strip()[:240]
     locator_rung = str(locator.get('rung') or raw.get('locator_rung') or 'unavailable').strip()[:60]
-    match_id = str(raw.get('match_id') or '').strip()[:80]
     match_kind = str(raw.get('match_kind') or 'exact').strip()[:40]
     area = str(span.get('area') or raw.get('area') or 'text').strip()[:40]
     draft_location = str(span.get('draft_location') or raw.get('draft_location') or '').strip()[:160]
@@ -3032,7 +3835,10 @@ def build_outgoing_event(
     input_kind: str,
     matches: Sequence[Mapping[str, Any]],
     total_match_count: int | None = None,
+    handled_count: int | None = None,
+    matches_truncated: bool = False,
     draft_name: str = '',
+    receipt_lib: Any | None = None,
 ) -> dict[str, Any]:
     """Build a ready-to-record, zero-source-text outgoing-check event payload."""
     if event_type not in OUTGOING_EVENT_TYPES:
@@ -3048,18 +3854,34 @@ def build_outgoing_event(
     if not isinstance(matches, Sequence) or isinstance(matches, (str, bytes)) or len(matches) == 0:
         raise OutgoingCheckError('Outgoing-check event requires at least one matched Local only passage.')
 
-    clean_draft_name = validate_line(draft_name, 'Draft name', maximum=240, required=False) if draft_name else ''
-    match_count = int(total_match_count) if is_strict_int(total_match_count) and total_match_count >= len(matches) else len(matches)
+    clean_draft_name = (
+        validate_line(draft_name, 'Draft name', maximum=MAX_OUTGOING_DRAFT_NAME, required=False)
+        if draft_name
+        else ''
+    )
+    if handled_count is not None:
+        if not is_strict_int(handled_count) or handled_count < len(matches):
+            raise OutgoingCheckError('handled_count must be an integer >= len(matches).')
+        n_handled = int(handled_count)
+    else:
+        n_handled = len(matches)
+    if total_match_count is not None:
+        if not is_strict_int(total_match_count) or total_match_count < max(len(matches), n_handled):
+            raise OutgoingCheckError('total_match_count must be an integer >= handled_count.')
+        match_count = int(total_match_count)
+    else:
+        match_count = max(len(matches), n_handled)
     action_label = (
         'withheld' if event_type == EVENT_TEXT_WITHHELD else
         'removed' if event_type == EVENT_TEXT_REMOVED else
         None
     )
     pointers = [_sanitize_match_pointer(m, action=action_label) for m in matches[:MAX_EVENT_MATCH_POINTERS]]
-    truncated_pointers = len(matches) > MAX_EVENT_MATCH_POINTERS
+    truncated_pointers = bool(
+        matches_truncated or len(matches) > MAX_EVENT_MATCH_POINTERS or n_handled > len(pointers)
+    )
 
     kind_label = input_kind.replace('_', ' ')
-    n_handled = len(matches)
     plural_m = 'match' if match_count == 1 else 'matches'
     plural_h = 'quotation' if n_handled == 1 else 'quotations'
 
@@ -3090,18 +3912,24 @@ def build_outgoing_event(
             f'Withheld {n_handled} matched Local only {plural_h} from {kind_label} with placeholders before sending.'
         )
 
-    # Ensure serialized details fit comfortably inside MAX_DETAILS_BYTES
     while len(json.dumps(details, ensure_ascii=False).encode('utf-8')) > MAX_DETAILS_BYTES - 1024 and len(details['matches']) > 1:
         details['matches'] = details['matches'][: len(details['matches']) // 2]
         details['matches_truncated'] = True
 
-    return {
+    event_payload: dict[str, Any] = {
         'event_type': event_type,
         'category': 'record_event',
         'attestation': 'system_recorded',
         'summary': summary,
         'details': details,
     }
+    if receipt_lib is not None:
+        event_payload['receipt'] = _sign_outgoing_event_receipt(
+            receipt_lib,
+            event_type=event_type,
+            details=details,
+        )
+    return event_payload
 
 
 def record_outgoing_check_event(
@@ -3113,7 +3941,11 @@ def record_outgoing_check_event(
     input_kind: str = 'text',
     matches: Sequence[Mapping[str, Any]],
     total_match_count: int | None = None,
+    handled_count: int | None = None,
+    matches_truncated: bool = False,
     draft_name: str = '',
+    receipt: str | None = None,
+    require_receipt: bool = False,
     request_id: str | None = None,
     producer: str = 'reading_room',
     require_enabled: bool = False,
@@ -3130,8 +3962,21 @@ def record_outgoing_check_event(
         input_kind=input_kind,
         matches=matches,
         total_match_count=total_match_count,
+        handled_count=handled_count,
+        matches_truncated=matches_truncated,
         draft_name=draft_name,
     )
+
+    if require_receipt or receipt is not None:
+        if not verify_outgoing_event_receipt(
+            lib,
+            receipt=receipt,
+            event_type=event['event_type'],
+            details=event['details'],
+        ):
+            raise OutgoingCheckError(
+                'Outgoing-check event requires a valid server-issued receipt from check or prepare.'
+            )
 
     store = load_store(lib)
     project = _require_project(store, cleaned_pid)
@@ -3147,6 +3992,7 @@ def record_outgoing_check_event(
             'decision': details.get('decision'),
             'match_count': details['match_count'],
             'handled_count': details.get('handled_count'),
+            'matches_truncated': bool(details.get('matches_truncated', False)),
             'draft_name': details.get('draft_name', ''),
             'matches': details['matches'],
         }

@@ -681,7 +681,15 @@ def test_work_record_model_rejects_agent_forgery_and_raw_source_text(tmp_path):
         'match_count': 1,
         'handled_count': 1,
         'decision': 'withhold',
-        'matches': [{'match_id': 'match_1', 'work_id': 'w1'}],
+        'matches': [
+            {
+                'match_id': 'match_1',
+                'work_id': 'w1',
+                'passage_id': 'p1',
+                'action': 'withheld',
+                'placeholder': '[Quotation 1, kept on this computer]',
+            }
+        ],
     }
 
     # Agent actor cannot forge outgoing-check events
@@ -799,7 +807,15 @@ def test_http_api_end_to_end_security_and_openapi_contract(tmp_path):
     proj = lib.create_project(title='HTTP Check Project', work_record_enabled=True)
     docx_path = _write_draft_docx(
         tmp_path / 'upload.docx',
-        body_paragraphs=[{'style': 'Normal', 'runs': [{'text': f'Body quote: “{LOCAL_QUOTE_A}”'}]}],
+        body_paragraphs=[
+            {
+                'style': 'Normal',
+                'runs': [
+                    {'text': f'Body quote: “{LOCAL_QUOTE_A}”'},
+                    {'footnote_id': '1'},
+                ],
+            }
+        ],
         footnotes=[('1', f'Note quote: “{LOCAL_QUOTE_B}”')],
     )
     docx_b64 = base64.b64encode(docx_path.read_bytes()).decode('ascii')
@@ -921,8 +937,9 @@ def test_http_api_end_to_end_security_and_openapi_contract(tmp_path):
         assert rest.status_code == 200, rest.text
         assert rest.json()['restored_text'] == prep_body['check']['extracted_text']
 
-        # 5. Explicit event recording endpoint + 404 on unknown project
+        # 5. Explicit event recording endpoint (requires valid server-issued receipt) + 404 on unknown project
         ev = prep_body['events'][0]
+        assert isinstance(ev.get('receipt'), str) and ev['receipt'].startswith('ogcr1.')
         rec_resp = _api_post(
             client,
             f'/api/projects/{proj["id"]}/outgoing-check/events',
@@ -932,6 +949,9 @@ def test_http_api_end_to_end_security_and_openapi_contract(tmp_path):
                 'input_kind': 'draft',
                 'draft_name': 'upload.docx',
                 'matches': ev['details']['matches'],
+                'total_match_count': ev['details']['match_count'],
+                'matches_truncated': ev['details']['matches_truncated'],
+                'receipt': ev['receipt'],
                 'request_id': 'explicit-ev-1',
             },
             csrf=csrf,
@@ -944,9 +964,13 @@ def test_http_api_end_to_end_security_and_openapi_contract(tmp_path):
             '/api/projects/no-such-project/outgoing-check/events',
             {
                 'event_type': 'outgoing_check_match_found',
-                'check_id': 'ogc_missing',
-                'input_kind': 'text',
+                'check_id': ev['details']['check_id'],
+                'input_kind': 'draft',
+                'draft_name': 'upload.docx',
                 'matches': ev['details']['matches'],
+                'total_match_count': ev['details']['match_count'],
+                'matches_truncated': ev['details']['matches_truncated'],
+                'receipt': ev['receipt'],
             },
             csrf=csrf,
         )
@@ -1143,3 +1167,701 @@ def test_unicode_non_ascii_local_only_text_and_work_record_export(tmp_path):
     assert 'Outgoing text withheld' in html_export
     assert greek_quote not in md_export
     assert greek_quote not in html_export
+
+
+# ---------------------------------------------------------------------------
+# 7. Focused regression tests for retrieval, extraction, boundaries,
+#    staleness/corruption, heading privacy, restore bounds, roles, and events
+# ---------------------------------------------------------------------------
+
+
+def test_candidate_retrieval_no_tail_drop_no_bm25_eviction_and_fail_closed_cap(tmp_path, monkeypatch):
+    """Long intro prose and >35 passages sharing common domain words never evict a real quote;
+    hitting candidate safety limits marks coverage.incomplete and blocks prepare_outgoing_text.
+    """
+    root = tmp_path / 'dense-books'
+    target_quote = 'Silver tidewater beacons measure coastal currents beside granite sluices.'
+    paras: list[object] = [('Heading1', 'Coastal Hydrology'), 'M. North', ('Heading1', 'Chapter 1: Tides')]
+    # 40 passages repeating the exact same high-frequency domain words so BM25 top-25 would evict the target
+    for idx in range(40):
+        paras.append(
+            f'Passage {idx + 1} surveys coastal currents near granite sluices and silver tidewater beacons '
+            f'while coastal beacons measure granite tidewater currents along harbor channels {idx + 100}. '
+            f'Additional analytical padding ensures every section forms its own distinct passage in the index '
+            f'with repeated observations of tides, stone embankments, sluice gates, seasonal rain, and harbor '
+            f'measuring stations across thirty consecutive autumn monitoring intervals in sector {idx + 1}.'
+        )
+        if idx == 38:
+            paras.append(f'Final field record: {target_quote}')
+    # Also include mixed ligature + ASCII phrase in the same work
+    paras.append('Field clerks inspect ﬁnished ledgers beside flower beds along northern walls.')
+
+    doc_path = make_source_docx(root / 'Coastal' / 'hydrology.docx', paras)
+    lib = seed(root, [{'title': 'Coastal Hydrology', 'author': 'M. North', 'paths': [doc_path]}])
+    wid = next(iter(lib._catalog()['works']))
+    ai_permissions.set_work_permission(lib, wid, permission='local_only', origin='user_choice', reason='Local only')
+
+    # 22 intro words BEFORE the quote inside one paragraph (previously dropped past 16 terms)
+    long_intro = (
+        'During our seminar discussion yesterday afternoon regarding municipal watershed governance, '
+        'seasonal infrastructure maintenance, archival documentation standards, and regional hydrology '
+        'comparisons across inland valleys, we noted: '
+    )
+    msg = f'{long_intro}“{target_quote}”'
+    res = lib.check_outgoing_text(text=msg, input_kind='chat_message')
+    assert res['has_matches'] is True
+    assert res['match_count'] == 1
+    assert res['matches'][0]['span']['matched_text'] == target_quote
+    assert res['coverage']['incomplete'] is False
+
+    # Mixed ligature/ASCII phrase ("finished ledgers beside flower") matches "ﬁnished ledgers beside flower"
+    lig_msg = 'Notes: Field clerks inspect finished ledgers beside flower beds along northern walls.'
+    lig_res = lib.check_outgoing_text(text=lig_msg, input_kind='text')
+    assert lig_res['has_matches'] is True
+
+    # Safety-limit fail-closed: when candidate cap is reached, coverage.incomplete=True and prepare refuses to clear
+    monkeypatch.setattr(outgoing_check, '_FTS_MAX_CANDIDATES_PER_SHARD', 1)
+    cap_res = lib.check_outgoing_text(text=msg, input_kind='chat_message')
+    assert cap_res['coverage']['incomplete'] is True
+    assert any('safety limit' in w for w in cap_res['coverage']['warnings'])
+    with pytest.raises(outgoing_check.OutgoingCheckError, match='safety limit'):
+        lib.prepare_outgoing_text(text=msg, input_kind='chat_message', decision='withhold')
+
+
+def test_unnumbered_txt_notes_markdown_links_long_brackets_and_referenced_docx_notes(tmp_path):
+    lib, _ = _build_synthetic_library(tmp_path)
+
+    # 1. Plain .txt draft with unnumbered prose after Notes: heading must still be scanned & withheld
+    txt_draft = (
+        'Main essay body with original commentary.\n\n'
+        'Notes:\n'
+        f'Unnumbered note commentary quoting “{LOCAL_QUOTE_A}” directly.\n'
+    )
+    txt_prep = lib.prepare_outgoing_text(
+        text=txt_draft, fmt='txt', filename='essay.txt', input_kind='draft', decision='withhold'
+    )
+    assert txt_prep['ready_to_send'] is True
+    assert txt_prep['withheld_count'] == 1
+    assert LOCAL_QUOTE_A not in txt_prep['prepared_text']
+    assert txt_prep['check']['matches'][0]['span']['draft_location'] == 'Notes, paragraph 1'
+    assert lib.restore_withheld_quotations(
+        restore_map=txt_prep['restore_map'], text=txt_prep['prepared_text']
+    )['restored_text'] == txt_draft
+
+    # 2. Markdown link labels [quote](url) and long brackets [>4 words] must be checked & restored intact
+    md_draft = (
+        f'See [{LOCAL_QUOTE_A}](https://example.org/source) for background.\n\n'
+        f'Editorial note: [{LOCAL_QUOTE_B}] concludes the paragraph.\n'
+    )
+    md_prep = lib.prepare_outgoing_text(
+        text=md_draft, fmt='markdown', filename='links.md', input_kind='draft', decision='withhold'
+    )
+    assert md_prep['withheld_count'] == 2
+    assert LOCAL_QUOTE_A not in md_prep['prepared_text']
+    assert LOCAL_QUOTE_B not in md_prep['prepared_text']
+    assert '([Quotation 1, kept on this computer])' not in md_prep['prepared_text']
+    assert '[[Quotation 1, kept on this computer]](https://example.org/source)' in md_prep['prepared_text']
+    assert '[[Quotation 2, kept on this computer]]' in md_prep['prepared_text']
+    assert lib.restore_withheld_quotations(
+        restore_map=md_prep['restore_map'], text=md_prep['prepared_text']
+    )['restored_text'] == md_draft
+
+    # 3. DOCX includes ONLY footnotes/endnotes reachable from visible body refs (excludes unreferenced & <w:del>-only)
+    base_docx = _write_draft_docx(
+        tmp_path / 'refs.docx',
+        body_paragraphs=[
+            {
+                'style': 'Normal',
+                'runs': [
+                    {'text': 'Visible body sentence with footnote one.'},
+                    {'footnote_id': '1'},
+                ],
+            }
+        ],
+        footnotes=[
+            ('1', f'Referenced note: “{LOCAL_QUOTE_A}”'),
+            ('2', f'Unreferenced orphan note: “{LOCAL_QUOTE_B}”'),
+            ('3', f'Deleted-ref note: “{LOCAL_QUOTE_C}”'),
+        ],
+    )
+    # Inject a tracked deletion (<w:del>) referencing footnote 3 into word/document.xml
+    patched_docx = tmp_path / 'refs_patched.docx'
+    with ZipFile(base_docx, 'r') as zin, ZipFile(patched_docx, 'w') as zout:
+        for item in zin.infolist():
+            data = zin.read(item.filename)
+            if item.filename == 'word/document.xml':
+                xml_text = data.decode('utf-8').replace(
+                    '</w:p>',
+                    '<w:del w:id="99" w:author="Editor"><w:r><w:footnoteReference w:id="3"/></w:r></w:del></w:p>',
+                    1,
+                )
+                data = xml_text.encode('utf-8')
+            zout.writestr(item, data)
+
+    docx_res = lib.check_outgoing_text(file_path=patched_docx, input_kind='draft')
+    assert docx_res['match_count'] == 1
+    assert docx_res['matches'][0]['span']['note_id'] == '1'
+    assert docx_res['matches'][0]['span']['matched_text'] == LOCAL_QUOTE_A
+    assert LOCAL_QUOTE_B not in docx_res['extracted_text']
+    assert LOCAL_QUOTE_C not in docx_res['extracted_text']
+
+
+def test_overlapping_union_passage_boundary_ownership_and_cross_paragraph_verse_quotes(tmp_path):
+    """Verify overlapping Local only matches protect the full union span with additional_sources,
+    4+4 passage-boundary splits are caught with accurate owner attribution, and short verse lines
+    across paragraphs are caught and restored exactly.
+    """
+    root = tmp_path / 'boundary-books'
+    # Two Local only books sharing overlapping spans: Book 1 has words 1-9, Book 2 has words 4-12
+    overlap_1 = 'copper bells chime softly across misty granite harbor arches'
+    overlap_2 = 'softly across misty granite harbor arches before winter dawn arrives'
+    combined_overlap = 'copper bells chime softly across misty granite harbor arches before winter dawn arrives'
+
+    # Long book with forced passage split (>=1800 chars) inside Chapter 1 so a 4+4 quote spans the exact boundary
+    pad_a = ' '.join(f'alpha{i} timber workshops' for i in range(120))
+    pad_b = ' '.join(f'beta{i} pottery kilns' for i in range(120))
+    boundary_head = 'quiet weavers fold linen'
+    boundary_tail = 'banners beside limestone wells'
+    tail_only_quote = 'crimson moorings anchor cedar skiffs along sheltered northern jetties'
+
+    book1 = make_source_docx(
+        root / 'Overlap One' / 'one.docx',
+        [
+            ('Heading1', 'Overlap One'),
+            'Ada Writer',
+            ('Heading1', 'Chapter 1: Bells'),
+            f'Intro line. {overlap_1}.',
+        ],
+    )
+    book2 = make_source_docx(
+        root / 'Overlap Two' / 'two.docx',
+        [
+            ('Heading1', 'Overlap Two'),
+            'Ben Chronicler',
+            ('Heading1', 'Chapter 1: Dawn'),
+            f'Opening line. {overlap_2}.',
+            ('Heading1', 'Chapter 2: Verse'),
+            'Bright lanterns drift over frozen channels toward quiet marsh reeds.',
+        ],
+    )
+    book3 = make_source_docx(
+        root / 'Boundary Book' / 'boundary.docx',
+        [
+            ('Heading1', 'Boundary Book'),
+            'Cora Scholar',
+            ('Heading1', 'Chapter 1: Continuous Narrative'),
+            f'{pad_a}. {boundary_head}',
+            f'{boundary_tail}. {pad_b}.',
+            ('Heading1', 'Chapter 2: Second Passage'),
+            f'{tail_only_quote}.',
+        ],
+    )
+    lib = seed(
+        root,
+        [
+            {'title': 'Overlap One', 'author': 'Ada Writer', 'paths': [book1]},
+            {'title': 'Overlap Two', 'author': 'Ben Chronicler', 'paths': [book2]},
+            {'title': 'Boundary Book', 'author': 'Cora Scholar', 'paths': [book3]},
+        ],
+    )
+    works_by_title = {w['title']: wid for wid, w in lib._catalog()['works'].items()}
+    for wid in works_by_title.values():
+        ai_permissions.set_work_permission(lib, wid, permission='local_only', origin='user_choice', reason='Local only')
+
+    # 1. Overlapping union span covers ALL 13 words (zero unprotected tail) and preserves additional_sources
+    ov_prep = lib.prepare_outgoing_text(
+        text=f'Draft: {combined_overlap}.',
+        input_kind='chat_message',
+        decision='withhold',
+    )
+    assert ov_prep['withheld_count'] == 1
+    assert 'winter dawn arrives' not in ov_prep['prepared_text']
+    assert 'copper bells' not in ov_prep['prepared_text']
+    m0 = ov_prep['check']['matches'][0]
+    assert m0['span']['matched_text'].rstrip('.') == combined_overlap
+    assert len(m0['additional_sources']) == 1
+    seen_wids = {m0['source']['work_id'], m0['additional_sources'][0]['source']['work_id']}
+    assert seen_wids == {works_by_title['Overlap One'], works_by_title['Overlap Two']}
+
+    # 2. 4+4 split across two distinct passage rows is caught, AND tail-only quote attributes to Chapter 2!
+    with lib._db() as db:
+        b3_rows = db.execute(
+            'SELECT id, text FROM passages WHERE work_id = ?',
+            (works_by_title['Boundary Book'],),
+        ).fetchall()
+    head_pids = {r['id'] for r in b3_rows if boundary_head in r['text']}
+    tail_pids = {r['id'] for r in b3_rows if boundary_tail in r['text']}
+    assert head_pids and tail_pids and head_pids.isdisjoint(tail_pids)
+
+    split_res = lib.check_outgoing_text(
+        text=f'Quoted across boundary: {boundary_head} {boundary_tail}.',
+        input_kind='text',
+    )
+    assert split_res['match_count'] == 1
+    assert split_res['matches'][0]['span']['matched_text'].rstrip('.') == f'{boundary_head} {boundary_tail}'
+    assert split_res['matches'][0]['source']['passage_id'] in head_pids
+
+    tail_res = lib.check_outgoing_text(
+        text=f'Tail passage only: {tail_only_quote}.',
+        input_kind='text',
+    )
+    assert tail_res['match_count'] == 1
+    assert tail_res['matches'][0]['source']['section_title'] == 'Chapter 2: Second Passage'
+
+    # 3. Cross-paragraph short verse lines (each < 4 content words) caught across segments & restored exactly
+    verse_md = (
+        'My reflection introduces this stanza:\n\n'
+        'Bright lanterns drift\n\n'
+        'over frozen channels\n\n'
+        'toward quiet marsh reeds.\n'
+    )
+    verse_prep = lib.prepare_outgoing_text(
+        text=verse_md, fmt='markdown', filename='poem.md', input_kind='draft', decision='withhold'
+    )
+    assert verse_prep['withheld_count'] == 1
+    assert 'Bright lanterns drift' not in verse_prep['prepared_text']
+    assert 'quiet marsh reeds' not in verse_prep['prepared_text']
+    assert lib.restore_withheld_quotations(
+        restore_map=verse_prep['restore_map'], text=verse_prep['prepared_text']
+    )['restored_text'] == verse_md
+
+
+def test_stale_local_only_source_still_protected_and_corrupt_shard_returns_409(tmp_path):
+    lib, work_ids = _build_synthetic_library(tmp_path)
+    harbor_wid = work_ids['Harbor Chronicles']
+    harbor_file = next(
+        Path(f['path'])
+        for f in lib._catalog()['files'].values()
+        if f['work_id'] == harbor_wid
+    )
+
+    # Touch the indexed Local only file so its mtime changes without re-syncing
+    st = harbor_file.stat()
+    os.utime(harbor_file, (st.st_atime + 60, st.st_mtime + 60))
+
+    stale_res = lib.check_outgoing_text(text=f'Pasted: “{LOCAL_QUOTE_A}”', input_kind='chat_message')
+    assert stale_res['has_matches'] is True
+    assert stale_res['match_count'] == 1
+    assert stale_res['coverage']['stale_local_only_work_count'] == 1
+    assert any('changed on disk' in w for w in stale_res['coverage']['warnings'])
+
+    # Corrupt an exact shard SQLite file -> OutgoingCheckPermissionError (HTTP 409, NOT 500)
+    from book_library import exact_index
+    shards_dir = exact_index.shards_dir(lib)
+    shard_files = sorted(shards_dir.glob('*.sqlite3'))
+    assert shard_files
+    shard_files[0].write_bytes(b'not a valid sqlite database file')
+
+    with pytest.raises(outgoing_check.OutgoingCheckPermissionError):
+        lib.check_outgoing_text(text=f'Pasted: “{LOCAL_QUOTE_A}”', input_kind='chat_message')
+
+    app = create_app(lib, enable_intake_worker=False)
+    with TestClient(app, base_url=ORIGIN) as client:
+        resp = _api_post(
+            client,
+            '/api/outgoing-check/check',
+            {'text': f'Pasted: “{LOCAL_QUOTE_A}”', 'input_kind': 'chat_message'},
+        )
+        assert resp.status_code == 409
+        assert 'Cannot read local text index' in resp.json()['error']
+
+
+def test_missing_section_row_no_crash_and_body_derived_headings_withheld_from_pointers(tmp_path):
+    """Deleting a section row uses row['heading'] without IndexError, and poem-line / quoted /
+    body-overlapping headings are replaced with safe structural labels in pointers, locators, and events.
+    """
+    from book_library.storage import open_sqlite
+
+    root = tmp_path / 'heading-books'
+    poem_line = 'Silver herons glide silently past reed marshes at dawn'
+    quoted_heading = 'On "Velvet Lanterns" and Harbor Shadows'
+    doc_path = make_source_docx(
+        root / 'Verse Book' / 'verse.docx',
+        [
+            ('Heading1', 'Verse Collection'),
+            'Nora Poet',
+            ('Heading1', poem_line),
+            f'{poem_line} while tidewater lanterns gleam across the breakwater.',
+            ('Heading1', quoted_heading),
+            f'{LOCAL_QUOTE_A} Additional commentary follows.',
+        ],
+    )
+    lib = seed(root, [{'title': 'Verse Collection', 'author': 'Nora Poet', 'paths': [doc_path]}])
+    wid = next(iter(lib._catalog()['works']))
+    ai_permissions.set_work_permission(lib, wid, permission='local_only', origin='user_choice', reason='Local only')
+
+    # 1. Body-overlapping poem opening line heading AND quoted heading must both be sanitized in pointers/locators/events
+    res_poem = lib.check_outgoing_text(
+        text=f'Check quote: {poem_line} while tidewater lanterns gleam across the breakwater.',
+        input_kind='chat_message',
+    )
+    assert res_poem['match_count'] == 1
+    m_poem = res_poem['matches'][0]
+    assert poem_line not in m_poem['source']['section_title']
+    assert poem_line not in m_poem['locator']['display']
+    assert m_poem['source']['section_title'].startswith('Section')
+    assert poem_line not in json.dumps(res_poem['events'])
+
+    res_quoted = lib.check_outgoing_text(text=f'Check quote: {LOCAL_QUOTE_A}', input_kind='chat_message')
+    assert res_quoted['match_count'] == 1
+    m_q = res_quoted['matches'][0]
+    assert 'Velvet Lanterns' not in m_q['source']['section_title']
+    assert 'Velvet Lanterns' not in m_q['locator']['display']
+    assert 'Velvet Lanterns' not in json.dumps(res_quoted['events'])
+
+    # 2. Deleting rows from `sections` table falls back to `passages.heading` safely (zero IndexError)
+    from book_library import exact_index
+    shards = sorted(exact_index.shards_dir(lib).glob('*.sqlite3'))
+    assert shards
+    for shard in shards:
+        with open_sqlite(shard) as conn:
+            conn.execute('DELETE FROM sections')
+            conn.commit()
+
+    res_no_sec = lib.check_outgoing_text(text=f'Check quote: {LOCAL_QUOTE_A}', input_kind='chat_message')
+    assert res_no_sec['match_count'] == 1
+    assert 'Velvet Lanterns' not in res_no_sec['matches'][0]['source']['section_title']
+
+
+def test_restore_enforces_cumulative_output_size_budget(tmp_path, monkeypatch):
+    lib, _ = _build_synthetic_library(tmp_path)
+    monkeypatch.setattr(outgoing_check, 'MAX_RESTORED_OUTPUT_CHARS', 4000)
+
+    big_quote = 'X' * 1500
+    ph1 = '[Quotation 1, kept on this computer]'
+    rmap = {
+        'schema_version': 1,
+        'check_id': 'ogc_budget',
+        'original_length': len(big_quote),
+        'withheld_length': len(ph1),
+        'entries': [
+            {
+                'number': 1,
+                'placeholder': ph1,
+                'original_text': big_quote,
+                'original_span': {'start': 0, 'end': len(big_quote)},
+                'withheld_span': {'start': 0, 'end': len(ph1)},
+            }
+        ],
+    }
+    # 3 repetitions -> 4500 chars > 4000 limit
+    bomb_text = f'{ph1} {ph1} {ph1}'
+    with pytest.raises(outgoing_check.OutgoingCheckError, match='safety limit'):
+        outgoing_check.restore_withheld_quotations(restore_map=rmap, text=bomb_text)
+
+    # Also enforced cumulatively across structured proposals
+    bomb_proposals = {'edits': [{'note': ph1}, {'note': ph1}, {'note': ph1}]}
+    with pytest.raises(outgoing_check.OutgoingCheckError, match='safety limit'):
+        outgoing_check.restore_withheld_quotations(restore_map=rmap, proposals=bomb_proposals)
+
+    app = create_app(lib, enable_intake_worker=False)
+    with TestClient(app, base_url=ORIGIN) as client:
+        resp = _api_post(
+            client,
+            '/api/outgoing-check/restore',
+            {'restore_map': rmap, 'text': bomb_text},
+        )
+        assert resp.status_code == 400
+        assert 'safety limit' in resp.json()['error']
+
+
+def test_editor_only_volume_does_not_conflate_editors_into_author(tmp_path):
+    root = tmp_path / 'edited-books'
+    anthology_quote = 'Coastal mapmakers chart estuarine shoals across three winter surveys before dredging.'
+    doc_path = make_source_docx(
+        root / 'Edited Anthology' / 'anthology.docx',
+        [
+            ('Heading1', 'Collected Harbor Essays'),
+            ('Heading1', 'Chapter 1: Shoals'),
+            f'Introductory remark. {anthology_quote}',
+        ],
+    )
+    lib = seed(
+        root,
+        [
+            {
+                'title': 'Collected Harbor Essays',
+                'author': 'Pat Editor',
+                'metadata': {'editors': ['Pat Editor']},
+                'paths': [doc_path],
+            }
+        ],
+    )
+    wid = next(iter(lib._catalog()['works']))
+    ai_permissions.set_work_permission(lib, wid, permission='local_only', origin='user_choice', reason='Local only')
+
+    res = lib.check_outgoing_text(text=f'Note: {anthology_quote}', input_kind='chat_message')
+    assert res['match_count'] == 1
+    src = res['matches'][0]['source']
+    assert src['author'] == ''
+    assert src['editors'] == 'Pat Editor'
+    assert src['contributor_role'] == 'editor'
+
+
+def test_restore_integrity_checks_returned_text_and_swapped_proposal_order(tmp_path):
+    lib, _ = _build_synthetic_library(tmp_path)
+    original = f'First: “{LOCAL_QUOTE_A}” Second: “{LOCAL_QUOTE_B}” End.'
+    prep = lib.prepare_outgoing_text(text=original, input_kind='text', decision='withhold')
+    rmap = prep['restore_map']
+    ph1 = '[Quotation 1, kept on this computer]'
+    ph2 = '[Quotation 2, kept on this computer]'
+
+    # 1. Missing placeholder in returned text
+    missing_res = lib.restore_withheld_quotations(restore_map=rmap, text=f'First: “{ph1}” End.')
+    assert missing_res['touches_withheld_quotations'] is True
+    assert any(a['reason'] == 'placeholder_missing_in_text' for a in missing_res['altered_placeholders'])
+
+    # 2. Duplicated placeholder in returned text
+    dup_res = lib.restore_withheld_quotations(restore_map=rmap, text=f'{ph1} {ph1} {ph2}')
+    assert dup_res['touches_withheld_quotations'] is True
+    assert any(a['reason'] == 'placeholder_duplicated_in_text' for a in dup_res['altered_placeholders'])
+
+    # 3. Reordered placeholders in returned text
+    swap_text_res = lib.restore_withheld_quotations(restore_map=rmap, text=f'First: “{ph2}” Second: “{ph1}” End.')
+    assert swap_text_res['touches_withheld_quotations'] is True
+    assert any(a['reason'] == 'placeholder_order_changed_in_text' for a in swap_text_res['altered_placeholders'])
+
+    # 4. Malformed / unclosed placeholder in returned text
+    malformed_res = lib.restore_withheld_quotations(
+        restore_map=rmap,
+        text=f'First: “[Quotation 1, kept on this computer” Second: “{ph2}”',
+    )
+    assert malformed_res['touches_withheld_quotations'] is True
+    reasons = {a['reason'] for a in malformed_res['altered_placeholders']}
+    assert 'malformed_placeholder_in_text' in reasons
+    assert 'placeholder_missing_in_text' in reasons
+
+    # 5. Swapped placeholder order in structured proposal before/after (counts match, order swapped!)
+    swapped_prop = lib.restore_withheld_quotations(
+        restore_map=rmap,
+        proposals={
+            'edits': [
+                {
+                    'edit_id': 'swap_1',
+                    'before': f'First: “{ph1}” Second: “{ph2}”',
+                    'after': f'First: “{ph2}” Second: “{ph1}”',
+                }
+            ]
+        },
+    )
+    assert swapped_prop['touches_withheld_quotations'] is True
+    assert any(a['reason'] == 'placeholder_order_changed_in_after' for a in swapped_prop['altered_placeholders'])
+
+
+def test_event_truncation_totals_pointer_schema_add_entry_block_and_http_receipt_verification(tmp_path):
+    lib, _ = _build_synthetic_library(tmp_path)
+    proj = lib.create_project(title='Receipt & Truncation Project', work_record_enabled=True)
+    from book_library.work_records import record_project_activity, record_project_entry
+
+    # 1. >100 matches in prepare_outgoing_text preserves exact handled_count=105 & matches_truncated=True
+    many_quotes = '\n\n'.join(f'Line {i}: “{LOCAL_QUOTE_A}”' for i in range(105))
+    many_prep = lib.prepare_outgoing_text(
+        text=many_quotes,
+        input_kind='draft',
+        fmt='plain',
+        decision='withhold',
+        project_id=proj['id'],
+        record_events=True,
+        request_id='req-105',
+    )
+    assert many_prep['withheld_count'] == 105
+    withheld_entry = next(e for e in many_prep['recorded_entries'] if e['entry_type'] == 'outgoing_text_withheld')
+    assert withheld_entry['details']['match_count'] == 105
+    assert withheld_entry['details']['handled_count'] == 105
+    assert withheld_entry['details']['matches_truncated'] is True
+    assert len(withheld_entry['details']['matches']) == outgoing_check.MAX_EVENT_MATCH_POINTERS
+
+    # 2. record_project_activity rejects nested span.matched_text AND empty {} match pointers
+    with pytest.raises(ValueError, match='unsupported field|cannot be nested'):
+        record_project_activity(
+            lib,
+            proj['id'],
+            actor=Actor.user(),
+            entry_type='outgoing_check_match_found',
+            summary='Nested span leak attempt',
+            details={
+                'check_id': 'ogc_nested',
+                'input_kind': 'chat_message',
+                'match_count': 1,
+                'matches': [
+                    {
+                        'match_id': 'match_1',
+                        'work_id': 'w1',
+                        'passage_id': 'p1',
+                        'span': {'matched_text': LOCAL_QUOTE_A},
+                    }
+                ],
+            },
+            category='record_event',
+        )
+
+    with pytest.raises(ValueError):
+        record_project_activity(
+            lib,
+            proj['id'],
+            actor=Actor.user(),
+            entry_type='outgoing_check_match_found',
+            summary='Empty pointer attempt',
+            details={
+                'check_id': 'ogc_empty',
+                'input_kind': 'chat_message',
+                'match_count': 1,
+                'matches': [{}],
+            },
+            category='record_event',
+        )
+
+    # 3. Generic manual add-entry blocks all 3 outgoing-check entry types
+    for blocked_type in outgoing_check.OUTGOING_EVENT_TYPES:
+        with pytest.raises(ValueError, match='cannot be added manually via add-entry'):
+            record_project_entry(
+                lib,
+                proj['id'],
+                actor=Actor.user(),
+                entry_type=blocked_type,
+                summary='Manual add-entry attempt',
+                details={},
+            )
+
+    # 4. HTTP /events rejects missing receipt, forged receipt, tampered payload, and empty {} pointer
+    app = create_app(lib, enable_intake_worker=False)
+    with TestClient(app, base_url=ORIGIN) as client:
+        csrf = client.get('/api/ui/bootstrap').json()['csrf']
+        chk = _api_post(
+            client,
+            '/api/outgoing-check/check',
+            {'text': f'Pasted: “{LOCAL_QUOTE_A}”', 'input_kind': 'chat_message'},
+            csrf=csrf,
+        ).json()
+        ev = chk['events'][0]
+
+        # Missing receipt -> 400
+        no_receipt = _api_post(
+            client,
+            f'/api/projects/{proj["id"]}/outgoing-check/events',
+            {
+                'event_type': 'outgoing_check_match_found',
+                'check_id': ev['details']['check_id'],
+                'input_kind': 'chat_message',
+                'matches': ev['details']['matches'],
+            },
+            csrf=csrf,
+        )
+        assert no_receipt.status_code == 400
+
+        # Forged receipt -> 400
+        bad_receipt = _api_post(
+            client,
+            f'/api/projects/{proj["id"]}/outgoing-check/events',
+            {
+                'event_type': 'outgoing_check_match_found',
+                'check_id': ev['details']['check_id'],
+                'input_kind': 'chat_message',
+                'matches': ev['details']['matches'],
+                'receipt': 'ogcr1.' + ('0' * 64),
+            },
+            csrf=csrf,
+        )
+        assert bad_receipt.status_code == 400
+
+        # Tampered match list with real receipt -> 400
+        tampered_matches = [dict(ev['details']['matches'][0], work_id='forged-work')]
+        tampered = _api_post(
+            client,
+            f'/api/projects/{proj["id"]}/outgoing-check/events',
+            {
+                'event_type': 'outgoing_check_match_found',
+                'check_id': ev['details']['check_id'],
+                'input_kind': 'chat_message',
+                'matches': tampered_matches,
+                'receipt': ev['receipt'],
+            },
+            csrf=csrf,
+        )
+        assert tampered.status_code == 400
+
+        # Empty {} match pointer -> 400
+        empty_ptr = _api_post(
+            client,
+            f'/api/projects/{proj["id"]}/outgoing-check/events',
+            {
+                'event_type': 'outgoing_check_match_found',
+                'check_id': ev['details']['check_id'],
+                'input_kind': 'chat_message',
+                'matches': [{}],
+                'receipt': ev['receipt'],
+            },
+            csrf=csrf,
+        )
+        assert empty_ptr.status_code == 400
+
+        # Genuine server-issued receipt succeeds -> 200
+        valid_ev = _api_post(
+            client,
+            f'/api/projects/{proj["id"]}/outgoing-check/events',
+            {
+                'event_type': 'outgoing_check_match_found',
+                'check_id': ev['details']['check_id'],
+                'input_kind': 'chat_message',
+                'draft_name': ev['details'].get('draft_name', ''),
+                'matches': ev['details']['matches'],
+                'total_match_count': ev['details']['match_count'],
+                'matches_truncated': ev['details']['matches_truncated'],
+                'receipt': ev['receipt'],
+            },
+            csrf=csrf,
+        )
+        assert valid_ev.status_code == 200, valid_ev.text
+        assert valid_ev.json()['recorded'] is True
+
+
+def test_single_pass_line_scan_unified_draft_name_and_explicit_txt_upload_size_limit(tmp_path):
+    lib, _ = _build_synthetic_library(tmp_path)
+    proj = lib.create_project(title='Limits Project', work_record_enabled=True)
+
+    # 1. Single-pass _iter_lines_with_offsets handles mixed EOLs and 50k LF lines fast
+    mixed = 'a\r\nb\nc\rd'
+    spans = outgoing_check._iter_lines_with_offsets(mixed)
+    assert [(s, mixed[a:b]) for s, a, b in spans] == [('a', 'a'), ('b', 'b'), ('c', 'c'), ('d', 'd')]
+
+    t0 = time.perf_counter()
+    big_lf = '\n'.join(['line'] * 50_000)
+    big_spans = outgoing_check._iter_lines_with_offsets(big_lf)
+    elapsed = time.perf_counter() - t0
+    assert len(big_spans) == 50_000
+    assert elapsed < 0.5, f'_iter_lines_with_offsets took {elapsed:.3f}s on 50k LF lines'
+
+    # 2. 300-char filename works uniformly in check AND recorded events (301 chars rejected)
+    name_300 = ('a' * 297) + '.md'
+    assert len(name_300) == 300
+    prep_300 = lib.prepare_outgoing_text(
+        text=f'Check: “{LOCAL_QUOTE_A}”',
+        fmt='markdown',
+        filename=name_300,
+        input_kind='draft',
+        decision='withhold',
+        project_id=proj['id'],
+        record_events=True,
+    )
+    assert prep_300['check']['draft_name'] == name_300
+    assert prep_300['recorded_entries'][0]['details']['draft_name'] == name_300
+
+    with pytest.raises(ValueError, match='300'):
+        lib.check_outgoing_text(text='Short text', filename='a' * 301, input_kind='draft')
+
+    # 3. Explicit fmt='txt' upload >5 MiB named .docx or starting with PK\x03\x04 returns HTTP 413
+    oversized_txt = b'PK\x03\x04' + (b'x' * (outgoing_check.quotation_check.MAX_TEXT_DRAFT_BYTES + 1024))
+    oversized_b64 = base64.b64encode(oversized_txt).decode('ascii')
+    app = create_app(lib, enable_intake_worker=False)
+    with TestClient(app, base_url=ORIGIN) as client:
+        resp = _api_post(
+            client,
+            '/api/outgoing-check/check',
+            {
+                'draft_base64': oversized_b64,
+                'fmt': 'txt',
+                'filename': 'disguised.docx',
+                'input_kind': 'draft',
+            },
+        )
+        assert resp.status_code == 413

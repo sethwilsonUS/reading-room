@@ -2209,6 +2209,15 @@ def record_project_entry(
             f"Entry type {cleaned_type!r} cannot be recorded via add-entry; "
             'use work-record pre-submission-check instead.'
         )
+    if cleaned_type in (
+        'outgoing_check_match_found',
+        'outgoing_text_removed',
+        'outgoing_text_withheld',
+    ):
+        raise ValueError(
+            f"Entry type {cleaned_type!r} cannot be added manually via add-entry; "
+            'record outgoing-check events through the outgoing-text check service instead.'
+        )
     recorded = record_project_activity(
         lib,
         project_id,

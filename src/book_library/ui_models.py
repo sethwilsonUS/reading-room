@@ -969,6 +969,9 @@ class OutgoingEventRecordRequest(BaseModel):
     draft_name: str = ""
     matches: list[dict[str, JsonValue]]
     total_match_count: int | None = None
+    handled_count: int | None = None
+    matches_truncated: bool = False
+    receipt: str
     request_id: str | None = None
     require_enabled: bool = False
 
@@ -986,6 +989,8 @@ class OutgoingMatchSource(BaseModel):
     work_id: str
     work_title: str
     author: str
+    editors: str = ""
+    contributor_role: Literal["author", "editor", "unknown"] = "author"
     section_id: str
     section_title: str
     passage_id: str
@@ -1018,6 +1023,13 @@ class OutgoingMatchSpan(BaseModel):
     matched_text_sha256: str
 
 
+class OutgoingAdditionalSource(BaseModel):
+    source: OutgoingMatchSource
+    locator: OutgoingMatchLocator
+    span_start: int
+    span_end: int
+
+
 class OutgoingMatch(BaseModel):
     match_id: str
     number: int
@@ -1028,6 +1040,7 @@ class OutgoingMatch(BaseModel):
     alterations_tolerated: list[str] = Field(default_factory=list)
     source: OutgoingMatchSource
     locator: OutgoingMatchLocator
+    additional_sources: list[OutgoingAdditionalSource] = Field(default_factory=list)
     span: OutgoingMatchSpan
 
 
@@ -1036,7 +1049,9 @@ class OutgoingCoverage(BaseModel):
     local_only_work_count: int
     indexed_local_only_work_count: int
     unindexed_local_only_work_count: int
+    stale_local_only_work_count: int = 0
     index_available: bool
+    incomplete: bool = False
     matches_paraphrase: Literal[False]
     scope_note: str
     warnings: list[str] = Field(default_factory=list)
@@ -1048,6 +1063,7 @@ class OutgoingEventPayload(BaseModel):
     attestation: Literal["system_recorded"]
     summary: str
     details: dict[str, JsonValue]
+    receipt: str | None = None
 
 
 class OutgoingRestoreSpan(BaseModel):

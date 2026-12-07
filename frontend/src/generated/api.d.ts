@@ -5307,6 +5307,15 @@ export interface components {
             page: "metadata";
             data: components["schemas"]["MetadataData"];
         };
+        /** OutgoingAdditionalSource */
+        OutgoingAdditionalSource: {
+            source: components["schemas"]["OutgoingMatchSource"];
+            locator: components["schemas"]["OutgoingMatchLocator"];
+            /** Span Start */
+            span_start: number;
+            /** Span End */
+            span_end: number;
+        };
         /** OutgoingAlteredPlaceholder */
         OutgoingAlteredPlaceholder: {
             /** Path */
@@ -5381,8 +5390,18 @@ export interface components {
             indexed_local_only_work_count: number;
             /** Unindexed Local Only Work Count */
             unindexed_local_only_work_count: number;
+            /**
+             * Stale Local Only Work Count
+             * @default 0
+             */
+            stale_local_only_work_count: number;
             /** Index Available */
             index_available: boolean;
+            /**
+             * Incomplete
+             * @default false
+             */
+            incomplete: boolean;
             /**
              * Matches Paraphrase
              * @constant
@@ -5416,6 +5435,8 @@ export interface components {
             details: {
                 [key: string]: components["schemas"]["JsonValue"];
             };
+            /** Receipt */
+            receipt?: string | null;
         };
         /** OutgoingEventRecordResponse */
         OutgoingEventRecordResponse: {
@@ -5463,6 +5484,8 @@ export interface components {
             alterations_tolerated?: string[];
             source: components["schemas"]["OutgoingMatchSource"];
             locator: components["schemas"]["OutgoingMatchLocator"];
+            /** Additional Sources */
+            additional_sources?: components["schemas"]["OutgoingAdditionalSource"][];
             span: components["schemas"]["OutgoingMatchSpan"];
         };
         /** OutgoingMatchLocator */
@@ -5490,6 +5513,17 @@ export interface components {
             work_title: string;
             /** Author */
             author: string;
+            /**
+             * Editors
+             * @default
+             */
+            editors: string;
+            /**
+             * Contributor Role
+             * @default author
+             * @enum {string}
+             */
+            contributor_role: "author" | "editor" | "unknown";
             /** Section Id */
             section_id: string;
             /** Section Title */
@@ -10418,6 +10452,15 @@ export interface operations {
                     }[];
                     /** Total Match Count */
                     total_match_count?: number | null;
+                    /** Handled Count */
+                    handled_count?: number | null;
+                    /**
+                     * Matches Truncated
+                     * @default false
+                     */
+                    matches_truncated?: boolean;
+                    /** Receipt */
+                    receipt: string;
                     /** Request Id */
                     request_id?: string | null;
                     /**
