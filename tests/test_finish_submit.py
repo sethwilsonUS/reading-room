@@ -7,6 +7,7 @@ work-record entries are 100% synthetic with zero live network or Keychain calls.
 from __future__ import annotations
 
 import base64
+from collections.abc import Iterator
 from html.parser import HTMLParser
 import io
 import json
@@ -54,6 +55,18 @@ from test_service import docx as make_docx, seed
 
 
 ORIGIN = 'http://localhost'
+
+
+@pytest.fixture(scope='module', autouse=True)
+def _isolate_downloads_dir(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
+    """Prevent finish_submit_page_data tests from ever scanning the developer's real ~/Downloads."""
+    empty_downloads = tmp_path_factory.mktemp('empty_downloads')
+    mp = pytest.MonkeyPatch()
+    mp.setenv('LIBRARY_DOWNLOADS_DIR', str(empty_downloads))
+    try:
+        yield
+    finally:
+        mp.undo()
 
 
 class _SafeHtmlInspector(HTMLParser):
@@ -253,7 +266,7 @@ def _seed_synthetic_project(tmp_path: Path) -> tuple[Library, dict[str, object],
         note_date='2026-12-02',
         text='Drafted outline headings during voice dictation session.',
         source='Dictation',
-        actor=Actor.agent('Codex', 'codex'),
+        actor=Actor.agent('SyntheticAgent', 'synthetic_agent'),
         producer='agent_cli',
     )
 
@@ -543,8 +556,25 @@ def test_resumable_checklist_statuses_skip_corrupt_isolation_and_generation_rese
         fmt='md',
     )
     assert chk['ok'] is True
-    assert chk['state']['steps'][0]['status'] == 'done'
-    assert chk['state']['steps'][0]['status_label'] == 'done'
+    # Seeded project has an unlinked agent_cli note + snapshotless Studio pass -> Step 1 stays needs_attention
+    # until those blocking findings are acknowledged (or resolved).
+    assert chk['state']['steps'][0]['status'] == 'needs_attention'
+    from book_library.pre_submission_check import acknowledge_pre_submission_finding
+    for finding in chk['report']['findings']:
+        if finding.get('blocking') and not finding.get('acknowledged'):
+            target = finding.get('target') or {}
+            acknowledge_pre_submission_finding(
+                lib,
+                pid,
+                finding_kind=str(target.get('finding_kind') or finding['kind']),
+                target_key=str(target['target_key']),
+                target_sha256=str(target['target_sha256']),
+                reason='Reviewed synthetic test fixture finding.',
+                finding_label=str(finding.get('title') or ''),
+            )
+    after_acks = finish_submit_page_data(lib, pid)
+    assert after_acks['steps'][0]['status'] == 'done'
+    assert after_acks['steps'][0]['status_label'] == 'done'
 
     # Skip and unskip Step 3 (optional timing) persists across fresh Library reload
     skipped = finish_submit_update_step(lib, pid, step_id='stamp', action='skip')
@@ -898,6 +928,56 @@ def test_finish_submit_http_api_routes_and_verifier_download(tmp_path: Path) -> 
         )
         assert bad_seal.status_code == 400
 
+        # Omitting file/path with no_file=false (or empty base64) rejected cleanly with 400 (#9)
+        empty_seal = client.post(
+            f'/api/projects/{pid}/finish/seal',
+            headers=headers,
+            json={'fields': {'no_file': 'false', 'submitted_base64': ''}},
+        )
+        assert empty_seal.status_code == 400
+
+        # >32 KiB draft check AND >32 KiB PDF seal succeed under upload body cap,
+        # while non-upload JSON routes enforce the 32 KiB cap (#1)
+        large_text = '# Large Essay\n\n' + ('Original synthetic prose sentence. ' * 1600)
+        assert len(large_text.encode('utf-8')) > 50_000
+        large_chk = client.post(
+            f'/api/projects/{pid}/finish/check',
+            headers=headers,
+            json={
+                'fields': {
+                    'draft_source': 'text',
+                    'draft_format': 'md',
+                    'draft_filename': 'large_draft.md',
+                    'draft_text': large_text,
+                }
+            },
+        )
+        assert large_chk.status_code == 200
+        assert large_chk.json()['ok'] is True
+
+        oversized_disc = client.post(
+            f'/api/projects/{pid}/finish/disclosure',
+            headers=headers,
+            json={'fields': {'disclosure_text': 'x' * 40_000}},
+        )
+        assert oversized_disc.status_code == 413
+
+        large_pdf_bytes = b'%PDF-1.4\n' + (b'% synthetic pdf padding line\n' * 1600) + b'%%EOF\n'
+        assert len(large_pdf_bytes) > 40_000
+        large_pdf_seal = client.post(
+            f'/api/projects/{pid}/finish/seal',
+            headers=headers,
+            json={
+                'fields': {
+                    'submitted_base64': base64.b64encode(large_pdf_bytes).decode('ascii'),
+                    'submitted_filename': 'large_paper.pdf',
+                    'note': 'Large PDF seal',
+                    'no_file': 'false',
+                }
+            },
+        )
+        assert large_pdf_seal.status_code == 200
+
         # Step 4: seal uploaded .docx via API
         seal_docx = tmp_path / 'api_final.docx'
         make_docx(seal_docx, [('Heading1', 'Final Paper'), 'Author prose.', st_json['stamp']['copy_line']])
@@ -916,13 +996,65 @@ def test_finish_submit_http_api_routes_and_verifier_download(tmp_path: Path) -> 
         assert seal_res.status_code == 200
         assert seal_res.json()['state']['steps'][3]['status'] == 'done'
 
-        # Step 5: mark packet saved & download standalone no-install verifier HTML
+        # Export packet response headers carry exact exported head_seq & submission_id (#6)
+        dl_res = client.post(
+            f'/api/ui/projects/{pid}/work-record/export-bundle',
+            headers=headers,
+            json={'fields': {'export_scope': 'all'}},
+        )
+        assert dl_res.status_code == 200
+        exp_head = dl_res.headers.get('x-reading-room-export-head-seq')
+        exp_sub = dl_res.headers.get('x-reading-room-export-submission-id')
+        assert exp_head and exp_head.isdigit()
+        assert exp_sub == seal_res.json()['state']['seal']['latest_submission']['submission_id']
+
+        # Concurrent work-record append between export and mark_packet_saved marks Step 5 outdated (#6)
+        lib.add_work_note(
+            pid,
+            note_category='drafting',
+            note_date='2026-12-07',
+            text='Concurrent note added right after ZIP export started.',
+            source='Reading Room',
+        )
+        stale_pkt = client.post(
+            f'/api/projects/{pid}/finish/step',
+            headers=headers,
+            json={
+                'fields': {
+                    'step_id': 'packet',
+                    'action': 'mark_packet_saved',
+                    'export_scope': 'all',
+                    'exported_head_seq': exp_head,
+                    'exported_submission_id': exp_sub,
+                }
+            },
+        )
+        assert stale_pkt.status_code == 200
+        assert stale_pkt.json()['state']['packet']['outdated'] is True
+        assert stale_pkt.json()['state']['steps'][4]['status'] == 'needs_attention'
+
+        # Re-exporting and marking saved with fresh headers marks Step 5 done
+        dl_res2 = client.post(
+            f'/api/ui/projects/{pid}/work-record/export-bundle',
+            headers=headers,
+            json={'fields': {'export_scope': 'all'}},
+        )
+        assert dl_res2.status_code == 200
         pkt_res = client.post(
             f'/api/projects/{pid}/finish/step',
             headers=headers,
-            json={'fields': {'step_id': 'packet', 'action': 'mark_packet_saved', 'export_scope': 'all'}},
+            json={
+                'fields': {
+                    'step_id': 'packet',
+                    'action': 'mark_packet_saved',
+                    'export_scope': 'all',
+                    'exported_head_seq': dl_res2.headers['x-reading-room-export-head-seq'],
+                    'exported_submission_id': dl_res2.headers['x-reading-room-export-submission-id'],
+                }
+            },
         )
         assert pkt_res.status_code == 200
+        assert pkt_res.json()['state']['packet']['outdated'] is False
         assert pkt_res.json()['state']['steps'][4]['status'] == 'done'
 
         ver_res = client.get(f'/projects/{pid}/finish/verifier')
@@ -932,3 +1064,192 @@ def test_finish_submit_http_api_routes_and_verifier_download(tmp_path: Path) -> 
         assert ver_res.headers.get('x-content-type-options') == 'nosniff'
         assert '<!DOCTYPE html>' in ver_res.text
         assert 'work-record-verifier' in ver_res.text.lower() or 'record packet' in ver_res.text.lower()
+
+
+def test_audit_regressions_blocking_findings_proofreading_tamper_agent_check_and_races(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression coverage for Step 1 blocking findings, proofreading observations, tamper/unreadable
+    disclosure safety, agent-run checks, request_id replay, external seals, paused saves, stamp
+    marker binding, missing-snapshot Studio passes, and concurrent work-record deletion."""
+    books = tmp_path / 'books'
+    src = make_docx(books / 'Synthetic' / 'Guide.docx', [('Heading1', 'Ch 1'), 'Synthetic source wording.'])
+    lib = seed(books, [{'title': 'Guide', 'author': 'A. Author', 'paths': [src]}])
+    proj = lib.create_project(title='Audit Edge Cases Project', work_record_enabled=True)
+    pid = str(proj['id'])
+
+    # (#5) Agent-run pre_submission_check is attributed to AI/agent activity, NOT author work
+    from book_library.pre_submission_check import run_pre_submission_check
+    run_pre_submission_check(
+        lib,
+        pid,
+        text='# Draft\n\nClean synthetic prose.\n',
+        fmt='md',
+        filename='agent_checked.md',
+        agent_name='SyntheticAgent',
+        producer='agent_cli',
+    )
+    after_agent_check = finish_submit_page_data(lib, pid)
+    tpl_agent = after_agent_check['disclosure']['template']['text']
+    assert 'My recorded work for this project includes' not in tpl_agent
+    assert 'Agent CLI ready-to-submit checks' in tpl_agent
+    assert '1 agent-run ready-to-submit check' in tpl_agent
+
+    # (#2 & #13) Studio pass with missing snapshot: no spurious missing_ai_chat_evidence,
+    # AND Step 1 stays needs_attention while proofread_missing_snapshot is blocking!
+    pass_missing = 'prf_missing_snap_001'
+    work_records.record_project_activity(
+        lib,
+        pid,
+        actor=Actor.agent('Studio AI Proofreader', 'reading_room_studio_ai'),
+        entry_type='ai_revision',
+        summary='Studio proofreading pass without snapshot.',
+        details={
+            'pass_id': pass_missing,
+            'revision_kind': 'clean_pass',
+            'provider': 'openai',
+            'model': 'gpt-5.2',
+            'level': 'everyday',
+        },
+        producer='reading_room_studio_ai',
+        category='ai_assistance',
+        attestation='system_recorded',
+    )
+    chk_missing = finish_submit_run_check(
+        lib,
+        pid,
+        draft_source='text',
+        text='# Draft\n\nClean prose without quotes.\n',
+        fmt='md',
+        filename='clean.md',
+    )
+    finding_kinds = {f['kind'] for f in chk_missing['report']['findings']}
+    assert 'proofread_missing_snapshot' in finding_kinds
+    assert 'missing_ai_chat_evidence' not in finding_kinds
+    assert chk_missing['state']['steps'][0]['status'] == 'needs_attention'
+    assert 'snapshot' in chk_missing['state']['steps'][0]['status_reason'].lower()
+
+    # (#3) Explicit Studio 'rejected' overrides unconfirmed diff wording match ('observed_match_only'),
+    # and unconfirmed diff observations without an author decision stay separate from 'accepted'.
+    from book_library.work_record.finish_submit import summarize_proofreading_decisions
+    mixed_passes = [
+        {
+            'producer': 'reading_room_studio_ai',
+            'provider': 'openai',
+            'model': 'gpt-5.2',
+            'level': 'careful',
+            'edits': [
+                {
+                    'edit_id': 'e_conflict',
+                    'classification': 'adopted',
+                    'confirmed': False,
+                    'needs_author_confirmation': False,
+                    'observed_match_only': True,
+                    'review_decision': 'rejected',
+                },
+                {
+                    'edit_id': 'e_obs_only',
+                    'classification': 'adopted',
+                    'confirmed': False,
+                    'needs_author_confirmation': False,
+                    'observed_match_only': True,
+                    'review_decision': '',
+                },
+                {
+                    'edit_id': 'e_confirmed',
+                    'classification': 'adopted',
+                    'confirmed': True,
+                    'needs_author_confirmation': False,
+                    'review_decision': '',
+                },
+            ],
+            'comments': [],
+        }
+    ]
+    ps = summarize_proofreading_decisions(mixed_passes)
+    assert ps['rejected'] == 1
+    assert ps['accepted'] == 1
+    assert ps['observed_adopted'] == 1
+    assert ps['unconfirmed_diff_observations'] == 1
+
+    # (#7) request_id idempotency when reusing unchanged wording A -> B -> retry req=b must NOT revert B
+    finish_submit_save_disclosure(lib, pid, disclosure_text='Wording A.', request_id='req_a')
+    finish_submit_save_disclosure(lib, pid, disclosure_text='Wording A.', request_id='req_b')
+    finish_submit_save_disclosure(lib, pid, disclosure_text='Wording B.', request_id='req_c')
+    replay_b = finish_submit_save_disclosure(lib, pid, disclosure_text='Wording A.', request_id='req_b')
+    assert replay_b['duplicate'] is True
+    assert replay_b['state']['disclosure']['final_text'] == 'Wording B.'
+
+    # (#8) Newer disclosure finalized via Project page / CLI seal becomes active wording with NO spurious reseal
+    sealed_ext = lib.seal_work_record_submission(pid, disclosure_text='Wording C from CLI seal.')
+    assert sealed_ext['submission']['submission_id']
+    after_ext_seal = finish_submit_page_data(lib, pid)
+    assert after_ext_seal['disclosure']['final_text'] == 'Wording C from CLI seal.'
+    assert after_ext_seal['seal']['reseal_recommended'] is False
+
+    # (#16) Stamp copy marker binds strictly to matching stamp_entry_id
+    st1 = finish_submit_create_stamp(lib, pid, note='Stamp 1')
+    st1_id = st1['state']['stamp']['latest_pre_seal']['entry_id']
+    finish_submit_update_step(lib, pid, step_id='stamp', action='mark_copied', stamp_entry_id=st1_id)
+    assert finish_submit_page_data(lib, pid)['stamp']['latest_pre_seal']['copied_at'] is not None
+    # Creating a fresh stamp via CLI/Project page must NOT inherit st1's copied_at
+    lib.produce_work_record_fingerprint(pid, note='Stamp 2 via CLI')
+    after_st2 = finish_submit_page_data(lib, pid)
+    assert after_st2['stamp']['latest_pre_seal']['entry_id'] != st1_id
+    assert after_st2['stamp']['latest_pre_seal']['copied_at'] is None
+
+    # (#12) Saving wording while paused clears saved_entry_id and saved_seq
+    lib.set_project_work_record(pid, enabled=False)
+    paused_save = finish_submit_save_disclosure(lib, pid, disclosure_text='Paused local wording D.')
+    assert paused_save['state']['disclosure']['saved_entry_id'] is None
+    assert paused_save['state']['disclosure']['saved_seq'] is None
+    assert paused_save['state']['disclosure']['final_text'] == 'Paused local wording D.'
+    lib.set_project_work_record(pid, enabled=True)
+
+    # (#9) Omitting file/path with no_file=False raises ValueError directly
+    with pytest.raises(ValueError, match='exported .docx or .pdf'):
+        finish_submit_seal_submission(lib, pid, no_file=False)
+
+    # (#11) Concurrent work-record deletion during create_stamp discards stale sidecar write
+    import book_library.finish_submit as fs_mod
+    real_produce = fs_mod.produce_work_record_fingerprint
+
+    def _produce_then_delete(l, project_id_arg, **kw):
+        res = real_produce(l, project_id_arg, **kw)
+        l.delete_work_record(project_id_arg, confirm=True, confirm_project_id=project_id_arg, acknowledge_retention_risk=True)
+        return res
+
+    monkeypatch.setattr(fs_mod, 'produce_work_record_fingerprint', _produce_then_delete)
+    finish_submit_create_stamp(lib, pid, note='Race stamp')
+    monkeypatch.setattr(fs_mod, 'produce_work_record_fingerprint', real_produce)
+    after_race_del = finish_submit_page_data(lib, pid)
+    assert after_race_del['stamp']['latest_pre_seal'] is None
+    assert after_race_del['steps'][2]['status'] == 'needs_attention'
+
+    # (#4) Unreadable AND tampered work records return unavailable disclosure state (never fake zero-AI draft)
+    finish_submit_save_disclosure(lib, pid, disclosure_text='Fresh wording before tamper.')
+    real_inspect = work_records.work_record_store(lib).__class__.inspect
+
+    def _fail_inspect(self, record_id):
+        raise OSError('Simulated unreadable work record')
+
+    monkeypatch.setattr(work_records.work_record_store(lib).__class__, 'inspect', _fail_inspect)
+    unreadable_state = finish_submit_page_data(lib, pid)
+    monkeypatch.setattr(work_records.work_record_store(lib).__class__, 'inspect', real_inspect)
+    assert unreadable_state['work_record_verification_unavailable'] is True
+    assert unreadable_state['disclosure']['template']['unavailable'] is True
+    assert unreadable_state['disclosure']['draft_text'] == ''
+    assert 'No generative AI assistance' not in unreadable_state['disclosure']['template']['text']
+    assert unreadable_state['steps'][1]['status'] == 'needs_attention'
+
+    wr_log = work_records.work_record_store(lib)._record_dir(pid) / 'entries.jsonl'
+    raw = wr_log.read_text(encoding='utf-8')
+    assert 'Fresh wording before tamper.' in raw
+    wr_log.write_text(raw.replace('Fresh wording before tamper.', 'Tampered wording!'), encoding='utf-8')
+    tampered_state = finish_submit_page_data(lib, pid)
+    assert tampered_state['work_record_valid'] is False
+    assert tampered_state['disclosure']['template']['unavailable'] is True
+    assert tampered_state['disclosure']['draft_text'] == ''
+    assert 'No generative AI assistance' not in tampered_state['disclosure']['template']['text']
+    assert tampered_state['steps'][1]['status'] == 'needs_attention'

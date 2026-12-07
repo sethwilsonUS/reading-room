@@ -32,7 +32,10 @@ from .assistant.project_chat import (
     list_project_chats,
     reconcile_project_chat_journal,
 )
-from .pre_submission_check import run_pre_submission_check
+from .pre_submission_check import (
+    list_pre_submission_acknowledgments,
+    run_pre_submission_check,
+)
 from .projects import (
     ProjectNotFoundError,
     _clean_id,
@@ -59,6 +62,7 @@ from .work_record import (
     MAX_SUBMISSION_NOTE,
     SEAL_UPLOAD_EXACT_FILE_NOTICE,
     STAMP_TIMING_ONE_SENTENCE,
+    WorkRecordEntry,
     WorkRecordIntegrityError,
     build_guided_disclosure_template,
     build_mailto_stamp_href,
@@ -95,6 +99,7 @@ FINISH_SUBMIT_DIRNAME = 'finish-submit'
 FINISH_SUBMIT_SCHEMA_VERSION = 1
 MAX_FINISH_STATE_BYTES = 2 * 1024 * 1024
 MAX_VERIFIER_HTML_BYTES = 16 * 1024 * 1024
+MAX_DISCLOSURE_REQUEST_HISTORY = 64
 
 _NOFOLLOW = getattr(os, 'O_NOFOLLOW', 0)
 _NONBLOCK = getattr(os, 'O_NONBLOCK', 0)
@@ -145,6 +150,7 @@ def _default_persisted_state(project_id: str, *, generation: int) -> dict[str, A
                 'customized': False,
                 'last_request_id': None,
                 'last_request_fingerprint': None,
+                'request_history': {},
             },
             'stamp': {
                 'skipped': False,
@@ -248,6 +254,25 @@ def _validate_persisted_state(raw: Any, project_id: str, *, current_generation: 
             last_req_fp = _opt_str(raw_s.get('last_request_fingerprint'))
             saved_eid = _opt_str(raw_s.get('saved_entry_id'))
             saved_head_seq = _opt_nonneg_int(raw_s.get('saved_work_record_head_seq'))
+            raw_hist = raw_s.get('request_history', {})
+            if raw_hist is None:
+                raw_hist = {}
+            if not isinstance(raw_hist, dict):
+                raise PolicyConfigurationError('Finish-and-submit disclosure request_history must be an object.')
+            parsed_hist: dict[str, dict[str, Any]] = {}
+            for req_k, req_v in raw_hist.items():
+                if not isinstance(req_k, str) or not req_k.strip() or not isinstance(req_v, dict):
+                    raise PolicyConfigurationError('Finish-and-submit disclosure request_history entry is invalid.')
+                fp_val = _opt_str(req_v.get('fingerprint'))
+                if not fp_val:
+                    raise PolicyConfigurationError('Finish-and-submit disclosure request_history fingerprint is missing.')
+                parsed_hist[req_k.strip()] = {
+                    'fingerprint': fp_val,
+                    'entry_id': _opt_str(req_v.get('entry_id')),
+                }
+            if len(parsed_hist) > MAX_DISCLOSURE_REQUEST_HISTORY:
+                keep_keys = list(parsed_hist.keys())[-MAX_DISCLOSURE_REQUEST_HISTORY:]
+                parsed_hist = {k: parsed_hist[k] for k in keep_keys}
             if same_generation:
                 base['steps'][sid]['final_text'] = final_text
                 base['steps'][sid]['saved_at'] = saved_at
@@ -255,6 +280,7 @@ def _validate_persisted_state(raw: Any, project_id: str, *, current_generation: 
                 base['steps'][sid]['saved_template_sha256'] = tpl_sha
                 base['steps'][sid]['last_request_id'] = last_req_id
                 base['steps'][sid]['last_request_fingerprint'] = last_req_fp
+                base['steps'][sid]['request_history'] = parsed_hist
                 base['steps'][sid]['saved_entry_id'] = saved_eid
                 base['steps'][sid]['saved_work_record_head_seq'] = saved_head_seq
         elif sid == 'stamp':
@@ -398,12 +424,47 @@ def _save_finish_state_locked(lib: Any, project_id: str, state: dict[str, Any]) 
         raise
 
 
-def _compact_check_summary_from_report(report: Mapping[str, Any], *, checked_at: str) -> dict[str, Any]:
+def _compact_check_summary_from_report(
+    report: Mapping[str, Any],
+    *,
+    checked_at: str,
+    actor_kind: str = 'user',
+) -> dict[str, Any]:
     draft = report.get('draft') if isinstance(report.get('draft'), Mapping) else {}
     counts = report.get('counts') if isinstance(report.get('counts'), Mapping) else {}
+    raw_findings = report.get('findings') if isinstance(report.get('findings'), list) else []
+    other_blocking: list[dict[str, str]] = []
+    for item in raw_findings:
+        if not isinstance(item, Mapping):
+            continue
+        if item.get('blocking') is not True or item.get('acknowledged') is True:
+            continue
+        sec = str(item.get('section') or '')
+        kind = str(item.get('kind') or '')
+        if sec in ('quotations', 'footnotes') or kind in (
+            'pending_work_note',
+            'proofread_ambiguous_edit',
+            'proofread_incomplete_batch',
+        ):
+            continue
+        target = item.get('target') if isinstance(item.get('target'), Mapping) else {}
+        other_blocking.append({
+            'finding_id': str(item.get('finding_id') or ''),
+            'kind': kind,
+            'title': str(item.get('title') or ''),
+            'summary': str(item.get('summary') or ''),
+            'target_key': str(target.get('target_key') or item.get('target_key') or ''),
+            'target_sha256': str(target.get('target_sha256') or item.get('target_sha256') or ''),
+        })
+    wr_entry = report.get('work_record_entry') if isinstance(report.get('work_record_entry'), Mapping) else None
+    entry_seq = int(wr_entry['seq']) if wr_entry and isinstance(wr_entry.get('seq'), int) else None
+    entry_id = str(wr_entry.get('entry_id') or '') if wr_entry else ''
     return {
         'checked': True,
         'checked_at': checked_at,
+        'actor_kind': actor_kind,
+        'entry_seq': entry_seq,
+        'entry_id': entry_id,
         'draft_filename': str(draft.get('filename') or 'Draft'),
         'draft_format': str(draft.get('format') or ''),
         'draft_sha256': str(draft.get('sha256') or ''),
@@ -417,6 +478,8 @@ def _compact_check_summary_from_report(report: Mapping[str, Any], *, checked_at:
         'footnote_open_mismatches': int(counts.get('footnote_open_mismatches', 0)),
         'footnote_uncertain_count': int(counts.get('footnote_uncertain_count', 0)),
         'footnote_not_in_library_count': int(counts.get('footnote_not_in_library_count', 0)),
+        'pending_work_note_count': int(counts.get('pending_work_note_count', 0)),
+        'other_blocking_findings': other_blocking,
         'spoken_summary': str(report.get('spoken_summary') or ''),
     }
 
@@ -426,6 +489,7 @@ def _compact_check_summary_from_entry(entry: Any) -> dict[str, Any]:
     return {
         'checked': True,
         'checked_at': str(entry.timestamp),
+        'actor_kind': str(entry.actor.kind),
         'entry_seq': int(entry.seq),
         'entry_id': str(entry.entry_id),
         'draft_filename': str(det.get('draft_filename') or 'Draft'),
@@ -441,8 +505,49 @@ def _compact_check_summary_from_entry(entry: Any) -> dict[str, Any]:
         'footnote_open_mismatches': int(det.get('footnote_open_mismatches', 0)),
         'footnote_uncertain_count': int(det.get('footnote_uncertain_count', 0)),
         'footnote_not_in_library_count': int(det.get('footnote_not_in_library_count', 0)),
+        'pending_work_note_count': int(det.get('pending_work_note_count', 0)),
         'spoken_summary': str(entry.summary or ''),
     }
+
+
+def _lookup_disclosure_request_history(
+    disc_state: Mapping[str, Any],
+    request_id: str,
+) -> dict[str, Any] | None:
+    hist = disc_state.get('request_history')
+    if isinstance(hist, Mapping) and request_id in hist and isinstance(hist[request_id], Mapping):
+        return dict(hist[request_id])
+    if disc_state.get('last_request_id') == request_id:
+        return {
+            'fingerprint': disc_state.get('last_request_fingerprint'),
+            'entry_id': disc_state.get('saved_entry_id'),
+        }
+    return None
+
+
+def _record_disclosure_request_history(
+    disc_state: Mapping[str, Any],
+    *,
+    request_id: str | None,
+    req_fp: str | None,
+    entry_id: str | None,
+) -> dict[str, dict[str, Any]]:
+    raw_hist = disc_state.get('request_history')
+    hist: dict[str, dict[str, Any]] = {}
+    if isinstance(raw_hist, Mapping):
+        for k, v in raw_hist.items():
+            if isinstance(k, str) and isinstance(v, Mapping) and v.get('fingerprint'):
+                hist[k] = {
+                    'fingerprint': str(v['fingerprint']),
+                    'entry_id': str(v['entry_id']) if v.get('entry_id') else None,
+                }
+    if request_id and req_fp:
+        hist.pop(request_id, None)
+        hist[request_id] = {'fingerprint': req_fp, 'entry_id': entry_id}
+        if len(hist) > MAX_DISCLOSURE_REQUEST_HISTORY:
+            keep = list(hist.keys())[-MAX_DISCLOSURE_REQUEST_HISTORY:]
+            hist = {k: hist[k] for k in keep}
+    return hist
 
 
 def _disclosure_request_fingerprint(
@@ -527,7 +632,7 @@ def finish_submit_page_data(lib: Any, project_id: str) -> dict[str, Any]:
 
     wr_verification_unavailable = False
     wr_error = ''
-    entries = []
+    entries: list[WorkRecordEntry] = []
     ver_dict: dict[str, Any] = {
         'record_id': project['id'],
         'valid': True,
@@ -538,6 +643,7 @@ def finish_submit_page_data(lib: Any, project_id: str) -> dict[str, Any]:
         'issues': [],
     }
     export_scopes: list[str] = []
+    inspected_latest_submission: dict[str, Any] | None = None
     try:
         inspected = wr_store.inspect(project['id'])
         raw_ver = inspected.get('verification')
@@ -546,7 +652,17 @@ def finish_submit_page_data(lib: Any, project_id: str) -> dict[str, Any]:
         raw_scopes = inspected.get('export_scopes')
         if isinstance(raw_scopes, list):
             export_scopes = [str(s) for s in raw_scopes if isinstance(s, str) and s.strip()]
-        entries = wr_store.entries(project['id'])
+        if ver_dict.get('valid') is not False:
+            raw_entries = inspected.get('entries')
+            if isinstance(raw_entries, list):
+                entries = [
+                    WorkRecordEntry.from_dict(item)
+                    for item in raw_entries
+                    if isinstance(item, dict)
+                ]
+            raw_latest_sub = inspected.get('latest_submission')
+            if isinstance(raw_latest_sub, dict):
+                inspected_latest_submission = dict(raw_latest_sub)
     except (OSError, ValueError, WorkRecordIntegrityError) as exc:
         wr_verification_unavailable = True
         wr_error = _safe_os_error(exc) if isinstance(exc, OSError) else str(exc)
@@ -563,6 +679,7 @@ def finish_submit_page_data(lib: Any, project_id: str) -> dict[str, Any]:
             persisted = _default_persisted_state(project['id'], generation=current_gen)
 
     tampered = not wr_verification_unavailable and ver_dict.get('valid') is False
+    record_untrusted = wr_verification_unavailable or tampered
     head_seq = int(ver_dict.get('head_seq') or 0)
     entry_count = int(ver_dict.get('entry_count') or 0)
 
@@ -622,58 +739,151 @@ def finish_submit_page_data(lib: Any, project_id: str) -> dict[str, Any]:
     }
     entry_check_summary = _compact_check_summary_from_entry(latest_check_entry) if latest_check_entry is not None else None
     if entry_check_summary and isinstance(persisted_check, dict) and persisted_check.get('checked'):
+        e_seq = entry_check_summary.get('entry_seq')
+        p_seq = persisted_check.get('entry_seq')
         e_ts = str(entry_check_summary.get('checked_at') or '')
         p_ts = str(persisted_check.get('checked_at') or '')
-        check_summary = dict(persisted_check) if p_ts > e_ts else entry_check_summary
+        if p_seq is not None and e_seq is not None and int(p_seq) == int(e_seq):
+            check_summary = {
+                **entry_check_summary,
+                **persisted_check,
+                'entry_seq': e_seq,
+                'entry_id': entry_check_summary.get('entry_id', ''),
+                'actor_kind': entry_check_summary.get('actor_kind', 'user'),
+            }
+        elif (
+            p_seq is None
+            and e_seq is not None
+            and p_ts >= e_ts
+            and persisted_check.get('draft_sha256') == entry_check_summary.get('draft_sha256')
+        ):
+            check_summary = {
+                **entry_check_summary,
+                **persisted_check,
+                'entry_seq': e_seq,
+                'entry_id': entry_check_summary.get('entry_id', ''),
+                'actor_kind': entry_check_summary.get('actor_kind', 'user'),
+            }
+        elif p_ts > e_ts:
+            check_summary = {**check_summary, **persisted_check}
+        else:
+            check_summary = entry_check_summary
     elif entry_check_summary:
         check_summary = entry_check_summary
     elif isinstance(persisted_check, dict) and persisted_check.get('checked'):
         check_summary = {**check_summary, **persisted_check}
 
     # Build deterministic local AI disclosure template (ZERO AI calls!)
-    disclosure_template = build_guided_disclosure_template(
-        project=project,
-        entries=entries,
-        work_record_enabled=wr_enabled,
-        include_assistive_technology_disclosure=include_assistive,
-        latest_check_summary=check_summary if check_summary['checked'] else None,
-    )
+    # Never present an unreadable or tampered work record as zero AI activity.
+    if record_untrusted:
+        disclosure_template: dict[str, Any] = {
+            'unavailable': True,
+            'text': '',
+            'template_sha256': '',
+            'sentence_count': 0,
+            'has_ai_assistance': False,
+            'author_work_first': True,
+            'record_limits_included': True,
+            'limits_statement': (
+                'Work-record verification failed or is unavailable; an AI disclosure draft cannot '
+                'be generated until the project work record is verified.'
+            ),
+            'course_ai_level': None,
+            'course_ai_level_source': None,
+            'include_assistive_technology_disclosure': include_assistive,
+            'facts': {
+                'work_record_enabled': wr_enabled,
+                'author_work': {},
+                'activities_used': [],
+                'assistant_chat_count': 0,
+                'assistant_chat_turn_count': 0,
+                'assistant_chat_branch_count': 0,
+                'assistant_chat_policy_decline_count': 0,
+                'agent_pre_sub_check_count': 0,
+                'linked_conversation_count': 0,
+                'external_chat_attachment_count': 0,
+                'agent_cli_action_count': 0,
+                'manual_ai_count': 0,
+                'manual_tools': [],
+                'named_agents': [],
+                'providers_models_levels': [],
+                'proofreading': proof_summary,
+                'read_aloud_count': 0,
+            },
+        }
+    else:
+        disclosure_template = build_guided_disclosure_template(
+            project=project,
+            entries=entries,
+            work_record_enabled=wr_enabled,
+            include_assistive_technology_disclosure=include_assistive,
+            latest_check_summary=check_summary if check_summary['checked'] else None,
+        )
 
-    # Resolve saved final disclosure wording (persisted Finish & Submit state + chained record)
+    # Resolve saved final disclosure wording in sequence order across Step 2, chain disclosure, and seals
     persisted_disc = persisted['steps']['disclosure']
-    latest_submission = seals_state['latest_submission']
-    saved_final_text = str(persisted_disc.get('final_text') or '').strip()
-    saved_disc_at = persisted_disc.get('saved_at')
-    saved_disc_entry_id = persisted_disc.get('saved_entry_id')
-    saved_disc_seq = persisted_disc.get('saved_work_record_head_seq')
-    saved_customized = bool(persisted_disc.get('customized', False))
-    saved_template_sha = str(persisted_disc.get('saved_template_sha256') or '')
+    latest_submission = (
+        inspected_latest_submission
+        if inspected_latest_submission is not None
+        else seals_state['latest_submission']
+    )
+    saved_final_text = str(persisted_disc.get('final_text') or '').strip() if not record_untrusted else ''
+    saved_disc_at = persisted_disc.get('saved_at') if not record_untrusted else None
+    saved_disc_entry_id = persisted_disc.get('saved_entry_id') if not record_untrusted else None
+    saved_disc_seq = persisted_disc.get('saved_work_record_head_seq') if not record_untrusted else None
+    saved_customized = bool(persisted_disc.get('customized', False)) if not record_untrusted else False
+    saved_template_sha = str(persisted_disc.get('saved_template_sha256') or '') if not record_untrusted else ''
+    saved_from_local_only = bool(saved_final_text and saved_disc_seq is None)
 
-    if latest_disclosure_entry is not None:
-        entry_ts = str(latest_disclosure_entry.get('timestamp') or '')
-        if not saved_final_text or (entry_ts and (not saved_disc_at or entry_ts > str(saved_disc_at))):
-            saved_final_text = latest_disclosure_entry['disclosure_text']
-            saved_disc_at = entry_ts
-            saved_disc_entry_id = latest_disclosure_entry['entry_id']
-            saved_disc_seq = latest_disclosure_entry['seq']
-            saved_customized = bool(latest_disclosure_entry.get('customized', True))
-            saved_template_sha = str(latest_disclosure_entry.get('template_sha256') or '')
-    elif not saved_final_text and isinstance(latest_submission, dict):
-        seal_disc = str(latest_submission.get('disclosure_text') or '').strip()
-        if seal_disc:
-            saved_final_text = seal_disc
-            saved_disc_at = str(latest_submission.get('timestamp') or '') or None
-            saved_disc_seq = latest_submission.get('seq')
-            saved_customized = seal_disc != disclosure_template['text']
+    if not record_untrusted:
+        if latest_disclosure_entry is not None:
+            entry_seq = int(latest_disclosure_entry['seq'])
+            entry_ts = str(latest_disclosure_entry.get('timestamp') or '')
+            use_chain_disc = False
+            if not saved_final_text:
+                use_chain_disc = True
+            elif saved_disc_seq is not None and entry_seq > int(saved_disc_seq):
+                use_chain_disc = True
+            elif saved_from_local_only and entry_ts and (not saved_disc_at or entry_ts > str(saved_disc_at)):
+                use_chain_disc = True
+            if use_chain_disc:
+                saved_final_text = latest_disclosure_entry['disclosure_text']
+                saved_disc_at = entry_ts
+                saved_disc_entry_id = latest_disclosure_entry['entry_id']
+                saved_disc_seq = entry_seq
+                saved_customized = bool(latest_disclosure_entry.get('customized', True))
+                saved_template_sha = str(latest_disclosure_entry.get('template_sha256') or '')
+                saved_from_local_only = False
 
-    disclosure_has_saved = bool(saved_final_text)
+        if isinstance(latest_submission, dict):
+            seal_disc = str(latest_submission.get('disclosure_text') or '').strip()
+            seal_seq = int(latest_submission['seq']) if latest_submission.get('seq') else 0
+            seal_ts = str(latest_submission.get('timestamp') or '')
+            if seal_disc and seal_seq > 0:
+                use_seal_disc = False
+                if not saved_final_text:
+                    use_seal_disc = True
+                elif saved_disc_seq is not None and seal_seq > int(saved_disc_seq):
+                    use_seal_disc = True
+                elif saved_from_local_only and seal_ts and (not saved_disc_at or seal_ts >= str(saved_disc_at)):
+                    use_seal_disc = True
+                if use_seal_disc:
+                    saved_final_text = seal_disc
+                    saved_disc_at = seal_ts or None
+                    saved_disc_entry_id = str(latest_submission.get('entry_id') or '') or None
+                    saved_disc_seq = seal_seq
+                    saved_customized = seal_disc != disclosure_template['text']
+                    saved_template_sha = ''
+                    saved_from_local_only = False
+
+    disclosure_has_saved = bool(saved_final_text) and not record_untrusted
     template_changed_since_save = bool(
         disclosure_has_saved
         and saved_template_sha
         and saved_template_sha != disclosure_template['template_sha256']
     )
 
-    # Latest pre-seal Record stamp
+    # Latest pre-seal Record stamp (bind copy/email markers strictly to matching stamp_entry_id)
     latest_pre_seal_stamp = stamps_state['latest_pre_seal_stamp']
     stamp_info: dict[str, Any] | None = None
     newer_work_since_stamp = False
@@ -693,29 +903,41 @@ def finish_submit_page_data(lib: Any, project_id: str) -> dict[str, Any]:
             and e.entry_type not in ('submission_seal', 'record_fingerprint_shared')
             for e in entries
         )
+        persisted_stamp_id = persisted['steps']['stamp'].get('stamp_entry_id')
+        markers_match_stamp = bool(
+            persisted_stamp_id and persisted_stamp_id == latest_pre_seal_stamp['entry_id']
+        )
         stamp_info = {
             **latest_pre_seal_stamp,
             'copy_line': copy_line,
             'mailto_href': mailto_href,
-            'copied_at': persisted['steps']['stamp'].get('copied_at'),
-            'emailed_at': persisted['steps']['stamp'].get('emailed_at'),
+            'copied_at': persisted['steps']['stamp'].get('copied_at') if markers_match_stamp else None,
+            'emailed_at': persisted['steps']['stamp'].get('emailed_at') if markers_match_stamp else None,
             'newer_work_since_stamp': newer_work_since_stamp,
         }
 
-    # Submission seal & reseal detection
+    # Submission seal & reseal detection (strictly sequence-ordered)
     latest_seal_seq = int(latest_submission['seq']) if isinstance(latest_submission, dict) and latest_submission.get('seq') else 0
     reseal_reasons: list[str] = []
     if isinstance(latest_submission, dict):
         if latest_disclosure_entry is not None and int(latest_disclosure_entry['seq']) > latest_seal_seq:
             reseal_reasons.append('AI disclosure wording was updated after the last seal.')
-        elif disclosure_has_saved and saved_final_text != str(latest_submission.get('disclosure_text') or ''):
-            reseal_reasons.append('Saved AI disclosure wording differs from the last sealed submission.')
+        elif (
+            saved_from_local_only
+            and disclosure_has_saved
+            and saved_final_text != str(latest_submission.get('disclosure_text') or '')
+            and saved_disc_at
+            and latest_submission.get('timestamp')
+            and str(saved_disc_at) > str(latest_submission['timestamp'])
+        ):
+            reseal_reasons.append('Saved AI disclosure wording was updated after the last seal.')
         if latest_pre_seal_stamp is not None and int(latest_pre_seal_stamp['seq']) > latest_seal_seq:
             reseal_reasons.append('A newer pre-seal Record stamp was created after the last seal.')
         if latest_check_entry is not None and int(latest_check_entry.seq) > latest_seal_seq:
             reseal_reasons.append('A newer ready-to-submit check ran after the last seal.')
         elif (
             check_summary['checked']
+            and not check_summary.get('entry_seq')
             and check_summary.get('checked_at')
             and latest_submission.get('timestamp')
             and str(check_summary['checked_at']) > str(latest_submission['timestamp'])
@@ -736,6 +958,19 @@ def finish_submit_page_data(lib: Any, project_id: str) -> dict[str, Any]:
         elif last_export_head_seq is not None and head_seq > last_export_head_seq:
             packet_outdated = True
 
+    # Active pre-submission acknowledgments for evaluating Step 1 blocking findings
+    acked_finding_keys: set[tuple[str, str, str]] = set()
+    if not record_untrusted:
+        try:
+            for ack in list_pre_submission_acknowledgments(lib, project['id']):
+                acked_finding_keys.add((
+                    str(ack.get('finding_kind') or ''),
+                    str(ack.get('target_key') or ''),
+                    str(ack.get('target_sha256') or ''),
+                ))
+        except (OSError, ValueError, PolicyConfigurationError):
+            pass
+
     # Compute exact statuses ('done' | 'needs_attention' | 'skipped') for all 5 steps
     # Step 1: Ready-to-submit check
     open_quotation_issues = int(check_summary.get('quotation_open_discrepancies', 0)) if check_summary['checked'] else 0
@@ -744,14 +979,17 @@ def finish_submit_page_data(lib: Any, project_id: str) -> dict[str, Any]:
     unreviewed_studio_notes = int(proof_summary['studio_notes_unreviewed'])
     incomplete_passes = int(proof_summary['incomplete_passes'])
     pending_notes_count = len(notes_state['pending'])
+    external_chat_att_count = sum(
+        1 for a in attachments_state['linked'] if a.get('kind') == 'external_chat'
+    )
 
     step1_skipped = bool(persisted['steps']['ready_check']['skipped'])
     if step1_skipped:
         step1_status: Literal['done', 'needs_attention', 'skipped'] = 'skipped'
         step1_reason = 'You chose to skip the ready-to-submit check for now.'
-    elif tampered:
+    elif record_untrusted:
         step1_status = 'needs_attention'
-        step1_reason = 'Work-record integrity verification failed; inspect the record before continuing.'
+        step1_reason = 'Work-record integrity verification failed or is unavailable; inspect the record before continuing.'
     else:
         step1_issues: list[str] = []
         if not check_summary['checked']:
@@ -767,6 +1005,32 @@ def finish_submit_page_data(lib: Any, project_id: str) -> dict[str, Any]:
                     f"{open_footnote_issues} open footnote bibliographic "
                     f"{'mismatch remains' if open_footnote_issues == 1 else 'mismatches remain'}."
                 )
+            raw_other = check_summary.get('other_blocking_findings')
+            if isinstance(raw_other, list):
+                for finding in raw_other:
+                    if not isinstance(finding, Mapping):
+                        continue
+                    f_kind = str(finding.get('kind') or '')
+                    f_key = str(finding.get('target_key') or '')
+                    f_sha = str(finding.get('target_sha256') or '')
+                    if (f_kind, f_key, f_sha) in acked_finding_keys:
+                        continue
+                    if f_kind == 'missing_ai_chat_evidence' and (
+                        len(conv_links['linked']) > 0 or external_chat_att_count > 0
+                    ):
+                        continue
+                    f_summary = str(finding.get('summary') or finding.get('title') or '').strip()
+                    step1_issues.append(f_summary or 'An unresolved blocking finding remains from the ready-to-submit check.')
+            elif not check_summary.get('ready', False):
+                at_check_blocking = int(check_summary.get('blocking_count', 0))
+                at_check_pending = int(check_summary.get('pending_work_note_count', 0))
+                accounted = open_quotation_issues + open_footnote_issues + at_check_pending + undecided_edits + incomplete_passes
+                residual = max(0, at_check_blocking - accounted)
+                if residual > 0:
+                    step1_issues.append(
+                        f"The latest ready-to-submit check reported {residual} other unresolved blocking "
+                        f"{'finding' if residual == 1 else 'findings'}; review or re-run the check."
+                    )
         if undecided_edits > 0:
             step1_issues.append(
                 f"{undecided_edits} proofreading {'suggestion is' if undecided_edits == 1 else 'suggestions are'} still undecided."
@@ -789,7 +1053,7 @@ def finish_submit_page_data(lib: Any, project_id: str) -> dict[str, Any]:
             step1_status = 'done'
             step1_reason = (
                 f"Checked {check_summary['draft_filename']}: no open quotation/citation issues, "
-                'undecided proofreading suggestions, or unconfirmed Work notes remain.'
+                'undecided proofreading suggestions, unconfirmed Work notes, or other blocking findings remain.'
             )
         else:
             step1_status = 'needs_attention'
@@ -803,6 +1067,12 @@ def finish_submit_page_data(lib: Any, project_id: str) -> dict[str, Any]:
     if step2_skipped:
         step2_status: Literal['done', 'needs_attention', 'skipped'] = 'skipped'
         step2_reason = 'You chose to skip saving an AI disclosure for now.'
+    elif record_untrusted:
+        step2_status = 'needs_attention'
+        step2_reason = (
+            'Work-record verification failed or is unavailable; resolve the work-record issue '
+            'before generating or saving an AI disclosure.'
+        )
     elif disclosure_has_saved:
         step2_status = 'done'
         step2_reason = (
@@ -996,7 +1266,7 @@ def finish_submit_page_data(lib: Any, project_id: str) -> dict[str, Any]:
         'disclosure': {
             'template': disclosure_template,
             'final_text': saved_final_text,
-            'draft_text': saved_final_text if disclosure_has_saved else disclosure_template['text'],
+            'draft_text': '' if record_untrusted else (saved_final_text if disclosure_has_saved else disclosure_template['text']),
             'saved': disclosure_has_saved,
             'saved_at': saved_disc_at,
             'saved_entry_id': saved_disc_entry_id,
@@ -1094,13 +1364,14 @@ def finish_submit_run_check(
 
     with _work_records_writer(lib):
         gen = project_work_record_generation_locked(lib, cleaned_pid)
-        state = _load_finish_state_locked(lib, cleaned_pid, current_generation=gen)
-        state['last_active_step'] = 'ready_check'
-        state['steps']['ready_check']['skipped'] = False
-        state['steps']['ready_check']['skipped_at'] = None
-        state['steps']['ready_check']['last_checked_at'] = checked_at
-        state['steps']['ready_check']['last_report_summary'] = compact_summary
-        _save_finish_state_locked(lib, cleaned_pid, state)
+        if gen == gen_pre:
+            state = _load_finish_state_locked(lib, cleaned_pid, current_generation=gen)
+            state['last_active_step'] = 'ready_check'
+            state['steps']['ready_check']['skipped'] = False
+            state['steps']['ready_check']['skipped_at'] = None
+            state['steps']['ready_check']['last_checked_at'] = checked_at
+            state['steps']['ready_check']['last_report_summary'] = compact_summary
+            _save_finish_state_locked(lib, cleaned_pid, state)
 
     page_state = finish_submit_page_data(lib, cleaned_pid)
     counts = report.get('counts') or {}
@@ -1180,11 +1451,13 @@ def finish_submit_save_disclosure(
                         if existing_fp is not None and existing_fp != req_fp:
                             raise ValueError('That request_id was already used for different AI disclosure wording.')
                         need_assistive_update = False
-                if need_assistive_update and state_pre['steps']['disclosure'].get('last_request_id') == cleaned_req_id:
-                    saved_fp = state_pre['steps']['disclosure'].get('last_request_fingerprint')
-                    if saved_fp is not None and saved_fp != req_fp:
-                        raise ValueError('That request_id was already used for different AI disclosure wording.')
-                    need_assistive_update = False
+                if need_assistive_update:
+                    hist_pre = _lookup_disclosure_request_history(state_pre['steps']['disclosure'], cleaned_req_id)
+                    if hist_pre is not None:
+                        saved_fp = hist_pre.get('fingerprint')
+                        if saved_fp is not None and saved_fp != req_fp:
+                            raise ValueError('That request_id was already used for different AI disclosure wording.')
+                        need_assistive_update = False
     if need_assistive_update:
         assert include_assistive_tech is not None
         set_project_assistive_technology_disclosure(
@@ -1218,11 +1491,17 @@ def finish_submit_save_disclosure(
                         raise ValueError('That request_id was already used for different AI disclosure wording.')
                     recorded_entry = existing_entry
                     duplicate = True
-            if not duplicate and state['steps']['disclosure'].get('last_request_id') == cleaned_req_id:
-                saved_fp = state['steps']['disclosure'].get('last_request_fingerprint')
-                if saved_fp is not None and saved_fp != req_fp:
-                    raise ValueError('That request_id was already used for different AI disclosure wording.')
-                duplicate = True
+            if not duplicate:
+                hist_hit = _lookup_disclosure_request_history(state['steps']['disclosure'], cleaned_req_id)
+                if hist_hit is not None:
+                    saved_fp = hist_hit.get('fingerprint')
+                    if saved_fp is not None and saved_fp != req_fp:
+                        raise ValueError('That request_id was already used for different AI disclosure wording.')
+                    if project.get('work_record_enabled') and hist_hit.get('entry_id'):
+                        recorded_entry = _find_committed_entry_locked(
+                            wr_store, cleaned_pid, str(hist_hit['entry_id'])
+                        )
+                    duplicate = True
 
         if not duplicate:
             if project.get('archived'):
@@ -1255,8 +1534,8 @@ def finish_submit_save_disclosure(
             )
             customized = cleaned_text != tpl['text']
             saved_ts = now()
-            saved_entry_id: str | None = state['steps']['disclosure'].get('saved_entry_id')
-            saved_seq: int | None = state['steps']['disclosure'].get('saved_work_record_head_seq')
+            saved_entry_id: str | None = None
+            saved_seq: int | None = None
 
             if wr_enabled:
                 latest_existing = derive_latest_disclosure_entry(entries)
@@ -1303,6 +1582,12 @@ def finish_submit_save_disclosure(
                         saved_seq = int(recorded_entry['seq']) if recorded_entry.get('seq') else None
                         saved_ts = str(recorded_entry.get('timestamp') or saved_ts)
 
+            next_history = _record_disclosure_request_history(
+                state['steps']['disclosure'],
+                request_id=cleaned_req_id,
+                req_fp=req_fp,
+                entry_id=saved_entry_id,
+            )
             state['last_active_step'] = 'disclosure'
             state['steps']['disclosure'] = {
                 'skipped': False,
@@ -1315,10 +1600,11 @@ def finish_submit_save_disclosure(
                 'customized': customized,
                 'last_request_id': cleaned_req_id,
                 'last_request_fingerprint': req_fp,
+                'request_history': next_history,
             }
             _save_finish_state_locked(lib, cleaned_pid, state)
         else:
-            if recorded_entry is not None and not state['steps']['disclosure'].get('saved_entry_id'):
+            if recorded_entry is not None and not state['steps']['disclosure'].get('final_text'):
                 state['steps']['disclosure']['saved_entry_id'] = str(recorded_entry.get('entry_id') or '') or None
                 state['steps']['disclosure']['saved_work_record_head_seq'] = (
                     int(recorded_entry['seq']) if recorded_entry.get('seq') else None
@@ -1327,6 +1613,12 @@ def finish_submit_save_disclosure(
                 state['steps']['disclosure']['saved_at'] = str(recorded_entry.get('timestamp') or now())
                 state['steps']['disclosure']['skipped'] = False
                 state['steps']['disclosure']['skipped_at'] = None
+                state['steps']['disclosure']['request_history'] = _record_disclosure_request_history(
+                    state['steps']['disclosure'],
+                    request_id=cleaned_req_id,
+                    req_fp=req_fp,
+                    entry_id=state['steps']['disclosure']['saved_entry_id'],
+                )
                 _save_finish_state_locked(lib, cleaned_pid, state)
 
     page_state = finish_submit_page_data(lib, cleaned_pid)
@@ -1379,18 +1671,19 @@ def finish_submit_create_stamp(
 
     with _work_records_writer(lib):
         gen = project_work_record_generation_locked(lib, cleaned_pid)
-        state = _load_finish_state_locked(lib, cleaned_pid, current_generation=gen)
-        state['last_active_step'] = 'stamp'
-        state['steps']['stamp'] = {
-            'skipped': False,
-            'skipped_at': None,
-            'stamped_at': str(entry.get('timestamp') or now()),
-            'stamp_entry_id': str(entry.get('entry_id') or '') or None,
-            'stamp_seq': int(entry['seq']) if entry.get('seq') else None,
-            'copied_at': None,
-            'emailed_at': None,
-        }
-        _save_finish_state_locked(lib, cleaned_pid, state)
+        if gen == gen_pre:
+            state = _load_finish_state_locked(lib, cleaned_pid, current_generation=gen)
+            state['last_active_step'] = 'stamp'
+            state['steps']['stamp'] = {
+                'skipped': False,
+                'skipped_at': None,
+                'stamped_at': str(entry.get('timestamp') or now()),
+                'stamp_entry_id': str(entry.get('entry_id') or '') or None,
+                'stamp_seq': int(entry['seq']) if entry.get('seq') else None,
+                'copied_at': None,
+                'emailed_at': None,
+            }
+            _save_finish_state_locked(lib, cleaned_pid, state)
 
     page_state = finish_submit_page_data(lib, cleaned_pid)
     return {
@@ -1428,10 +1721,16 @@ def finish_submit_seal_submission(
         maximum=MAX_SUBMISSION_NOTE,
         required=False,
     )
-    if no_file and (source_path is not None or file_bytes is not None):
+    has_source_path = bool(source_path is not None and str(source_path).strip())
+    has_file_bytes = file_bytes is not None
+    if no_file and (has_source_path or has_file_bytes):
         raise ValueError('Choose either sealing without an attached file or selecting a .docx/.pdf file, not both.')
-    if source_path is not None and file_bytes is not None:
+    if has_source_path and has_file_bytes:
         raise ValueError('Provide either a local file path or an uploaded file, not both.')
+    if not no_file and not has_source_path and not has_file_bytes:
+        raise ValueError(
+            'Choose an exported .docx or .pdf file, enter a local file path, or check sealing without a file.'
+        )
 
     get_project(lib, cleaned_pid)
     with _work_records_writer(lib):
@@ -1461,21 +1760,25 @@ def finish_submit_seal_submission(
 
     with _work_records_writer(lib):
         gen = project_work_record_generation_locked(lib, cleaned_pid)
-        state = _load_finish_state_locked(lib, cleaned_pid, current_generation=gen)
-        state['last_active_step'] = 'seal'
-        state['steps']['seal'] = {
-            'skipped': False,
-            'skipped_at': None,
-            'last_submission_id': str(sealed['submission_id']),
-            'sealed_at': sealed_ts,
-            'sealed_filename': str(sub.get('raw_filename') or '') or None,
-        }
-        if not state['steps']['disclosure'].get('final_text'):
-            state['steps']['disclosure']['final_text'] = resolved_disclosure
-            state['steps']['disclosure']['saved_at'] = sealed_ts
-            state['steps']['disclosure']['skipped'] = False
-            state['steps']['disclosure']['skipped_at'] = None
-        _save_finish_state_locked(lib, cleaned_pid, state)
+        if gen == gen_pre:
+            state = _load_finish_state_locked(lib, cleaned_pid, current_generation=gen)
+            state['last_active_step'] = 'seal'
+            state['steps']['seal'] = {
+                'skipped': False,
+                'skipped_at': None,
+                'last_submission_id': str(sealed['submission_id']),
+                'sealed_at': sealed_ts,
+                'sealed_filename': str(sub.get('raw_filename') or '') or None,
+            }
+            if not state['steps']['disclosure'].get('final_text'):
+                state['steps']['disclosure']['final_text'] = resolved_disclosure
+                state['steps']['disclosure']['saved_at'] = sealed_ts
+                state['steps']['disclosure']['saved_work_record_head_seq'] = (
+                    int(sealed['seal_entry']['seq']) if sealed.get('seal_entry', {}).get('seq') else None
+                )
+                state['steps']['disclosure']['skipped'] = False
+                state['steps']['disclosure']['skipped_at'] = None
+            _save_finish_state_locked(lib, cleaned_pid, state)
 
     page_state = finish_submit_page_data(lib, cleaned_pid)
     if sub.get('has_submitted_file'):
@@ -1497,6 +1800,9 @@ def finish_submit_update_step(
     step_id: str,
     action: str,
     export_scope: str = 'all',
+    exported_head_seq: int | None = None,
+    exported_submission_id: str | None = None,
+    stamp_entry_id: str | None = None,
 ) -> dict[str, Any]:
     """Update per-project checklist skip/resume/copy/email/packet-saved markers."""
     cleaned_pid = _clean_id(project_id, 'project')
@@ -1514,6 +1820,11 @@ def finish_submit_update_step(
     clean_scope = (export_scope or 'all').strip() or 'all'
     if len(clean_scope) > 80:
         raise ValueError('Export scope must be 80 characters or fewer.')
+    if exported_head_seq is not None and (type(exported_head_seq) is not int or exported_head_seq < 0):
+        raise ValueError('Exported head sequence must be a non-negative integer.')
+    cleaned_stamp_id: str | None = None
+    if stamp_entry_id is not None and str(stamp_entry_id).strip():
+        cleaned_stamp_id = validate_identifier(str(stamp_entry_id).strip(), 'stamp entry')
 
     project = get_project(lib, cleaned_pid)
     if project.get('archived') and clean_action != 'mark_packet_saved':
@@ -1535,12 +1846,29 @@ def finish_submit_update_step(
             step_obj['skipped'] = False
             step_obj['skipped_at'] = None
             msg = f"Resumed Step {FINISH_SUBMIT_STEP_IDS.index(clean_step) + 1}."
-        elif clean_action == 'mark_copied':
-            step_obj['copied_at'] = ts
-            msg = 'Copied Work record reference line for your disclosure.'
-        elif clean_action == 'mark_emailed':
-            step_obj['emailed_at'] = ts
-            msg = 'Opened prepared email draft in your mail app.'
+        elif clean_action in ('mark_copied', 'mark_emailed'):
+            ver_s = wr_store.verify(cleaned_pid)
+            entries_s = wr_store.entries(cleaned_pid) if ver_s.valid else []
+            stamps_s = derive_pre_seal_stamps(entries_s)
+            latest_ps = stamps_s['latest_pre_seal_stamp']
+            target_stamp_id = cleaned_stamp_id or (
+                str(latest_ps['entry_id']) if isinstance(latest_ps, dict) else None
+            )
+            if not target_stamp_id:
+                raise ValueError('Create a Record stamp before marking it copied or emailed.')
+            known_stamp_ids = {str(s['entry_id']) for s in stamps_s['pre_seal_stamps']}
+            if target_stamp_id not in known_stamp_ids:
+                raise ValueError('That Record stamp identifier was not found on this project work record.')
+            if step_obj.get('stamp_entry_id') != target_stamp_id:
+                step_obj['stamp_entry_id'] = target_stamp_id
+                step_obj['copied_at'] = None
+                step_obj['emailed_at'] = None
+            if clean_action == 'mark_copied':
+                step_obj['copied_at'] = ts
+                msg = 'Copied Work record reference line for your disclosure.'
+            else:
+                step_obj['emailed_at'] = ts
+                msg = 'Opened prepared email draft in your mail app.'
         elif clean_action == 'mark_packet_saved':
             ver = wr_store.verify(cleaned_pid)
             if not ver.valid:
@@ -1551,15 +1879,44 @@ def finish_submit_update_step(
                 )
             entries = wr_store.entries(cleaned_pid)
             seals_state = derive_submission_seals(entries)
+            all_subs = seals_state['submissions']
             latest_sub = seals_state['latest_submission']
+
+            if exported_head_seq is not None:
+                if exported_head_seq > int(ver.head_seq):
+                    raise ValueError('Exported head sequence exceeds the current project work record.')
+                recorded_head_seq = exported_head_seq
+            else:
+                recorded_head_seq = int(ver.head_seq)
+
+            if exported_submission_id is not None:
+                trimmed_sub = exported_submission_id.strip()
+                if trimmed_sub == '':
+                    recorded_sub_id: str | None = None
+                else:
+                    matching_sub = next(
+                        (s for s in all_subs if str(s.get('submission_id') or '') == trimmed_sub),
+                        None,
+                    )
+                    if matching_sub is None:
+                        raise ValueError('Exported submission seal identifier was not found on this project work record.')
+                    if int(matching_sub.get('seq') or 0) > recorded_head_seq:
+                        raise ValueError('Exported submission seal sequence exceeds the exported head sequence.')
+                    recorded_sub_id = trimmed_sub
+            else:
+                sub_at_seq = [s for s in all_subs if int(s.get('seq') or 0) <= recorded_head_seq]
+                recorded_sub_id = (
+                    str(sub_at_seq[-1]['submission_id'])
+                    if sub_at_seq
+                    else (str(latest_sub['submission_id']) if exported_head_seq is None and isinstance(latest_sub, dict) else None)
+                )
+
             step_obj['skipped'] = False
             step_obj['skipped_at'] = None
             step_obj['last_exported_at'] = ts
             step_obj['last_export_scope'] = clean_scope
-            step_obj['last_export_submission_id'] = (
-                str(latest_sub['submission_id']) if isinstance(latest_sub, dict) else None
-            )
-            step_obj['last_export_head_seq'] = int(ver.head_seq)
+            step_obj['last_export_submission_id'] = recorded_sub_id
+            step_obj['last_export_head_seq'] = recorded_head_seq
             msg = 'Step 5 done: Record packet saved.'
         else:
             msg = f"Focused Step {FINISH_SUBMIT_STEP_IDS.index(clean_step) + 1}."
@@ -1567,6 +1924,11 @@ def finish_submit_update_step(
         _save_finish_state_locked(lib, cleaned_pid, state)
 
     page_state = finish_submit_page_data(lib, cleaned_pid)
+    if clean_action == 'mark_packet_saved' and page_state['packet'].get('outdated'):
+        msg = (
+            'Record packet saved, though the project work record changed during export. '
+            'Save an updated Record packet to include the latest changes.'
+        )
     return {
         'ok': True,
         'message': msg,

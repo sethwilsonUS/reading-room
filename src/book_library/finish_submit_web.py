@@ -269,7 +269,7 @@ def register_finish_submit_routes(
     )
     async def api_finish_submit_save_disclosure(request: Request, project_id: str):
         clean_pid = identifier(project_id)
-        data = await _parse_finish_json_or_form(request, form)
+        data = await form(request)
         disclosure_text = data.get('disclosure_text', '')
         include_assistive = _parse_optional_bool_field(
             data.get('include_assistive_tech', ''),
@@ -302,7 +302,7 @@ def register_finish_submit_routes(
     )
     async def api_finish_submit_create_stamp(request: Request, project_id: str):
         clean_pid = identifier(project_id)
-        data = await _parse_finish_json_or_form(request, form)
+        data = await form(request)
         note = data.get('note', '').strip()
         if len(note) > MAX_FINGERPRINT_NOTE:
             raise HTTPException(400, f'Keep the Record stamp note to {MAX_FINGERPRINT_NOTE:,} characters or fewer.')
@@ -354,6 +354,11 @@ def register_finish_submit_routes(
             raise HTTPException(400, 'Choose either sealing without an attached file or attaching a .docx/.pdf file, not both.')
         if raw_source_path and file_bytes is not None:
             raise HTTPException(400, 'Provide either a local file path or an uploaded file, not both.')
+        if not no_file and not raw_source_path and file_bytes is None:
+            raise HTTPException(
+                400,
+                'Choose an exported .docx or .pdf file, enter a local file path, or check sealing without a file.',
+            )
 
         try:
             return await call(
@@ -382,10 +387,22 @@ def register_finish_submit_routes(
     )
     async def api_finish_submit_step(request: Request, project_id: str):
         clean_pid = identifier(project_id)
-        data = await _parse_finish_json_or_form(request, form)
+        data = await form(request)
         step_id = data.get('step_id', '').strip()
         action = data.get('action', '').strip()
         export_scope = data.get('export_scope', 'all').strip() or 'all'
+        raw_head_seq = data.get('exported_head_seq', '').strip()
+        exported_head_seq: int | None = None
+        if raw_head_seq != '':
+            if not raw_head_seq.isdigit():
+                raise HTTPException(400, 'Invalid exported_head_seq.')
+            exported_head_seq = int(raw_head_seq)
+        exported_submission_id: str | None = None
+        if 'exported_submission_id' in data:
+            exported_submission_id = data.get('exported_submission_id', '').strip()
+        raw_stamp_id = data.get('stamp_entry_id', '').strip() or None
+        if raw_stamp_id is not None:
+            identifier(raw_stamp_id)
         try:
             return await call(
                 'finish_submit_update_step',
@@ -393,6 +410,9 @@ def register_finish_submit_routes(
                 step_id=step_id,
                 action=action,
                 export_scope=export_scope,
+                exported_head_seq=exported_head_seq,
+                exported_submission_id=exported_submission_id,
+                stamp_entry_id=raw_stamp_id,
             )
         except ProjectNotFoundError as exc:
             raise HTTPException(404, str(exc)) from None

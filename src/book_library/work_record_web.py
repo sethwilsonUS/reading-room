@@ -583,10 +583,33 @@ def register_work_record_routes(app, library, page, form, call, identifier):
             fmt='zip',
             export_scope=cleaned_scope or None,
         )
+        headers = {
+            'Content-Disposition': f'attachment; filename="{exported["filename"]}"',
+            'Cache-Control': 'no-store',
+            'X-Content-Type-Options': 'nosniff',
+        }
+        if not exported.get('content_withheld'):
+            manifest_obj = exported.get('manifest') if isinstance(exported.get('manifest'), dict) else {}
+            chain_obj = manifest_obj.get('chain') if isinstance(manifest_obj.get('chain'), dict) else {}
+            sub_obj = (
+                manifest_obj.get('submission_seal')
+                if isinstance(manifest_obj.get('submission_seal'), dict)
+                else None
+            )
+            head_seq_val = (
+                chain_obj['head_seq']
+                if type(chain_obj.get('head_seq')) is int
+                else (chain_obj['entry_count'] if type(chain_obj.get('entry_count')) is int else None)
+            )
+            if head_seq_val is not None:
+                headers['X-Reading-Room-Export-Head-Seq'] = str(head_seq_val)
+            headers['X-Reading-Room-Export-Submission-Id'] = str(
+                (sub_obj or {}).get('submission_id') or ''
+            )
         return Response(
             exported['zip_bytes'],
             media_type=exported['media_type'],
-            headers={'Content-Disposition': f'attachment; filename="{exported["filename"]}"'},
+            headers=headers,
         )
 
     async def render_after_saved(

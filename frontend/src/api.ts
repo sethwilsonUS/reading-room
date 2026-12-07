@@ -389,7 +389,7 @@ export async function apiDownload(
   fields: Fields,
   signal?: AbortSignal,
   shouldProceed?: () => boolean,
-): Promise<void> {
+): Promise<Headers> {
   const response = await actionResponse(path, fields, signal);
   const blob = await response.blob();
   if (signal?.aborted || (shouldProceed && !shouldProceed())) {
@@ -403,6 +403,7 @@ export async function apiDownload(
     'citation.txt';
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+  return response.headers;
 }
 
 export function usePage(path?: string) {

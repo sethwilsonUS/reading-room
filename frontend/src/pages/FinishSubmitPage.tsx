@@ -66,14 +66,25 @@ function errorMessage(err: unknown, fallback: string): string {
 function toggleAssistiveSentence(currentText: string, enabled: boolean): string {
   const escaped = ASSISTIVE_TECH_SENTENCE.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const withoutSentence = currentText
-    .replace(new RegExp(`(?:\\n\\n|\\s*)${escaped}`, 'g'), '')
+    .replace(new RegExp(`\\s*${escaped}`, 'g'), '')
+    .replace(/\s{2,}/g, ' ')
     .trim();
-  if (enabled) {
-    return withoutSentence
-      ? `${withoutSentence}\n\n${ASSISTIVE_TECH_SENTENCE}`
-      : ASSISTIVE_TECH_SENTENCE;
+  if (!enabled) {
+    return withoutSentence;
   }
-  return withoutSentence;
+  if (!withoutSentence) {
+    return ASSISTIVE_TECH_SENTENCE;
+  }
+  const limitsIdx = withoutSentence.indexOf('Record limits:');
+  if (limitsIdx > 0) {
+    const before = withoutSentence.slice(0, limitsIdx).trimEnd();
+    const after = withoutSentence.slice(limitsIdx).trimStart();
+    return `${before} ${ASSISTIVE_TECH_SENTENCE} ${after}`;
+  }
+  if (limitsIdx === 0) {
+    return `${ASSISTIVE_TECH_SENTENCE} ${withoutSentence}`;
+  }
+  return `${withoutSentence} ${ASSISTIVE_TECH_SENTENCE}`;
 }
 
 function formatByteSize(bytes: number): string {
@@ -710,6 +721,7 @@ export function FinishSubmitWorkspace({
         const res = await apiFinishSubmitUpdateStep(projectId, {
           step_id: 'stamp',
           action: 'mark_copied',
+          stamp_entry_id: stamp.entry_id,
         });
         if (mountedRef.current && stateEpochRef.current === epochAtStart) {
           syncState(res.state);
@@ -828,22 +840,27 @@ export function FinishSubmitWorkspace({
     const controller = startController();
     setBusyAction('packet');
     try {
-      await apiDownload(
+      const dlHeaders = await apiDownload(
         state.packet.packet_download_url,
         { export_scope: effectiveScope },
         controller.signal,
         () => mountedRef.current,
       );
       if (!mountedRef.current) return;
-      const marked = await apiFinishSubmitUpdateStep(
-        projectId,
-        {
-          step_id: 'packet',
-          action: 'mark_packet_saved',
-          export_scope: effectiveScope,
-        },
-        controller.signal,
-      );
+      const stepFields: Fields = {
+        step_id: 'packet',
+        action: 'mark_packet_saved',
+        export_scope: effectiveScope,
+      };
+      const exportedHeadSeq = dlHeaders.get('X-Reading-Room-Export-Head-Seq');
+      if (exportedHeadSeq !== null && exportedHeadSeq.trim() !== '') {
+        stepFields.exported_head_seq = exportedHeadSeq.trim();
+      }
+      const exportedSubId = dlHeaders.get('X-Reading-Room-Export-Submission-Id');
+      if (exportedSubId !== null) {
+        stepFields.exported_submission_id = exportedSubId.trim();
+      }
+      const marked = await apiFinishSubmitUpdateStep(projectId, stepFields, controller.signal);
       if (!mountedRef.current) return;
       syncState(marked.state);
       announceStatus(marked.message);
@@ -897,6 +914,8 @@ export function FinishSubmitWorkspace({
 
   const disabledForMutations =
     state.archived || !state.work_record_valid || state.state_unavailable;
+  const disclosureUnavailable =
+    !state.work_record_valid || state.disclosure.template.unavailable === true;
 
   return (
     <div className="finish-submit-shell">
@@ -1067,6 +1086,12 @@ export function FinishSubmitWorkspace({
                 <strong>{number(pSummary.rewritten)}</strong> · Rejected:{' '}
                 <strong>{number(pSummary.rejected)}</strong>
               </li>
+              {number(pSummary.unconfirmed_diff_observations) > 0 && (
+                <li>
+                  Unconfirmed diff observations:{' '}
+                  <strong>{number(pSummary.unconfirmed_diff_observations)}</strong>
+                </li>
+              )}
               <li>
                 Still undecided: <strong>{number(pSummary.undecided)}</strong>
                 {number(pSummary.studio_notes_unreviewed) > 0
@@ -1322,7 +1347,17 @@ export function FinishSubmitWorkspace({
           Edit it into your own words before saving.
         </p>
 
-        {state.disclosure.template_changed_since_save && (
+        {disclosureUnavailable && (
+          <div
+            className="finish-notice finish-notice-error"
+            data-testid="finish-disclosure-unavailable"
+          >
+            Work-record verification failed or is unavailable, so an AI disclosure draft cannot be
+            generated from verified record facts. Inspect the project work record first.
+          </div>
+        )}
+
+        {state.disclosure.template_changed_since_save && !disclosureUnavailable && (
           <div className="finish-notice finish-notice-warning">
             New project activity happened after you saved your AI disclosure. Review your wording or
             choose <strong>Reset to local template</strong> to pull in the latest recorded facts.
@@ -1337,8 +1372,9 @@ export function FinishSubmitWorkspace({
               id={disclosureTextareaId}
               className="finish-disclosure-textarea"
               rows={9}
-              value={disclosureDraft}
-              disabled={busy || disabledForMutations}
+              value={disclosureUnavailable ? '' : disclosureDraft}
+              disabled={busy}
+              readOnly={disabledForMutations || disclosureUnavailable}
               onChange={(event) => handleDisclosureChange(event.target.value)}
             />
           </div>
@@ -1348,7 +1384,7 @@ export function FinishSubmitWorkspace({
               id={assistiveCheckboxId}
               type="checkbox"
               checked={includeAssistiveTech}
-              disabled={busy || disabledForMutations}
+              disabled={busy || disabledForMutations || disclosureUnavailable}
               onChange={(event) => handleAssistiveToggle(event.target.checked)}
             />
             <label htmlFor={assistiveCheckboxId}>
@@ -1357,16 +1393,26 @@ export function FinishSubmitWorkspace({
           </div>
 
           <div className="finish-action-row">
-            <button type="submit" className="button" disabled={busy || disabledForMutations}>
+            <button
+              type="submit"
+              className="button"
+              disabled={busy || disabledForMutations || disclosureUnavailable}
+            >
               {busyAction === 'disclosure' ? 'Saving wording…' : 'Save final wording'}
             </button>
-            <button type="button" className="button secondary" onClick={handleSelectDisclosure}>
+            <button
+              type="button"
+              className="button secondary"
+              disabled={disclosureUnavailable}
+              onClick={handleSelectDisclosure}
+            >
               Select disclosure text
             </button>
             <button
               type="button"
               className="button secondary"
               aria-pressed={isReadingDisclosure}
+              disabled={disclosureUnavailable}
               onClick={handleReadDisclosureAloud}
             >
               {isReadingDisclosure ? 'Stop reading aloud' : 'Read disclosure aloud'}
@@ -1374,6 +1420,7 @@ export function FinishSubmitWorkspace({
             <button
               type="button"
               className="button secondary"
+              disabled={disclosureUnavailable}
               onClick={() => void handleCopyDisclosure()}
             >
               Copy disclosure
@@ -1381,7 +1428,7 @@ export function FinishSubmitWorkspace({
             <button
               type="button"
               className="button secondary"
-              disabled={busy || disabledForMutations}
+              disabled={busy || disabledForMutations || disclosureUnavailable}
               onClick={handleResetDisclosureTemplate}
             >
               Reset to local template
@@ -1632,6 +1679,8 @@ export function FinishSubmitWorkspace({
               onChange={(event) => {
                 setSealSourcePath(event.target.value);
                 if (event.target.value.trim()) {
+                  sealFileReadIdRef.current += 1;
+                  setSealFileReading(false);
                   setSealUploadBase64('');
                   setSealUploadFilename('');
                   if (sealFileInputRef.current) sealFileInputRef.current.value = '';
@@ -1650,6 +1699,8 @@ export function FinishSubmitWorkspace({
                 const checked = event.target.checked;
                 setSealNoFile(checked);
                 if (checked) {
+                  sealFileReadIdRef.current += 1;
+                  setSealFileReading(false);
                   setSealUploadBase64('');
                   setSealUploadFilename('');
                   setSealSourcePath('');
@@ -1796,7 +1847,7 @@ export function FinishSubmitWorkspace({
               disabled={busy}
               onChange={(event) => setExportScope(event.target.value)}
             >
-              <option value="all">Full record (no redaction scope applied)</option>
+              <option value="all">All exports (global redactions only)</option>
               {state.packet.export_scopes.map((scopeName) => (
                 <option key={scopeName} value={scopeName}>
                   {scopeName}

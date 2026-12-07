@@ -436,4 +436,93 @@ describe('FinishSubmitWorkspace component', () => {
       expect(writeText).toHaveBeenCalledWith(`Work record reference: ${SAMPLE_STAMP}`);
     });
   });
+
+  it('disables disclosure controls on tampered/unverified records and keeps archived disclosure selectable', () => {
+    const tampered = makeFinishState({
+      work_record_valid: false,
+      work_record_error: 'Hash chain mismatch',
+      disclosure: {
+        ...makeFinishState().disclosure,
+        template: {
+          ...makeFinishState().disclosure.template,
+          unavailable: true,
+          text: '',
+        },
+        draft_text: '',
+        final_text: '',
+        saved: false,
+      },
+    });
+    const { unmount } = renderWorkspace(tampered);
+    expect(screen.getByTestId('finish-disclosure-unavailable')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Copy disclosure' }).hasAttribute('disabled')).toBe(
+      true,
+    );
+    expect(
+      screen.getByRole('button', { name: 'Read disclosure aloud' }).hasAttribute('disabled'),
+    ).toBe(true);
+    expect(
+      screen.getByRole('button', { name: 'Select disclosure text' }).hasAttribute('disabled'),
+    ).toBe(true);
+    unmount();
+
+    // Archived valid project keeps disclosure textarea focusable & read-only for manual copying (#15)
+    renderWorkspace(makeFinishState({ archived: true }));
+    const textarea = screen.getByLabelText('AI disclosure wording (editable)');
+    if (!(textarea instanceof HTMLTextAreaElement)) {
+      throw new Error('Expected HTMLTextAreaElement');
+    }
+    expect(textarea.readOnly).toBe(true);
+    expect(textarea.disabled).toBe(false);
+    fireEvent.click(screen.getByRole('button', { name: 'Select disclosure text' }));
+    expect(document.activeElement).toBe(textarea);
+    expect(textarea.selectionStart).toBe(0);
+    expect(textarea.selectionEnd).toBe(textarea.value.length);
+  });
+
+  it('aligns packet scope label, inserts assistive-tech line before Record limits, and cancels in-flight seal file reads', async () => {
+    renderWorkspace();
+
+    // (#18) Default packet scope label reflects global redactions
+    expect(
+      screen.getByRole('option', { name: 'All exports (global redactions only)' }),
+    ).toBeTruthy();
+
+    // (#19) Assistive-technology sentence inserts before "Record limits:" with a single space
+    const textarea = screen.getByLabelText('AI disclosure wording (editable)');
+    if (!(textarea instanceof HTMLTextAreaElement)) {
+      throw new Error('Expected HTMLTextAreaElement');
+    }
+    fireEvent.click(screen.getByLabelText(/Include optional assistive-technology line/i));
+    expect(textarea.value).toContain(
+      'I used assistive technology to read and write; it did not generate content. Record limits:',
+    );
+
+    // (#10) Switching to local path or no-file cancels an in-flight seal file.arrayBuffer() read
+    let resolveRead: ((buf: ArrayBuffer) => void) | null = null;
+    const pendingFile = new File(['%PDF-1.4\n'], 'slow.pdf', { type: 'application/pdf' });
+    Object.defineProperty(pendingFile, 'arrayBuffer', {
+      value: () =>
+        new Promise<ArrayBuffer>((resolve) => {
+          resolveRead = resolve;
+        }),
+    });
+    const fileInput = screen.getByLabelText('Exact exported file to turn in (.docx or .pdf)');
+    fireEvent.change(fileInput, { target: { files: [pendingFile] } });
+    expect(screen.getByText('Reading selected submission file…')).toBeTruthy();
+
+    fireEvent.click(
+      screen.getByLabelText(
+        'Seal the work record without attaching a file (for oral or unexported work)',
+      ),
+    );
+    expect(screen.queryByText('Reading selected submission file…')).toBeNull();
+
+    // Late resolution must not overwrite the user's no-file choice
+    await act(async () => {
+      resolveRead?.(new Uint8Array([37, 80, 68, 70]).buffer);
+      await Promise.resolve();
+    });
+    expect(screen.queryByText('Ready to seal: slow.pdf')).toBeNull();
+  });
 });

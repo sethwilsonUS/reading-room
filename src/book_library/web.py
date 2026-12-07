@@ -35,7 +35,7 @@ HERE = Path(__file__).parent
 COOKIE = "book_library_csrf"
 MAX_BODY = 32_768
 _QUOTATION_CHECK_UPLOAD_PATH_RE = re.compile(
-    r"^/(?:api(?:/ui)?/)?projects/[A-Za-z0-9_.:-]+/(?:quotation-check|studio/(?:check-quotations|snapshot)|work-record/(?:pre-submission-check|seal-submission))$"
+    r"^/(?:api(?:/ui)?/)?projects/[A-Za-z0-9_.:-]+/(?:quotation-check|studio/(?:check-quotations|snapshot)|work-record/(?:pre-submission-check|seal-submission)|finish/(?:check|seal))$"
 )
 _OUTGOING_CHECK_UPLOAD_PATH_RE = re.compile(
     r"^/api/outgoing-check/(?:check|prepare|restore)$"

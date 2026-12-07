@@ -146,6 +146,9 @@ def summarize_proofreading_decisions(passes: Sequence[Mapping[str, Any]]) -> dic
     accepted = 0
     rewritten = 0
     rejected = 0
+    observed_adopted = 0
+    observed_rewritten = 0
+    observed_rejected = 0
     undecided = 0
     ambiguous = 0
     incomplete_passes = 0
@@ -183,14 +186,8 @@ def summarize_proofreading_decisions(passes: Sequence[Mapping[str, Any]]) -> dic
             needs_confirm = edit.get('needs_author_confirmation') is True
             review_dec = str(edit.get('review_decision') or '').strip().lower()
 
+            # Explicit author choices always take precedence over unconfirmed diff observations.
             if confirmed and cls in ('adopted', 'rejected', 'rewritten'):
-                if cls == 'adopted':
-                    accepted += 1
-                elif cls == 'rewritten':
-                    rewritten += 1
-                else:
-                    rejected += 1
-            elif cls in ('adopted', 'rejected', 'rewritten') and not needs_confirm:
                 if cls == 'adopted':
                     accepted += 1
                 elif cls == 'rewritten':
@@ -204,10 +201,19 @@ def summarize_proofreading_decisions(passes: Sequence[Mapping[str, Any]]) -> dic
                     rewritten += 1
                 else:
                     rejected += 1
+            elif cls in ('adopted', 'rejected', 'rewritten') and not needs_confirm:
+                if cls == 'adopted':
+                    observed_adopted += 1
+                elif cls == 'rewritten':
+                    observed_rewritten += 1
+                else:
+                    observed_rejected += 1
             else:
                 undecided += 1
                 if cls == 'ambiguous':
                     ambiguous += 1
+
+    unconfirmed_diff_observations = observed_adopted + observed_rewritten + observed_rejected
 
     return {
         'pass_count': pass_count,
@@ -217,6 +223,10 @@ def summarize_proofreading_decisions(passes: Sequence[Mapping[str, Any]]) -> dic
         'accepted': accepted,
         'rewritten': rewritten,
         'rejected': rejected,
+        'observed_adopted': observed_adopted,
+        'observed_rewritten': observed_rewritten,
+        'observed_rejected': observed_rejected,
+        'unconfirmed_diff_observations': unconfirmed_diff_observations,
         'undecided': undecided,
         'ambiguous': ambiguous,
         'incomplete_passes': incomplete_passes,
@@ -289,6 +299,7 @@ def summarize_recorded_activities(
     *,
     tallies: Mapping[str, Any],
     proofreading: Mapping[str, Any],
+    agent_pre_sub_check_count: int = 0,
 ) -> list[str]:
     """Return a deterministic list of AI assistance activities actually recorded in the work record."""
     activities: list[str] = []
@@ -316,6 +327,8 @@ def summarize_recorded_activities(
             activities.append('Agent CLI citation drafting')
         if int(breakdown.get('action', 0)) > 0:
             activities.append('Agent CLI actions')
+    if agent_pre_sub_check_count > 0:
+        activities.append('Agent CLI ready-to-submit checks')
 
     if int(tallies.get('linked_conversation_count', 0)) > 0:
         activities.append('linked external agent conversations')
@@ -431,9 +444,19 @@ def build_guided_disclosure_template(
         assistant_chats=assistant_chats,
         passes=passes,
     )
-    activities_used = summarize_recorded_activities(tallies=tallies, proofreading=proofreading)
+    user_pre_sub_check_count = sum(
+        1 for e in entries if e.entry_type == 'pre_submission_check' and e.actor.kind == 'user'
+    )
+    agent_pre_sub_check_count = sum(
+        1 for e in entries if e.entry_type == 'pre_submission_check' and e.actor.kind == 'agent'
+    )
+    activities_used = summarize_recorded_activities(
+        tallies=tallies,
+        proofreading=proofreading,
+        agent_pre_sub_check_count=agent_pre_sub_check_count,
+    )
 
-    # Author's own recorded work facts (strictly from recorded entries; never overclaimed).
+    # Author's own recorded work facts (strictly from recorded user entries; never overclaimed).
     reading_marked_count = sum(1 for e in entries if e.entry_type == 'reading_marked')
     reading_opened_count = sum(1 for e in entries if e.entry_type == 'reading_opened')
     selection_created_count = sum(1 for e in entries if e.entry_type == 'selection_created')
@@ -442,10 +465,12 @@ def build_guided_disclosure_template(
     )
     draft_snapshot_count = sum(1 for e in entries if e.entry_type == 'draft_snapshot')
     editorial_decision_count = sum(1 for e in entries if e.entry_type == 'editorial_decision')
-    pre_sub_check_count = sum(1 for e in entries if e.entry_type == 'pre_submission_check')
-    has_local_check = pre_sub_check_count > 0 or bool(
-        isinstance(latest_check_summary, Mapping) and latest_check_summary.get('draft_filename')
+    latest_check_is_user = bool(
+        isinstance(latest_check_summary, Mapping)
+        and latest_check_summary.get('draft_filename')
+        and str(latest_check_summary.get('actor_kind') or 'user') == 'user'
     )
+    has_local_check = user_pre_sub_check_count > 0 or latest_check_is_user
 
     author_clauses: list[str] = []
     if confirmed_notes:
@@ -471,14 +496,14 @@ def build_guided_disclosure_template(
     if editorial_decision_count > 0:
         author_clauses.append(_plural(editorial_decision_count, 'recorded editorial decision'))
     if has_local_check:
-        if isinstance(latest_check_summary, Mapping) and latest_check_summary.get('total_quotations') is not None:
-            q_total = int(latest_check_summary.get('total_quotations') or 0)
+        if latest_check_is_user and isinstance(latest_check_summary, Mapping) and latest_check_summary.get('quotation_count') is not None:
+            q_total = int(latest_check_summary.get('quotation_count') or 0)
             author_clauses.append(
                 f'a local quotation and citation check ({_plural(q_total, "quotation")} checked)'
             )
         else:
             author_clauses.append(
-                _plural(max(1, pre_sub_check_count), 'local quotation and citation check')
+                _plural(max(1, user_pre_sub_check_count), 'local quotation and citation check')
             )
 
     sentences: list[str] = []
@@ -500,7 +525,7 @@ def build_guided_disclosure_template(
         )
 
     # 2. Recorded AI assistance SECOND
-    has_ai = bool(tallies.get('has_ai_assistance', False))
+    has_ai = bool(tallies.get('has_ai_assistance', False)) or agent_pre_sub_check_count > 0
     assistant_chat_count = int(tallies.get('assistant_chat_count', 0))
     assistant_chat_turn_count = int(tallies.get('assistant_chat_turn_count', 0))
     assistant_chat_branch_count = int(tallies.get('assistant_chat_branch_count', 0))
@@ -510,6 +535,10 @@ def build_guided_disclosure_template(
     manual_ai_count = int(tallies.get('manual_ai_count', 0))
     agent_cli_count = int(tallies.get('agent_cli_action_count', 0))
     named_agents = [str(n) for n in (tallies.get('named_agents') or []) if str(n).strip()]
+    if agent_pre_sub_check_count > 0:
+        for e in entries:
+            if e.entry_type == 'pre_submission_check' and e.actor.kind == 'agent' and e.actor.name not in named_agents:
+                named_agents.append(e.actor.name)
     manual_tools = [str(n) for n in (tallies.get('manual_tools') or []) if str(n).strip()]
 
     if not has_ai:
@@ -547,6 +576,8 @@ def build_guided_disclosure_template(
             chat_parts.append(_plural(ext_chat_count, 'external chat attachment'))
         if agent_cli_count > 0:
             chat_parts.append(_plural(agent_cli_count, 'Agent CLI action'))
+        if agent_pre_sub_check_count > 0:
+            chat_parts.append(_plural(agent_pre_sub_check_count, 'agent-run ready-to-submit check'))
         if manual_ai_count > 0:
             tool_note = f" ({', '.join(manual_tools[:5])})" if manual_tools else ''
             chat_parts.append(f"{_plural(manual_ai_count, 'attested manual AI entry', 'attested manual AI entries')}{tool_note}")
@@ -565,7 +596,7 @@ def build_guided_disclosure_template(
             agent_list = _join_natural(named_agents[:6])
             sentences.append(f'Recorded external agent tool(s): {agent_list} (provider and model not recorded by the Reading Room).')
 
-        # Proofreading decisions (accepted, rewritten, rejected, plus undecided if any)
+        # Proofreading decisions (explicit author choices separated from unconfirmed diff observations)
         if proofreading['pass_count'] > 0:
             pass_label = _plural(proofreading['pass_count'], 'proofreading pass', 'proofreading passes')
             if proofreading['proposed_edits'] > 0:
@@ -574,6 +605,19 @@ def build_guided_disclosure_template(
                     f"{proofreading['rewritten']} rewritten",
                     f"{proofreading['rejected']} rejected",
                 ]
+                unconfirmed_obs = int(proofreading.get('unconfirmed_diff_observations', 0))
+                if unconfirmed_obs > 0:
+                    obs_breakdown: list[str] = []
+                    if int(proofreading.get('observed_adopted', 0)) > 0:
+                        obs_breakdown.append(f"{proofreading['observed_adopted']} matched wording")
+                    if int(proofreading.get('observed_rewritten', 0)) > 0:
+                        obs_breakdown.append(f"{proofreading['observed_rewritten']} rewritten wording")
+                    if int(proofreading.get('observed_rejected', 0)) > 0:
+                        obs_breakdown.append(f"{proofreading['observed_rejected']} unchanged wording")
+                    obs_detail = f" ({', '.join(obs_breakdown)})" if obs_breakdown else ''
+                    decision_parts.append(
+                        f"{_plural(unconfirmed_obs, 'unconfirmed diff observation')}{obs_detail}"
+                    )
                 if proofreading['undecided'] > 0:
                     decision_parts.append(f"{proofreading['undecided']} still undecided")
                 sentences.append(
@@ -620,6 +664,7 @@ def build_guided_disclosure_template(
     template_sha256 = hashlib.sha256(draft_text.encode('utf-8')).hexdigest()
 
     return {
+        'unavailable': False,
         'text': draft_text,
         'template_sha256': template_sha256,
         'sentence_count': _count_sentences(draft_text),
@@ -642,13 +687,14 @@ def build_guided_disclosure_template(
                 'process_evidence_attachments': process_evidence_count,
                 'draft_snapshots': draft_snapshot_count,
                 'editorial_decisions': editorial_decision_count,
-                'local_checks': pre_sub_check_count,
+                'local_checks': user_pre_sub_check_count,
             },
             'activities_used': activities_used,
             'assistant_chat_count': assistant_chat_count,
             'assistant_chat_turn_count': assistant_chat_turn_count,
             'assistant_chat_branch_count': assistant_chat_branch_count,
             'assistant_chat_policy_decline_count': policy_decline_count,
+            'agent_pre_sub_check_count': agent_pre_sub_check_count,
             'linked_conversation_count': linked_conv_count,
             'external_chat_attachment_count': ext_chat_count,
             'agent_cli_action_count': agent_cli_count,

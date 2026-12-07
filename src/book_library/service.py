@@ -4248,7 +4248,17 @@ class Library:
             producer=producer,
         )
 
-    def finish_submit_update_step(self, project_id, *, step_id, action, export_scope='all'):
+    def finish_submit_update_step(
+        self,
+        project_id,
+        *,
+        step_id,
+        action,
+        export_scope='all',
+        exported_head_seq=None,
+        exported_submission_id=None,
+        stamp_entry_id=None,
+    ):
         from .finish_submit import finish_submit_update_step
         return finish_submit_update_step(
             self,
@@ -4256,6 +4266,9 @@ class Library:
             step_id=step_id,
             action=action,
             export_scope=export_scope,
+            exported_head_seq=exported_head_seq,
+            exported_submission_id=exported_submission_id,
+            stamp_entry_id=stamp_entry_id,
         )
 
     def usage(self, limit=50, *, project_id=None):
