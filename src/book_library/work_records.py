@@ -4902,7 +4902,10 @@ def delete_project_work_record(
 
 def get_project_work_record(lib, project_id: str, *, today: dt.date | None = None) -> dict[str, Any]:
     """Read-only snapshot of a project's work record, verification state, redactions, and retention."""
+    from .assistant.project_chat import reconcile_project_chat_journal
+
     cleaned_id = _clean_id(project_id, 'project')
+    reconcile_project_chat_journal(lib, cleaned_id, tolerate_sqlite_error=True)
     projects_store = load_store(lib)
     raw_project = _require_project(projects_store, cleaned_id)
     project = _decorate_project(projects_store, raw_project)
@@ -5013,7 +5016,10 @@ def verify_project_work_record(
     against: str | None = None,
 ) -> dict[str, Any]:
     """Verify hash-chain integrity, or verify append-only growth against a Record fingerprint."""
+    from .assistant.project_chat import reconcile_project_chat_journal
+
     project = get_project(lib, project_id)
+    reconcile_project_chat_journal(lib, project['id'], tolerate_sqlite_error=True)
     store = work_record_store(lib)
     if against is not None:
         fp_result = store.verify_fingerprint(project['id'], against)
@@ -5051,7 +5057,10 @@ def export_project_work_record(
     export_scope: str | None = None,
 ) -> dict[str, Any]:
     """Export a project's work record as screen-reader-friendly HTML or Markdown."""
+    from .assistant.project_chat import reconcile_project_chat_journal
+
     project = get_project(lib, project_id)
+    reconcile_project_chat_journal(lib, project['id'], tolerate_sqlite_error=True)
     exported = work_record_store(lib).export(
         project['id'],
         fmt=fmt,
@@ -5264,7 +5273,10 @@ def export_project_submission_bundle(
     export_scope: str | None = None,
 ) -> dict[str, Any]:
     """Export a self-contained offline submission bundle (.zip or directory files)."""
+    from .assistant.project_chat import reconcile_project_chat_journal
+
     project = get_project(lib, project_id)
+    reconcile_project_chat_journal(lib, project['id'], tolerate_sqlite_error=True)
     exported = work_record_store(lib).export_bundle(
         project['id'],
         fmt=fmt,

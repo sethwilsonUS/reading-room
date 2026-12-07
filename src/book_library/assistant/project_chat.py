@@ -32,17 +32,19 @@ from collections.abc import Iterator, Mapping
 import contextvars
 import hashlib
 import json
+import os
 from pathlib import Path
 import queue
 import re
 import sqlite3
+import stat
 import threading
 import time
 from typing import Any
 
 from ..budget import PaidRequestsDisabledError, require_paid_requests_allowed
 from ..projects import get_project
-from ..storage import now, uid
+from ..storage import fsync_dir, now, uid
 from ..work_record.assistant_chats import resolve_latest_turn_path
 from ..work_record.models import (
     MAX_ASSISTANT_CHAT_DETAILS_BYTES,
@@ -134,8 +136,262 @@ from .settings import (
 )
 
 DEFAULT_PROJECT_CHAT_TITLE = 'New project chat'
+PROJECT_CHAT_JOURNAL_DIRNAME = 'assistant-chat-journal'
 _TURN_ID_RE = re.compile(r'^turn_[0-9a-f]{20}$')
 _PROJECT_ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$')
+
+
+def _reject_if_symlink(path: Path, label: str) -> None:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise PrivateChatStorageError(f'{label} could not be inspected: {exc}') from None
+    if stat.S_ISLNK(st.st_mode):
+        raise PrivateChatStorageError(f'{label} cannot be a symbolic link.')
+
+
+def _journal_dir(state_dir: Path) -> Path:
+    return state_dir / PROJECT_CHAT_JOURNAL_DIRNAME
+
+
+def _ensure_journal_dir(state_dir: Path) -> Path:
+    _reject_if_symlink(state_dir, 'Library state directory')
+    jdir = _journal_dir(state_dir)
+    _reject_if_symlink(jdir, 'Project chat journal directory')
+    try:
+        jdir.mkdir(mode=0o700, exist_ok=True)
+        _reject_if_symlink(jdir, 'Project chat journal directory')
+        os.chmod(jdir, 0o700)
+    except OSError as exc:
+        raise PrivateChatStorageError(f'Project chat journal directory could not be prepared: {exc}') from None
+    return jdir
+
+
+def _has_any_journal_files(state_dir: Path) -> bool:
+    jdir = _journal_dir(state_dir)
+    try:
+        st = os.lstat(jdir)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    try:
+        with os.scandir(jdir) as it:
+            for entry in it:
+                if not entry.name.startswith('.') and entry.name.endswith('.json'):
+                    return True
+    except OSError:
+        return True
+    return False
+
+
+def _journal_turn_path(state_dir: Path, project_id: str, turn_id: str) -> Path:
+    digest = hashlib.sha256(f'turn:{project_id}:{turn_id}'.encode('utf-8')).hexdigest()[:24]
+    return _journal_dir(state_dir) / f'turn_{digest}.json'
+
+
+def _journal_attempt_path(state_dir: Path, project_id: str, chat_id: str, request_id: str) -> Path:
+    digest = hashlib.sha256(f'attempt:{project_id}:{chat_id}:{request_id}'.encode('utf-8')).hexdigest()[:24]
+    return _journal_dir(state_dir) / f'attempt_{digest}.json'
+
+
+def _write_journal_atomic(state_dir: Path, path: Path, payload: Mapping[str, Any]) -> None:
+    jdir = _ensure_journal_dir(state_dir)
+    _reject_if_symlink(path, 'Project chat journal file')
+    raw = json.dumps(dict(payload), ensure_ascii=False, sort_keys=True).encode('utf-8')
+    tmp = jdir / f'.{path.name}.{uid("tmp")}'
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
+    try:
+        fd = os.open(tmp, flags, 0o600)
+    except OSError as exc:
+        raise PrivateChatStorageError(f'Project chat journal could not be written: {exc}') from None
+    try:
+        try:
+            view = memoryview(raw)
+            written = 0
+            while written < len(view):
+                written += os.write(fd, view[written:])
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        _reject_if_symlink(path, 'Project chat journal file')
+        os.replace(tmp, path)
+        fsync_dir(jdir)
+    except Exception as exc:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        if isinstance(exc, PrivateChatStorageError):
+            raise
+        raise PrivateChatStorageError(f'Project chat journal could not be persisted: {exc}') from None
+
+
+def _read_journal_file(path: Path) -> dict[str, Any] | None:
+    _reject_if_symlink(path, 'Project chat journal file')
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise PrivateChatStorageError(f'Project chat journal could not be read: {exc}') from None
+    try:
+        with os.fdopen(fd, 'r', encoding='utf-8') as handle:
+            parsed = json.load(handle)
+    except (OSError, ValueError) as exc:
+        raise PrivateChatStorageError(f'Project chat journal is unreadable: {exc}') from None
+    if not isinstance(parsed, dict):
+        raise PrivateChatStorageError('Project chat journal entry must be a JSON object.')
+    return parsed
+
+
+def _delete_journal_file(path: Path) -> None:
+    _reject_if_symlink(path, 'Project chat journal file')
+    try:
+        path.unlink(missing_ok=True)
+        if path.parent.exists():
+            fsync_dir(path.parent)
+    except OSError:
+        pass
+
+
+def _purge_journal_files_locked(
+    state_dir: Path,
+    *,
+    project_id: str | None = None,
+    chat_ids: set[str] | None = None,
+) -> None:
+    if not _has_any_journal_files(state_dir):
+        return
+    jdir = _journal_dir(state_dir)
+    _reject_if_symlink(jdir, 'Project chat journal directory')
+    for path in sorted(jdir.glob('*.json')):
+        if path.name.startswith('.'):
+            continue
+        try:
+            rec = _read_journal_file(path)
+        except PrivateChatStorageError:
+            continue
+        if rec is None:
+            continue
+        rec_pid = str(rec.get('project_id') or '')
+        rec_cid = str(rec.get('chat_id') or '')
+        if project_id is not None and rec_pid != project_id:
+            continue
+        if chat_ids is not None and rec_cid not in chat_ids:
+            continue
+        _delete_journal_file(path)
+
+
+def _upsert_chat_turn_sqlite(conn: sqlite3.Connection, rec: Mapping[str, Any]) -> sqlite3.Row:
+    """Idempotently persist one project chat turn (user or assistant) into SQLite."""
+    turn_id = str(rec['turn_id'])
+    chat_id = str(rec['chat_id'])
+    role = str(rec['role'])
+    created_at = str(rec['created_at'])
+    wr_entry_id = rec.get('work_record_entry_id')
+    wr_seq = rec.get('work_record_seq')
+    wr_recorded = 1 if rec.get('work_record_recorded') else 0
+
+    history_updates = rec.get('history_provider_updates')
+    if isinstance(history_updates, Mapping):
+        for prev_tid, sanitized_text in history_updates.items():
+            if isinstance(prev_tid, str) and isinstance(sanitized_text, str):
+                conn.execute(
+                    'UPDATE chat_turns SET provider_content = ? WHERE id = ? AND chat_id = ?',
+                    (sanitized_text, prev_tid, chat_id),
+                )
+
+    existing = conn.execute(
+        'SELECT id, work_record_entry_id, work_record_seq, work_record_recorded '
+        'FROM chat_turns WHERE id = ?',
+        (turn_id,),
+    ).fetchone()
+    if existing is not None:
+        if wr_recorded and (
+            existing['work_record_entry_id'] != wr_entry_id
+            or existing['work_record_seq'] != wr_seq
+            or int(existing['work_record_recorded'] or 0) != 1
+        ):
+            conn.execute(
+                'UPDATE chat_turns SET work_record_entry_id = ?, work_record_seq = ?, work_record_recorded = 1 '
+                'WHERE id = ?',
+                (wr_entry_id, wr_seq, turn_id),
+            )
+    else:
+        desired_index = int(rec['turn_index'])
+        collision = conn.execute(
+            'SELECT id FROM chat_turns WHERE chat_id = ? AND turn_index = ?',
+            (chat_id, desired_index),
+        ).fetchone()
+        if collision is not None:
+            max_row = conn.execute(
+                'SELECT COALESCE(MAX(turn_index), 0) AS max_idx FROM chat_turns WHERE chat_id = ?',
+                (chat_id,),
+            ).fetchone()
+            desired_index = (int(max_row['max_idx']) if max_row is not None else 0) + 1
+        conn.execute(
+            'INSERT INTO chat_turns('
+            'id, chat_id, turn_index, role, content, provider_content, provider, model, '
+            'requested_model, level, instruction_version, status, finish_reason, request_id, '
+            'request_fingerprint, usage_json, cost_usd, cost_basis, outgoing_check_json, '
+            'restore_map_json, parent_turn_id, replaces_turn_id, regenerates_turn_id, '
+            'reply_received, status_reason, work_record_entry_id, work_record_seq, '
+            'work_record_recorded, created_at'
+            ') VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            (
+                turn_id,
+                chat_id,
+                desired_index,
+                role,
+                str(rec['content']),
+                str(rec['provider_content']),
+                str(rec['provider']),
+                str(rec['model']),
+                str(rec['requested_model']),
+                str(rec['level']),
+                str(rec.get('instruction_version') or PROJECT_BASE_INSTRUCTIONS_VERSION),
+                str(rec['status']),
+                rec.get('finish_reason'),
+                rec.get('request_id'),
+                rec.get('request_fingerprint'),
+                rec.get('usage_json'),
+                rec.get('cost_usd'),
+                rec.get('cost_basis'),
+                rec.get('outgoing_check_json'),
+                rec.get('restore_map_json'),
+                rec.get('parent_turn_id'),
+                rec.get('replaces_turn_id'),
+                rec.get('regenerates_turn_id'),
+                1 if rec.get('reply_received') else 0,
+                rec.get('status_reason'),
+                wr_entry_id,
+                wr_seq,
+                wr_recorded,
+                created_at,
+            ),
+        )
+
+    next_title = rec.get('next_title')
+    if role == 'user' and isinstance(next_title, str) and next_title.strip():
+        conn.execute(
+            'UPDATE chats SET title = CASE WHEN title_custom = 0 AND title = ? THEN ? ELSE title END, '
+            'updated_at = CASE WHEN updated_at < ? THEN ? ELSE updated_at END WHERE id = ?',
+            (DEFAULT_PROJECT_CHAT_TITLE, next_title, created_at, created_at, chat_id),
+        )
+    else:
+        conn.execute(
+            'UPDATE chats SET updated_at = CASE WHEN updated_at < ? THEN ? ELSE updated_at END WHERE id = ?',
+            (created_at, created_at, chat_id),
+        )
+    saved = conn.execute('SELECT * FROM chat_turns WHERE id = ?', (turn_id,)).fetchone()
+    assert saved is not None
+    return saved
 
 
 def validate_turn_id(raw: Any, label: str = 'turn') -> str:
@@ -454,8 +710,9 @@ def _serialize_project_chat_summary(
 
 
 def list_project_chats(lib: Any, project_id: str) -> list[dict[str, Any]]:
-    """List all chats belonging to ``project_id`` ordered by most recently updated first (read-only)."""
+    """List all chats belonging to ``project_id`` ordered by most recently updated first."""
     project = _resolve_project(lib, project_id)
+    reconcile_project_chat_journal(lib, project['id'])
     state_dir = Path(lib.state)
     conn = _open_chat_db_ro(state_dir)
     if conn is None:
@@ -492,9 +749,10 @@ def list_project_chats(lib: Any, project_id: str) -> list[dict[str, Any]]:
 
 
 def get_project_chat(lib: Any, project_id: str, chat_id: str) -> dict[str, Any]:
-    """Return one project chat with its default latest path AND complete branch turns (read-only)."""
+    """Return one project chat with its default latest path AND complete branch turns."""
     project = _resolve_project(lib, project_id)
     clean_chat_id = validate_chat_id(chat_id)
+    reconcile_project_chat_journal(lib, project['id'])
     state_dir = Path(lib.state)
     conn = _open_chat_db_ro(state_dir)
     if conn is None:
@@ -664,6 +922,7 @@ def delete_project_chat(
             raise PrivateChatConflictError(
                 'Stop the in-progress reply before deleting this project chat.'
             )
+        _reconcile_project_chat_journal_locked(lib, project_id=clean_pid)
         store = load_store(lib)
         try:
             raw_project = _require_project(store, clean_pid)
@@ -702,6 +961,7 @@ def delete_project_chat(
                     "DELETE FROM chats WHERE id = ? AND home_kind = 'project' AND project_id = ?",
                     (clean_chat_id, clean_pid),
                 )
+        _purge_journal_files_locked(state_dir, project_id=clean_pid, chat_ids={clean_chat_id})
     return {
         'ok': True,
         'deleted_id': clean_chat_id,
@@ -742,6 +1002,11 @@ def delete_project_chats_for_deleted_record(
             for cid in target_ids:
                 conn.execute('DELETE FROM chat_turns WHERE chat_id = ?', (cid,))
                 conn.execute('DELETE FROM chats WHERE id = ?', (cid,))
+            _purge_journal_files_locked(
+                state_dir,
+                project_id=clean_pid,
+                chat_ids=None if include_unrecorded else set(target_ids),
+            )
             return len(target_ids)
 
 
@@ -757,6 +1022,11 @@ def project_chat_workspace_view(
 
     project = _resolve_project(lib, project_id)
     state_dir = Path(lib.state)
+    reconcile_error = ''
+    try:
+        reconcile_project_chat_journal(lib, project['id'])
+    except PrivateChatStorageError as exc:
+        reconcile_error = str(exc)
     config_error = ''
     try:
         cfg = read_assistant_config(state_dir)
@@ -797,19 +1067,20 @@ def project_chat_workspace_view(
         wr_status = 'tampered'
         wr_error = str(exc)
 
-    chats_unavailable = False
-    chats_error = ''
+    chats_unavailable = bool(reconcile_error)
+    chats_error = reconcile_error
     chats: list[dict[str, Any]] = []
     active_chat: dict[str, Any] | None = None
-    try:
-        chats = list_project_chats(lib, project['id'])
-        if chat_id is not None:
-            active_chat = get_project_chat(lib, project['id'], chat_id)
-    except PrivateChatNotFoundError:
-        raise
-    except PrivateChatStorageError as exc:
-        chats_unavailable = True
-        chats_error = str(exc)
+    if not chats_unavailable:
+        try:
+            chats = list_project_chats(lib, project['id'])
+            if chat_id is not None:
+                active_chat = get_project_chat(lib, project['id'], chat_id)
+        except PrivateChatNotFoundError:
+            raise
+        except PrivateChatStorageError as exc:
+            chats_unavailable = True
+            chats_error = str(exc)
 
     level_options: list[dict[str, Any]] = []
     for lvl in LEVELS:
@@ -1408,6 +1679,55 @@ def _append_user_turn_live(
             if resolved_outgoing_meta is not None and event_entry_ids:
                 resolved_outgoing_meta['event_entry_ids'] = event_entry_ids
 
+        user_og_json = json.dumps(resolved_outgoing_meta, ensure_ascii=False) if resolved_outgoing_meta is not None else None
+        user_rm_json = json.dumps(dict(user_restore_map), ensure_ascii=False) if user_restore_map else None
+        expected_wr_entry_id = f'wre_chat_{user_turn_id[5:]}' if should_record else None
+
+        turn_journal_path = _journal_turn_path(state_dir, project_id, user_turn_id)
+        turn_record: dict[str, Any] = {
+            'version': 1,
+            'kind': 'turn_write',
+            'stage': 'before_work_record',
+            'project_id': project_id,
+            'chat_id': chat_id,
+            'turn_id': user_turn_id,
+            'turn_index': next_turn_index,
+            'role': 'user',
+            'content': user_content,
+            'provider_content': user_provider_content,
+            'provider': provider,
+            'model': requested_model,
+            'requested_model': requested_model,
+            'level': level,
+            'instruction_version': PROJECT_BASE_INSTRUCTIONS_VERSION,
+            'status': 'completed',
+            'finish_reason': None,
+            'request_id': request_id,
+            'request_fingerprint': request_fingerprint,
+            'usage_json': None,
+            'cost_usd': None,
+            'cost_basis': None,
+            'outgoing_check_json': user_og_json,
+            'restore_map_json': user_rm_json,
+            'parent_turn_id': parent_turn_id,
+            'replaces_turn_id': replaces_turn_id,
+            'regenerates_turn_id': None,
+            'reply_received': True,
+            'status_reason': None,
+            'work_record_entry_id': None,
+            'work_record_seq': None,
+            'work_record_recorded': False,
+            'should_record': should_record,
+            'expected_work_record_entry_id': expected_wr_entry_id,
+            'pinned_work_record_generation': pinned_generation,
+            'next_title': next_title,
+            'title_is_custom': title_is_custom,
+            'history_provider_updates': dict(history_provider_updates) if history_provider_updates else None,
+            'created_at': user_created_at,
+        }
+        _write_journal_atomic(state_dir, turn_journal_path, turn_record)
+
+        if should_record:
             wr_chat_title = _recorded_work_record_title(next_title, title_is_custom)
             details = _build_user_turn_work_record_details(
                 chat_id=chat_id,
@@ -1438,74 +1758,285 @@ def _append_user_turn_live(
                 details=details,
                 producer='reading_room_ui',
                 timestamp=user_created_at,
-                entry_id=f'wre_chat_{user_turn_id[5:]}',
+                entry_id=expected_wr_entry_id,
             )
             wr_entry_id = wr_entry.entry_id
             wr_seq = wr_entry.seq
             wr_recorded = True
+            turn_record['stage'] = 'work_record_committed'
+            turn_record['work_record_entry_id'] = wr_entry_id
+            turn_record['work_record_seq'] = wr_seq
+            turn_record['work_record_recorded'] = True
+            _write_journal_atomic(state_dir, turn_journal_path, turn_record)
 
-        user_og_json = json.dumps(resolved_outgoing_meta, ensure_ascii=False) if resolved_outgoing_meta is not None else None
-        user_rm_json = json.dumps(dict(user_restore_map), ensure_ascii=False) if user_restore_map else None
+        try:
+            with _chat_store_lock(state_dir):
+                with _open_chat_db_rw(state_dir) as conn:
+                    saved_user = _upsert_chat_turn_sqlite(conn, turn_record)
+        except (sqlite3.Error, PrivateChatStorageError) as exc:
+            err = (
+                exc
+                if isinstance(exc, PrivateChatStorageError)
+                else PrivateChatStorageError(f'Project chat turn could not be saved locally: {exc}')
+            )
+            setattr(err, 'work_record_committed', wr_recorded)
+            setattr(err, 'recorded_turn_id', user_turn_id)
+            raise err from None
 
-        with _chat_store_lock(state_dir):
-            with _open_chat_db_rw(state_dir) as conn:
-                if history_provider_updates:
-                    for prev_tid, sanitized_text in history_provider_updates.items():
-                        conn.execute(
-                            'UPDATE chat_turns SET provider_content = ? WHERE id = ? AND chat_id = ?',
-                            (sanitized_text, prev_tid, chat_id),
-                        )
-                conn.execute(
-                    'INSERT INTO chat_turns('
-                    'id, chat_id, turn_index, role, content, provider_content, provider, model, '
-                    'requested_model, level, instruction_version, status, finish_reason, request_id, '
-                    'request_fingerprint, usage_json, cost_usd, cost_basis, outgoing_check_json, '
-                    'restore_map_json, parent_turn_id, replaces_turn_id, regenerates_turn_id, '
-                    'reply_received, status_reason, work_record_entry_id, work_record_seq, '
-                    'work_record_recorded, created_at'
-                    ') VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                    (
-                        user_turn_id,
-                        chat_id,
-                        next_turn_index,
-                        'user',
-                        user_content,
-                        user_provider_content,
-                        provider,
-                        requested_model,
-                        requested_model,
-                        level,
-                        PROJECT_BASE_INSTRUCTIONS_VERSION,
-                        'completed',
-                        None,
-                        request_id,
-                        request_fingerprint,
-                        None,
-                        None,
-                        None,
-                        user_og_json,
-                        user_rm_json,
-                        parent_turn_id,
-                        replaces_turn_id,
-                        None,
-                        1,
-                        None,
-                        wr_entry_id,
-                        wr_seq,
-                        1 if wr_recorded else 0,
-                        user_created_at,
-                    ),
-                )
-                conn.execute(
-                    'UPDATE chats SET title = ?, updated_at = ? WHERE id = ?',
-                    (next_title, user_created_at, chat_id),
-                )
-                saved_user = conn.execute(
-                    'SELECT * FROM chat_turns WHERE id = ?',
-                    (user_turn_id,),
-                ).fetchone()
+        _delete_journal_file(turn_journal_path)
 
     return _serialize_project_turn_row(saved_user), wr_recorded, next_title, pinned_generation
+
+
+def _append_assistant_turn_under_writer_locked(
+    lib: Any,
+    *,
+    project_id: str,
+    chat_id: str,
+    chat_title: str,
+    parent_user_turn_id: str,
+    regenerates_turn_id: str | None,
+    assistant_content: str,
+    assistant_provider_content: str,
+    provider: str,
+    requested_model: str,
+    reported_model: str,
+    level: ChatLevel,
+    assistant_status: ChatTurnStatus,
+    reply_received: bool,
+    status_reason: str | None,
+    finish_reason: str | None,
+    request_id: str,
+    request_fingerprint: str,
+    usage: dict[str, Any] | None,
+    settlement: AssistantBudgetSettlement | None,
+    assistant_outgoing_meta: dict[str, Any] | None,
+    history_provider_updates: Mapping[str, str] | None,
+    new_restore_map: Mapping[str, str] | None,
+    assistant_created_at: str,
+    pinned_record_in_work_record: bool | None = None,
+    pinned_work_record_generation: int | None = None,
+    assistant_turn_id: str | None = None,
+    attempt_journal_path: Path | None = None,
+) -> sqlite3.Row:
+    """Append an assistant turn to work record AND SQLite while caller already holds ``_work_records_writer(lib)``."""
+    from ..work_records import (
+        _preflight_project_activity_locked,
+        project_work_record_generation_locked,
+        work_record_store,
+    )
+
+    state_dir = Path(lib.state)
+    wr_store = work_record_store(lib)
+    asst_turn_id = validate_turn_id(assistant_turn_id, 'assistant turn') if assistant_turn_id else uid('turn')
+    provider_display = get_provider_info(provider).display_name if provider in ('openai', 'claude', 'gemini') else provider
+    level_lbl = _level_label(level)
+    cost_usd = format(settlement.dollars, 'f') if settlement is not None else None
+    cost_basis = settlement.cost_basis if settlement is not None else None
+    cleaned_reason = _clip_status_reason(status_reason) if status_reason is not None else (
+        _clip_status_reason('Request did not complete.') if assistant_status != 'completed' else None
+    )
+    if not reply_received:
+        assistant_content = ''
+        assistant_provider_content = ''
+
+    wr_entry_id: str | None = None
+    wr_seq: int | None = None
+    wr_recorded = False
+
+    should_record = False
+    current_gen = project_work_record_generation_locked(lib, project_id)
+    if pinned_record_in_work_record is False:
+        should_record = False
+    else:
+        try:
+            decorated = _preflight_project_activity_locked(
+                lib,
+                project_id,
+                wr_store,
+                require_enabled=False,
+                return_disabled=True,
+            )
+            same_generation = (
+                pinned_work_record_generation is None
+                or current_gen == pinned_work_record_generation
+            )
+            if pinned_record_in_work_record is True:
+                # Pair reply with its already-recorded prompt even if recording/archive state changed mid-flight.
+                should_record = bool(decorated is not None and same_generation)
+            else:
+                should_record = bool(
+                    decorated is not None
+                    and decorated.get('work_record_enabled')
+                    and same_generation
+                )
+        except WorkRecordIntegrityError:
+            if assistant_status == 'completed':
+                raise
+            should_record = False
+        except (ValueError, KeyError):
+            should_record = False
+
+    with _chat_store_lock(state_dir):
+        with _open_chat_db_rw(state_dir) as conn:
+            chat_row = conn.execute(
+                "SELECT id, title, title_custom FROM chats WHERE id = ? AND home_kind = 'project' AND project_id = ?",
+                (chat_id, project_id),
+            ).fetchone()
+            if chat_row is None:
+                raise PrivateChatNotFoundError('That project chat was removed before the reply finished.')
+            live_title = str(chat_row['title'] or chat_title or DEFAULT_PROJECT_CHAT_TITLE)
+            wr_chat_title = _recorded_work_record_title(live_title, bool(chat_row['title_custom']))
+            max_row = conn.execute(
+                'SELECT COALESCE(MAX(turn_index), 0) AS max_idx FROM chat_turns WHERE chat_id = ?',
+                (chat_id,),
+            ).fetchone()
+            next_turn_index = (int(max_row['max_idx']) if max_row is not None else 0) + 1
+
+    usage_json = json.dumps(usage, ensure_ascii=False) if usage is not None else None
+    asst_og_json = json.dumps(assistant_outgoing_meta, ensure_ascii=False) if assistant_outgoing_meta is not None else None
+    asst_rm_json = json.dumps(dict(new_restore_map), ensure_ascii=False) if new_restore_map else None
+    expected_wr_entry_id = f'wre_chat_{asst_turn_id[5:]}' if should_record else None
+
+    turn_journal_path = _journal_turn_path(state_dir, project_id, asst_turn_id)
+    turn_record: dict[str, Any] = {
+        'version': 1,
+        'kind': 'turn_write',
+        'stage': 'before_work_record',
+        'project_id': project_id,
+        'chat_id': chat_id,
+        'turn_id': asst_turn_id,
+        'turn_index': next_turn_index,
+        'role': 'assistant',
+        'content': assistant_content,
+        'provider_content': assistant_provider_content,
+        'provider': provider,
+        'model': reported_model,
+        'requested_model': requested_model,
+        'level': level,
+        'instruction_version': PROJECT_BASE_INSTRUCTIONS_VERSION,
+        'status': assistant_status,
+        'finish_reason': finish_reason,
+        'request_id': request_id,
+        'request_fingerprint': request_fingerprint,
+        'usage_json': usage_json,
+        'cost_usd': cost_usd,
+        'cost_basis': cost_basis,
+        'outgoing_check_json': asst_og_json,
+        'restore_map_json': asst_rm_json,
+        'parent_turn_id': parent_user_turn_id,
+        'replaces_turn_id': None,
+        'regenerates_turn_id': regenerates_turn_id,
+        'reply_received': bool(reply_received),
+        'status_reason': cleaned_reason,
+        'work_record_entry_id': None,
+        'work_record_seq': None,
+        'work_record_recorded': False,
+        'should_record': should_record,
+        'expected_work_record_entry_id': expected_wr_entry_id,
+        'pinned_work_record_generation': (
+            pinned_work_record_generation if pinned_work_record_generation is not None else current_gen
+        ),
+        'history_provider_updates': dict(history_provider_updates) if history_provider_updates else None,
+        'created_at': assistant_created_at,
+    }
+    _write_journal_atomic(state_dir, turn_journal_path, turn_record)
+
+    if should_record:
+        details: dict[str, Any] = {
+            'chat_id': chat_id,
+            'chat_title': wr_chat_title,
+            'turn_id': asst_turn_id,
+            'turn_index': next_turn_index,
+            'role': 'assistant',
+            'content': assistant_provider_content,
+            'provider': provider,
+            'model': reported_model,
+            'requested_model': requested_model,
+            'level': level,
+            'instruction_version': PROJECT_BASE_INSTRUCTIONS_VERSION,
+            'status': assistant_status,
+            'reply_received': bool(reply_received),
+            'status_reason': cleaned_reason,
+            'finish_reason': finish_reason,
+            'parent_turn_id': parent_user_turn_id,
+            'regenerates_turn_id': regenerates_turn_id,
+            'request_id': request_id,
+            'cost_usd': cost_usd,
+            'cost_basis': cost_basis,
+        }
+        if usage is not None:
+            details['usage'] = usage
+        if assistant_outgoing_meta is not None:
+            details['outgoing_check'] = assistant_outgoing_meta
+
+        if assistant_status == 'completed':
+            action_phrase = 'regenerated reply' if regenerates_turn_id else 'assistant reply'
+            summary = _clip_entry_summary(
+                f'Assistant chat “{wr_chat_title}”: {action_phrase} ({level_lbl}, {reported_model}, turn {next_turn_index}).'
+            )
+        elif assistant_status == 'stopped':
+            outcome_phrase = 'stopped early with partial reply' if reply_received else 'stopped before a reply arrived'
+            summary = _clip_entry_summary(
+                f'Assistant chat “{wr_chat_title}”: {outcome_phrase} ({level_lbl}, {reported_model}, turn {next_turn_index}).'
+            )
+        elif assistant_status == 'failed':
+            outcome_phrase = 'request failed with partial reply' if reply_received else 'request failed, no reply'
+            summary = _clip_entry_summary(
+                f'Assistant chat “{wr_chat_title}”: {outcome_phrase} ({level_lbl}, {reported_model}, turn {next_turn_index}).'
+            )
+        else:
+            outcome_phrase = 'request interrupted with partial reply' if reply_received else 'request interrupted before reply'
+            summary = _clip_entry_summary(
+                f'Assistant chat “{wr_chat_title}”: {outcome_phrase} ({level_lbl}, {reported_model}, turn {next_turn_index}).'
+            )
+
+        wr_entry = wr_store.append(
+            project_id,
+            actor=Actor.agent(
+                f'Reading Room Assistant ({provider_display})',
+                actor_id=f'assistant_{provider}',
+            ),
+            entry_type='assistant_chat_assistant_turn',
+            category='ai_assistance',
+            attestation='system_recorded',
+            summary=summary,
+            details=details,
+            producer='reading_room_ui',
+            timestamp=assistant_created_at,
+            entry_id=expected_wr_entry_id,
+        )
+        wr_entry_id = wr_entry.entry_id
+        wr_seq = wr_entry.seq
+        wr_recorded = True
+        turn_record['stage'] = 'work_record_committed'
+        turn_record['work_record_entry_id'] = wr_entry_id
+        turn_record['work_record_seq'] = wr_seq
+        turn_record['work_record_recorded'] = True
+        _write_journal_atomic(state_dir, turn_journal_path, turn_record)
+        # Once the terminal assistant turn is durably committed to the work record and turn journal,
+        # remove any pending-attempt file so recovery replays the exact committed turn rather than an interruption.
+        if attempt_journal_path is not None:
+            _delete_journal_file(attempt_journal_path)
+
+    try:
+        with _chat_store_lock(state_dir):
+            with _open_chat_db_rw(state_dir) as conn:
+                saved_asst = _upsert_chat_turn_sqlite(conn, turn_record)
+    except (sqlite3.Error, PrivateChatStorageError) as exc:
+        err = (
+            exc
+            if isinstance(exc, PrivateChatStorageError)
+            else PrivateChatStorageError(f'Project chat reply could not be saved locally: {exc}')
+        )
+        setattr(err, 'work_record_committed', wr_recorded)
+        setattr(err, 'recorded_turn_id', asst_turn_id)
+        raise err from None
+
+    _delete_journal_file(turn_journal_path)
+    if attempt_journal_path is not None:
+        _delete_journal_file(attempt_journal_path)
+    return saved_asst
 
 
 def _append_assistant_turn_live(
@@ -1536,215 +2067,355 @@ def _append_assistant_turn_live(
     assistant_created_at: str,
     pinned_record_in_work_record: bool | None = None,
     pinned_work_record_generation: int | None = None,
+    assistant_turn_id: str | None = None,
+    attempt_journal_path: Path | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Durably append the assistant turn (completed, stopped, failed, or interrupted) to work record AND SQLite."""
-    from ..work_records import (
-        _preflight_project_activity_locked,
-        _work_records_writer,
-        project_work_record_generation_locked,
-        work_record_store,
-    )
-
-    state_dir = Path(lib.state)
-    wr_store = work_record_store(lib)
-    asst_turn_id = uid('turn')
-    provider_display = get_provider_info(provider).display_name if provider in ('openai', 'claude', 'gemini') else provider
-    level_lbl = _level_label(level)
-    cost_usd = format(settlement.dollars, 'f') if settlement is not None else None
-    cost_basis = settlement.cost_basis if settlement is not None else None
-    cleaned_reason = _clip_status_reason(status_reason) if status_reason is not None else (
-        _clip_status_reason('Request did not complete.') if assistant_status != 'completed' else None
-    )
-    if not reply_received:
-        assistant_content = ''
-        assistant_provider_content = ''
-
-    wr_entry_id: str | None = None
-    wr_seq: int | None = None
-    wr_recorded = False
+    from ..work_records import _work_records_writer
 
     with _work_records_writer(lib):
-        should_record = False
-        if pinned_record_in_work_record is False:
-            should_record = False
-        else:
-            try:
-                decorated = _preflight_project_activity_locked(
-                    lib,
-                    project_id,
-                    wr_store,
-                    require_enabled=False,
-                    return_disabled=True,
-                )
-                current_gen = project_work_record_generation_locked(lib, project_id)
-                same_generation = (
-                    pinned_work_record_generation is None
-                    or current_gen == pinned_work_record_generation
-                )
-                if pinned_record_in_work_record is True:
-                    # Pair reply with its already-recorded prompt even if recording/archive state changed mid-flight.
-                    should_record = bool(decorated is not None and same_generation)
-                else:
-                    should_record = bool(
-                        decorated is not None
-                        and decorated.get('work_record_enabled')
-                        and same_generation
-                    )
-            except WorkRecordIntegrityError:
-                if assistant_status == 'completed':
-                    raise
-                should_record = False
-            except (ValueError, KeyError):
-                should_record = False
-
-        with _chat_store_lock(state_dir):
-            with _open_chat_db_rw(state_dir) as conn:
-                chat_row = conn.execute(
-                    "SELECT id, title, title_custom FROM chats WHERE id = ? AND home_kind = 'project' AND project_id = ?",
-                    (chat_id, project_id),
-                ).fetchone()
-                if chat_row is None:
-                    raise PrivateChatNotFoundError('That project chat was removed before the reply finished.')
-                live_title = str(chat_row['title'] or chat_title or DEFAULT_PROJECT_CHAT_TITLE)
-                wr_chat_title = _recorded_work_record_title(live_title, bool(chat_row['title_custom']))
-                max_row = conn.execute(
-                    'SELECT COALESCE(MAX(turn_index), 0) AS max_idx FROM chat_turns WHERE chat_id = ?',
-                    (chat_id,),
-                ).fetchone()
-                next_turn_index = (int(max_row['max_idx']) if max_row is not None else 0) + 1
-
-        if should_record:
-            details: dict[str, Any] = {
-                'chat_id': chat_id,
-                'chat_title': wr_chat_title,
-                'turn_id': asst_turn_id,
-                'turn_index': next_turn_index,
-                'role': 'assistant',
-                'content': assistant_provider_content,
-                'provider': provider,
-                'model': reported_model,
-                'requested_model': requested_model,
-                'level': level,
-                'instruction_version': PROJECT_BASE_INSTRUCTIONS_VERSION,
-                'status': assistant_status,
-                'reply_received': bool(reply_received),
-                'status_reason': cleaned_reason,
-                'finish_reason': finish_reason,
-                'parent_turn_id': parent_user_turn_id,
-                'regenerates_turn_id': regenerates_turn_id,
-                'request_id': request_id,
-                'cost_usd': cost_usd,
-                'cost_basis': cost_basis,
-            }
-            if usage is not None:
-                details['usage'] = usage
-            if assistant_outgoing_meta is not None:
-                details['outgoing_check'] = assistant_outgoing_meta
-
-            if assistant_status == 'completed':
-                action_phrase = 'regenerated reply' if regenerates_turn_id else 'assistant reply'
-                summary = _clip_entry_summary(
-                    f'Assistant chat “{wr_chat_title}”: {action_phrase} ({level_lbl}, {reported_model}, turn {next_turn_index}).'
-                )
-            elif assistant_status == 'stopped':
-                outcome_phrase = 'stopped early with partial reply' if reply_received else 'stopped before a reply arrived'
-                summary = _clip_entry_summary(
-                    f'Assistant chat “{wr_chat_title}”: {outcome_phrase} ({level_lbl}, {reported_model}, turn {next_turn_index}).'
-                )
-            elif assistant_status == 'failed':
-                outcome_phrase = 'request failed with partial reply' if reply_received else 'request failed, no reply'
-                summary = _clip_entry_summary(
-                    f'Assistant chat “{wr_chat_title}”: {outcome_phrase} ({level_lbl}, {reported_model}, turn {next_turn_index}).'
-                )
-            else:
-                outcome_phrase = 'request interrupted with partial reply' if reply_received else 'request interrupted before reply'
-                summary = _clip_entry_summary(
-                    f'Assistant chat “{wr_chat_title}”: {outcome_phrase} ({level_lbl}, {reported_model}, turn {next_turn_index}).'
-                )
-
-            wr_entry = wr_store.append(
-                project_id,
-                actor=Actor.agent(
-                    f'Reading Room Assistant ({provider_display})',
-                    actor_id=f'assistant_{provider}',
-                ),
-                entry_type='assistant_chat_assistant_turn',
-                category='ai_assistance',
-                attestation='system_recorded',
-                summary=summary,
-                details=details,
-                producer='reading_room_ui',
-                timestamp=assistant_created_at,
-                entry_id=f'wre_chat_{asst_turn_id[5:]}',
-            )
-            wr_entry_id = wr_entry.entry_id
-            wr_seq = wr_entry.seq
-            wr_recorded = True
-
-        usage_json = json.dumps(usage, ensure_ascii=False) if usage is not None else None
-        asst_og_json = json.dumps(assistant_outgoing_meta, ensure_ascii=False) if assistant_outgoing_meta is not None else None
-        asst_rm_json = json.dumps(dict(new_restore_map), ensure_ascii=False) if new_restore_map else None
-
-        with _chat_store_lock(state_dir):
-            with _open_chat_db_rw(state_dir) as conn:
-                if history_provider_updates:
-                    for prev_tid, sanitized_text in history_provider_updates.items():
-                        conn.execute(
-                            'UPDATE chat_turns SET provider_content = ? WHERE id = ? AND chat_id = ?',
-                            (sanitized_text, prev_tid, chat_id),
-                        )
-                conn.execute(
-                    'INSERT INTO chat_turns('
-                    'id, chat_id, turn_index, role, content, provider_content, provider, model, '
-                    'requested_model, level, instruction_version, status, finish_reason, request_id, '
-                    'request_fingerprint, usage_json, cost_usd, cost_basis, outgoing_check_json, '
-                    'restore_map_json, parent_turn_id, replaces_turn_id, regenerates_turn_id, '
-                    'reply_received, status_reason, work_record_entry_id, work_record_seq, '
-                    'work_record_recorded, created_at'
-                    ') VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                    (
-                        asst_turn_id,
-                        chat_id,
-                        next_turn_index,
-                        'assistant',
-                        assistant_content,
-                        assistant_provider_content,
-                        provider,
-                        reported_model,
-                        requested_model,
-                        level,
-                        PROJECT_BASE_INSTRUCTIONS_VERSION,
-                        assistant_status,
-                        finish_reason,
-                        request_id,
-                        request_fingerprint,
-                        usage_json,
-                        cost_usd,
-                        cost_basis,
-                        asst_og_json,
-                        asst_rm_json,
-                        parent_user_turn_id,
-                        None,
-                        regenerates_turn_id,
-                        1 if reply_received else 0,
-                        cleaned_reason,
-                        wr_entry_id,
-                        wr_seq,
-                        1 if wr_recorded else 0,
-                        assistant_created_at,
-                    ),
-                )
-                conn.execute(
-                    'UPDATE chats SET updated_at = ? WHERE id = ?',
-                    (assistant_created_at, chat_id),
-                )
-                saved_asst = conn.execute(
-                    'SELECT * FROM chat_turns WHERE id = ?',
-                    (asst_turn_id,),
-                ).fetchone()
+        saved_asst = _append_assistant_turn_under_writer_locked(
+            lib,
+            project_id=project_id,
+            chat_id=chat_id,
+            chat_title=chat_title,
+            parent_user_turn_id=parent_user_turn_id,
+            regenerates_turn_id=regenerates_turn_id,
+            assistant_content=assistant_content,
+            assistant_provider_content=assistant_provider_content,
+            provider=provider,
+            requested_model=requested_model,
+            reported_model=reported_model,
+            level=level,
+            assistant_status=assistant_status,
+            reply_received=reply_received,
+            status_reason=status_reason,
+            finish_reason=finish_reason,
+            request_id=request_id,
+            request_fingerprint=request_fingerprint,
+            usage=usage,
+            settlement=settlement,
+            assistant_outgoing_meta=assistant_outgoing_meta,
+            history_provider_updates=history_provider_updates,
+            new_restore_map=new_restore_map,
+            assistant_created_at=assistant_created_at,
+            pinned_record_in_work_record=pinned_record_in_work_record,
+            pinned_work_record_generation=pinned_work_record_generation,
+            assistant_turn_id=assistant_turn_id,
+            attempt_journal_path=attempt_journal_path,
+        )
 
     chat_full = get_project_chat(lib, project_id, chat_id)
     return chat_full, _serialize_project_turn_row(saved_asst)
+
+
+def _reconcile_project_chat_journal_locked(
+    lib: Any,
+    *,
+    project_id: str | None = None,
+    tolerate_sqlite_error: bool = False,
+) -> int:
+    """Reconcile uncommitted turn-write and crashed pending-attempt journals while holding ``_work_records_writer``."""
+    from ..work_records import project_work_record_generation_locked, work_record_store
+
+    state_dir = Path(lib.state)
+    if not _has_any_journal_files(state_dir):
+        return 0
+    jdir = _journal_dir(state_dir)
+    _reject_if_symlink(jdir, 'Project chat journal directory')
+    wr_store = work_record_store(lib)
+
+    turn_items: list[tuple[Path, dict[str, Any]]] = []
+    attempt_items: list[tuple[Path, dict[str, Any]]] = []
+    for path in sorted(jdir.glob('*.json')):
+        if path.name.startswith('.'):
+            continue
+        rec = _read_journal_file(path)
+        if rec is None:
+            continue
+        rec_pid = str(rec.get('project_id') or '')
+        if project_id is not None and rec_pid != project_id:
+            continue
+        kind = rec.get('kind')
+        if kind == 'turn_write':
+            turn_items.append((path, rec))
+        elif kind == 'pending_attempt':
+            attempt_items.append((path, rec))
+
+    if not turn_items and not attempt_items:
+        return 0
+
+    recovered = 0
+    wr_entries_cache: dict[str, list[Any]] = {}
+
+    def _entries_for(pid: str) -> list[Any]:
+        if pid not in wr_entries_cache:
+            try:
+                wr_entries_cache[pid] = list(wr_store.entries(pid))
+            except (OSError, ValueError, KeyError, WorkRecordIntegrityError):
+                wr_entries_cache[pid] = []
+        return wr_entries_cache[pid]
+
+    # Phase 1: Reconcile dual-store turn writes (work record committed, SQLite write failed or crashed).
+    turn_items.sort(
+        key=lambda item: (
+            str(item[1].get('created_at') or ''),
+            int(item[1].get('turn_index') or 0),
+            0 if item[1].get('role') == 'user' else 1,
+        )
+    )
+    for path, rec in turn_items:
+        pid = str(rec.get('project_id') or '')
+        cid = str(rec.get('chat_id') or '')
+        tid = str(rec.get('turn_id') or '')
+        if not pid or not cid or not tid:
+            _delete_journal_file(path)
+            continue
+
+        should_record = bool(rec.get('should_record'))
+        expected_eid = rec.get('expected_work_record_entry_id')
+        matched_entry = None
+        if should_record:
+            for entry in _entries_for(pid):
+                if entry.entry_type not in ('assistant_chat_user_turn', 'assistant_chat_assistant_turn'):
+                    continue
+                if entry.details.get('turn_id') == tid or (expected_eid and entry.entry_id == expected_eid):
+                    matched_entry = entry
+                    break
+
+        if matched_entry is not None:
+            rec_copy = dict(rec)
+            rec_copy['work_record_entry_id'] = matched_entry.entry_id
+            rec_copy['work_record_seq'] = matched_entry.seq
+            rec_copy['work_record_recorded'] = True
+            if isinstance(matched_entry.details.get('turn_index'), int):
+                rec_copy['turn_index'] = int(matched_entry.details['turn_index'])
+            try:
+                with _chat_store_lock(state_dir):
+                    with _open_chat_db_rw(state_dir) as conn:
+                        chat_row = conn.execute(
+                            "SELECT id FROM chats WHERE id = ? AND home_kind = 'project' AND project_id = ?",
+                            (cid, pid),
+                        ).fetchone()
+                        if chat_row is None:
+                            current_gen = project_work_record_generation_locked(lib, pid)
+                            if rec.get('pinned_work_record_generation') is not None and current_gen != rec.get('pinned_work_record_generation'):
+                                _delete_journal_file(path)
+                                continue
+                            # Re-create minimal chat shell so SQLite and the committed work record stay aligned.
+                            ts = str(rec_copy.get('created_at') or now())
+                            conn.execute(
+                                'INSERT OR IGNORE INTO chats('
+                                'id, home_kind, project_id, course_id, created_with_work_record, '
+                                'title, title_custom, level, created_at, updated_at'
+                                ") VALUES(?, 'project', ?, NULL, 1, ?, ?, ?, ?, ?)",
+                                (
+                                    cid,
+                                    pid,
+                                    str(rec_copy.get('next_title') or DEFAULT_PROJECT_CHAT_TITLE),
+                                    1 if rec_copy.get('title_is_custom') else 0,
+                                    str(rec_copy.get('level') or 'everyday'),
+                                    ts,
+                                    ts,
+                                ),
+                            )
+                        _upsert_chat_turn_sqlite(conn, rec_copy)
+            except (sqlite3.Error, PrivateChatStorageError) as exc:
+                # Keep the journal file intact until SQLite is healthy again.
+                if tolerate_sqlite_error:
+                    continue
+                if isinstance(exc, PrivateChatStorageError):
+                    raise
+                raise PrivateChatStorageError(f'Project chat journal recovery failed: {exc}') from None
+            _delete_journal_file(path)
+            recovered += 1
+        elif should_record:
+            # Crash happened before work-record append committed; neither store has a committed recorded turn.
+            _delete_journal_file(path)
+        else:
+            # Unrecorded turn: either already in SQLite or aborted before commit.
+            _delete_journal_file(path)
+
+    # Phase 2: Reconcile crashed mid-flight attempts (regenerate or send where process died before terminal turn).
+    attempt_items.sort(key=lambda item: str(item[1].get('created_at') or ''))
+    for path, rec in attempt_items:
+        pid = str(rec.get('project_id') or '')
+        cid = str(rec.get('chat_id') or '')
+        req_id = str(rec.get('request_id') or '')
+        asst_tid = str(rec.get('assistant_turn_id') or '')
+        parent_user_tid = str(rec.get('parent_user_turn_id') or '')
+        if not pid or not cid or not req_id or not asst_tid or not parent_user_tid:
+            _delete_journal_file(path)
+            continue
+        if has_active_chat_request(cid, state_dir=state_dir):
+            continue
+
+        already_in_sqlite = False
+        chat_exists = False
+        parent_exists = False
+        with _chat_store_lock(state_dir):
+            if _db_exists_for_update(state_dir):
+                with _open_chat_db_rw(state_dir) as conn:
+                    chat_row = conn.execute(
+                        "SELECT id FROM chats WHERE id = ? AND home_kind = 'project' AND project_id = ?",
+                        (cid, pid),
+                    ).fetchone()
+                    chat_exists = chat_row is not None
+                    if chat_exists:
+                        parent_row = conn.execute(
+                            'SELECT id FROM chat_turns WHERE id = ? AND chat_id = ?',
+                            (parent_user_tid, cid),
+                        ).fetchone()
+                        parent_exists = parent_row is not None
+                        asst_row = conn.execute(
+                            "SELECT id FROM chat_turns WHERE chat_id = ? AND role = 'assistant' "
+                            'AND (id = ? OR request_id = ?)',
+                            (cid, asst_tid, req_id),
+                        ).fetchone()
+                        already_in_sqlite = asst_row is not None
+
+        if already_in_sqlite or not chat_exists or not parent_exists:
+            _delete_journal_file(path)
+            continue
+
+        pinned_record = rec.get('pinned_record_in_work_record')
+        pinned_gen = rec.get('pinned_work_record_generation')
+        if pinned_record is True and pinned_gen is not None:
+            current_gen = project_work_record_generation_locked(lib, pid)
+            if current_gen != pinned_gen:
+                _delete_journal_file(path)
+                continue
+
+        # Check if work record already committed an assistant turn for this attempt (without a turn journal).
+        existing_wr_asst = None
+        if pinned_record is not False:
+            for entry in _entries_for(pid):
+                if entry.entry_type != 'assistant_chat_assistant_turn':
+                    continue
+                if entry.details.get('turn_id') == asst_tid or (
+                    entry.details.get('chat_id') == cid and entry.details.get('request_id') == req_id
+                ):
+                    existing_wr_asst = entry
+                    break
+        if existing_wr_asst is not None:
+            d = existing_wr_asst.details
+            reconstructed: dict[str, Any] = {
+                'turn_id': str(d.get('turn_id') or asst_tid),
+                'chat_id': cid,
+                'turn_index': int(d.get('turn_index') or 1),
+                'role': 'assistant',
+                'content': str(d.get('content') or ''),
+                'provider_content': str(d.get('content') or ''),
+                'provider': str(d.get('provider') or rec.get('provider') or 'openai'),
+                'model': str(d.get('model') or rec.get('requested_model') or ''),
+                'requested_model': str(d.get('requested_model') or rec.get('requested_model') or ''),
+                'level': str(d.get('level') or rec.get('level') or 'everyday'),
+                'instruction_version': str(d.get('instruction_version') or PROJECT_BASE_INSTRUCTIONS_VERSION),
+                'status': str(d.get('status') or 'interrupted'),
+                'finish_reason': d.get('finish_reason'),
+                'request_id': req_id,
+                'request_fingerprint': str(rec.get('request_fingerprint') or ''),
+                'usage_json': json.dumps(d['usage'], ensure_ascii=False) if isinstance(d.get('usage'), dict) else None,
+                'cost_usd': d.get('cost_usd'),
+                'cost_basis': d.get('cost_basis'),
+                'outgoing_check_json': (
+                    json.dumps(d['outgoing_check'], ensure_ascii=False)
+                    if isinstance(d.get('outgoing_check'), dict)
+                    else None
+                ),
+                'restore_map_json': None,
+                'parent_turn_id': str(d.get('parent_turn_id') or parent_user_tid),
+                'replaces_turn_id': None,
+                'regenerates_turn_id': d.get('regenerates_turn_id'),
+                'reply_received': bool(d.get('reply_received')),
+                'status_reason': d.get('status_reason'),
+                'work_record_entry_id': existing_wr_asst.entry_id,
+                'work_record_seq': existing_wr_asst.seq,
+                'work_record_recorded': True,
+                'created_at': str(existing_wr_asst.timestamp),
+            }
+            with _chat_store_lock(state_dir):
+                with _open_chat_db_rw(state_dir) as conn:
+                    _upsert_chat_turn_sqlite(conn, reconstructed)
+            _delete_journal_file(path)
+            recovered += 1
+            continue
+
+        # Unfinished attempt after abrupt crash/quit: record honest interrupted outcome in both stores.
+        attempt_kind = str(rec.get('attempt_kind') or 'send')
+        interrupt_reason = (
+            'Regenerate request was interrupted when the app closed before a reply arrived.'
+            if attempt_kind == 'regenerate'
+            else 'Assistant request was interrupted when the app closed before a reply arrived.'
+        )
+        raw_level = str(rec.get('level') or 'everyday')
+        lvl: ChatLevel = raw_level if raw_level in ('everyday', 'careful', 'custom') else 'everyday'
+        try:
+            _append_assistant_turn_under_writer_locked(
+                lib,
+                project_id=pid,
+                chat_id=cid,
+                chat_title=str(rec.get('chat_title') or DEFAULT_PROJECT_CHAT_TITLE),
+                parent_user_turn_id=parent_user_tid,
+                regenerates_turn_id=rec.get('regenerates_turn_id'),
+                assistant_content='',
+                assistant_provider_content='',
+                provider=str(rec.get('provider') or 'openai'),
+                requested_model=str(rec.get('requested_model') or ''),
+                reported_model=str(rec.get('requested_model') or ''),
+                level=lvl,
+                assistant_status='interrupted',
+                reply_received=False,
+                status_reason=interrupt_reason,
+                finish_reason='interrupted',
+                request_id=req_id,
+                request_fingerprint=str(rec.get('request_fingerprint') or ''),
+                usage=None,
+                settlement=None,
+                assistant_outgoing_meta=rec.get('outgoing_meta') if isinstance(rec.get('outgoing_meta'), dict) else None,
+                history_provider_updates=(
+                    rec.get('history_provider_updates') if isinstance(rec.get('history_provider_updates'), dict) else None
+                ),
+                new_restore_map=rec.get('new_restore_map') if isinstance(rec.get('new_restore_map'), dict) else None,
+                assistant_created_at=now(),
+                pinned_record_in_work_record=bool(pinned_record) if isinstance(pinned_record, bool) else None,
+                pinned_work_record_generation=pinned_gen if isinstance(pinned_gen, int) else None,
+                assistant_turn_id=asst_tid,
+                attempt_journal_path=path,
+            )
+        except (sqlite3.Error, PrivateChatStorageError):
+            if not tolerate_sqlite_error:
+                raise
+            wr_entries_cache.pop(pid, None)
+            continue
+        wr_entries_cache.pop(pid, None)
+        recovered += 1
+
+    return recovered
+
+
+def reconcile_project_chat_journal(
+    lib: Any,
+    project_id: str | None = None,
+    *,
+    tolerate_sqlite_error: bool = False,
+) -> int:
+    """Recover any uncommitted turn writes or crashed mid-flight project chat attempts.
+
+    Fast O(1) no-op when no journal files exist.
+    """
+    state_dir = Path(lib.state)
+    if not _has_any_journal_files(state_dir):
+        return 0
+    from ..work_records import _work_records_writer
+
+    clean_pid = validate_project_id(project_id) if project_id is not None else None
+    with _work_records_writer(lib):
+        return _reconcile_project_chat_journal_locked(
+            lib,
+            project_id=clean_pid,
+            tolerate_sqlite_error=tolerate_sqlite_error,
+        )
 
 
 def _record_regenerate_outgoing_events_live(
@@ -2022,6 +2693,7 @@ def stream_project_chat_message(
         raise PrivateChatConflictError(forbid_msg, code='ai_policy_forbidden')
 
     state_dir = Path(lib.state)
+    reconcile_project_chat_journal(lib, clean_pid)
     active_req = _register_active_request(
         clean_chat_id,
         clean_req_id,
@@ -2055,6 +2727,9 @@ def stream_project_chat_message(
     streamed_parts: list[str] = []
     user_created_at = now()
     user_turn_id = uid('turn')
+    asst_turn_id = uid('turn')
+    attempt_journal_path = _journal_attempt_path(state_dir, clean_pid, clean_chat_id, clean_req_id)
+    attempt_written = False
     user_turn_persisted: dict[str, Any] | None = None
     pinned_record_in_work_record: bool | None = None
     pinned_wr_generation: int | None = None
@@ -2605,6 +3280,36 @@ def stream_project_chat_message(
                 partial_text='',
             )
 
+        # Persist pending attempt BEFORE provider I/O so an abrupt quit/crash recovers honestly as interrupted.
+        _write_journal_atomic(
+            state_dir,
+            attempt_journal_path,
+            {
+                'version': 1,
+                'kind': 'pending_attempt',
+                'attempt_kind': 'send',
+                'project_id': clean_pid,
+                'chat_id': clean_chat_id,
+                'chat_title': live_chat_title,
+                'assistant_turn_id': asst_turn_id,
+                'parent_user_turn_id': user_turn_id,
+                'regenerates_turn_id': None,
+                'provider': provider_id,
+                'requested_model': requested_model_id,
+                'level': target_level,
+                'instruction_version': PROJECT_BASE_INSTRUCTIONS_VERSION,
+                'request_id': clean_req_id,
+                'request_fingerprint': fingerprint,
+                'outgoing_meta': None,
+                'history_provider_updates': None,
+                'new_restore_map': None,
+                'pinned_record_in_work_record': bool(pinned_record_in_work_record),
+                'pinned_work_record_generation': pinned_wr_generation,
+                'created_at': now(),
+            },
+        )
+        attempt_written = True
+
         # Step 5: Dispatch to provider (zero file locks held).
         active_req.dispatched = True
         response: CompletionResponse | None = None
@@ -2689,6 +3394,8 @@ def stream_project_chat_message(
             assistant_created_at=now(),
             pinned_record_in_work_record=pinned_record_in_work_record,
             pinned_work_record_generation=pinned_wr_generation,
+            assistant_turn_id=asst_turn_id,
+            attempt_journal_path=attempt_journal_path if attempt_written else None,
         )
         terminal_turn_committed = True
         meter = assistant_budget_meter(lib)
@@ -2783,6 +3490,8 @@ def stream_project_chat_message(
                 assistant_created_at=now(),
                 pinned_record_in_work_record=pinned_record_in_work_record,
                 pinned_work_record_generation=pinned_wr_generation,
+                assistant_turn_id=asst_turn_id,
+                attempt_journal_path=attempt_journal_path if attempt_written else None,
             )
             terminal_turn_committed = True
             if not was_dispatched:
@@ -2896,6 +3605,8 @@ def stream_project_chat_message(
                 assistant_created_at=now(),
                 pinned_record_in_work_record=pinned_record_in_work_record,
                 pinned_work_record_generation=pinned_wr_generation,
+                assistant_turn_id=asst_turn_id,
+                attempt_journal_path=attempt_journal_path if attempt_written else None,
             )
             terminal_turn_committed = True
             setattr(exc, 'recorded_chat', chat_full)
@@ -2905,6 +3616,8 @@ def stream_project_chat_message(
 
     except BaseException as exc:
         if terminal_turn_committed:
+            if attempt_written:
+                _delete_journal_file(attempt_journal_path)
             raise
         settlement = None
         if reservation is not None and pricing is not None:
@@ -2928,6 +3641,10 @@ def stream_project_chat_message(
                     cost_basis='uncertain_error',
                     note=f'Interrupted ({type(exc).__name__}); conservative reservation retained.',
                 )
+        if getattr(exc, 'work_record_committed', False):
+            if attempt_written:
+                _delete_journal_file(attempt_journal_path)
+            raise
         if user_turn_persisted is not None:
             raw_partial = ''.join(streamed_parts)
             reply_received = bool(raw_partial.strip())
@@ -2975,6 +3692,8 @@ def stream_project_chat_message(
                     assistant_created_at=now(),
                     pinned_record_in_work_record=pinned_record_in_work_record,
                     pinned_work_record_generation=pinned_wr_generation,
+                    assistant_turn_id=asst_turn_id,
+                    attempt_journal_path=attempt_journal_path if attempt_written else None,
                 )
                 terminal_turn_committed = True
                 setattr(exc, 'recorded_chat', chat_full)
@@ -2985,6 +3704,8 @@ def stream_project_chat_message(
         raise
 
     finally:
+        if attempt_written and (terminal_turn_committed or not active_req.dispatched):
+            _delete_journal_file(attempt_journal_path)
         _unregister_active_request(active_req)
 
 
@@ -3126,6 +3847,7 @@ def stream_project_chat_regenerate(
         raise PrivateChatConflictError(forbid_msg, code='ai_policy_forbidden')
 
     state_dir = Path(lib.state)
+    reconcile_project_chat_journal(lib, clean_pid)
     active_req = _register_active_request(
         clean_chat_id,
         clean_req_id,
@@ -3174,6 +3896,9 @@ def stream_project_chat_regenerate(
     regen_outgoing_meta: dict[str, Any] | None = None
     pinned_record_in_work_record: bool | None = None
     pinned_wr_generation: int | None = None
+    asst_turn_id = uid('turn')
+    attempt_journal_path = _journal_attempt_path(state_dir, clean_pid, clean_chat_id, clean_req_id)
+    attempt_written = False
     terminal_turn_committed = False
 
     try:
@@ -3600,6 +4325,36 @@ def stream_project_chat_regenerate(
                 partial_text='',
             )
 
+        # Persist pending regeneration attempt BEFORE contacting the provider so abrupt quits recover honestly.
+        _write_journal_atomic(
+            state_dir,
+            attempt_journal_path,
+            {
+                'version': 1,
+                'kind': 'pending_attempt',
+                'attempt_kind': 'regenerate',
+                'project_id': clean_pid,
+                'chat_id': clean_chat_id,
+                'chat_title': live_chat_title,
+                'assistant_turn_id': asst_turn_id,
+                'parent_user_turn_id': target_user_turn_id,
+                'regenerates_turn_id': regenerates_turn_id,
+                'provider': provider_id,
+                'requested_model': requested_model_id,
+                'level': target_level,
+                'instruction_version': PROJECT_BASE_INSTRUCTIONS_VERSION,
+                'request_id': clean_req_id,
+                'request_fingerprint': fingerprint,
+                'outgoing_meta': dict(regen_outgoing_meta) if regen_outgoing_meta else None,
+                'history_provider_updates': dict(history_provider_updates) if history_provider_updates else None,
+                'new_restore_map': dict(new_restore_compact) if new_restore_compact else None,
+                'pinned_record_in_work_record': bool(pinned_record_in_work_record),
+                'pinned_work_record_generation': pinned_wr_generation,
+                'created_at': now(),
+            },
+        )
+        attempt_written = True
+
         active_req.dispatched = True
         response: CompletionResponse | None = None
         for item in _dispatch_provider_call(
@@ -3685,6 +4440,8 @@ def stream_project_chat_regenerate(
             assistant_created_at=now(),
             pinned_record_in_work_record=pinned_record_in_work_record,
             pinned_work_record_generation=pinned_wr_generation,
+            assistant_turn_id=asst_turn_id,
+            attempt_journal_path=attempt_journal_path if attempt_written else None,
         )
         terminal_turn_committed = True
         meter = assistant_budget_meter(lib)
@@ -3781,6 +4538,8 @@ def stream_project_chat_regenerate(
                 assistant_created_at=now(),
                 pinned_record_in_work_record=pinned_record_in_work_record,
                 pinned_work_record_generation=pinned_wr_generation,
+                assistant_turn_id=asst_turn_id,
+                attempt_journal_path=attempt_journal_path if attempt_written else None,
             )
             terminal_turn_committed = True
             honest_note = (
@@ -3896,6 +4655,8 @@ def stream_project_chat_regenerate(
                 assistant_created_at=now(),
                 pinned_record_in_work_record=pinned_record_in_work_record,
                 pinned_work_record_generation=pinned_wr_generation,
+                assistant_turn_id=asst_turn_id,
+                attempt_journal_path=attempt_journal_path if attempt_written else None,
             )
             terminal_turn_committed = True
             setattr(exc, 'recorded_chat', chat_full)
@@ -3905,6 +4666,8 @@ def stream_project_chat_regenerate(
 
     except BaseException as exc:
         if terminal_turn_committed:
+            if attempt_written:
+                _delete_journal_file(attempt_journal_path)
             raise
         settlement = None
         if reservation is not None and pricing is not None:
@@ -3928,6 +4691,10 @@ def stream_project_chat_regenerate(
                     cost_basis='uncertain_error',
                     note=f'Interrupted ({type(exc).__name__}); conservative reservation retained.',
                 )
+        if getattr(exc, 'work_record_committed', False):
+            if attempt_written:
+                _delete_journal_file(attempt_journal_path)
+            raise
         if active_req.dispatched:
             raw_partial = ''.join(streamed_parts)
             reply_received = bool(raw_partial.strip())
@@ -3978,6 +4745,8 @@ def stream_project_chat_regenerate(
                     assistant_created_at=now(),
                     pinned_record_in_work_record=pinned_record_in_work_record,
                     pinned_work_record_generation=pinned_wr_generation,
+                    assistant_turn_id=asst_turn_id,
+                    attempt_journal_path=attempt_journal_path if attempt_written else None,
                 )
                 terminal_turn_committed = True
                 setattr(exc, 'recorded_chat', chat_full)
@@ -3988,6 +4757,8 @@ def stream_project_chat_regenerate(
         raise
 
     finally:
+        if attempt_written and (terminal_turn_committed or not active_req.dispatched):
+            _delete_journal_file(attempt_journal_path)
         _unregister_active_request(active_req)
 
 

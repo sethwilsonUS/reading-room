@@ -97,6 +97,7 @@ from .project_chat import (
     get_project_chat,
     list_project_chats,
     project_chat_workspace_view,
+    reconcile_project_chat_journal,
     regenerate_project_chat_reply,
     rename_project_chat,
     send_project_chat_message,

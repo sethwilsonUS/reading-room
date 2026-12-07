@@ -1452,3 +1452,547 @@ def test_archived_project_rejects_rename_level_and_paid_disabled_skips_ledger(tm
         rename_project_chat(lib, proj['id'], chat['id'], 'Cannot rename archived')
     with pytest.raises(PrivateChatConflictError, match='archived'):
         set_project_chat_level(lib, proj['id'], chat['id'], 'careful')
+
+
+def test_journal_recovers_after_sqlite_failure_on_user_and_assistant_turns(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import os
+    import sqlite3
+    import stat
+
+    import book_library.assistant.project_chat as pc
+    from book_library.assistant.budget import AssistantBudget
+    from book_library.assistant.chat import PrivateChatStorageError
+
+    lib, keychain, _ = _setup_library(tmp_path, with_restricted_book=False)
+    adapter = FakeAssistantProvider(
+        provider_id='openai',
+        available_models={'gpt-6.2-sol'},
+        default_reply_text='Completed reply whose SQLite insert initially fails.',
+    )
+    proj = _create_project(lib, title='Journal Recovery Project', work_record_enabled=True)
+    chat = create_project_chat(lib, proj['id'], title='Durable Journal Chat')
+
+    orig_upsert = pc._upsert_chat_turn_sqlite
+    journal_dir = lib.state / pc.PROJECT_CHAT_JOURNAL_DIRNAME
+
+    # Part A: Fault on SQLite insert right after work-record commit of the user turn.
+    def _fail_user_sqlite(conn, rec):
+        if rec.get('role') == 'user':
+            raise sqlite3.OperationalError('simulated sqlite crash after work-record append')
+        return orig_upsert(conn, rec)
+
+    monkeypatch.setattr(pc, '_upsert_chat_turn_sqlite', _fail_user_sqlite)
+    meter_before = AssistantBudget(lib.state).meter()
+    with pytest.raises(PrivateChatStorageError) as user_exc:
+        send_project_chat_message(
+            lib,
+            proj['id'],
+            chat['id'],
+            'Prompt persisted to work record before SQLite fault.',
+            request_id='req_journal_user_fault_1',
+            keychain=keychain,
+            adapter=adapter,
+        )
+    assert getattr(user_exc.value, 'work_record_committed', False) is True
+    assert len(adapter.calls) == 0  # Provider was NOT called after SQLite failure.
+    meter_after = AssistantBudget(lib.state).meter()
+    assert meter_after['spent_or_reserved_usd'] == meter_before['spent_or_reserved_usd']
+    assert meter_after['spent_display'] == '$0.00'
+    wr_chat_entries = [
+        e for e in work_record_store(lib).entries(proj['id']) if e.entry_type.startswith('assistant_chat')
+    ]
+    assert len(wr_chat_entries) == 1
+    assert wr_chat_entries[0].entry_type == 'assistant_chat_user_turn'
+    journal_files = list(journal_dir.glob('turn_*.json'))
+    assert len(journal_files) == 1
+    assert stat.S_IMODE(os.lstat(journal_files[0]).st_mode) == 0o600
+
+    # Restore SQLite and reopen workspace -> missing user turn recovers into SQLite matching work record!
+    monkeypatch.setattr(pc, '_upsert_chat_turn_sqlite', orig_upsert)
+    ws = project_chat_workspace_view(lib, proj['id'], chat_id=chat['id'], keychain=keychain)
+    assert ws['chats_unavailable'] is False
+    recovered_turns = ws['active_chat']['all_turns']
+    assert len(recovered_turns) == 1
+    assert recovered_turns[0]['role'] == 'user'
+    assert recovered_turns[0]['work_record_recorded'] is True
+    assert recovered_turns[0]['work_record_entry_id'] == wr_chat_entries[0].entry_id
+    assert recovered_turns[0]['work_record_seq'] == wr_chat_entries[0].seq
+    assert list(journal_dir.glob('turn_*.json')) == []
+
+    # Retrying the same request_id refuses duplication cleanly instead of appending a second user turn!
+    with pytest.raises(PrivateChatConflictError, match='Try again'):
+        send_project_chat_message(
+            lib,
+            proj['id'],
+            chat['id'],
+            'Prompt persisted to work record before SQLite fault.',
+            request_id='req_journal_user_fault_1',
+            keychain=keychain,
+            adapter=adapter,
+        )
+    assert len(
+        [e for e in work_record_store(lib).entries(proj['id']) if e.entry_type == 'assistant_chat_user_turn']
+    ) == 1
+
+    # Part B: Fault on SQLite insert right after work-record commit of a completed assistant turn.
+    chat2 = create_project_chat(lib, proj['id'], title='Assistant Journal Chat')
+
+    def _fail_assistant_sqlite(conn, rec):
+        if rec.get('role') == 'assistant':
+            raise sqlite3.OperationalError('simulated sqlite crash after assistant work-record append')
+        return orig_upsert(conn, rec)
+
+    monkeypatch.setattr(pc, '_upsert_chat_turn_sqlite', _fail_assistant_sqlite)
+    with pytest.raises(PrivateChatStorageError) as asst_exc:
+        send_project_chat_message(
+            lib,
+            proj['id'],
+            chat2['id'],
+            'Second prompt for assistant recovery.',
+            request_id='req_journal_asst_fault_1',
+            keychain=keychain,
+            adapter=adapter,
+        )
+    assert getattr(asst_exc.value, 'work_record_committed', False) is True
+    assert len(adapter.calls) == 1
+    # Work record has ONLY the 1 completed assistant turn (NO duplicate interrupted turn)!
+    chat2_asst_entries = [
+        e
+        for e in work_record_store(lib).entries(proj['id'])
+        if e.entry_type == 'assistant_chat_assistant_turn' and e.details.get('chat_id') == chat2['id']
+    ]
+    assert len(chat2_asst_entries) == 1
+    assert chat2_asst_entries[0].details['status'] == 'completed'
+    assert verify_project_work_record(lib, proj['id'])['valid'] is True
+
+    # Restore SQLite and replay the same request_id -> recovers into SQLite & replays without calling provider!
+    monkeypatch.setattr(pc, '_upsert_chat_turn_sqlite', orig_upsert)
+    replayed_events = list(
+        pc.stream_project_chat_message(
+            lib,
+            proj['id'],
+            chat2['id'],
+            'Second prompt for assistant recovery.',
+            request_id='req_journal_asst_fault_1',
+            keychain=keychain,
+            adapter=adapter,
+        )
+    )
+    replayed = replayed_events[-1]
+    assert replayed['type'] == 'done'
+    assert replayed['replayed'] is True
+    assert len(adapter.calls) == 1  # No duplicate provider call!
+    assert replayed['assistant_turn']['status'] == 'completed'
+    assert replayed['assistant_turn']['content'] == 'Completed reply whose SQLite insert initially fails.'
+    assert replayed['assistant_turn']['work_record_entry_id'] == chat2_asst_entries[0].entry_id
+    assert replayed['assistant_turn']['work_record_seq'] == chat2_asst_entries[0].seq
+    assert list(journal_dir.glob('*.json')) == []
+    assert verify_project_work_record(lib, proj['id'])['valid'] is True
+
+    # Part C: Symlink inside journal directory is rejected safely.
+    decoy = tmp_path / 'decoy.json'
+    decoy.write_text('{}', encoding='utf-8')
+    bad_link = journal_dir / 'turn_symlink_probe.json'
+    os.symlink(decoy, bad_link)
+    try:
+        with pytest.raises(PrivateChatStorageError, match='symbolic link'):
+            pc.reconcile_project_chat_journal(lib, proj['id'])
+    finally:
+        bad_link.unlink(missing_ok=True)
+
+
+def test_mid_regenerate_abrupt_quit_recovers_honest_interrupted_branch(tmp_path: Path):
+    import os
+    import stat
+
+    import book_library.assistant.project_chat as pc
+    from book_library.assistant.chat import _register_active_request, _unregister_active_request
+
+    lib, keychain, _ = _setup_library(tmp_path, with_restricted_book=False)
+    adapter = FakeAssistantProvider(
+        provider_id='openai',
+        available_models={'gpt-6.2-sol'},
+        default_reply_text='First completed answer.',
+    )
+    proj = _create_project(lib, title='Mid-Regenerate Quit Project', work_record_enabled=True)
+    chat = create_project_chat(lib, proj['id'], title='Regenerate Recovery Chat')
+
+    first = send_project_chat_message(
+        lib,
+        proj['id'],
+        chat['id'],
+        'Summarize the structural argument.',
+        keychain=keychain,
+        adapter=adapter,
+    )
+    first_asst_id = first['assistant_turn']['id']
+    journal_dir = lib.state / pc.PROJECT_CHAT_JOURNAL_DIRNAME
+    captured_attempt: dict[str, bytes] = {}
+
+    class _CaptureAttemptThenAbort(FakeAssistantProvider):
+        def complete(self, request, *, api_key):
+            files = list(journal_dir.glob('attempt_*.json'))
+            assert len(files) == 1, 'Pending regeneration attempt must be persisted BEFORE provider I/O.'
+            assert stat.S_IMODE(os.lstat(files[0]).st_mode) == 0o600
+            captured_attempt[files[0].name] = files[0].read_bytes()
+            # Simulate an abrupt SIGKILL-like crash where the process dies without running terminal persistence.
+            raise RuntimeError('simulated abrupt process termination')
+
+    # First verify normal Python exception still commits interrupted immediately, AND capture the exact pre-dispatch attempt snapshot.
+    with pytest.raises(RuntimeError, match='abrupt'):
+        regenerate_project_chat_reply(
+            lib,
+            proj['id'],
+            chat['id'],
+            first_asst_id,
+            request_id='req_regen_inproc_1',
+            keychain=keychain,
+            adapter=_CaptureAttemptThenAbort(provider_id='openai', available_models={'gpt-6.2-sol'}),
+        )
+    assert len(captured_attempt) == 1
+    fname, raw_attempt = next(iter(captured_attempt.items()))
+    parsed = json.loads(raw_attempt.decode('utf-8'))
+    assert parsed['kind'] == 'pending_attempt'
+    assert parsed['attempt_kind'] == 'regenerate'
+    assert parsed['regenerates_turn_id'] == first_asst_id
+    assert parsed['pinned_record_in_work_record'] is True
+
+    # Now simulate a true hard-kill (SIGKILL) on a fresh chat where NO terminal turn was ever written,
+    # leaving ONLY the pre-dispatch pending-attempt journal on disk with no active lease.
+    chat2 = create_project_chat(lib, proj['id'], title='Hard-Kill Regenerate Chat')
+    base = send_project_chat_message(
+        lib,
+        proj['id'],
+        chat2['id'],
+        'Compare the two manuscripts.',
+        keychain=keychain,
+        adapter=adapter,
+    )
+    orig_user_id = base['user_turn']['id']
+    orig_asst_id = base['assistant_turn']['id']
+
+    hard_kill_req_id = 'req_regen_hard_kill_1'
+    hard_kill_asst_id = f'turn_{"cafe1234" * 2}abcd'
+    from book_library.work_records import _work_records_writer, project_work_record_generation_locked
+
+    with _work_records_writer(lib):
+        gen = project_work_record_generation_locked(lib, proj['id'])
+    attempt_path = pc._journal_attempt_path(lib.state, proj['id'], chat2['id'], hard_kill_req_id)
+    fp = pc._project_request_fingerprint(
+        kind='regenerate',
+        project_id=proj['id'],
+        chat_id=chat2['id'],
+        level='everyday',
+        parent_turn_id=orig_user_id,
+        target_turn_id=orig_asst_id,
+        outgoing_decision=None,
+        match_decisions=None,
+    )
+    pc._write_journal_atomic(
+        lib.state,
+        attempt_path,
+        {
+            'version': 1,
+            'kind': 'pending_attempt',
+            'attempt_kind': 'regenerate',
+            'project_id': proj['id'],
+            'chat_id': chat2['id'],
+            'chat_title': chat2['title'],
+            'assistant_turn_id': hard_kill_asst_id,
+            'parent_user_turn_id': orig_user_id,
+            'regenerates_turn_id': orig_asst_id,
+            'provider': 'openai',
+            'requested_model': 'gpt-6.2-sol',
+            'level': 'everyday',
+            'instruction_version': pc.PROJECT_BASE_INSTRUCTIONS_VERSION,
+            'request_id': hard_kill_req_id,
+            'request_fingerprint': fp,
+            'outgoing_meta': None,
+            'history_provider_updates': None,
+            'new_restore_map': None,
+            'pinned_record_in_work_record': True,
+            'pinned_work_record_generation': gen,
+            'created_at': '2026-12-07T09:10:00Z',
+        },
+    )
+
+    # While an active lease IS held for chat2, reconciliation must NOT prematurely interrupt it!
+    active_req = _register_active_request(chat2['id'], hard_kill_req_id, project_id=proj['id'], state_dir=lib.state)
+    try:
+        assert pc.reconcile_project_chat_journal(lib, proj['id']) == 0
+        assert attempt_path.exists()
+    finally:
+        _unregister_active_request(active_req)
+
+    # Once the process is gone (lease released), opening the workspace recovers the interrupted regeneration!
+    ws = project_chat_workspace_view(lib, proj['id'], chat_id=chat2['id'], keychain=keychain)
+    assert not attempt_path.exists()
+    latest_path = ws['active_chat']['turns']
+    all_turns = ws['active_chat']['all_turns']
+    assert len(all_turns) == 3
+    recovered = latest_path[-1]
+    assert recovered['id'] == hard_kill_asst_id
+    assert recovered['status'] == 'interrupted'
+    assert recovered['reply_received'] is False
+    assert recovered['content'] == ''
+    assert recovered['regenerates_turn_id'] == orig_asst_id
+    assert recovered['parent_turn_id'] == orig_user_id
+    assert recovered['work_record_recorded'] is True
+    assert 'interrupted' in (recovered['status_reason'] or '').lower()
+
+    # Work record chain contains the recovered interrupted regeneration and verifies valid!
+    assert verify_project_work_record(lib, proj['id'])['valid'] is True
+    wr_asst_entries = [
+        e
+        for e in work_record_store(lib).entries(proj['id'])
+        if e.entry_type == 'assistant_chat_assistant_turn' and e.details.get('turn_id') == hard_kill_asst_id
+    ]
+    assert len(wr_asst_entries) == 1
+    assert wr_asst_entries[0].details['status'] == 'interrupted'
+    assert wr_asst_entries[0].details['regenerates_turn_id'] == orig_asst_id
+
+    # Replaying the crashed request_id returns the interrupted outcome cleanly without duplicating turns!
+    replay_events = list(
+        pc.stream_project_chat_regenerate(
+            lib,
+            proj['id'],
+            chat2['id'],
+            orig_asst_id,
+            request_id=hard_kill_req_id,
+            keychain=keychain,
+            adapter=adapter,
+        )
+    )
+    assert replay_events[-1]['type'] == 'error'
+    assert replay_events[-1]['replayed'] is True
+    assert replay_events[-1]['assistant_turn']['id'] == hard_kill_asst_id
+    assert len(get_project_chat(lib, proj['id'], chat2['id'])['all_turns']) == 3
+
+    # Direct work-record export (without opening chat workspace first) ALSO recovers crashed pending regenerations!
+    chat3 = create_project_chat(lib, proj['id'], title='Direct Export Recovery Chat')
+    base3 = send_project_chat_message(
+        lib,
+        proj['id'],
+        chat3['id'],
+        'Analyze direct export crash recovery.',
+        keychain=keychain,
+        adapter=adapter,
+    )
+    direct_req_id = 'req_regen_direct_export_1'
+    direct_asst_id = f'turn_{"beef5678" * 2}1234'
+    direct_attempt_path = pc._journal_attempt_path(lib.state, proj['id'], chat3['id'], direct_req_id)
+    pc._write_journal_atomic(
+        lib.state,
+        direct_attempt_path,
+        {
+            'version': 1,
+            'kind': 'pending_attempt',
+            'attempt_kind': 'regenerate',
+            'project_id': proj['id'],
+            'chat_id': chat3['id'],
+            'chat_title': chat3['title'],
+            'assistant_turn_id': direct_asst_id,
+            'parent_user_turn_id': base3['user_turn']['id'],
+            'regenerates_turn_id': base3['assistant_turn']['id'],
+            'provider': 'openai',
+            'requested_model': 'gpt-6.2-sol',
+            'level': 'everyday',
+            'instruction_version': pc.PROJECT_BASE_INSTRUCTIONS_VERSION,
+            'request_id': direct_req_id,
+            'request_fingerprint': 'fp_direct_export_1',
+            'outgoing_meta': None,
+            'history_provider_updates': None,
+            'new_restore_map': None,
+            'pinned_record_in_work_record': True,
+            'pinned_work_record_generation': gen,
+            'created_at': '2026-12-07T09:15:00Z',
+        },
+    )
+    exported_md = export_project_work_record(lib, proj['id'], fmt='markdown')['content']
+    assert not direct_attempt_path.exists()
+    assert direct_asst_id in exported_md
+    assert 'interrupted' in exported_md.lower()
+    assert verify_project_work_record(lib, proj['id'])['valid'] is True
+
+
+def test_export_redacts_chat_id_turn_id_level_branch_refs_and_omits_all_withheld_chat_header(tmp_path: Path):
+    from book_library.work_record.bundle import verify_bundle_directory
+
+    lib, keychain, _ = _setup_library(tmp_path, with_restricted_book=False)
+    adapter = FakeAssistantProvider(
+        provider_id='openai',
+        available_models={'gpt-6.2-sol'},
+        default_reply_text='Sample assistant reply text.',
+    )
+    proj = _create_project(lib, title='Metadata Redaction Project', work_record_enabled=True)
+    chat = create_project_chat(lib, proj['id'], title='Visible Custom Chat')
+
+    r1 = send_project_chat_message(
+        lib, proj['id'], chat['id'], 'First prompt text.', keychain=keychain, adapter=adapter
+    )
+    r2 = send_project_chat_message(
+        lib,
+        proj['id'],
+        chat['id'],
+        'Edited prompt text.',
+        replaces_turn_id=r1['user_turn']['id'],
+        keychain=keychain,
+        adapter=adapter,
+    )
+    r3 = regenerate_project_chat_reply(
+        lib,
+        proj['id'],
+        chat['id'],
+        r2['assistant_turn']['id'],
+        keychain=keychain,
+        adapter=adapter,
+    )
+
+    u1_eid = r1['user_turn']['work_record_entry_id']
+    a1_eid = r1['assistant_turn']['work_record_entry_id']
+    a2_eid = r2['assistant_turn']['work_record_entry_id']
+    a3_eid = r3['assistant_turn']['work_record_entry_id']
+    u1_tid = r1['user_turn']['id']
+    a2_tid = r2['assistant_turn']['id']
+
+    # Redact details.chat_id, details.turn_id (including repeated parent/replaces refs), details.regenerates_turn_id, details.level!
+    redact_project_entry(
+        lib, proj['id'], entry_id=u1_eid, field='details.chat_id',
+        start=0, end=len(chat['id']), reason='Hide chat ID',
+    )
+    redact_project_entry(
+        lib, proj['id'], entry_id=u1_eid, field='details.turn_id',
+        start=0, end=len(u1_tid), reason='Hide prompt turn ID',
+    )
+    redact_project_entry(
+        lib, proj['id'], entry_id=a2_eid, field='details.turn_id',
+        start=0, end=len(a2_tid), reason='Hide replaced reply ID',
+    )
+    redact_project_entry(
+        lib, proj['id'], entry_id=a3_eid, field='details.regenerates_turn_id',
+        start=0, end=len(a2_tid), reason='Hide regenerates ref',
+    )
+    redact_project_entry(
+        lib, proj['id'], entry_id=a1_eid, field='details.level',
+        start=0, end=len('everyday'), reason='Hide level',
+    )
+
+    md_text = export_project_work_record(lib, proj['id'], fmt='markdown')['content']
+    html_text = export_project_work_record(lib, proj['id'], fmt='html')['content']
+
+    # In the Project Assistant Chats sections (latest-path summary & all-branches appendix),
+    # chat_id, u1_tid (own + repeated parent/replaces refs), a2_tid (own + regenerates ref), and a1's level MUST NOT leak!
+    assert '## Complete evidence timeline' in md_text
+    assert 'id="complete-timeline"' in html_text
+    md_chat_sections = md_text.split('## Complete evidence timeline')[0]
+    html_chat_sections = html_text.split('id="complete-timeline"')[0]
+    for label, chat_sec, full_text in (
+        ('markdown', md_chat_sections, md_text),
+        ('html', html_chat_sections, html_text),
+    ):
+        assert chat['id'] not in chat_sec, f'chat_id leaked in chat sections ({label})'
+        assert u1_tid not in chat_sec, f'redacted turn_id u1 leaked (own or repeated ref) in chat sections ({label})'
+        assert a2_tid not in chat_sec, f'redacted turn_id/regenerates_turn_id a2 leaked in chat sections ({label})'
+        # a1's level ('Everyday') must be redacted on a1's turn heading, metadata, AND timeline summary!
+        assert 'Assistant reply (Everyday, gpt-6.2-sol)' not in chat_sec.split('Turn 3')[0], (
+            f'redacted level leaked on turn 2 heading in {label}'
+        )
+        assert '(Everyday, gpt-6.2-sol, turn 2)' not in full_text, (
+            f'redacted level leaked in turn 2 timeline summary in {label}'
+        )
+
+    # Second project: ALL turns of a chat are redacted -> Record packet must omit/suppress the chat header completely!
+    proj2 = _create_project(lib, title='All Withheld Chat Project', work_record_enabled=True)
+    chat2 = create_project_chat(lib, proj2['id'], title='Completely Secret Chat Title')
+    all_red = send_project_chat_message(
+        lib, proj2['id'], chat2['id'], 'Completely secret prompt body.', keychain=keychain, adapter=adapter
+    )
+    for turn_obj in (all_red['user_turn'], all_red['assistant_turn']):
+        redact_project_entry(
+            lib,
+            proj2['id'],
+            entry_id=turn_obj['work_record_entry_id'],
+            field='details.content',
+            start=0,
+            end=len(turn_obj['content']),
+            reason='Withhold entire chat turn',
+        )
+
+    pkt = export_project_submission_bundle(lib, proj2['id'], fmt='dir')
+    bundle_dir = tmp_path / 'all_withheld_packet'
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+    for rel_path, raw_bytes in pkt['files'].items():
+        target = bundle_dir / rel_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(raw_bytes)
+    ver = verify_bundle_directory(bundle_dir)
+    assert ver['valid'] is True
+
+    pkt_md = pkt['files']['index.md'].decode('utf-8')
+    pkt_html = pkt['files']['index.html'].decode('utf-8')
+    for label, text in (('packet markdown', pkt_md), ('packet html', pkt_html)):
+        assert chat2['id'] not in text, f'All-withheld chat_id leaked in {label}'
+        assert 'Completely Secret Chat Title' not in text, f'All-withheld chat title leaked in {label}'
+        assert 'gpt-6.2-sol' not in text, f'All-withheld model leaked in {label}'
+        assert 'reading-room-project-v1' not in text, f'All-withheld instruction version leaked in {label}'
+        assert all_red['user_turn']['id'] not in text, f'All-withheld user turn_id leaked in {label}'
+        assert all_red['assistant_turn']['id'] not in text, f'All-withheld assistant turn_id leaked in {label}'
+        assert 'Assistant chat ID' not in text, f'All-withheld chat header row leaked in {label}'
+
+
+def test_case_insensitive_forbidden_outgoing_check_keys_rejected():
+    from book_library.work_record.models import Actor, validate_entry_semantics
+
+    base_user_details = {
+        'chat_id': 'chat_11112222333344445555',
+        'chat_title': 'Audit Chat',
+        'turn_id': 'turn_11112222333344445555',
+        'turn_index': 1,
+        'role': 'user',
+        'content': 'Safe prompt with placeholder.',
+        'provider': 'openai',
+        'model': 'gpt-6.2-sol',
+        'requested_model': 'gpt-6.2-sol',
+        'level': 'everyday',
+        'instruction_version': 'reading-room-project-v1',
+        'status': 'sent',
+        'parent_turn_id': None,
+        'replaces_turn_id': None,
+        'request_id': 'req_case_1',
+    }
+    for bad_og in (
+        {'Quote': 'raw secret'},
+        {'MATCHED_TEXT': 'raw secret'},
+        {'Restored_Text': 'raw secret'},
+        {'nested': {'Quotation': 'raw secret'}},
+        {'items': [{'Snippet': 'raw secret'}]},
+    ):
+        details = {**base_user_details, 'outgoing_check': bad_og}
+        with pytest.raises(ValueError, match='raw text field'):
+            validate_entry_semantics(
+                actor=Actor.user(),
+                category='ai_assistance',
+                entry_type='assistant_chat_user_turn',
+                attestation='system_recorded',
+                details=details,
+            )
+
+    with pytest.raises(ValueError, match='raw text field'):
+        validate_entry_semantics(
+            actor=Actor.user(),
+            category='record_event',
+            entry_type='outgoing_check_match_found',
+            attestation='system_recorded',
+            details={
+                'check_id': 'og_chk_1',
+                'input_kind': 'chat_message',
+                'match_count': 1,
+                'Quote': 'raw secret',
+                'matches': [
+                    {'match_id': 'm1', 'work_id': 'w1', 'passage_id': 'p1'},
+                ],
+            },
+        )

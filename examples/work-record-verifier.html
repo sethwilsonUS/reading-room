@@ -397,8 +397,8 @@ const WorkRecordVerifier = (() => {
     'interrupted',
   ]);
   const OUTGOING_FORBIDDEN_TEXT_KEYS = new Set([
-    'matched_text', 'original_text', 'raw_text', 'quote', 'quotation',
-    'excerpt', 'passage_text', 'source_text', 'snippet', 'restored_text',
+    'excerpt', 'matched_source_text', 'matched_text', 'original_text', 'passage_text',
+    'quotation', 'quote', 'quote_text', 'raw_text', 'restored_text', 'snippet', 'source_text',
   ]);
   const EXPECTED_ENTRY_KEYS = [
     'schema_version', 'record_id', 'seq', 'entry_id', 'timestamp', 'actor',

@@ -245,13 +245,18 @@ RECORD_EVENT_ENTRY_TYPES: frozenset[str] = frozenset({
 
 OUTGOING_CHECK_INPUT_KINDS: tuple[str, ...] = ('chat_message', 'work_note', 'draft', 'text')
 _OUTGOING_CHECK_FORBIDDEN_TEXT_KEYS: frozenset[str] = frozenset({
-    'matched_source_text',
-    'source_text',
-    'passage_text',
     'excerpt',
-    'quote_text',
+    'matched_source_text',
     'matched_text',
     'original_text',
+    'passage_text',
+    'quotation',
+    'quote',
+    'quote_text',
+    'raw_text',
+    'restored_text',
+    'snippet',
+    'source_text',
 })
 _OUTGOING_CHECK_ALLOWED_POINTER_KEYS: frozenset[str] = frozenset({
     'match_id',
@@ -476,7 +481,7 @@ def _assert_no_forbidden_outgoing_text_keys(value: Any, label: str) -> None:
         current = stack.pop()
         if isinstance(current, dict):
             for k, v in current.items():
-                if k in _OUTGOING_CHECK_FORBIDDEN_TEXT_KEYS:
+                if isinstance(k, str) and k.lower() in _OUTGOING_CHECK_FORBIDDEN_TEXT_KEYS:
                     raise ValueError(f'{label} cannot store raw text field {k!r}.')
                 stack.append(v)
         elif isinstance(current, list):
@@ -840,9 +845,9 @@ def validate_entry_semantics(
         raw_match_count = payload.get('match_count')
         if not is_strict_int(raw_match_count) or raw_match_count < 1:
             raise ValueError('Outgoing-check entry requires a positive integer details.match_count.')
-        for bad_key in sorted(_OUTGOING_CHECK_FORBIDDEN_TEXT_KEYS):
-            if bad_key in payload:
-                raise ValueError(f'Outgoing-check work-record entry cannot store raw text field {bad_key!r}.')
+        for k in sorted(payload.keys(), key=str):
+            if isinstance(k, str) and k.lower() in _OUTGOING_CHECK_FORBIDDEN_TEXT_KEYS:
+                raise ValueError(f'Outgoing-check work-record entry cannot store raw text field {k!r}.')
         raw_decision = payload.get('decision')
         if entry_type == 'outgoing_check_match_found':
             if raw_decision is not None:
@@ -874,10 +879,10 @@ def validate_entry_semantics(
         for item in raw_matches:
             if not isinstance(item, dict):
                 raise ValueError('Each outgoing-check match pointer must be a flat JSON object.')
-            for bad_key in sorted(_OUTGOING_CHECK_FORBIDDEN_TEXT_KEYS):
-                if bad_key in item:
+            for k in sorted(item.keys(), key=str):
+                if isinstance(k, str) and k.lower() in _OUTGOING_CHECK_FORBIDDEN_TEXT_KEYS:
                     raise ValueError(
-                        f'Outgoing-check match pointer cannot store raw text field {bad_key!r}.'
+                        f'Outgoing-check match pointer cannot store raw text field {k!r}.'
                     )
             unknown_keys = sorted(set(item.keys()) - _OUTGOING_CHECK_ALLOWED_POINTER_KEYS)
             if unknown_keys:

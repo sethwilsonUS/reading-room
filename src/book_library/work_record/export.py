@@ -1211,7 +1211,7 @@ def _project_cli_activity_summary(
 
     if entry.entry_type in ('assistant_chat_user_turn', 'assistant_chat_assistant_turn'):
         meta_reds: list[ActiveRedaction] = []
-        for fkey in ('details.chat_title', 'details.model', 'details.provider', 'details.instruction_version'):
+        for fkey in ('details.chat_title', 'details.model', 'details.provider', 'details.instruction_version', 'details.level'):
             meta_reds.extend(entry_map.get((entry.entry_id, fkey), []))
         if not meta_reds:
             return None
@@ -1236,11 +1236,8 @@ def _project_cli_activity_summary(
             else:
                 model_val = str(details.get('model') or '')
                 lvl_raw = str(details.get('level') or '')
-                lvl_lbl = (
-                    'Everyday'
-                    if lvl_raw == 'everyday'
-                    else ('Careful' if lvl_raw == 'careful' else ('Custom model' if lvl_raw == 'custom' else lvl_raw.title()))
-                )
+                lvl_lbl = _assistant_chat_level_label(lvl_raw)
+                lvl_reds = entry_map.get((entry.entry_id, 'details.level'), [])
                 for outcome_str in (
                     'regenerated reply',
                     'assistant reply',
@@ -1265,6 +1262,18 @@ def _project_cli_activity_summary(
                         entry_map=entry_map,
                     )
                     if matched is not None:
+                        if lvl_reds:
+                            marker = f'”: {outcome_str} ('
+                            pos = summary_text.find(marker)
+                            lvl_start = pos + len(marker) if pos >= 0 else -1
+                            lvl_end = lvl_start + len(lvl_lbl) if lvl_start >= 0 else -1
+                            if lvl_start >= 0 and summary_text[lvl_start:lvl_end] == lvl_lbl:
+                                matched = [
+                                    *matched,
+                                    *(_project_redaction(item, lvl_start, lvl_end) for item in lvl_reds),
+                                ]
+                            else:
+                                return [_project_redaction(item, 0, len(summary_text)) for item in meta_reds]
                         return matched
         # Fail closed on custom/unmappable chat summaries when redacted metadata fields may appear in summary.
         return [_project_redaction(item, 0, len(summary_text)) for item in meta_reds]
@@ -1839,6 +1848,8 @@ def _entry_summary_segments(
         'agent_policy_refusal',
         'policy_override_recorded',
         'policy_override_revoked',
+        'assistant_chat_user_turn',
+        'assistant_chat_assistant_turn',
     ):
         details = entry.details
         matched_proj: list[ActiveRedaction] | None = _project_cli_activity_summary(
@@ -1854,6 +1865,8 @@ def _entry_summary_segments(
                 'agent_policy_refusal',
                 'policy_override_recorded',
                 'policy_override_revoked',
+                'assistant_chat_user_turn',
+                'assistant_chat_assistant_turn',
             )
             or (isinstance(details.get('cli_command'), str) and bool(details.get('cli_command')))
         )
@@ -2540,30 +2553,99 @@ def _assistant_chat_turn_status_segments(
     return [RedactedSegment(kind='text', text=f'{prefix}: '), *reason_segs]
 
 
-def _assistant_chat_branch_notes(turn: dict[str, Any]) -> list[str]:
-    notes: list[str] = []
+def _assistant_chat_level_label(level: str) -> str:
+    raw = str(level or '').strip().lower()
+    if raw == 'everyday':
+        return 'Everyday'
+    if raw == 'careful':
+        return 'Careful'
+    if raw == 'custom':
+        return 'Custom model'
+    return str(level or '').title()
+
+
+def _dedupe_active_redactions(items: Sequence[ActiveRedaction]) -> list[ActiveRedaction]:
+    seen: set[str] = set()
+    out: list[ActiveRedaction] = []
+    for item in items:
+        if item.redaction_id not in seen:
+            seen.add(item.redaction_id)
+            out.append(item)
+    return out
+
+
+def _assistant_chat_branch_note_segments(
+    turn: dict[str, Any],
+    *,
+    entry_redactions: dict[tuple[str, str], list[ActiveRedaction]],
+    turn_id_redactions_by_tid: Mapping[str, list[ActiveRedaction]],
+    withheld_turn_ids: set[str],
+) -> list[RedactedSegment]:
+    eid = str(turn.get('entry_id') or '')
+    note_parts: list[list[RedactedSegment]] = []
+
+    def _ref_segments(field_name: str, raw_ref: str) -> list[RedactedSegment]:
+        if raw_ref in withheld_turn_ids:
+            return [RedactedSegment(kind='text', text='withheld turn')]
+        combined = _dedupe_active_redactions([
+            *entry_redactions.get((eid, field_name), []),
+            *turn_id_redactions_by_tid.get(raw_ref, []),
+        ])
+        if not combined:
+            return [RedactedSegment(kind='text', text=raw_ref)]
+        segs, _ = apply_redactions_to_segments(raw_ref, combined)
+        return segs
+
     if turn.get('replaces_turn_id'):
+        raw_ref = str(turn['replaces_turn_id'])
         idx = turn.get('replaces_turn_index')
         seq = turn.get('replaces_seq')
-        if idx is not None and seq is not None:
-            notes.append(f'Edited and resent (replaces Turn {idx}, entry #{seq}, {turn["replaces_turn_id"]})')
-        else:
-            notes.append(f'Edited and resent (replaces {turn["replaces_turn_id"]})')
+        prefix = (
+            f'Edited and resent (replaces Turn {idx}, entry #{seq}, '
+            if idx is not None and seq is not None
+            else 'Edited and resent (replaces '
+        )
+        note_parts.append([
+            RedactedSegment(kind='text', text=prefix),
+            *_ref_segments('details.replaces_turn_id', raw_ref),
+            RedactedSegment(kind='text', text=')'),
+        ])
     if turn.get('regenerates_turn_id'):
+        raw_ref = str(turn['regenerates_turn_id'])
         idx = turn.get('regenerates_turn_index')
         seq = turn.get('regenerates_seq')
-        if idx is not None and seq is not None:
-            notes.append(f'Regenerated response (alternative to Turn {idx}, entry #{seq}, {turn["regenerates_turn_id"]})')
-        else:
-            notes.append(f'Regenerated response (alternative to {turn["regenerates_turn_id"]})')
+        prefix = (
+            f'Regenerated response (alternative to Turn {idx}, entry #{seq}, '
+            if idx is not None and seq is not None
+            else 'Regenerated response (alternative to '
+        )
+        note_parts.append([
+            RedactedSegment(kind='text', text=prefix),
+            *_ref_segments('details.regenerates_turn_id', raw_ref),
+            RedactedSegment(kind='text', text=')'),
+        ])
     if turn.get('parent_turn_id'):
+        raw_ref = str(turn['parent_turn_id'])
         p_idx = turn.get('parent_turn_index')
         p_seq = turn.get('parent_seq')
         if p_idx is not None and p_seq is not None:
-            notes.append(f'Follows Turn {p_idx} (entry #{p_seq}, {turn["parent_turn_id"]})')
+            note_parts.append([
+                RedactedSegment(kind='text', text=f'Follows Turn {p_idx} (entry #{p_seq}, '),
+                *_ref_segments('details.parent_turn_id', raw_ref),
+                RedactedSegment(kind='text', text=')'),
+            ])
         else:
-            notes.append(f'Follows {turn["parent_turn_id"]}')
-    return notes
+            note_parts.append([
+                RedactedSegment(kind='text', text='Follows '),
+                *_ref_segments('details.parent_turn_id', raw_ref),
+            ])
+
+    combined_segs: list[RedactedSegment] = []
+    for i, part in enumerate(note_parts):
+        if i > 0:
+            combined_segs.append(RedactedSegment(kind='text', text='; '))
+        combined_segs.extend(part)
+    return combined_segs
 
 
 def _assistant_chat_outgoing_note(turn: dict[str, Any]) -> str:
@@ -2625,12 +2707,59 @@ def _visible_chat_title_segments(
         return withhold_notice, [RedactedSegment(kind='text', text=withhold_notice)]
     latest_turn = unredacted_turns[-1]
     raw_title = str(latest_turn.get('chat_title') or chat.get('title') or chat.get('chat_id') or '')
-    segs, _ = apply_redactions_to_segments(
-        raw_title,
-        entry_redactions.get((latest_turn['entry_id'], 'details.chat_title'), []),
-    )
+    title_reds: list[ActiveRedaction] = []
+    for t in unredacted_turns:
+        t_title = str(t.get('chat_title') or '')
+        if t_title == raw_title:
+            title_reds.extend(entry_redactions.get((str(t['entry_id']), 'details.chat_title'), []))
+    segs, _ = apply_redactions_to_segments(raw_title, _dedupe_active_redactions(title_reds))
     text = _segments_to_text(segs) or raw_title
     return text, segs
+
+
+def _visible_chat_id_display(
+    chat: dict[str, Any],
+    *,
+    entry_redactions: dict[tuple[str, str], list[ActiveRedaction]],
+    redacted_entry_ids: Mapping[str, list[str]] | None,
+) -> tuple[str, list[RedactedSegment], bool]:
+    """Apply any active ``details.chat_id`` redactions across non-withheld turns to the chat header ID."""
+    raw_chat_id = str(chat.get('chat_id') or '')
+    reds: list[ActiveRedaction] = []
+    for t in chat.get('all_turns') or []:
+        eid = str(t.get('entry_id') or '')
+        if redacted_entry_ids is not None and eid in redacted_entry_ids:
+            continue
+        reds.extend(entry_redactions.get((eid, 'details.chat_id'), []))
+    deduped = _dedupe_active_redactions(reds)
+    if deduped:
+        segs, applied = apply_redactions_to_segments(raw_chat_id, deduped)
+        if applied:
+            return _segments_to_text(segs), segs, True
+    return raw_chat_id, [RedactedSegment(kind='text', text=raw_chat_id)], False
+
+
+def _chat_turn_id_redaction_context(
+    chat: dict[str, Any],
+    *,
+    entry_redactions: dict[tuple[str, str], list[ActiveRedaction]],
+    redacted_entry_ids: Mapping[str, list[str]] | None,
+) -> tuple[dict[str, list[ActiveRedaction]], set[str]]:
+    """Map each turn ID to its own ``details.turn_id`` redactions and identify hash-only withheld turn IDs."""
+    by_tid: dict[str, list[ActiveRedaction]] = {}
+    withheld_tids: set[str] = set()
+    for t in chat.get('all_turns') or []:
+        eid = str(t.get('entry_id') or '')
+        tid = str(t.get('turn_id') or '')
+        if not tid:
+            continue
+        if redacted_entry_ids is not None and eid in redacted_entry_ids:
+            withheld_tids.add(tid)
+            continue
+        reds = entry_redactions.get((eid, 'details.turn_id'), [])
+        if reds:
+            by_tid[tid] = _dedupe_active_redactions([*by_tid.get(tid, []), *reds])
+    return by_tid, withheld_tids
 
 
 def _visible_chat_header_metadata(
@@ -2714,6 +2843,30 @@ def _render_markdown_assistant_chat(
         ])
         return
 
+    all_turns_list = list(chat.get('all_turns') or [])
+    all_turns_withheld = bool(
+        redacted_entry_ids is not None
+        and all_turns_list
+        and all(str(t['entry_id']) in redacted_entry_ids for t in all_turns_list)
+    )
+    if all_turns_withheld:
+        out.extend([
+            f'{h_chat} Project chat {index} ({scope_label}) — Withheld',
+            '',
+            f'- **Status:** {withhold_notice}',
+            '',
+        ])
+        for turn in turns:
+            eid = str(turn['entry_id'])
+            out.extend([
+                f'{h_turn} Turn {turn["turn_index"]} (Entry #{turn["seq"]}) — Withheld',
+                '',
+                f'- **Entry ID:** {_md_code_span(eid)}',
+                f'- **Status:** {withhold_notice}',
+                '',
+            ])
+        return
+
     chat_title, _title_segs = _visible_chat_title_segments(
         chat,
         entry_redactions=entry_redactions,
@@ -2721,7 +2874,18 @@ def _render_markdown_assistant_chat(
         withhold_content=withhold_content,
         withhold_notice=withhold_notice,
     )
+    chat_id_text, _chat_id_segs, chat_id_red = _visible_chat_id_display(
+        chat,
+        entry_redactions=entry_redactions,
+        redacted_entry_ids=redacted_entry_ids,
+    )
+    chat_id_md = _md_inline(chat_id_text) if chat_id_red else _md_code_span(chat_id_text)
     hdr_providers, hdr_models, hdr_versions = _visible_chat_header_metadata(
+        chat,
+        entry_redactions=entry_redactions,
+        redacted_entry_ids=redacted_entry_ids,
+    )
+    turn_id_redactions_by_tid, withheld_turn_ids = _chat_turn_id_redaction_context(
         chat,
         entry_redactions=entry_redactions,
         redacted_entry_ids=redacted_entry_ids,
@@ -2733,7 +2897,7 @@ def _render_markdown_assistant_chat(
     out.extend([
         f'{h_chat} Project chat {index}: {_md_inline(chat_title)} ({scope_label})',
         '',
-        f'- **Assistant chat ID:** {_md_code_span(chat["chat_id"])}',
+        f'- **Assistant chat ID:** {chat_id_md}',
         f'- **Recorded turns:** {chat["total_turns"]} total ({chat["latest_path_turn_count"]} on latest path, '
         f'{chat["edit_branch_count"]} edited prompt(s), {chat["regenerate_branch_count"]} regenerated reply/ies, '
         f'{chat["interrupted_or_failed_count"]} stopped/failed/interrupted)',
@@ -2781,22 +2945,41 @@ def _render_markdown_assistant_chat(
             str(turn['instruction_version']),
             entry_redactions,
         )
-        speaker = f'{cleaned_author} prompt' if is_user else f'Assistant reply ({turn["level_label"]}, {model_text})'
+        tid_text, _tid_segs, tid_red = _turn_field_display(
+            eid,
+            'details.turn_id',
+            str(turn['turn_id']),
+            entry_redactions,
+        )
+        level_text, _level_segs, _level_red = _turn_field_display(
+            eid,
+            'details.level',
+            str(turn.get('level') or ''),
+            entry_redactions,
+            unredacted_formatter=_assistant_chat_level_label,
+        )
+        speaker = f'{cleaned_author} prompt' if is_user else f'Assistant reply ({level_text}, {model_text})'
         branch_tag = 'Latest path' if turn.get('on_latest_path') else 'Earlier branch'
         model_md_val = _md_inline(model_text) if model_red else _md_code_span(model_text)
         ver_md_val = _md_inline(ver_text) if ver_red else _md_code_span(ver_text)
+        tid_md_val = _md_inline(tid_text) if tid_red else _md_code_span(tid_text)
         out.extend([
             f'{h_turn} Turn {turn["turn_index"]} (Entry #{turn["seq"]}) — {_md_inline(speaker)} [{branch_tag}]',
             '',
             f'- **Recorded (UTC):** {_md_inline(turn["timestamp"])}',
-            f'- **Turn ID / Entry ID:** {_md_code_span(turn["turn_id"])} / {_md_code_span(eid)}',
+            f'- **Turn ID / Entry ID:** {tid_md_val} / {_md_code_span(eid)}',
             f'- **Provider / model / level:** {_md_inline(prov_text)} · '
-            f'{model_md_val} · {_md_inline(turn["level_label"])}',
+            f'{model_md_val} · {_md_inline(level_text)}',
             f'- **Instruction version:** {ver_md_val}',
         ])
-        branch_notes = _assistant_chat_branch_notes(turn)
-        if branch_notes:
-            out.append(f'- **Branch reference:** {_md_inline("; ".join(branch_notes))}')
+        branch_segs = _assistant_chat_branch_note_segments(
+            turn,
+            entry_redactions=entry_redactions,
+            turn_id_redactions_by_tid=turn_id_redactions_by_tid,
+            withheld_turn_ids=withheld_turn_ids,
+        )
+        if branch_segs:
+            out.append(f'- **Branch reference:** {_md_inline(_segments_to_text(branch_segs))}')
         status_segs = _assistant_chat_turn_status_segments(turn, entry_redactions)
         out.append(f'- **Outcome:** {_md_inline(_segments_to_text(status_segs))}')
         og_note = _assistant_chat_outgoing_note(turn)
@@ -2856,6 +3039,33 @@ def _render_html_assistant_chat(
             '</article></li>'
         )
 
+    all_turns_list = list(chat.get('all_turns') or [])
+    all_turns_withheld = bool(
+        redacted_entry_ids is not None
+        and all_turns_list
+        and all(str(t['entry_id']) in redacted_entry_ids for t in all_turns_list)
+    )
+    if all_turns_withheld:
+        withheld_items: list[str] = []
+        for turn in turns:
+            eid = str(turn['entry_id'])
+            turn_anchor = f'{chat_anchor}-turn-{turn["turn_index"]}'
+            turn_heading_id = f'{turn_anchor}-heading'
+            withheld_items.append(
+                f'<li id="{_esc(turn_anchor)}"><article class="turn-card" aria-labelledby="{_esc(turn_heading_id)}">'
+                f'<{turn_tag} id="{_esc(turn_heading_id)}">Turn {turn["turn_index"]} (Entry #{turn["seq"]}) — Withheld</{turn_tag}>'
+                + _html_dl([('Entry ID', _html_code(eid))])
+                + f'<p class="withheld-box">{_esc(withhold_notice)}</p>'
+                '</article></li>'
+            )
+        return (
+            f'<li id="{_esc(chat_anchor)}"><article class="conversation-card" aria-labelledby="{_esc(heading_id)}">'
+            f'<{chat_tag} id="{_esc(heading_id)}">Project chat {index} ({_esc(scope_label)}) — Withheld</{chat_tag}>'
+            f'<p class="withheld-box">{_esc(withhold_notice)}</p>'
+            f'<ol class="turn-list">{"".join(withheld_items)}</ol>'
+            '</article></li>'
+        )
+
     _chat_title_text, title_segs = _visible_chat_title_segments(
         chat,
         entry_redactions=entry_redactions,
@@ -2863,7 +3073,17 @@ def _render_html_assistant_chat(
         withhold_content=withhold_content,
         withhold_notice=withhold_notice,
     )
+    chat_id_text, chat_id_segs, chat_id_red = _visible_chat_id_display(
+        chat,
+        entry_redactions=entry_redactions,
+        redacted_entry_ids=redacted_entry_ids,
+    )
     hdr_providers, hdr_models, hdr_versions = _visible_chat_header_metadata(
+        chat,
+        entry_redactions=entry_redactions,
+        redacted_entry_ids=redacted_entry_ids,
+    )
+    turn_id_redactions_by_tid, withheld_turn_ids = _chat_turn_id_redaction_context(
         chat,
         entry_redactions=entry_redactions,
         redacted_entry_ids=redacted_entry_ids,
@@ -2880,8 +3100,9 @@ def _render_html_assistant_chat(
         ', '.join(_html_segments(segs).html if red else _html_code(text).html for text, segs, red in hdr_versions)
         or 'withheld'
     )
+    chat_id_cell: str | _TrustedHtml = _html_segments(chat_id_segs) if chat_id_red else _html_code(chat_id_text)
     meta_pairs: list[tuple[str, str | _TrustedHtml]] = [
-        ('Assistant chat ID', _html_code(chat['chat_id'])),
+        ('Assistant chat ID', chat_id_cell),
         (
             'Recorded turns',
             f'{chat["total_turns"]} total ({chat["latest_path_turn_count"]} on latest path, '
@@ -2943,11 +3164,25 @@ def _render_html_assistant_chat(
             str(turn['instruction_version']),
             entry_redactions,
         )
+        tid_text, tid_segs, tid_red = _turn_field_display(
+            eid,
+            'details.turn_id',
+            str(turn['turn_id']),
+            entry_redactions,
+        )
+        level_text, level_segs, level_red = _turn_field_display(
+            eid,
+            'details.level',
+            str(turn.get('level') or ''),
+            entry_redactions,
+            unredacted_formatter=_assistant_chat_level_label,
+        )
+        level_cell_html = _html_segments(level_segs).html if level_red else _esc(level_text)
         if is_user:
             speaker_html = _esc(f'{cleaned_author} prompt')
         else:
             model_heading_html = _html_segments(model_segs).html if model_red else _esc(model_text)
-            speaker_html = f'Assistant reply ({_esc(turn["level_label"])}, {model_heading_html})'
+            speaker_html = f'Assistant reply ({level_cell_html}, {model_heading_html})'
         branch_tag = 'Latest path' if turn.get('on_latest_path') else 'Earlier branch'
         role_cls = 'turn-user' if is_user else 'turn-assistant'
         role_attr = 'user' if is_user else 'assistant'
@@ -2958,18 +3193,24 @@ def _render_html_assistant_chat(
         prov_cell_html = _html_segments(prov_segs).html if prov_red else _esc(prov_text)
         model_cell_html = _html_segments(model_segs).html if model_red else _html_code(model_text).html
         ver_cell: str | _TrustedHtml = _html_segments(ver_segs) if ver_red else _html_code(ver_text)
+        tid_cell_html = _html_segments(tid_segs).html if tid_red else _html_code(tid_text).html
         t_pairs: list[tuple[str, str | _TrustedHtml]] = [
             ('Recorded (UTC)', _html_time(turn['timestamp'])),
-            ('Turn / Entry ID', _TrustedHtml(f'{_html_code(turn["turn_id"]).html} / {_html_code(eid).html}')),
+            ('Turn / Entry ID', _TrustedHtml(f'{tid_cell_html} / {_html_code(eid).html}')),
             (
                 'Provider / model / level',
-                _TrustedHtml(f'{prov_cell_html} · {model_cell_html} · {_esc(turn["level_label"])}'),
+                _TrustedHtml(f'{prov_cell_html} · {model_cell_html} · {level_cell_html}'),
             ),
             ('Instruction version', ver_cell),
         ]
-        branch_notes = _assistant_chat_branch_notes(turn)
-        if branch_notes:
-            t_pairs.append(('Branch reference', '; '.join(branch_notes)))
+        branch_segs = _assistant_chat_branch_note_segments(
+            turn,
+            entry_redactions=entry_redactions,
+            turn_id_redactions_by_tid=turn_id_redactions_by_tid,
+            withheld_turn_ids=withheld_turn_ids,
+        )
+        if branch_segs:
+            t_pairs.append(('Branch reference', _html_segments(branch_segs)))
         status_segs = _assistant_chat_turn_status_segments(turn, entry_redactions)
         t_pairs.append(('Outcome', _html_segments(status_segs)))
         og_note = _assistant_chat_outgoing_note(turn)
