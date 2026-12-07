@@ -18,7 +18,7 @@ Agent skills (Antigravity, Codex, Claude Code) / Agent CLI / Reading Room UI
  optional review → proposals / eligible provisional corrections
 ```
 
-`src/book_library` owns the service, storage, extraction, attribution, citations, intake worker, paid-request accounting, per-source AI permissions, Project work records, and the zero-dependency Agent CLI checkpoint (`agent_checkpoint.py`, `agent_cli.py`, `ai_policy.py`). `frontend` owns the React/TypeScript interface. FastAPI serves the built assets and typed page APIs on loopback. Skills orchestrate acquisition and research through the same CLI/service boundary rather than maintaining another index or running an MCP server.
+`src/book_library` owns the service, storage, extraction, attribution, citations, intake worker, paid-request accounting, per-source AI permissions, Project work records, and the zero-dependency Agent CLI and in-app pointer-only checkpoint (`agent_checkpoint.py`, `agent_cli.py`, `ai_policy.py`, `passage_pointers.py`). `frontend` owns the React/TypeScript interface. FastAPI serves the built assets and typed page APIs on loopback. Skills orchestrate acquisition and research through the same CLI/service boundary rather than maintaining another index or running an MCP server.
 
 Original book packages are immutable inputs. Durable records under the selected library's `.library` are separate from derived text/index generations. A writer lock serializes publication of durable changes; completed index generations publish atomically. Review proposals, saved corrections, personal verification, and usage history have distinct meanings. Read the [glossary](../GLOSSARY.md) and [architectural decisions](adr/0001-source-structure-overlay.md) before changing those relationships.
 
