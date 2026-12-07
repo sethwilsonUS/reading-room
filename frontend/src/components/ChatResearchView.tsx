@@ -169,6 +169,23 @@ type ZoteroScope = 'work' | 'section' | 'unit' | 'selection' | 'passage';
 function resolvePointerZoteroTarget(
   ptr: ChatPassagePointer,
 ): { targetId: string; scope: ZoteroScope } | null {
+  switch (ptr.target_kind) {
+    case 'selection':
+      if (ptr.selection_id) return { targetId: ptr.selection_id, scope: 'selection' };
+      break;
+    case 'passage':
+      if (ptr.passage_id) return { targetId: ptr.passage_id, scope: 'passage' };
+      break;
+    case 'unit':
+      if (ptr.unit_id) return { targetId: ptr.unit_id, scope: 'unit' };
+      break;
+    case 'section':
+      if (ptr.section_id) return { targetId: ptr.section_id, scope: 'section' };
+      break;
+    case 'work':
+      if (ptr.work_id) return { targetId: ptr.work_id, scope: 'work' };
+      break;
+  }
   if (ptr.selection_id) return { targetId: ptr.selection_id, scope: 'selection' };
   if (ptr.passage_id) return { targetId: ptr.passage_id, scope: 'passage' };
   if (ptr.unit_id) return { targetId: ptr.unit_id, scope: 'unit' };
@@ -191,6 +208,7 @@ export function ChatZoteroAction({
   targetId,
   scope,
   segmentId,
+  suppliedLocator,
   sourceLabel,
   announceStatus,
   showAlwaysDownload = false,
@@ -198,11 +216,13 @@ export function ChatZoteroAction({
   targetId: string;
   scope: ZoteroScope;
   segmentId?: string | null;
+  suppliedLocator?: string | null;
   sourceLabel: string;
   announceStatus?: (message: string) => void;
   showAlwaysDownload?: boolean;
 }) {
-  const entityKey = `${targetId}:${scope}:${segmentId ?? ''}`;
+  const trimmedLocator = suppliedLocator?.trim() || '';
+  const entityKey = `${targetId}:${scope}:${segmentId ?? ''}:${trimmedLocator}`;
   const [busyState, setBusyState] = useState<{ key: string; action: 'send' | 'download' } | null>(
     null,
   );
@@ -238,6 +258,7 @@ export function ChatZoteroAction({
   const payload: Fields = {
     scope,
     ...(segmentId ? { segment: segmentId } : {}),
+    ...(trimmedLocator ? { locator_type: 'section', locator_value: trimmedLocator } : {}),
   };
 
   async function handleSend() {
@@ -772,8 +793,15 @@ export function ChatSuggestedSelections({
                     Local only — previewed on this computer only (never sent to AI)
                   </span>
                 )}
-                {sugg.work_record_seq !== null && (
-                  <span className="chat-research-badge">Work record #{sugg.work_record_seq}</span>
+                {(sugg.status === 'pending'
+                  ? (sugg.suggestion_work_record_seq ?? sugg.work_record_seq)
+                  : sugg.decision_work_record_seq) !== null && (
+                  <span className="chat-research-badge">
+                    Work record #
+                    {sugg.status === 'pending'
+                      ? (sugg.suggestion_work_record_seq ?? sugg.work_record_seq)
+                      : sugg.decision_work_record_seq}
+                  </span>
                 )}
               </div>
 
@@ -936,8 +964,8 @@ export function ChatSuggestedSelections({
                 <div className="chat-suggestion-outcome">
                   <p className="hint">
                     Dismissed by author — no Selection was created.
-                    {sugg.work_record_seq !== null &&
-                      ` Recorded in project work record (#${sugg.work_record_seq}).`}
+                    {sugg.decision_work_record_seq !== null &&
+                      ` Recorded in project work record (#${sugg.decision_work_record_seq}).`}
                     {sugg.dismiss_reason ? ` Reason: ${sugg.dismiss_reason}` : ''}
                   </p>
                   <div className="chat-suggestion-actions">
@@ -1102,25 +1130,81 @@ export function ChatCitationDrafts({
                 </div>
               )}
 
-              {draft.components.length > 0 && (
-                <details className="chat-citation-components">
-                  <summary>Component citations ({draft.components.length})</summary>
-                  <ul>
-                    {draft.components.map((comp, cIdx) => (
-                      <li key={comp.citation_id || cIdx}>
-                        {comp.full_note && <p>{comp.full_note}</p>}
-                        {comp.warnings.length > 0 && (
-                          <ul className="chat-warning-list">
-                            {comp.warnings.map((cw, cwIdx) => (
-                              <li key={cwIdx}>{cw}</li>
-                            ))}
-                          </ul>
-                        )}
-                      </li>
-                    ))}
-                  </ul>
-                </details>
-              )}
+              {draft.components.length > 0 &&
+                (() => {
+                  const totalComponents = Math.max(
+                    draft.total_component_count,
+                    draft.components.length,
+                  );
+                  const isTruncated =
+                    draft.components_truncated || totalComponents > draft.components.length;
+                  return (
+                    <details className="chat-citation-components">
+                      <summary>
+                        {isTruncated
+                          ? `Component citations (${draft.components.length} of ${totalComponents} shown)`
+                          : `Component citations (${draft.components.length})`}
+                      </summary>
+                      {isTruncated && (
+                        <p className="hint">
+                          Showing the first {draft.components.length} of {totalComponents} component
+                          citations.{' '}
+                          {localCiteUrl
+                            ? 'Use Open full citation to inspect all component citations.'
+                            : 'Open the full citation view to inspect all component citations.'}
+                        </p>
+                      )}
+                      <ul className="chat-citation-component-list">
+                        {draft.components.map((comp, cIdx) => (
+                          <li
+                            key={comp.citation_id || cIdx}
+                            className="chat-citation-component-item"
+                          >
+                            <dl className="chat-citation-fields">
+                              {comp.full_note && (
+                                <>
+                                  <dt>Full note</dt>
+                                  <dd>{comp.full_note}</dd>
+                                </>
+                              )}
+                              {comp.short_note && (
+                                <>
+                                  <dt>Short note</dt>
+                                  <dd>{comp.short_note}</dd>
+                                </>
+                              )}
+                              {comp.bibliography && (
+                                <>
+                                  <dt>Bibliography</dt>
+                                  <dd>{comp.bibliography}</dd>
+                                </>
+                              )}
+                            </dl>
+                            {comp.missing_fields.length > 0 && (
+                              <p className="chat-citation-review-line">
+                                <strong>Missing fields to verify:</strong>{' '}
+                                {comp.missing_fields.join(', ')}
+                              </p>
+                            )}
+                            {comp.review_fields.length > 0 && (
+                              <p className="chat-citation-review-line">
+                                <strong>Candidate fields to double-check:</strong>{' '}
+                                {comp.review_fields.join(', ')}
+                              </p>
+                            )}
+                            {comp.warnings.length > 0 && (
+                              <ul className="chat-warning-list">
+                                {comp.warnings.map((cw, cwIdx) => (
+                                  <li key={cwIdx}>{cw}</li>
+                                ))}
+                              </ul>
+                            )}
+                          </li>
+                        ))}
+                      </ul>
+                    </details>
+                  );
+                })()}
 
               <div className="chat-citation-actions">
                 {localCiteUrl && (
@@ -1144,6 +1228,7 @@ export function ChatCitationDrafts({
                     targetId={draft.target_id}
                     scope={zoteroScope}
                     segmentId={draft.segment_id}
+                    suppliedLocator={draft.supplied_locator}
                     sourceLabel={sourceLabel}
                     announceStatus={announceStatus}
                     showAlwaysDownload

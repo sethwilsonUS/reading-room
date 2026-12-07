@@ -954,6 +954,7 @@ def _serialize_continuation_row(
     row: sqlite3.Row,
     *,
     resolved_cache: dict[str, dict[str, Any]] | None = None,
+    preview_cache: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     from .research_tools import format_step_cap_decision, resolve_turn_passage_pointers
     from .step_cap import ToolStepCap
@@ -1025,6 +1026,7 @@ def _serialize_continuation_row(
                         'decided_at': None,
                     },
                     resolved_cache=resolved_cache,
+                    preview_cache=preview_cache,
                 )
             )
     level = str(row['level'])
@@ -1060,6 +1062,7 @@ def _load_pending_continuation_ro(
     home_kind: str,
     project_id: str | None = None,
     resolved_cache: dict[str, dict[str, Any]] | None = None,
+    preview_cache: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any] | None, sqlite3.Row | None]:
     has_table = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chat_continuations'"
@@ -1078,7 +1081,15 @@ def _load_pending_continuation_ro(
         ).fetchone()
     if row is None:
         return None, None
-    return _serialize_continuation_row(lib, row, resolved_cache=resolved_cache), row
+    return (
+        _serialize_continuation_row(
+            lib,
+            row,
+            resolved_cache=resolved_cache,
+            preview_cache=preview_cache,
+        ),
+        row,
+    )
 
 
 def _lookup_continue_receipt_ro(
@@ -1390,6 +1401,7 @@ def _serialize_suggestion_mapping(
     raw: Mapping[str, Any],
     *,
     resolved_cache: dict[str, dict[str, Any]] | None = None,
+    preview_cache: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Serialize one suggested-selection record with live local preview (localhost UI only)."""
     from urllib.parse import quote
@@ -1421,23 +1433,35 @@ def _serialize_suggestion_mapping(
     }
     if lib is not None and unit_id and source_ranges:
         try:
-            preview = unit_citations.preview_selection_ranges(lib, unit_id, list(source_ranges))
+            preview = unit_citations.preview_selection_ranges(
+                lib,
+                unit_id,
+                list(source_ranges),
+                preview_cache=preview_cache,
+            )
         except Exception as exc:
             preview = {**preview, 'available': False, 'error': str(exc)}
 
     live_perm = str(raw.get('source_permission') or 'local_only')
     if lib is not None and work_id:
-        try:
-            perm_info = lib.ai_permission(work_id)
-            cand_perm = (
-                str(perm_info.get('permission') or '')
-                if isinstance(perm_info, Mapping)
-                else str(perm_info or '')
-            )
-            if cand_perm in ('local_only', 'external_allowed'):
-                live_perm = cand_perm
-        except Exception:
-            pass
+        perm_cache = preview_cache.setdefault('permissions', {}) if preview_cache is not None else None
+        cached_perm = perm_cache.get(work_id) if perm_cache is not None else None
+        if cached_perm in ('local_only', 'external_allowed'):
+            live_perm = cached_perm
+        else:
+            try:
+                perm_info = lib.ai_permission(work_id)
+                cand_perm = (
+                    str(perm_info.get('permission') or '')
+                    if isinstance(perm_info, Mapping)
+                    else str(perm_info or '')
+                )
+                if cand_perm in ('local_only', 'external_allowed'):
+                    live_perm = cand_perm
+                    if perm_cache is not None:
+                        perm_cache[work_id] = cand_perm
+            except Exception:
+                pass
     if live_perm not in ('local_only', 'external_allowed'):
         live_perm = 'local_only'
 
@@ -1486,16 +1510,34 @@ def _serialize_suggestion_mapping(
     selection_url = f'/selections/{quote(sel_id, safe="")}' if sel_id else None
     citation_url = f'/cite/selection/{quote(sel_id, safe="")}' if sel_id else None
     provenance_label = SELECTION_SUGGESTED_ACCEPTED_PROVENANCE if status == 'confirmed' else None
-    wr_entry_id = (
+    sugg_wr_entry_id = (
+        str(raw['suggestion_work_record_entry_id'])
+        if raw.get('suggestion_work_record_entry_id')
+        else None
+    )
+    sugg_wr_seq = (
+        int(raw['suggestion_work_record_seq'])
+        if raw.get('suggestion_work_record_seq') is not None
+        else None
+    )
+    dec_wr_entry_id = (
         str(raw['decision_work_record_entry_id'])
         if raw.get('decision_work_record_entry_id')
-        else (str(raw['suggestion_work_record_entry_id']) if raw.get('suggestion_work_record_entry_id') else None)
+        else None
     )
-    wr_seq = (
+    dec_wr_seq = (
         int(raw['decision_work_record_seq'])
         if raw.get('decision_work_record_seq') is not None
-        else (int(raw['suggestion_work_record_seq']) if raw.get('suggestion_work_record_seq') is not None else None)
+        else None
     )
+    # Keep decision-time vs suggestion-time work-record metadata distinct: once decided,
+    # work_record_entry_id/work_record_seq reflect ONLY whether a decision entry was written.
+    if status == 'pending':
+        wr_entry_id = sugg_wr_entry_id
+        wr_seq = sugg_wr_seq
+    else:
+        wr_entry_id = dec_wr_entry_id
+        wr_seq = dec_wr_seq
 
     return {
         'id': str(raw['id']),
@@ -1530,6 +1572,10 @@ def _serialize_suggestion_mapping(
         'citation_url': citation_url,
         'provenance': provenance_label,
         'dismiss_reason': str(raw['dismiss_reason']) if raw.get('dismiss_reason') else None,
+        'suggestion_work_record_entry_id': sugg_wr_entry_id,
+        'suggestion_work_record_seq': sugg_wr_seq,
+        'decision_work_record_entry_id': dec_wr_entry_id,
+        'decision_work_record_seq': dec_wr_seq,
         'work_record_entry_id': wr_entry_id,
         'work_record_seq': wr_seq,
         'created_at': str(raw.get('created_at') or ''),
@@ -1542,6 +1588,7 @@ def _serialize_suggestion_row(
     row: sqlite3.Row,
     *,
     resolved_cache: dict[str, dict[str, Any]] | None = None,
+    preview_cache: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     raw_ranges = _parse_optional_json_list(row['source_ranges_json'], 'suggested selection source_ranges')
     return _serialize_suggestion_mapping(
@@ -1588,6 +1635,7 @@ def _serialize_suggestion_row(
             'decided_at': str(row['decided_at']) if row['decided_at'] is not None else None,
         },
         resolved_cache=resolved_cache,
+        preview_cache=preview_cache,
     )
 
 
@@ -1596,6 +1644,7 @@ def _serialize_turn_row(
     *,
     lib: Any = None,
     resolved_cache: dict[str, dict[str, Any]] | None = None,
+    preview_cache: dict[str, Any] | None = None,
     suggestion_rows: list[sqlite3.Row] | None = None,
 ) -> dict[str, Any]:
     from .research_tools import resolve_turn_passage_pointers
@@ -1619,7 +1668,12 @@ def _serialize_turn_row(
         else []
     )
     suggested_selections = [
-        _serialize_suggestion_row(lib, srow, resolved_cache=resolved_cache)
+        _serialize_suggestion_row(
+            lib,
+            srow,
+            resolved_cache=resolved_cache,
+            preview_cache=preview_cache,
+        )
         for srow in (suggestion_rows or [])
     ]
     content = str(row['content'])
@@ -1705,8 +1759,14 @@ def get_private_chat(lib: Any, chat_id: str) -> dict[str, Any]:
             turn_rows = _select_private_turn_rows_ro(conn, clean_id)
             suggestions_by_turn = _load_chat_suggestions_by_turn_ro(conn, clean_id)
             shared_ptr_cache: dict[str, dict[str, Any]] = {}
+            shared_preview_cache: dict[str, Any] = {}
             pending_cont, _ = _load_pending_continuation_ro(
-                lib, conn, clean_id, home_kind='private', resolved_cache=shared_ptr_cache
+                lib,
+                conn,
+                clean_id,
+                home_kind='private',
+                resolved_cache=shared_ptr_cache,
+                preview_cache=shared_preview_cache,
             )
     except PrivateChatNotFoundError:
         raise
@@ -1717,6 +1777,7 @@ def get_private_chat(lib: Any, chat_id: str) -> dict[str, Any]:
             row,
             lib=lib,
             resolved_cache=shared_ptr_cache,
+            preview_cache=shared_preview_cache,
             suggestion_rows=suggestions_by_turn.get(str(row['id'])),
         )
         for row in turn_rows
@@ -5399,12 +5460,24 @@ def confirm_chat_selection_suggestion(
 
     with writer(lib.state):
         if cleaned_pid is not None:
+            from ..work_records import _preflight_project_activity_locked, work_record_store
+
             proj_live = get_project(lib, cleaned_pid)
             if proj_live.get('archived'):
                 raise PrivateChatConflictError(
                     'This project is archived. Restore the project before confirming suggested selections.',
                     code='project_archived',
                 )
+            # Flush pending governance (including work_record_pending_delete, which acquires
+            # _chat_store_lock to delete recorded chats) BEFORE acquiring _chat_store_lock here.
+            wr_store = work_record_store(lib)
+            _preflight_project_activity_locked(
+                lib,
+                cleaned_pid,
+                wr_store,
+                require_enabled=False,
+                return_disabled=True,
+            )
         with _chat_store_lock(state_dir):
             with _open_chat_db_rw(state_dir) as conn:
                 if cleaned_pid is not None:
@@ -5567,6 +5640,8 @@ def dismiss_chat_selection_suggestion(
     already_decided = False
 
     with writer(lib.state):
+        wr_store_preflight = None
+        decorated_project: dict[str, Any] | None = None
         if cleaned_pid is not None:
             proj_live = get_project(lib, cleaned_pid)
             if proj_live.get('archived'):
@@ -5574,6 +5649,16 @@ def dismiss_chat_selection_suggestion(
                     'This project is archived. Restore the project before dismissing suggested selections.',
                     code='project_archived',
                 )
+            # Flush pending governance (including work_record_pending_delete, which acquires
+            # _chat_store_lock to delete recorded chats) BEFORE acquiring _chat_store_lock here.
+            wr_store_preflight = work_record_store(lib)
+            decorated_project = _preflight_project_activity_locked(
+                lib,
+                cleaned_pid,
+                wr_store_preflight,
+                require_enabled=False,
+                return_disabled=True,
+            )
         with _chat_store_lock(state_dir):
             with _open_chat_db_rw(state_dir) as conn:
                 if cleaned_pid is not None:
@@ -5609,14 +5694,8 @@ def dismiss_chat_selection_suggestion(
                     dec_wr_id: str | None = None
                     dec_wr_seq: int | None = None
                     if cleaned_pid is not None:
-                        wr_store = work_record_store(lib)
-                        decorated = _preflight_project_activity_locked(
-                            lib,
-                            cleaned_pid,
-                            wr_store,
-                            require_enabled=False,
-                            return_disabled=True,
-                        )
+                        wr_store = wr_store_preflight or work_record_store(lib)
+                        decorated = decorated_project
                         if decorated is not None and decorated.get('work_record_enabled'):
                             det_entry_id = stable('wre_sugs_dis', cleaned_pid, clean_sugg_id)
                             existing_entry = next(
@@ -5722,7 +5801,7 @@ def dismiss_chat_selection_suggestion(
             if already_decided
             else (
                 'Dismissed suggested selection and recorded the dismissal in the project work record.'
-                if serialized_sugg.get('work_record_entry_id') and cleaned_pid is not None
+                if serialized_sugg.get('decision_work_record_entry_id') and cleaned_pid is not None
                 else 'Dismissed suggested selection without creating a Selection.'
             )
         ),

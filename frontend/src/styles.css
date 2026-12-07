@@ -6570,6 +6570,21 @@
   .chat-citation-components {
     margin-top: 0.5rem;
   }
+  .chat-citation-component-list {
+    list-style: none;
+    padding-left: 0;
+    margin: 0.5rem 0 0;
+    display: grid;
+    gap: 0.65rem;
+  }
+  .chat-citation-component-item {
+    padding-top: 0.55rem;
+    border-top: 1px solid var(--border);
+  }
+  .chat-citation-component-item:first-child {
+    padding-top: 0;
+    border-top: 0;
+  }
   .chat-suggestion-actions,
   .chat-citation-actions {
     display: flex;

@@ -1041,6 +1041,10 @@ class ChatSelectionSuggestion(Record):
     citation_url: str | None = None
     provenance: str | None = None
     dismiss_reason: str | None = None
+    suggestion_work_record_entry_id: str | None = None
+    suggestion_work_record_seq: int | None = None
+    decision_work_record_entry_id: str | None = None
+    decision_work_record_seq: int | None = None
     work_record_entry_id: str | None = None
     work_record_seq: int | None = None
     created_at: str = ""
@@ -1080,7 +1084,10 @@ class ChatCitationDraft(Record):
     review_fields: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     locator: ChatPassagePointerLocator | None = None
+    supplied_locator: str | None = None
     local_citation_url: str = ""
+    total_component_count: int = 0
+    components_truncated: bool = False
     components: list[ChatCitationDraftComponent] = Field(default_factory=list)
 
 

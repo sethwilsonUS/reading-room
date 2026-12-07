@@ -818,6 +818,7 @@ def _serialize_project_turn_row(
     *,
     lib: Any = None,
     resolved_cache: dict[str, dict[str, Any]] | None = None,
+    preview_cache: dict[str, Any] | None = None,
     suggestion_rows: list[sqlite3.Row] | None = None,
 ) -> dict[str, Any]:
     usage = _parse_optional_json_dict(row['usage_json'], 'turn usage')
@@ -839,7 +840,12 @@ def _serialize_project_turn_row(
         else []
     )
     suggested_selections = [
-        _serialize_suggestion_row(lib, srow, resolved_cache=resolved_cache)
+        _serialize_suggestion_row(
+            lib,
+            srow,
+            resolved_cache=resolved_cache,
+            preview_cache=preview_cache,
+        )
         for srow in (suggestion_rows or [])
     ]
     content = str(row['content'])
@@ -1045,6 +1051,7 @@ def get_project_chat(lib: Any, project_id: str, chat_id: str) -> dict[str, Any]:
             turn_rows = _select_project_turn_rows_ro(conn, clean_chat_id)
             suggestions_by_turn = _load_chat_suggestions_by_turn_ro(conn, clean_chat_id)
             shared_ptr_cache: dict[str, dict[str, Any]] = {}
+            shared_preview_cache: dict[str, Any] = {}
             pending_cont, _ = _load_pending_continuation_ro(
                 lib,
                 conn,
@@ -1052,6 +1059,7 @@ def get_project_chat(lib: Any, project_id: str, chat_id: str) -> dict[str, Any]:
                 home_kind='project',
                 project_id=str(project['id']),
                 resolved_cache=shared_ptr_cache,
+                preview_cache=shared_preview_cache,
             )
     except PrivateChatNotFoundError:
         raise
@@ -1063,6 +1071,7 @@ def get_project_chat(lib: Any, project_id: str, chat_id: str) -> dict[str, Any]:
             r,
             lib=lib,
             resolved_cache=shared_ptr_cache,
+            preview_cache=shared_preview_cache,
             suggestion_rows=suggestions_by_turn.get(str(r['id'])),
         )
         for r in turn_rows

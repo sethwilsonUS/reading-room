@@ -1348,3 +1348,727 @@ def test_step_cap_pause_and_local_only_flip_fails_closed_for_project_selections(
             adapter=provider,
         )
     assert exc_info.value.code == 'local_only_changed_during_pause'
+
+
+# ---------------------------------------------------------------------------
+# 6. Targeted security, concurrency, budget, and provenance regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_draft_citation_strips_source_wording_under_forbid_reading(tmp_path: Path) -> None:
+    """draft_citation on a saved Selection must strip quotation/excerpt/evidence wording from
+    the tool output sent to the provider so forbid_reading cannot be bypassed."""
+    lib, keychain, meta = _setup_research_library(tmp_path)
+    project = lib.create_project(
+        title='No Reading Citation Study',
+        work_record_enabled=True,
+        ai_policy_restrictions={'forbid_reading': True},
+    )
+    ext_coords = unit_citations.resolve_passage_selection_coordinates(
+        lib, passage_id=meta['ext_passage_id']
+    )
+    sel = lib.create_selection(
+        ext_coords['unit_id'], ext_coords['source_ranges'], project_id=project['id']
+    )
+    pchat = create_project_chat(lib, project['id'], title='No reading cite')
+    observed_payload: dict[str, Any] = {}
+
+    def step_1(req: CompletionRequest) -> CompletionResponse:
+        return CompletionResponse(
+            provider='openai',
+            model=req.model,
+            requested_model=req.model,
+            text='',
+            finish_reason='tool_calls',
+            usage=TokenUsage(input_tokens=50, output_tokens=20),
+            tool_calls=(
+                ToolCall(
+                    id='cite_sel_no_read',
+                    name=TOOL_DRAFT_CITATION,
+                    arguments={'selection_id': sel['id'], 'locator': 'chap. 2, sec. 4'},
+                ),
+            ),
+        )
+
+    def step_2(req: CompletionRequest) -> CompletionResponse:
+        observed_payload.update(_last_tool_payload(req))
+        return CompletionResponse(
+            provider='openai',
+            model=req.model,
+            requested_model=req.model,
+            text='Drafted a wording-free Chicago 18 citation for your selection.',
+            finish_reason='stop',
+            usage=TokenUsage(input_tokens=100, output_tokens=20),
+        )
+
+    provider = _ScriptedToolProvider([step_1, step_2], provider_id='openai', available_models={'gpt-6.2-sol'})
+    out = send_project_chat_message(
+        lib, project['id'], pchat['id'], 'Cite my saved selection.', keychain=keychain, adapter=provider
+    )
+    assert out['assistant_turn']['tool_calls'][0]['status'] == 'completed'
+    assert len(out['assistant_turn']['citation_drafts']) == 1
+    draft = out['assistant_turn']['citation_drafts'][0]
+    assert draft['supplied_locator'] == 'chap. 2, sec. 4'
+
+    # Provider payload must contain zero source wording or quotation/evidence fields.
+    serialized = _serialize_requests(provider.received_requests)
+    assert EXTERNAL_PHRASE not in serialized
+    for forbidden_key in ('quotation', 'excerpt', 'segment_notes', 'text', 'content', 'snippet', 'blocks'):
+        assert forbidden_key not in observed_payload
+    receipt = observed_payload.get('quotation_receipt')
+    if isinstance(receipt, dict):
+        for forbidden_key in ('quotation', 'excerpt', 'text', 'snippet'):
+            assert forbidden_key not in receipt
+    loc = observed_payload.get('locator')
+    if isinstance(loc, dict):
+        assert 'evidence' not in loc
+    for prov_val in (observed_payload.get('provenance') or {}).values():
+        if isinstance(prov_val, dict):
+            assert 'evidence' not in prov_val
+
+
+def test_work_notes_respect_require_local_only_and_recheck_mid_pause(tmp_path: Path) -> None:
+    """Confirmed Work notes quoting External AI allowed books are withheld under project
+    require_local_only=True, and cached work-note tool outputs fail closed if a quoted book
+    flips to Local only or project require_local_only activates during a pause."""
+    lib, keychain, meta = _setup_research_library(tmp_path)
+    ext_passage = lib.read(meta['ext_passage_id'])['passage']
+    ext_excerpt = ' '.join(ext_passage['text'].split()[:9])
+    assert len(ext_excerpt.split()) >= 6
+
+    # 1. Under project require_local_only=True, list_project_work_notes withholds external-allowed quotes
+    #    in both note text and note source.
+    proj_local = lib.create_project(
+        title='Require Local Only Work Notes',
+        work_record_enabled=True,
+        ai_policy_restrictions={'require_local_only': True},
+    )
+    add_work_note(
+        lib,
+        proj_local['id'],
+        note_date='2026-12-07',
+        note_category='drafting',
+        actor=Actor.user(),
+        text=f'Remember this exact phrasing: {ext_excerpt}.',
+        source=f'Quoted from {ext_excerpt}',
+    )
+    pchat_local = create_project_chat(lib, proj_local['id'], title='Local-only notes')
+    observed_notes: dict[str, Any] = {}
+
+    def ln_1(req: CompletionRequest) -> CompletionResponse:
+        return CompletionResponse(
+            provider='openai',
+            model=req.model,
+            requested_model=req.model,
+            text='',
+            finish_reason='tool_calls',
+            usage=TokenUsage(input_tokens=40, output_tokens=15),
+            tool_calls=(ToolCall(id='wn_loc_1', name=TOOL_LIST_PROJECT_WORK_NOTES, arguments={}),),
+        )
+
+    def ln_2(req: CompletionRequest) -> CompletionResponse:
+        observed_notes.update(_last_tool_payload(req))
+        return CompletionResponse(
+            provider='openai',
+            model=req.model,
+            requested_model=req.model,
+            text='Reviewed your work notes.',
+            finish_reason='stop',
+            usage=TokenUsage(input_tokens=80, output_tokens=15),
+        )
+
+    prov_local = _ScriptedToolProvider([ln_1, ln_2], provider_id='openai', available_models={'gpt-6.2-sol'})
+    send_project_chat_message(
+        lib, proj_local['id'], pchat_local['id'], 'Check work notes.', keychain=keychain, adapter=prov_local
+    )
+    serialized_local = _serialize_requests(prov_local.received_requests)
+    assert ext_excerpt not in serialized_local
+    assert observed_notes['work_notes'][0]['withheld_quote_count'] >= 2
+    assert 'kept on this computer' in observed_notes['work_notes'][0]['text']
+    assert 'kept on this computer' in observed_notes['work_notes'][0]['source']
+
+    # 2. Mid-pause recheck when project flips to require_local_only=True.
+    configure_tool_step_cap(lib, 1)
+    proj_pause_policy = lib.create_project(title='Work Note Pause Policy', work_record_enabled=True)
+    add_work_note(
+        lib,
+        proj_pause_policy['id'],
+        note_date='2026-12-07',
+        note_category='drafting',
+        actor=Actor.user(),
+        text=f'Working paragraph quote: {ext_excerpt}.',
+        source='Civic Rhetoric',
+    )
+    pchat_pp = create_project_chat(lib, proj_pause_policy['id'], title='Pause policy flip')
+
+    def pause_step(req: CompletionRequest) -> CompletionResponse:
+        return CompletionResponse(
+            provider='openai',
+            model=req.model,
+            requested_model=req.model,
+            text='',
+            finish_reason='tool_calls',
+            usage=TokenUsage(input_tokens=40, output_tokens=15),
+            tool_calls=(
+                ToolCall(id='wn_pp_1', name=TOOL_LIST_PROJECT_WORK_NOTES, arguments={}),
+                ToolCall(id='wn_pp_2', name=TOOL_SEARCH_LIBRARY, arguments={'query': 'watchkeeping'}),
+            ),
+        )
+
+    prov_pp = _ScriptedToolProvider([pause_step], provider_id='openai', available_models={'gpt-6.2-sol'})
+    paused_pp = send_project_chat_message(
+        lib, proj_pause_policy['id'], pchat_pp['id'], 'Check notes and search.', keychain=keychain, adapter=prov_pp
+    )
+    assert paused_pp['status'] == 'ask_to_continue'
+    lib.update_project(proj_pause_policy['id'], ai_policy_restrictions={'require_local_only': True})
+    with pytest.raises(PrivateChatConflictError) as exc_pp:
+        continue_project_chat(
+            lib,
+            proj_pause_policy['id'],
+            pchat_pp['id'],
+            continuation_id=paused_pp['pending_continuation']['id'],
+            action='continue',
+            keychain=keychain,
+            adapter=prov_pp,
+        )
+    assert exc_pp.value.code == 'local_only_changed_during_pause'
+
+    # 3. Mid-pause recheck when quoted External AI allowed book flips to Local only.
+    proj_pause_book = lib.create_project(title='Work Note Pause Book Flip', work_record_enabled=True)
+    add_work_note(
+        lib,
+        proj_pause_book['id'],
+        note_date='2026-12-07',
+        note_category='drafting',
+        actor=Actor.user(),
+        text=f'Book quote in note: {ext_excerpt}.',
+        source='Civic Rhetoric',
+    )
+    pchat_pb = create_project_chat(lib, proj_pause_book['id'], title='Pause book flip')
+    prov_pb = _ScriptedToolProvider([pause_step], provider_id='openai', available_models={'gpt-6.2-sol'})
+    paused_pb = send_project_chat_message(
+        lib, proj_pause_book['id'], pchat_pb['id'], 'Check notes and search.', keychain=keychain, adapter=prov_pb
+    )
+    assert paused_pb['status'] == 'ask_to_continue'
+    ai_permissions.set_work_permission(
+        lib,
+        meta['ext_work_id'],
+        permission='local_only',
+        origin='user_choice',
+        reason='Marked Local only while paused.',
+    )
+    with pytest.raises(PrivateChatConflictError) as exc_pb:
+        continue_project_chat(
+            lib,
+            proj_pause_book['id'],
+            pchat_pb['id'],
+            continuation_id=paused_pb['pending_continuation']['id'],
+            action='continue',
+            keychain=keychain,
+            adapter=prov_pb,
+        )
+    assert exc_pb.value.code == 'local_only_changed_during_pause'
+
+
+def test_list_project_selections_enforces_cumulative_char_and_block_budgets(tmp_path: Path) -> None:
+    """list_project_selections shares max_excerpt_chars and max_excerpt_blocks cumulatively
+    across all returned selections and strips wording from receipt/locator evidence."""
+    lib, keychain, meta = _setup_research_library(tmp_path)
+    ext_passage_2_id = lib.search('endurance', engine='exact')['direct'][0]['id']
+    ext_coords_1 = unit_citations.resolve_passage_selection_coordinates(
+        lib, passage_id=meta['ext_passage_id']
+    )
+    ext_coords_2 = unit_citations.resolve_passage_selection_coordinates(
+        lib, passage_id=ext_passage_2_id
+    )
+
+    # 1. Cumulative max_excerpt_chars across two selections on the External AI allowed work.
+    proj_chars = lib.create_project(
+        title='Cumulative Char Budget Study',
+        work_record_enabled=True,
+        ai_policy_restrictions={'max_excerpt_chars': 100},
+    )
+    # Create the shorter selection first and the >100-char selection second so newest-first
+    # listing exhausts the entire 100-char cumulative budget on the first returned item, forcing
+    # the second item to pointer-only.
+    lib.create_selection(ext_coords_2['unit_id'], ext_coords_2['source_ranges'], project_id=proj_chars['id'])
+    lib.create_selection(ext_coords_1['unit_id'], ext_coords_1['source_ranges'], project_id=proj_chars['id'])
+    pchat_chars = create_project_chat(lib, proj_chars['id'], title='Char budget')
+    observed_chars: dict[str, Any] = {}
+
+    def cs_1(req: CompletionRequest) -> CompletionResponse:
+        return CompletionResponse(
+            provider='openai',
+            model=req.model,
+            requested_model=req.model,
+            text='',
+            finish_reason='tool_calls',
+            usage=TokenUsage(input_tokens=40, output_tokens=15),
+            tool_calls=(ToolCall(id='sel_char_1', name=TOOL_LIST_PROJECT_SELECTIONS, arguments={}),),
+        )
+
+    def cs_2(req: CompletionRequest) -> CompletionResponse:
+        observed_chars.update(_last_tool_payload(req))
+        return CompletionResponse(
+            provider='openai',
+            model=req.model,
+            requested_model=req.model,
+            text='Checked selections within char budget.',
+            finish_reason='stop',
+            usage=TokenUsage(input_tokens=80, output_tokens=15),
+        )
+
+    prov_chars = _ScriptedToolProvider([cs_1, cs_2], provider_id='openai', available_models={'gpt-6.2-sol'})
+    send_project_chat_message(
+        lib, proj_chars['id'], pchat_chars['id'], 'List selections.', keychain=keychain, adapter=prov_chars
+    )
+    sels_chars = observed_chars['selections']
+    assert len(sels_chars) == 2
+    total_chars = sum(len(item.get('quotation') or '') for item in sels_chars)
+    assert total_chars <= 100
+    assert sels_chars[1]['pointer_only'] is True
+    assert sels_chars[1]['quotation'] == ''
+    for item in sels_chars:
+        if isinstance(item.get('quotation_receipt'), dict):
+            assert 'quotation' not in item['quotation_receipt']
+            assert 'text' not in item['quotation_receipt']
+        if isinstance(item.get('locator'), dict):
+            assert 'evidence' not in item['locator']
+
+    # 2. Cumulative max_excerpt_blocks=1 across two selections.
+    proj_blocks = lib.create_project(
+        title='Cumulative Block Budget Study',
+        work_record_enabled=True,
+        ai_policy_restrictions={'max_excerpt_blocks': 1},
+    )
+    lib.create_selection(ext_coords_1['unit_id'], ext_coords_1['source_ranges'], project_id=proj_blocks['id'])
+    lib.create_selection(ext_coords_2['unit_id'], ext_coords_2['source_ranges'], project_id=proj_blocks['id'])
+    pchat_blocks = create_project_chat(lib, proj_blocks['id'], title='Block budget')
+    observed_blocks: dict[str, Any] = {}
+
+    def bs_2(req: CompletionRequest) -> CompletionResponse:
+        observed_blocks.update(_last_tool_payload(req))
+        return CompletionResponse(
+            provider='openai',
+            model=req.model,
+            requested_model=req.model,
+            text='Checked selections within block budget.',
+            finish_reason='stop',
+            usage=TokenUsage(input_tokens=80, output_tokens=15),
+        )
+
+    prov_blocks = _ScriptedToolProvider([cs_1, bs_2], provider_id='openai', available_models={'gpt-6.2-sol'})
+    send_project_chat_message(
+        lib, proj_blocks['id'], pchat_blocks['id'], 'List selections.', keychain=keychain, adapter=prov_blocks
+    )
+    sels_blocks = observed_blocks['selections']
+    assert len(sels_blocks) == 2
+    assert sels_blocks[0]['pointer_only'] is False
+    assert sels_blocks[1]['pointer_only'] is True
+    assert sels_blocks[1]['quotation'] == ''
+
+
+def test_suggestion_confirm_and_dismiss_flush_pending_delete_without_deadlock(tmp_path: Path) -> None:
+    """Confirming or dismissing a suggestion when work_record_pending_delete is staged must flush
+    the pending delete before acquiring the chat store lock (no lock-order self-deadlock)."""
+    from book_library.assistant import PrivateChatNotFoundError
+
+    lib, keychain, meta = _setup_research_library(tmp_path)
+
+    def _make_pending_suggestion(title: str) -> tuple[str, str, str]:
+        project = lib.create_project(title=title, work_record_enabled=True)
+        pchat = create_project_chat(lib, project['id'], title=f'{title} chat')
+        provider = _ScriptedToolProvider(
+            [
+                lambda req: CompletionResponse(
+                    provider='openai',
+                    model=req.model,
+                    requested_model=req.model,
+                    text='',
+                    finish_reason='tool_calls',
+                    usage=TokenUsage(input_tokens=40, output_tokens=15),
+                    tool_calls=(
+                        ToolCall(
+                            id='pd_s1',
+                            name=TOOL_SUGGEST_SELECTION,
+                            arguments={'passage_id': meta['local_passage_id']},
+                        ),
+                    ),
+                ),
+                lambda req: CompletionResponse(
+                    provider='openai',
+                    model=req.model,
+                    requested_model=req.model,
+                    text='Suggested a passage.',
+                    finish_reason='stop',
+                    usage=TokenUsage(input_tokens=70, output_tokens=15),
+                ),
+            ],
+            provider_id='openai',
+            available_models={'gpt-6.2-sol'},
+        )
+        out = send_project_chat_message(
+            lib, project['id'], pchat['id'], 'Suggest.', keychain=keychain, adapter=provider
+        )
+        return project['id'], pchat['id'], out['assistant_turn']['suggested_selections'][0]['id']
+
+    projects_path = lib.state / 'projects.json'
+
+    pid_c, cid_c, sid_c = _make_pending_suggestion('Pending Delete Confirm')
+    raw = json.loads(projects_path.read_text(encoding='utf-8'))
+    raw['projects'][pid_c]['work_record_pending_delete'] = {'target_generation': 1}
+    projects_path.write_text(json.dumps(raw, indent=2), encoding='utf-8')
+    with pytest.raises(PrivateChatNotFoundError):
+        confirm_project_chat_selection_suggestion(lib, pid_c, cid_c, sid_c)
+    raw_after_c = json.loads(projects_path.read_text(encoding='utf-8'))
+    assert raw_after_c['projects'][pid_c]['work_record_pending_delete'] is None
+
+    pid_d, cid_d, sid_d = _make_pending_suggestion('Pending Delete Dismiss')
+    raw2 = json.loads(projects_path.read_text(encoding='utf-8'))
+    raw2['projects'][pid_d]['work_record_pending_delete'] = {'target_generation': 1}
+    projects_path.write_text(json.dumps(raw2, indent=2), encoding='utf-8')
+    with pytest.raises(PrivateChatNotFoundError):
+        dismiss_project_chat_selection_suggestion(lib, pid_d, cid_d, sid_d)
+    raw_after_d = json.loads(projects_path.read_text(encoding='utf-8'))
+    assert raw_after_d['projects'][pid_d]['work_record_pending_delete'] is None
+
+
+def test_suggestion_decision_work_record_metadata_when_work_record_disabled(tmp_path: Path) -> None:
+    """Confirming or dismissing a previously recorded suggestion after disabling the project work
+    record must not misreport the earlier suggestion entry as a recorded decision."""
+    lib, keychain, meta = _setup_research_library(tmp_path)
+    project = lib.create_project(title='Paused WR Suggestion Study', work_record_enabled=True)
+    pchat = create_project_chat(lib, project['id'], title='Paused WR decisions')
+    provider = _ScriptedToolProvider(
+        [
+            lambda req: CompletionResponse(
+                provider='openai',
+                model=req.model,
+                requested_model=req.model,
+                text='',
+                finish_reason='tool_calls',
+                usage=TokenUsage(input_tokens=40, output_tokens=15),
+                tool_calls=(
+                    ToolCall(id='pwr_1', name=TOOL_SUGGEST_SELECTION, arguments={'passage_id': meta['local_passage_id']}),
+                    ToolCall(id='pwr_2', name=TOOL_SUGGEST_SELECTION, arguments={'passage_id': meta['ext_passage_id']}),
+                ),
+            ),
+            lambda req: CompletionResponse(
+                provider='openai',
+                model=req.model,
+                requested_model=req.model,
+                text='Two suggestions ready.',
+                finish_reason='stop',
+                usage=TokenUsage(input_tokens=80, output_tokens=15),
+            ),
+        ],
+        provider_id='openai',
+        available_models={'gpt-6.2-sol'},
+    )
+    out = send_project_chat_message(
+        lib, project['id'], pchat['id'], 'Suggest two passages.', keychain=keychain, adapter=provider
+    )
+    s1, s2 = out['assistant_turn']['suggested_selections']
+    assert s1['suggestion_work_record_seq'] is not None
+    assert s1['decision_work_record_seq'] is None
+    assert s1['work_record_seq'] == s1['suggestion_work_record_seq']
+
+    # Disable project work record BEFORE deciding s1 & s2!
+    lib.update_project(project['id'], work_record_enabled=False)
+    entries_before = len(list(work_record_store(lib).entries(project['id'])))
+
+    dis = dismiss_project_chat_selection_suggestion(lib, project['id'], pchat['id'], s1['id'])
+    assert dis['status'] == 'dismissed'
+    assert dis['message'] == 'Dismissed suggested selection without creating a Selection.'
+    assert dis['suggestion']['suggestion_work_record_seq'] == s1['suggestion_work_record_seq']
+    assert dis['suggestion']['decision_work_record_entry_id'] is None
+    assert dis['suggestion']['decision_work_record_seq'] is None
+    assert dis['suggestion']['work_record_entry_id'] is None
+    assert dis['suggestion']['work_record_seq'] is None
+
+    conf = confirm_project_chat_selection_suggestion(lib, project['id'], pchat['id'], s2['id'])
+    assert conf['status'] == 'confirmed'
+    assert conf['suggestion']['suggestion_work_record_seq'] == s2['suggestion_work_record_seq']
+    assert conf['suggestion']['decision_work_record_entry_id'] is None
+    assert conf['suggestion']['decision_work_record_seq'] is None
+    assert conf['suggestion']['work_record_entry_id'] is None
+    assert conf['suggestion']['work_record_seq'] is None
+    assert len(list(work_record_store(lib).entries(project['id']))) == entries_before
+
+
+def test_resolve_passage_selection_coordinates_rejects_foreign_block_ids(tmp_path: Path) -> None:
+    """Supplying a block_id from another passage in the same reading unit must raise ValueError."""
+    from test_chat_research_tools import _make_rich_epub
+
+    root = tmp_path / 'multi_passage_lib'
+    root.mkdir()
+    epub = root / 'TwoPassages.epub'
+    long_p1 = ' '.join([f'alpha{i}' for i in range(420)])
+    long_p2 = ' '.join([f'beta{i}' for i in range(420)])
+    _make_rich_epub(
+        epub,
+        title='Two Passages in One Chapter',
+        author='A. Tester',
+        chapters=[
+            {
+                'heading': 'Chapter 1: Long Section',
+                'page': '1',
+                'paragraphs': [long_p1, long_p2],
+            }
+        ],
+    )
+    lib = Library(root)
+    lib.sync(semantic=False)
+    p1_hits = lib.search('alpha0', engine='exact')['direct']
+    p2_hits = lib.search('beta0', engine='exact')['direct']
+    p1_id = p1_hits[0]['id']
+    p2_id = p2_hits[0]['id']
+    assert p1_id != p2_id
+    c1 = unit_citations.resolve_passage_selection_coordinates(lib, passage_id=p1_id)
+    c2 = unit_citations.resolve_passage_selection_coordinates(lib, passage_id=p2_id)
+    assert c1['unit_id'] == c2['unit_id']
+    c1_block_ids = {r['block_id'] for r in c1['source_ranges']}
+    foreign_block_id = c2['source_ranges'][0]['block_id']
+    assert foreign_block_id not in c1_block_ids
+
+    with pytest.raises(ValueError, match='does not belong to passage'):
+        unit_citations.resolve_passage_selection_coordinates(
+            lib,
+            passage_id=p1_id,
+            block_ids=[foreign_block_id],
+        )
+
+
+def test_list_project_selections_direct_selection_id_lookup_avoids_cap_and_n_plus_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Filtering list_project_selections by selection_id locates selections beyond the 100-item
+    cap and loads only that single selection instead of scanning all project selections."""
+    lib, keychain, meta = _setup_research_library(tmp_path)
+    project = lib.create_project(title='Direct Selection Lookup Study', work_record_enabled=True)
+    ext_passage_2_id = lib.search('endurance', engine='exact')['direct'][0]['id']
+    ext_coords_1 = unit_citations.resolve_passage_selection_coordinates(
+        lib, passage_id=meta['ext_passage_id']
+    )
+    ext_coords_2 = unit_citations.resolve_passage_selection_coordinates(
+        lib, passage_id=ext_passage_2_id
+    )
+    s_first = lib.create_selection(
+        ext_coords_1['unit_id'], ext_coords_1['source_ranges'], project_id=project['id']
+    )
+    s_target = lib.create_selection(
+        ext_coords_2['unit_id'], ext_coords_2['source_ranges'], project_id=project['id']
+    )
+    assert s_first['id'] != s_target['id']
+
+    # Simulate >100 selection IDs in project metadata placing s_target past position 100.
+    projects_path = lib.state / 'projects.json'
+    raw = json.loads(projects_path.read_text(encoding='utf-8'))
+    padded_ids = [s_first['id']] + [f'sel_placeholder_{i:03d}' for i in range(110)] + [s_target['id']]
+    raw['projects'][project['id']]['selection_ids'] = padded_ids
+    projects_path.write_text(json.dumps(raw, indent=2), encoding='utf-8')
+
+    loaded_ids: list[str] = []
+    orig_selection = unit_citations.selection
+
+    def _spy_selection(library_arg, sid: str):
+        loaded_ids.append(sid)
+        return orig_selection(library_arg, sid)
+
+    monkeypatch.setattr(unit_citations, 'selection', _spy_selection)
+
+    pchat = create_project_chat(lib, project['id'], title='Direct lookup')
+    observed: dict[str, Any] = {}
+
+    def step_1(req: CompletionRequest) -> CompletionResponse:
+        return CompletionResponse(
+            provider='openai',
+            model=req.model,
+            requested_model=req.model,
+            text='',
+            finish_reason='tool_calls',
+            usage=TokenUsage(input_tokens=40, output_tokens=15),
+            tool_calls=(
+                ToolCall(
+                    id='sel_direct_1',
+                    name=TOOL_LIST_PROJECT_SELECTIONS,
+                    arguments={'selection_id': s_target['id']},
+                ),
+            ),
+        )
+
+    def step_2(req: CompletionRequest) -> CompletionResponse:
+        observed.update(_last_tool_payload(req))
+        return CompletionResponse(
+            provider='openai',
+            model=req.model,
+            requested_model=req.model,
+            text='Located the requested selection.',
+            finish_reason='stop',
+            usage=TokenUsage(input_tokens=80, output_tokens=15),
+        )
+
+    provider = _ScriptedToolProvider([step_1, step_2], provider_id='openai', available_models={'gpt-6.2-sol'})
+    send_project_chat_message(
+        lib, project['id'], pchat['id'], 'Check my specific selection.', keychain=keychain, adapter=provider
+    )
+    assert len(observed['selections']) == 1
+    assert observed['selections'][0]['id'] == s_target['id']
+    assert s_first['id'] not in loaded_ids
+    assert set(loaded_ids) == {s_target['id']}
+
+
+def test_per_turn_caps_enforced_before_work_record_logging_and_component_truncation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exceeding per-turn suggestion or citation-draft caps returns a clean cap_reached error
+    without logging extra work-record entries; mixed citations expose truncation metadata."""
+    from book_library.assistant import research_tools
+
+    monkeypatch.setattr(research_tools, 'MAX_SUGGESTED_SELECTIONS_PER_TURN', 2)
+    monkeypatch.setattr(research_tools, 'MAX_CITATION_DRAFTS_PER_TURN', 2)
+
+    lib, keychain, meta = _setup_research_library(tmp_path)
+    project = lib.create_project(title='Cap Enforcement Study', work_record_enabled=True)
+    pchat = create_project_chat(lib, project['id'], title='Cap enforcement')
+    observed_tool_results: list[dict[str, Any]] = []
+
+    def step_1(req: CompletionRequest) -> CompletionResponse:
+        return CompletionResponse(
+            provider='openai',
+            model=req.model,
+            requested_model=req.model,
+            text='',
+            finish_reason='tool_calls',
+            usage=TokenUsage(input_tokens=60, output_tokens=30),
+            tool_calls=(
+                ToolCall(id='cap_s1', name=TOOL_SUGGEST_SELECTION, arguments={'passage_id': meta['local_passage_id']}),
+                ToolCall(id='cap_s2', name=TOOL_SUGGEST_SELECTION, arguments={'passage_id': meta['ext_passage_id']}),
+                ToolCall(id='cap_s3', name=TOOL_SUGGEST_SELECTION, arguments={'passage_id': meta['local_passage_id']}),
+                ToolCall(id='cap_c1', name=TOOL_DRAFT_CITATION, arguments={'passage_id': meta['local_passage_id']}),
+                ToolCall(id='cap_c2', name=TOOL_DRAFT_CITATION, arguments={'passage_id': meta['ext_passage_id']}),
+                ToolCall(id='cap_c3', name=TOOL_DRAFT_CITATION, arguments={'passage_id': meta['local_passage_id']}),
+            ),
+        )
+
+    def step_2(req: CompletionRequest) -> CompletionResponse:
+        for msg in req.messages:
+            if msg.role == 'tool' and msg.content:
+                observed_tool_results.append(json.loads(msg.content))
+        return CompletionResponse(
+            provider='openai',
+            model=req.model,
+            requested_model=req.model,
+            text='Reached per-turn limits cleanly.',
+            finish_reason='stop',
+            usage=TokenUsage(input_tokens=120, output_tokens=20),
+        )
+
+    provider = _ScriptedToolProvider([step_1, step_2], provider_id='openai', available_models={'gpt-6.2-sol'})
+    out = send_project_chat_message(
+        lib, project['id'], pchat['id'], 'Suggest and cite three each.', keychain=keychain, adapter=provider
+    )
+    assert len(out['assistant_turn']['suggested_selections']) == 2
+    assert len(out['assistant_turn']['citation_drafts']) == 2
+    cap_errors = [r for r in observed_tool_results if r.get('cap_reached') is True]
+    assert len(cap_errors) == 2
+
+    entries = list(work_record_store(lib).entries(project['id']))
+    assert sum(1 for e in entries if e.entry_type == 'selection_suggested') == 2
+    assert sum(1 for e in entries if e.entry_type == 'agent_citation') == 2
+
+    # Mixed citation component truncation metadata.
+    many_components = [
+        {
+            'citation_id': f'comp_{i}',
+            'segment_id': f'seg_{i}',
+            'full_note': f'Author {i}, Source {i}, p. {i}.',
+            'short_note': f'Author {i}, {i}.',
+            'bibliography': f'Author {i}. Source {i}.',
+            'ready': False,
+            'needs_review': True,
+            'missing_fields': ['publisher'],
+            'review_fields': ['year'],
+            'warnings': [f'Check component {i}.'],
+        }
+        for i in range(15)
+    ]
+    extracted = research_tools._extract_citation_draft_record(
+        {
+            'citation_id': 'cit_mixed',
+            'work_id': meta['local_work_id'],
+            'work_title': 'Harbor Ethics',
+            'full_note': 'Combined note.',
+            'short_note': 'Combined short.',
+            'bibliography': 'Combined bib.',
+            'component_citations': many_components,
+        },
+        target_scope='passage',
+        target_id=meta['local_passage_id'],
+    )
+    assert extracted['total_component_count'] == 15
+    assert extracted['components_truncated'] is True
+    assert len(extracted['components']) == 12
+    assert extracted['supplied_locator'] is None
+
+
+def test_chat_load_reuses_source_file_verification_cache_while_confirm_hashes_freshly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Loading a chat with multiple suggestions in the same file verifies that source file
+    at most once per chat load, while confirming a suggestion still verifies freshly."""
+    lib, keychain, meta = _setup_research_library(tmp_path)
+    project = lib.create_project(title='Preview Cache Study', work_record_enabled=True)
+    pchat = create_project_chat(lib, project['id'], title='Preview cache')
+
+    provider = _ScriptedToolProvider(
+        [
+            lambda req: CompletionResponse(
+                provider='openai',
+                model=req.model,
+                requested_model=req.model,
+                text='',
+                finish_reason='tool_calls',
+                usage=TokenUsage(input_tokens=50, output_tokens=20),
+                tool_calls=(
+                    ToolCall(id='pc_1', name=TOOL_SUGGEST_SELECTION, arguments={'passage_id': meta['local_passage_id']}),
+                    ToolCall(id='pc_2', name=TOOL_SUGGEST_SELECTION, arguments={'passage_id': meta['local_passage_id']}),
+                    ToolCall(id='pc_3', name=TOOL_SUGGEST_SELECTION, arguments={'passage_id': meta['local_passage_id']}),
+                ),
+            ),
+            lambda req: CompletionResponse(
+                provider='openai',
+                model=req.model,
+                requested_model=req.model,
+                text='Three suggestions in one source.',
+                finish_reason='stop',
+                usage=TokenUsage(input_tokens=90, output_tokens=20),
+            ),
+        ],
+        provider_id='openai',
+        available_models={'gpt-6.2-sol'},
+    )
+    out = send_project_chat_message(
+        lib, project['id'], pchat['id'], 'Suggest three.', keychain=keychain, adapter=provider
+    )
+    s1 = out['assistant_turn']['suggested_selections'][0]
+
+    digest_calls: list[Path] = []
+    orig_digest = unit_citations.digest
+
+    def _counting_digest(path: Path) -> str:
+        digest_calls.append(Path(path))
+        return orig_digest(path)
+
+    monkeypatch.setattr(unit_citations, 'digest', _counting_digest)
+
+    loaded = get_project_chat(lib, project['id'], pchat['id'])
+    assert len(loaded['turns'][-1]['suggested_selections']) == 3
+    assert all(s['available_locally'] and s['preview_text'] for s in loaded['turns'][-1]['suggested_selections'])
+    assert len(digest_calls) == 1
+
+    # Confirming still hashes the source file freshly (never trusting a stale read cache).
+    digest_calls.clear()
+    confirmed = confirm_project_chat_selection_suggestion(lib, project['id'], pchat['id'], s1['id'])
+    assert confirmed['status'] == 'confirmed'
+    assert len(digest_calls) >= 1

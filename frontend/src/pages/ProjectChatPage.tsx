@@ -300,6 +300,8 @@ export function ProjectChatPage() {
   currentProjectIdRef.current = projectId;
   const currentRouteChatIdRef = useRef<string | undefined>(routeChatId);
   currentRouteChatIdRef.current = routeChatId;
+  const activeChatIdRef = useRef<string | null>(activeChat?.id ?? null);
+  activeChatIdRef.current = activeChat?.id ?? null;
   const skipNextRouteLoadChatIdRef = useRef<string | null>(null);
   const retryRequestRef = useRef<{
     signature: string;
@@ -345,8 +347,14 @@ export function ProjectChatPage() {
   const handleConfirmSuggestion = useCallback(
     async (sugg: ChatSelectionSuggestion) => {
       const targetProjectId = projectId ?? sugg.project_id;
-      const targetChatId = activeChat?.id ?? sugg.chat_id;
+      const targetChatId = activeChatIdRef.current ?? sugg.chat_id;
       if (!targetProjectId || !targetChatId || suggestionPendingRef.current.has(sugg.id)) return;
+      const isStillSameProject = () =>
+        mountedRef.current && currentProjectIdRef.current === targetProjectId;
+      const isStillViewingTarget = () =>
+        isStillSameProject() &&
+        (currentRouteChatIdRef.current === targetChatId ||
+          (!currentRouteChatIdRef.current && activeChatIdRef.current === targetChatId));
       suggestionPendingRef.current.add(sugg.id);
       setPendingSuggestionIds(new Set(suggestionPendingRef.current));
       setErrorMessage('');
@@ -357,30 +365,35 @@ export function ProjectChatPage() {
           targetChatId,
           sugg.id,
         );
-        if (!mountedRef.current || currentProjectIdRef.current !== targetProjectId) return;
-        if (currentRouteChatIdRef.current === targetChatId || activeChat?.id === targetChatId) {
-          setActiveChat(result.chat);
-        }
+        if (!isStillSameProject()) return;
         setWorkspace((prev) => {
           if (!prev) return prev;
-          const seq = result.suggestion.work_record_seq ?? 0;
-          const nextCount = Math.max(prev.project.work_record_entry_count, seq);
+          const decisionSeq = result.suggestion.decision_work_record_seq;
+          const recordedDecision = prev.project.work_record_enabled && decisionSeq !== null;
+          const nextCount = recordedDecision
+            ? Math.max(prev.project.work_record_entry_count, decisionSeq)
+            : prev.project.work_record_entry_count;
           return {
             ...prev,
-            project: {
-              ...prev.project,
-              work_record_entry_count: nextCount,
-              work_record_status: nextCount > 0 ? 'verified' : prev.project.work_record_status,
-            },
+            project: recordedDecision
+              ? {
+                  ...prev.project,
+                  work_record_entry_count: nextCount,
+                  work_record_status: nextCount > 0 ? 'verified' : prev.project.work_record_status,
+                }
+              : prev.project,
             chats: mergeProjectChatIntoList(prev.chats, result.chat),
           };
         });
-        announceStatus(
-          result.message ||
-            'Saved Selection as yours (suggested by the assistant, accepted by the author).',
-        );
+        if (isStillViewingTarget()) {
+          setActiveChat(result.chat);
+          announceStatus(
+            result.message ||
+              'Saved Selection as yours (suggested by the assistant, accepted by the author).',
+          );
+        }
       } catch (err) {
-        if (!mountedRef.current) return;
+        if (!isStillViewingTarget()) return;
         const msg = err instanceof Error ? err.message : String(err);
         setErrorMessage(msg);
         announceStatus(msg);
@@ -391,14 +404,20 @@ export function ProjectChatPage() {
         }
       }
     },
-    [activeChat?.id, announceStatus, projectId],
+    [announceStatus, projectId],
   );
 
   const handleDismissSuggestion = useCallback(
     async (sugg: ChatSelectionSuggestion) => {
       const targetProjectId = projectId ?? sugg.project_id;
-      const targetChatId = activeChat?.id ?? sugg.chat_id;
+      const targetChatId = activeChatIdRef.current ?? sugg.chat_id;
       if (!targetProjectId || !targetChatId || suggestionPendingRef.current.has(sugg.id)) return;
+      const isStillSameProject = () =>
+        mountedRef.current && currentProjectIdRef.current === targetProjectId;
+      const isStillViewingTarget = () =>
+        isStillSameProject() &&
+        (currentRouteChatIdRef.current === targetChatId ||
+          (!currentRouteChatIdRef.current && activeChatIdRef.current === targetChatId));
       suggestionPendingRef.current.add(sugg.id);
       setPendingSuggestionIds(new Set(suggestionPendingRef.current));
       setErrorMessage('');
@@ -409,27 +428,32 @@ export function ProjectChatPage() {
           targetChatId,
           sugg.id,
         );
-        if (!mountedRef.current || currentProjectIdRef.current !== targetProjectId) return;
-        if (currentRouteChatIdRef.current === targetChatId || activeChat?.id === targetChatId) {
-          setActiveChat(result.chat);
-        }
+        if (!isStillSameProject()) return;
         setWorkspace((prev) => {
           if (!prev) return prev;
-          const seq = result.suggestion.work_record_seq ?? 0;
-          const nextCount = Math.max(prev.project.work_record_entry_count, seq);
+          const decisionSeq = result.suggestion.decision_work_record_seq;
+          const recordedDecision = prev.project.work_record_enabled && decisionSeq !== null;
+          const nextCount = recordedDecision
+            ? Math.max(prev.project.work_record_entry_count, decisionSeq)
+            : prev.project.work_record_entry_count;
           return {
             ...prev,
-            project: {
-              ...prev.project,
-              work_record_entry_count: nextCount,
-              work_record_status: nextCount > 0 ? 'verified' : prev.project.work_record_status,
-            },
+            project: recordedDecision
+              ? {
+                  ...prev.project,
+                  work_record_entry_count: nextCount,
+                  work_record_status: nextCount > 0 ? 'verified' : prev.project.work_record_status,
+                }
+              : prev.project,
             chats: mergeProjectChatIntoList(prev.chats, result.chat),
           };
         });
-        announceStatus(result.message || 'Dismissed suggested selection.');
+        if (isStillViewingTarget()) {
+          setActiveChat(result.chat);
+          announceStatus(result.message || 'Dismissed suggested selection.');
+        }
       } catch (err) {
-        if (!mountedRef.current) return;
+        if (!isStillViewingTarget()) return;
         const msg = err instanceof Error ? err.message : String(err);
         setErrorMessage(msg);
         announceStatus(msg);
@@ -440,7 +464,7 @@ export function ProjectChatPage() {
         }
       }
     },
-    [activeChat?.id, announceStatus, projectId],
+    [announceStatus, projectId],
   );
   const readAloudStopRef = useRef(readAloud.stopReading);
   readAloudStopRef.current = readAloud.stopReading;

@@ -14,6 +14,7 @@ import json
 import re
 import sqlite3
 from pathlib import Path
+from typing import Any
 
 from . import block_records, citations
 from .ai_policy import reject_json_constant, validate_json_depth
@@ -1784,6 +1785,8 @@ def resolve_passage_selection_coordinates(
         for bid in cleaned_bids:
             if bid not in pos_by_id:
                 raise ValueError(f'Block {bid!r} does not belong to reading unit {resolved_unit_id!r}.')
+            if passage_block_ids is not None and bid not in passage_block_ids:
+                raise ValueError(f'Block {bid!r} does not belong to passage {resolved_passage_id!r}.')
             chosen_indices.append(pos_by_id[bid])
         chosen_indices = sorted(dict.fromkeys(chosen_indices))
         if chosen_indices != list(range(chosen_indices[0], chosen_indices[-1] + 1)):
@@ -1838,16 +1841,89 @@ def resolve_passage_selection_coordinates(
     }
 
 
-def preview_selection_ranges(lib, unit_id: str, source_ranges: list[dict]) -> dict:
+def _verify_files_with_cache(
+    lib,
+    work: dict,
+    blocks: list[dict],
+    preview_cache: dict[str, Any] | None = None,
+) -> list[dict]:
+    """Verify source files for local previews, reusing per-request file hashes when cached."""
+    if preview_cache is None:
+        return _verify_files(lib, work, blocks)
+    cat = preview_cache.get('catalog')
+    if cat is None:
+        cat = lib._catalog()
+        preview_cache['catalog'] = cat
+    verified_map: dict[tuple[str, str], dict] = preview_cache.setdefault('verified_files', {})
+    indexed = {f['id']: f for f in work.get('files', [])}
+    file_ids = list(dict.fromkeys(b['file_id'] for b in blocks))
+    work_id = str(work.get('id') or '')
+    versions: list[dict] = []
+    for fid in file_ids:
+        key = (work_id, str(fid))
+        cached_ver = verified_map.get(key)
+        if cached_ver is not None:
+            versions.append(dict(cached_ver))
+            continue
+        file_rec = cat.get('files', {}).get(fid)
+        old = indexed.get(fid)
+        if (
+            not file_rec
+            or not old
+            or not file_rec.get('available')
+            or file_rec.get('state') != 'ready'
+            or file_rec.get('sha256') != old.get('sha256')
+        ):
+            raise _SelectionResolutionError(
+                'Source version is unavailable or changed; synchronize and review the selection.',
+                reason='source_changed',
+            )
+        try:
+            unchanged = digest(Path(file_rec['path'])) == file_rec.get('sha256')
+        except OSError:
+            unchanged = False
+        if not unchanged:
+            raise _SelectionResolutionError(
+                'Source file changed or disappeared; synchronize before using this text.',
+                reason='source_changed',
+            )
+        ver = {
+            'file_id': fid,
+            'name': file_rec.get('name', ''),
+            'format': file_rec.get('format', ''),
+            'sha256': file_rec.get('sha256', ''),
+        }
+        verified_map[key] = ver
+        versions.append(dict(ver))
+    return versions
+
+
+def preview_selection_ranges(
+    lib,
+    unit_id: str,
+    source_ranges: list[dict],
+    *,
+    preview_cache: dict[str, Any] | None = None,
+) -> dict:
     """Resolve exact local preview text, locator, and OCR warnings without creating a selection.
 
     Localhost UI use ONLY: never send the returned ``preview_text`` to any external AI provider
-    when the source is Local only.
+    when the source is Local only. When ``preview_cache`` is supplied by a caller loading
+    multiple suggestions in one request, loaded units and verified file hashes are reused
+    across cards in that request (while ``create_selection`` always re-verifies freshly).
     """
     try:
-        unit, work, blocks, sections = _load_unit(lib, unit_id)
+        if preview_cache is not None:
+            units_cache: dict[str, tuple] = preview_cache.setdefault('units', {})
+            loaded = units_cache.get(unit_id)
+            if loaded is None:
+                loaded = _load_unit(lib, unit_id)
+                units_cache[unit_id] = loaded
+            unit, work, blocks, sections = loaded
+        else:
+            unit, work, blocks, sections = _load_unit(lib, unit_id)
         ranges, chosen = _ranges(blocks, source_ranges)
-        files = _verify_files(lib, work, chosen)
+        files = _verify_files_with_cache(lib, work, chosen, preview_cache=preview_cache)
     except ValueError as exc:
         return {
             'available': False,
@@ -1924,7 +2000,13 @@ def preview_selection_ranges(lib, unit_id: str, source_ranges: list[dict]) -> di
     }
 
 
-def list_project_selections(lib, project_id: str, *, limit: int = 50) -> list[dict]:
+def list_project_selections(
+    lib,
+    project_id: str,
+    *,
+    limit: int = 50,
+    selection_id: str | None = None,
+) -> list[dict]:
     """Return resolved selections associated with ``project_id`` (newest first, deduplicated).
 
     Discovers project-linked selection IDs across:
@@ -2044,8 +2126,14 @@ def list_project_selections(lib, project_id: str, *, limit: int = 50) -> list[di
             srow.get('provenance') if isinstance(srow.get('provenance'), dict) else None,
         )
 
+    cleaned_sel_id = str(selection_id).strip() if isinstance(selection_id, str) and selection_id.strip() else None
+    if cleaned_sel_id is not None:
+        target_ids = [sid for sid in ordered_ids if sid == cleaned_sel_id]
+    else:
+        target_ids = ordered_ids[:cap]
+
     results: list[dict] = []
-    for sid in ordered_ids[:cap]:
+    for sid in target_ids:
         try:
             resolved = selection(lib, sid)
         except ValueError:

@@ -6072,10 +6072,25 @@ export interface components {
             /** @default null */
             locator: components["schemas"]["ChatPassagePointerLocator"] | null;
             /**
+             * Supplied Locator
+             * @default null
+             */
+            supplied_locator: string | null;
+            /**
              * Local Citation Url
              * @default
              */
             local_citation_url: string;
+            /**
+             * Total Component Count
+             * @default 0
+             */
+            total_component_count: number;
+            /**
+             * Components Truncated
+             * @default false
+             */
+            components_truncated: boolean;
             /** Components */
             components?: components["schemas"]["ChatCitationDraftComponent"][];
         } & {
@@ -6582,6 +6597,26 @@ export interface components {
              * @default null
              */
             dismiss_reason: string | null;
+            /**
+             * Suggestion Work Record Entry Id
+             * @default null
+             */
+            suggestion_work_record_entry_id: string | null;
+            /**
+             * Suggestion Work Record Seq
+             * @default null
+             */
+            suggestion_work_record_seq: number | null;
+            /**
+             * Decision Work Record Entry Id
+             * @default null
+             */
+            decision_work_record_entry_id: string | null;
+            /**
+             * Decision Work Record Seq
+             * @default null
+             */
+            decision_work_record_seq: number | null;
             /**
              * Work Record Entry Id
              * @default null

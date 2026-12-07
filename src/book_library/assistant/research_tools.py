@@ -39,6 +39,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
 import copy
+import dataclasses
 from decimal import Decimal
 import hashlib
 import json
@@ -1068,6 +1069,55 @@ def _strip_bookshare_urls_from_citation(
     return cleaned
 
 
+_CITATION_WORDING_KEYS: frozenset[str] = frozenset({
+    'quotation',
+    'excerpt',
+    'segment_notes',
+    'text',
+    'content',
+    'snippet',
+    'blocks',
+})
+
+
+def _strip_source_wording_from_citation_tool_output(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Strip source-prose fields from ``draft_citation`` tool output so citation drafting
+    cannot leak reading prose (for example under ``forbid_reading=True``)."""
+    cleaned = copy.deepcopy(dict(payload))
+
+    def _clean_obj(obj: dict[str, Any]) -> None:
+        for key in list(obj.keys()):
+            if key in _CITATION_WORDING_KEYS:
+                obj.pop(key, None)
+
+        prov = obj.get('provenance')
+        if isinstance(prov, dict):
+            for pval in prov.values():
+                if isinstance(pval, dict):
+                    pval.pop('evidence', None)
+
+        loc = obj.get('locator')
+        if isinstance(loc, dict):
+            loc.pop('evidence', None)
+
+        rcpt = obj.get('quotation_receipt')
+        if isinstance(rcpt, dict):
+            for rkey in ('quotation', 'excerpt', 'text', 'snippet'):
+                rcpt.pop(rkey, None)
+            rcpt_cite = rcpt.get('citation')
+            if isinstance(rcpt_cite, dict):
+                _clean_obj(rcpt_cite)
+
+        comps = obj.get('component_citations')
+        if isinstance(comps, list):
+            for comp in comps:
+                if isinstance(comp, dict):
+                    _clean_obj(comp)
+
+    _clean_obj(cleaned)
+    return cleaned
+
+
 def _local_citation_route_url(target_scope: str, target_id: str, segment_id: str | None = None) -> str:
     from urllib.parse import quote
 
@@ -1089,6 +1139,7 @@ def _extract_citation_draft_record(
     target_scope: str,
     target_id: str,
     segment_id: str | None = None,
+    supplied_locator: str | None = None,
 ) -> dict[str, Any]:
     """Build a compact, Bookshare-link-free Chicago 18 citation draft card for chat persistence/UI."""
     ptr = payload.get('passage_pointer') if isinstance(payload.get('passage_pointer'), Mapping) else {}
@@ -1166,7 +1217,10 @@ def _extract_citation_draft_record(
             _clip_line(w, 500) for w in (payload.get('warnings') or []) if isinstance(w, str) and w.strip()
         ][:30],
         'locator': wire_locator,
+        'supplied_locator': _clip_line(supplied_locator, 160) if supplied_locator else None,
         'local_citation_url': _local_citation_route_url(target_scope, target_id, segment_id),
+        'total_component_count': len(components_out),
+        'components_truncated': len(components_out) > 12,
         'components': components_out[:12],
     }
 
@@ -2750,6 +2804,7 @@ def execute_research_tool(
                 target_id = unit_id
 
             sanitized = _strip_bookshare_urls_from_citation(raw_res, strip_local_links=True)
+            sanitized = _strip_source_wording_from_citation_tool_output(sanitized)
             sanitized['target_scope'] = target_scope
             sanitized['target_id'] = target_id
             if segment_id:
@@ -2759,6 +2814,7 @@ def execute_research_tool(
                 target_scope=target_scope,
                 target_id=target_id,
                 segment_id=segment_id,
+                supplied_locator=locator_arg,
             )
             pointers = _extract_pointers_from_tool_result(tool_name, sanitized)
             wr_entry_id, wr_seq = (
@@ -2823,31 +2879,108 @@ def execute_research_tool(
             raw_selections = unit_citations.list_project_selections(
                 lib,
                 project_id,
-                limit=100 if requested_sel_id else limit,
+                limit=limit,
+                selection_id=requested_sel_id,
             )
-            if requested_sel_id:
-                raw_selections = [
-                    s for s in raw_selections if isinstance(s, Mapping) and str(s.get('id') or '') == requested_sel_id
-                ]
             raw_selections = raw_selections[:limit]
 
+            eff_restrictions = (
+                checkpoint.effective_restrictions if checkpoint.project is not None else {}
+            )
+            proj_max_chars = eff_restrictions.get('max_excerpt_chars')
+            proj_max_blocks = eff_restrictions.get('max_excerpt_blocks')
             remaining_total_chars = int(checkpoint.in_app_search_total_chars)
+            if isinstance(proj_max_chars, int) and not isinstance(proj_max_chars, bool) and proj_max_chars >= 0:
+                remaining_total_chars = min(remaining_total_chars, proj_max_chars)
+            remaining_total_blocks: int | None = (
+                proj_max_blocks
+                if isinstance(proj_max_blocks, int) and not isinstance(proj_max_blocks, bool) and proj_max_blocks >= 0
+                else None
+            )
+
+            def _strip_selection_side_wording(obj: Any, *, keep_quotation: bool) -> Any:
+                if not isinstance(obj, Mapping):
+                    return obj
+                out = copy.deepcopy(dict(obj))
+                loc_val = out.get('locator')
+                if isinstance(loc_val, dict):
+                    loc_val.pop('evidence', None)
+                if not keep_quotation:
+                    for rk in ('quotation', 'excerpt', 'text', 'snippet'):
+                        out.pop(rk, None)
+                return out
+
             sanitized_items: list[dict[str, Any]] = []
             for raw_sel in raw_selections:
                 wid = str(raw_sel.get('work_id') or '').strip()
                 source_policy = checkpoint.resolve_source_policy(wid)
-                bounded_sel = checkpoint.apply_selection_bounds(dict(raw_sel), source_policy)
-                ptr_only = bool(bounded_sel.get('pointer_only', source_policy.pointer_only))
+                effective_policy = source_policy
+                if not source_policy.pointer_only:
+                    budget_exhausted = remaining_total_chars <= 0 or (
+                        remaining_total_blocks is not None and remaining_total_blocks <= 0
+                    )
+                    if budget_exhausted:
+                        effective_policy = dataclasses.replace(
+                            source_policy,
+                            pointer_only=True,
+                            excerpt_bounded=True,
+                            max_excerpt_chars=0,
+                            max_excerpt_blocks=0,
+                            bound_reason='Shared per-call excerpt limit reached across returned project selections.',
+                        )
+                    else:
+                        item_chars = (
+                            min(source_policy.max_excerpt_chars, remaining_total_chars)
+                            if source_policy.max_excerpt_chars is not None
+                            else remaining_total_chars
+                        )
+                        if remaining_total_blocks is not None:
+                            item_blocks: int | None = (
+                                min(source_policy.max_excerpt_blocks, remaining_total_blocks)
+                                if source_policy.max_excerpt_blocks is not None
+                                else remaining_total_blocks
+                            )
+                        else:
+                            item_blocks = source_policy.max_excerpt_blocks
+                        effective_policy = dataclasses.replace(
+                            source_policy,
+                            excerpt_bounded=True,
+                            max_excerpt_chars=item_chars,
+                            max_excerpt_blocks=item_blocks,
+                        )
+                bounded_sel = checkpoint.apply_selection_bounds(dict(raw_sel), effective_policy)
+                ptr_only = bool(bounded_sel.get('pointer_only', effective_policy.pointer_only))
                 if not ptr_only and isinstance(bounded_sel.get('quotation'), str):
                     if remaining_total_chars <= 0:
                         bounded_sel['quotation'] = ''
                         bounded_sel['bounded'] = True
+                        ptr_only = True
                     else:
                         clipped_q, was_clipped = truncate_excerpt(bounded_sel['quotation'], remaining_total_chars)
                         bounded_sel['quotation'] = clipped_q
                         remaining_total_chars = max(0, remaining_total_chars - len(clipped_q))
                         if was_clipped:
                             bounded_sel['bounded'] = True
+                    if remaining_total_blocks is not None and str(bounded_sel.get('quotation') or '').strip():
+                        kept_ranges = bounded_sel.get('source_ranges')
+                        if isinstance(kept_ranges, list) and kept_ranges:
+                            used_blocks = len(kept_ranges)
+                        else:
+                            used_blocks = max(
+                                1,
+                                len([p for p in str(bounded_sel.get('quotation') or '').split('\n\n') if p.strip()]),
+                            )
+                        remaining_total_blocks = max(0, remaining_total_blocks - used_blocks)
+
+                raw_loc = bounded_sel.get('locator') or bounded_sel.get('citation_locator')
+                safe_loc = copy.deepcopy(dict(raw_loc)) if isinstance(raw_loc, Mapping) else raw_loc
+                if isinstance(safe_loc, dict):
+                    safe_loc.pop('evidence', None)
+                safe_receipt = _strip_selection_side_wording(
+                    bounded_sel.get('quotation_receipt'),
+                    keep_quotation=False,
+                )
+
                 item_out: dict[str, Any] = {
                     'id': str(bounded_sel.get('id') or ''),
                     'work_id': wid,
@@ -2856,7 +2989,7 @@ def execute_research_tool(
                     'title': str(bounded_sel.get('title') or ''),
                     'created_at': str(bounded_sel.get('created_at') or ''),
                     'provenance': bounded_sel.get('provenance'),
-                    'locator': bounded_sel.get('locator') or bounded_sel.get('citation_locator'),
+                    'locator': safe_loc,
                     'quotation': '' if ptr_only else str(bounded_sel.get('quotation') or ''),
                     'pointer_only': ptr_only,
                     'source_permission': str(bounded_sel.get('source_permission') or source_policy.source_permission),
@@ -2864,7 +2997,7 @@ def execute_research_tool(
                     'bound_reason': bounded_sel.get('bound_reason'),
                     'handle': bounded_sel.get('handle'),
                     'passage_pointer': bounded_sel.get('passage_pointer'),
-                    'quotation_receipt': bounded_sel.get('quotation_receipt'),
+                    'quotation_receipt': safe_receipt,
                 }
                 sanitized_items.append(item_out)
 
@@ -2952,6 +3085,9 @@ def execute_research_tool(
         total_withheld_quotes = 0
         checked_notes: list[dict[str, Any]] = []
         record_outgoing_events = bool(pinned_record_in_work_record is True)
+        proj_require_local = bool(
+            checkpoint.project is not None and checkpoint.effective_restrictions.get('require_local_only')
+        )
 
         for note in selected_notes:
             note_id = str(note.get('note_id') or '')
@@ -2968,16 +3104,18 @@ def execute_research_tool(
                 request_id=stable('ogcwn', request_id, str(step_number), note_id, 'text'),
                 producer=RESEARCH_TOOL_PRODUCER,
                 min_placeholder_number=cur_ph,
+                include_all_works=proj_require_local,
             )
             cov_t = prep_text['check'].get('coverage') if isinstance(prep_text.get('check'), Mapping) else {}
             if (
                 cov_t.get('incomplete')
                 or int(cov_t.get('unindexed_local_only_work_count') or 0) > 0
+                or int(cov_t.get('stale_local_only_work_count') or 0) > 0
                 or (cov_t.get('index_available') is False and int(cov_t.get('local_only_work_count') or 0) > 0)
             ):
                 raise OutgoingCheckPermissionError(
-                    'Cannot send confirmed Work notes because one or more Local only sources are not '
-                    'indexed yet for outgoing-text verification.'
+                    'Cannot send confirmed Work notes because one or more restricted sources are not '
+                    'indexed or up to date for outgoing-text verification.'
                 )
             withheld_here = int(prep_text.get('withheld_count') or 0)
             prepared_note_text = str(prep_text.get('prepared_text') or '')
@@ -2997,16 +3135,18 @@ def execute_research_tool(
                     request_id=stable('ogcwn', request_id, str(step_number), note_id, 'source'),
                     producer=RESEARCH_TOOL_PRODUCER,
                     min_placeholder_number=cur_ph,
+                    include_all_works=proj_require_local,
                 )
                 cov_s = prep_src['check'].get('coverage') if isinstance(prep_src.get('check'), Mapping) else {}
                 if (
                     cov_s.get('incomplete')
                     or int(cov_s.get('unindexed_local_only_work_count') or 0) > 0
+                    or int(cov_s.get('stale_local_only_work_count') or 0) > 0
                     or (cov_s.get('index_available') is False and int(cov_s.get('local_only_work_count') or 0) > 0)
                 ):
                     raise OutgoingCheckPermissionError(
-                        'Cannot send confirmed Work notes because one or more Local only sources are not '
-                        'indexed yet for outgoing-text verification.'
+                        'Cannot send confirmed Work notes because one or more restricted sources are not '
+                        'indexed or up to date for outgoing-text verification.'
                     )
                 src_wh = int(prep_src.get('withheld_count') or 0)
                 withheld_here += src_wh
@@ -3404,6 +3544,42 @@ def _extract_wording_work_ids_from_messages(
     return work_ids, unattributed
 
 
+def _extract_cached_work_note_texts_from_messages(
+    messages: Sequence[ChatMessage],
+) -> tuple[list[str], bool]:
+    """Extract cached ``list_project_work_notes`` text/source strings for live outgoing re-check."""
+    texts: list[str] = []
+    malformed = False
+    for msg in messages:
+        if msg.role != 'tool' or not msg.content or not msg.content.strip():
+            continue
+        try:
+            parsed = json.loads(msg.content)
+        except ValueError:
+            continue
+        if not isinstance(parsed, Mapping):
+            continue
+        if parsed.get('refused') is True or parsed.get('stopped_at_step_cap') is True or 'error' in parsed:
+            continue
+        if msg.tool_name != TOOL_LIST_PROJECT_WORK_NOTES and 'work_notes' not in parsed:
+            continue
+        raw_notes = parsed.get('work_notes')
+        if not isinstance(raw_notes, list):
+            malformed = True
+            continue
+        for item in raw_notes:
+            if not isinstance(item, Mapping):
+                malformed = True
+                continue
+            for field in ('text', 'source'):
+                val = item.get(field)
+                if val is not None and not isinstance(val, str):
+                    malformed = True
+                elif isinstance(val, str) and val.strip():
+                    texts.append(val)
+    return texts, malformed
+
+
 def assert_wording_sources_still_allowed(
     lib: Any,
     wording_work_ids: Sequence[str] = (),
@@ -3413,6 +3589,7 @@ def assert_wording_sources_still_allowed(
 ) -> None:
     """Fail closed before replaying cached wording-bearing tool results if source permissions
     or project ``require_local_only`` narrowed since the tool call ran (Invariant 5)."""
+    from ..outgoing_check import OutgoingCheckPermissionError, check_outgoing_text
     from .chat import PrivateChatConflictError
 
     all_wids: list[str] = []
@@ -3422,22 +3599,26 @@ def assert_wording_sources_still_allowed(
             seen.add(raw_wid.strip())
             all_wids.append(raw_wid.strip())
     unattributed = False
+    cached_work_note_texts: list[str] = []
+    notes_malformed = False
     if messages:
         msg_wids, unattributed = _extract_wording_work_ids_from_messages(messages)
         for wid in msg_wids:
             if wid not in seen:
                 seen.add(wid)
                 all_wids.append(wid)
+        cached_work_note_texts, notes_malformed = _extract_cached_work_note_texts_from_messages(messages)
 
-    if unattributed:
+    if unattributed or notes_malformed:
         raise PrivateChatConflictError(
             'Cached library tool results could not be verified against current Local only permissions. '
             'Choose Stop here and send a new message so no Local only text leaves this computer.',
             code='local_only_changed_during_pause',
         )
-    if not all_wids:
+    if not all_wids and not cached_work_note_texts:
         return
 
+    project_require_local_only = False
     if project_id is not None:
         from ..projects import get_project
 
@@ -3447,11 +3628,13 @@ def assert_wording_sources_still_allowed(
             raise PolicyStateError(f'Could not verify current project AI policy: {exc}') from None
         restrictions = proj.get('effective_ai_policy_restrictions')
         if isinstance(restrictions, Mapping) and restrictions.get('require_local_only'):
-            raise PrivateChatConflictError(
-                'This project’s AI policy now enforces Local only handling (require_local_only). '
-                'Choose Stop here and send a new message so no cached source wording leaves this computer.',
-                code='local_only_changed_during_pause',
-            )
+            project_require_local_only = True
+            if all_wids:
+                raise PrivateChatConflictError(
+                    'This project’s AI policy now enforces Local only handling (require_local_only). '
+                    'Choose Stop here and send a new message so no cached source wording leaves this computer.',
+                    code='local_only_changed_during_pause',
+                )
 
     for wid in all_wids:
         try:
@@ -3469,6 +3652,30 @@ def assert_wording_sources_still_allowed(
             raise PrivateChatConflictError(
                 'A source read during earlier research steps is now marked Local only. '
                 'Choose Stop here and send a new message so no Local only text leaves this computer.',
+                code='local_only_changed_during_pause',
+            )
+
+    for snippet in cached_work_note_texts:
+        try:
+            chk = check_outgoing_text(
+                lib,
+                text=snippet,
+                input_kind='work_note',
+                include_all_works=project_require_local_only,
+            )
+        except OutgoingCheckPermissionError as exc:
+            raise PolicyStateError(str(exc)) from None
+        cov = chk.get('coverage') if isinstance(chk.get('coverage'), Mapping) else {}
+        if (
+            int(chk.get('match_count') or 0) > 0
+            or cov.get('incomplete')
+            or int(cov.get('unindexed_local_only_work_count') or 0) > 0
+            or int(cov.get('stale_local_only_work_count') or 0) > 0
+            or (cov.get('index_available') is False and int(cov.get('local_only_work_count') or 0) > 0)
+        ):
+            raise PrivateChatConflictError(
+                'Cached confirmed Work notes now match a Local only source or project Local only policy. '
+                'Choose Stop here and send a new message so no restricted text leaves this computer.',
                 code='local_only_changed_during_pause',
             )
 
@@ -3636,6 +3843,8 @@ def run_research_tool_loop(
                 {
                     'tool_calls': [dict(t) for t in recorded_tool_calls],
                     'passage_pointers': [dict(p) for p in collected_pointers],
+                    'suggested_selections': [dict(s) for s in collected_suggestions],
+                    'citation_drafts': [dict(c) for c in collected_citation_drafts],
                     'policy_declines': [dict(d) for d in recorded_declines],
                     'usage': total_usage.to_dict() if total_usage.total_tokens > 0 else None,
                     'cost_usd': format(total_cost_usd, 'f') if cost_bases else None,
@@ -3775,25 +3984,81 @@ def run_research_tool_loop(
                 }
                 step_cap.record_step(tc.name, summary=status_line)
 
-                try:
-                    tool_json, tool_rec, extracted_ptrs, abort_forbid_all, extra_items = execute_research_tool(
-                        lib,
-                        checkpoint,
-                        tc,
-                        chat_id=chat_id,
-                        parent_turn_id=parent_turn_id,
-                        request_id=request_id,
-                        step_number=step_num,
-                        status_line=status_line,
-                        project_id=project_id,
-                        pinned_record_in_work_record=pinned_record_in_work_record,
-                        pinned_work_record_generation=pinned_work_record_generation,
-                        next_placeholder_number=next_placeholder_number,
-                        provider_id=provider_id,
-                        model_id=last_reported_model,
+                if tc.name == TOOL_SUGGEST_SELECTION and len(collected_suggestions) >= MAX_SUGGESTED_SELECTIONS_PER_TURN:
+                    cap_msg = (
+                        f'Reached the limit of {MAX_SUGGESTED_SELECTIONS_PER_TURN} suggested selections for this turn. '
+                        'Let the author review the existing suggestions first.'
                     )
-                except BaseException as exc:
-                    raise _attach_accumulated(exc)
+                    tool_json = json.dumps(
+                        {
+                            'error': cap_msg,
+                            'cap_reached': True,
+                            'limit': MAX_SUGGESTED_SELECTIONS_PER_TURN,
+                            'selection_created': False,
+                        },
+                        ensure_ascii=False,
+                    )
+                    tool_rec = {
+                        'step_number': step_num,
+                        'tool_name': tc.name,
+                        'call_id': tc.id,
+                        'status': 'error',
+                        'status_line': status_line,
+                        'summary': cap_msg,
+                        'pointer_count': 0,
+                        'work_record_entry_id': None,
+                        'work_record_seq': None,
+                    }
+                    extracted_ptrs = []
+                    abort_forbid_all = False
+                    extra_items = {}
+                elif tc.name == TOOL_DRAFT_CITATION and len(collected_citation_drafts) >= MAX_CITATION_DRAFTS_PER_TURN:
+                    cap_msg = (
+                        f'Reached the limit of {MAX_CITATION_DRAFTS_PER_TURN} citation drafts for this turn. '
+                        'Let the author review the existing citation drafts first.'
+                    )
+                    tool_json = json.dumps(
+                        {
+                            'error': cap_msg,
+                            'cap_reached': True,
+                            'limit': MAX_CITATION_DRAFTS_PER_TURN,
+                        },
+                        ensure_ascii=False,
+                    )
+                    tool_rec = {
+                        'step_number': step_num,
+                        'tool_name': tc.name,
+                        'call_id': tc.id,
+                        'status': 'error',
+                        'status_line': status_line,
+                        'summary': cap_msg,
+                        'pointer_count': 0,
+                        'work_record_entry_id': None,
+                        'work_record_seq': None,
+                    }
+                    extracted_ptrs = []
+                    abort_forbid_all = False
+                    extra_items = {}
+                else:
+                    try:
+                        tool_json, tool_rec, extracted_ptrs, abort_forbid_all, extra_items = execute_research_tool(
+                            lib,
+                            checkpoint,
+                            tc,
+                            chat_id=chat_id,
+                            parent_turn_id=parent_turn_id,
+                            request_id=request_id,
+                            step_number=step_num,
+                            status_line=status_line,
+                            project_id=project_id,
+                            pinned_record_in_work_record=pinned_record_in_work_record,
+                            pinned_work_record_generation=pinned_work_record_generation,
+                            next_placeholder_number=next_placeholder_number,
+                            provider_id=provider_id,
+                            model_id=last_reported_model,
+                        )
+                    except BaseException as exc:
+                        raise _attach_accumulated(exc)
                 recorded_tool_calls.append(tool_rec)
                 if extracted_ptrs:
                     collected_pointers = merge_pointer_records(

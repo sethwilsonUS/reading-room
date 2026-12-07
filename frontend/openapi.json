@@ -71407,10 +71407,32 @@
             ],
             "default": null
           },
+          "supplied_locator": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Supplied Locator"
+          },
           "local_citation_url": {
             "default": "",
             "title": "Local Citation Url",
             "type": "string"
+          },
+          "total_component_count": {
+            "default": 0,
+            "title": "Total Component Count",
+            "type": "integer"
+          },
+          "components_truncated": {
+            "default": false,
+            "title": "Components Truncated",
+            "type": "boolean"
           },
           "components": {
             "items": {
@@ -72397,6 +72419,54 @@
             ],
             "default": null,
             "title": "Dismiss Reason"
+          },
+          "suggestion_work_record_entry_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Suggestion Work Record Entry Id"
+          },
+          "suggestion_work_record_seq": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Suggestion Work Record Seq"
+          },
+          "decision_work_record_entry_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Decision Work Record Entry Id"
+          },
+          "decision_work_record_seq": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Decision Work Record Seq"
           },
           "work_record_entry_id": {
             "anyOf": [

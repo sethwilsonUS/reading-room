@@ -136,6 +136,10 @@ export type ChatSelectionSuggestion = {
   citation_url: string | null;
   provenance: string | null;
   dismiss_reason: string | null;
+  suggestion_work_record_entry_id: string | null;
+  suggestion_work_record_seq: number | null;
+  decision_work_record_entry_id: string | null;
+  decision_work_record_seq: number | null;
   work_record_entry_id: string | null;
   work_record_seq: number | null;
   created_at: string;
@@ -175,7 +179,10 @@ export type ChatCitationDraft = {
   review_fields: string[];
   warnings: string[];
   locator: ChatPassagePointerLocator | null;
+  supplied_locator: string | null;
   local_citation_url: string;
+  total_component_count: number;
+  components_truncated: boolean;
   components: ChatCitationDraftComponent[];
 };
 
@@ -587,6 +594,10 @@ export function parseChatSelectionSuggestion(raw: unknown): ChatSelectionSuggest
     citation_url: parseOptionalString(raw.citation_url),
     provenance: parseOptionalString(raw.provenance),
     dismiss_reason: parseOptionalString(raw.dismiss_reason),
+    suggestion_work_record_entry_id: parseOptionalString(raw.suggestion_work_record_entry_id),
+    suggestion_work_record_seq: parseOptionalNumber(raw.suggestion_work_record_seq),
+    decision_work_record_entry_id: parseOptionalString(raw.decision_work_record_entry_id),
+    decision_work_record_seq: parseOptionalNumber(raw.decision_work_record_seq),
     work_record_entry_id: parseOptionalString(raw.work_record_entry_id),
     work_record_seq: parseOptionalNumber(raw.work_record_seq),
     created_at: typeof raw.created_at === 'string' ? raw.created_at : '',
@@ -652,7 +663,14 @@ export function parseChatCitationDraft(raw: unknown): ChatCitationDraft | null {
     review_fields: parseStringList(raw.review_fields),
     warnings: parseStringList(raw.warnings),
     locator: parseOptionalLocator(raw.locator),
+    supplied_locator: parseOptionalString(raw.supplied_locator),
     local_citation_url: typeof raw.local_citation_url === 'string' ? raw.local_citation_url : '',
+    total_component_count:
+      typeof raw.total_component_count === 'number' && Number.isFinite(raw.total_component_count)
+        ? raw.total_component_count
+        : comps.length,
+    components_truncated:
+      typeof raw.components_truncated === 'boolean' ? raw.components_truncated : false,
     components: comps,
   };
 }

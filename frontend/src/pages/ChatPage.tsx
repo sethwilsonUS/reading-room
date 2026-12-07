@@ -257,6 +257,8 @@ export function ChatPage() {
   const routeEpochRef = useRef(0);
   const currentRouteChatIdRef = useRef<string | undefined>(routeChatId);
   currentRouteChatIdRef.current = routeChatId;
+  const activeChatIdRef = useRef<string | null>(activeChat?.id ?? null);
+  activeChatIdRef.current = activeChat?.id ?? null;
   const skipNextRouteLoadChatIdRef = useRef<string | null>(null);
   const retryRequestRef = useRef<{
     signature: string;
@@ -295,8 +297,12 @@ export function ChatPage() {
 
   const handleConfirmSuggestion = useCallback(
     async (sugg: ChatSelectionSuggestion) => {
-      const targetChatId = activeChat?.id ?? sugg.chat_id;
+      const targetChatId = activeChatIdRef.current ?? sugg.chat_id;
       if (!targetChatId || suggestionPendingRef.current.has(sugg.id)) return;
+      const isStillViewingTarget = () =>
+        mountedRef.current &&
+        (currentRouteChatIdRef.current === targetChatId ||
+          (!currentRouteChatIdRef.current && activeChatIdRef.current === targetChatId));
       suggestionPendingRef.current.add(sugg.id);
       setPendingSuggestionIds(new Set(suggestionPendingRef.current));
       setErrorMessage('');
@@ -304,18 +310,18 @@ export function ChatPage() {
       try {
         const result = await apiConfirmPrivateChatSuggestion(targetChatId, sugg.id);
         if (!mountedRef.current) return;
-        if (currentRouteChatIdRef.current === targetChatId || activeChat?.id === targetChatId) {
-          setActiveChat(result.chat);
-        }
         setWorkspace((prev) =>
           prev ? { ...prev, chats: mergeChatIntoList(prev.chats, result.chat) } : prev,
         );
-        announceStatus(
-          result.message ||
-            'Saved Selection as yours (suggested by the assistant, accepted by the author).',
-        );
+        if (isStillViewingTarget()) {
+          setActiveChat(result.chat);
+          announceStatus(
+            result.message ||
+              'Saved Selection as yours (suggested by the assistant, accepted by the author).',
+          );
+        }
       } catch (err) {
-        if (!mountedRef.current) return;
+        if (!isStillViewingTarget()) return;
         const msg = err instanceof Error ? err.message : String(err);
         setErrorMessage(msg);
         announceStatus(msg);
@@ -326,13 +332,17 @@ export function ChatPage() {
         }
       }
     },
-    [activeChat?.id, announceStatus],
+    [announceStatus],
   );
 
   const handleDismissSuggestion = useCallback(
     async (sugg: ChatSelectionSuggestion) => {
-      const targetChatId = activeChat?.id ?? sugg.chat_id;
+      const targetChatId = activeChatIdRef.current ?? sugg.chat_id;
       if (!targetChatId || suggestionPendingRef.current.has(sugg.id)) return;
+      const isStillViewingTarget = () =>
+        mountedRef.current &&
+        (currentRouteChatIdRef.current === targetChatId ||
+          (!currentRouteChatIdRef.current && activeChatIdRef.current === targetChatId));
       suggestionPendingRef.current.add(sugg.id);
       setPendingSuggestionIds(new Set(suggestionPendingRef.current));
       setErrorMessage('');
@@ -340,15 +350,15 @@ export function ChatPage() {
       try {
         const result = await apiDismissPrivateChatSuggestion(targetChatId, sugg.id);
         if (!mountedRef.current) return;
-        if (currentRouteChatIdRef.current === targetChatId || activeChat?.id === targetChatId) {
-          setActiveChat(result.chat);
-        }
         setWorkspace((prev) =>
           prev ? { ...prev, chats: mergeChatIntoList(prev.chats, result.chat) } : prev,
         );
-        announceStatus(result.message || 'Dismissed suggested selection.');
+        if (isStillViewingTarget()) {
+          setActiveChat(result.chat);
+          announceStatus(result.message || 'Dismissed suggested selection.');
+        }
       } catch (err) {
-        if (!mountedRef.current) return;
+        if (!isStillViewingTarget()) return;
         const msg = err instanceof Error ? err.message : String(err);
         setErrorMessage(msg);
         announceStatus(msg);
@@ -359,7 +369,7 @@ export function ChatPage() {
         }
       }
     },
-    [activeChat?.id, announceStatus],
+    [announceStatus],
   );
 
   const readAloud = useChatReadAloud(announceStatus);
