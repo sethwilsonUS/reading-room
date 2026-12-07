@@ -79,7 +79,7 @@ function makeFootnoteReport(): JsonObject {
           contribution_title: '',
           passage_id: 'pas_1',
           receipt_id: 'qrec_1234',
-          book_path: '/book/work_rc_2004',
+          book_path: '/books/work_rc_2004',
           read_path: '/read/pas_1',
           cite_path: '/cite/pas_1',
         },
@@ -208,9 +208,9 @@ function makeFootnoteReport(): JsonObject {
           contribution_title: '',
           passage_id: '',
           receipt_id: null,
-          book_path: '/book/work_pine',
-          read_path: '/book/work_pine',
-          cite_path: '/book/work_pine',
+          book_path: '/books/work_pine',
+          read_path: '/books/work_pine',
+          cite_path: '/books/work_pine',
         },
         candidates: [],
         acknowledged: false,
@@ -258,16 +258,31 @@ describe('FootnoteCheckView', () => {
       screen.getByText('Candidate library copies (not reported as an error)'),
     ).toBeInTheDocument();
 
-    // Plain-language copy check: no SHA/hash/fingerprint/bundle jargon in visible text
+    // Plain-language copy check: no SHA/hash/fingerprint/bundle/pre-submission jargon in visible text
     const visibleText = document.body.textContent ?? '';
-    expect(visibleText).not.toMatch(/\b(sha256|sha-256|hash|fingerprint|bundle)\b/i);
+    expect(visibleText).not.toMatch(/\b(sha256|sha-256|hash|fingerprint|bundle|pre-submission)\b/i);
 
-    // Opening ack form focuses textarea; cancelling restores focus to Acknowledge button
+    // Book detail and candidate links must use the plural /books/:workId route
+    const detailLinks = screen.getAllByRole('link', { name: 'Open book details' });
+    expect(detailLinks[0]).toHaveAttribute('href', '/books/work_rc_2004');
+    expect(detailLinks[1]).toHaveAttribute('href', '/books/work_pine');
+    const candidateLinks = screen.getAllByRole('link', { name: 'River Chronicles' });
+    expect(candidateLinks[0]).toHaveAttribute('href', '/books/work_rc_1997');
+    expect(candidateLinks[1]).toHaveAttribute('href', '/books/work_rc_2004');
+
+    // Opening ack form focuses textarea; empty submit renders inline notice WITHOUT conditional role="alert"; cancelling restores focus
     const ackButtons = screen.getAllByRole('button', { name: 'Acknowledge footnote finding' });
     expect(ackButtons).toHaveLength(3); // mismatch, uncertain, not_in_library (not matched_unverified!)
     fireEvent.click(ackButtons[0]);
     const textarea = screen.getByLabelText(/Reason for acknowledging without verifying/i);
     expect(textarea).toHaveFocus();
+    fireEvent.change(textarea, { target: { value: '   ' } });
+    const form = textarea.closest('form');
+    expect(form).not.toBeNull();
+    if (form) fireEvent.submit(form);
+    const errNode = screen.getByText('Enter a reason before acknowledging this footnote finding.');
+    expect(errNode).not.toHaveAttribute('role', 'alert');
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
     await waitFor(() => {
       expect(

@@ -258,7 +258,7 @@ describe('StudioPage', () => {
                       work_year: '2004',
                       work_edition: '2nd edition',
                       work_formats: ['EPUB'],
-                      book_path: '/book/work_1',
+                      book_path: '/books/work_1',
                       read_path: '/read/pass_1',
                       cite_path: '/cite/pass_1',
                       passage_id: 'pass_1',

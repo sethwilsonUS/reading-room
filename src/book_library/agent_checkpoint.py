@@ -9942,6 +9942,254 @@ class AgentCheckpoint:
             out['pointer_only_mode'] = True
         return out
 
+    @staticmethod
+    def _safe_pointer_footnote_comparisons(raw_comparisons: Any) -> list[dict[str, Any]]:
+        """Rebuild footnote field comparisons for Local only sources from a pointer-safe allowlist."""
+        safe: list[dict[str, Any]] = []
+        if not isinstance(raw_comparisons, list):
+            return safe
+        for fc in raw_comparisons:
+            if not isinstance(fc, dict):
+                continue
+            safe.append({
+                'field': str(fc.get('field') or ''),
+                'status': str(fc.get('status') or ''),
+                'note_value': '',
+                'library_value': '',
+                'library_metadata_status': str(fc.get('library_metadata_status') or 'unknown'),
+                'library_metadata_label': str(fc.get('library_metadata_label') or ''),
+                'message': 'Field comparison details withheld for a Local only source.',
+            })
+        return safe
+
+    def _safe_pointer_footnote_candidates(self, raw_candidates: Any) -> list[dict[str, Any]]:
+        """Rebuild footnote candidates for Local only sources from pointer-safe catalog metadata only."""
+        safe: list[dict[str, Any]] = []
+        if not isinstance(raw_candidates, list):
+            return safe
+        for cand in raw_candidates:
+            if not isinstance(cand, dict):
+                continue
+            c_wid = str(cand.get('work_id') or '').strip()
+            if not c_wid or not self._work_exists_in_catalog(c_wid):
+                safe.append({
+                    'work_id': c_wid,
+                    'title': '',
+                    'author': '',
+                    'year': '',
+                    'edition': '',
+                })
+                continue
+            c_body_idx = self._work_body_index(c_wid)
+            safe_author = sanitize_pointer_attribution(
+                str(cand.get('author') or ''),
+                body_index=c_body_idx,
+                require_body_index=True,
+            )
+            safe.append({
+                'work_id': c_wid,
+                'title': str(cand.get('title') or ''),
+                'author': safe_author,
+                'year': str(cand.get('year') or ''),
+                'edition': str(cand.get('edition') or ''),
+            })
+        return safe
+
+    def _safe_pointer_footnote_source_match(
+        self,
+        src: dict[str, Any],
+        *,
+        work_id: str,
+        body_index: WorkBodyIndex | None,
+    ) -> dict[str, Any]:
+        """Rebuild a Local only footnote source_match from an allowlist of pointer-safe fields."""
+        in_catalog = bool(work_id and self._work_exists_in_catalog(work_id))
+        safe_section_title = ''
+        if isinstance(src.get('section_title'), str) and src['section_title'].strip():
+            safe_section_title, _ = sanitize_pointer_heading(
+                src['section_title'],
+                body_index=body_index,
+                require_body_index=True,
+            )
+        safe_contrib_title = ''
+        if isinstance(src.get('contribution_title'), str) and src['contribution_title'].strip():
+            safe_contrib_title, _ = sanitize_pointer_heading(
+                src['contribution_title'],
+                body_index=body_index,
+                require_body_index=True,
+            )
+        safe_author = ''
+        if in_catalog and isinstance(src.get('work_author'), str) and src['work_author'].strip():
+            safe_author = sanitize_pointer_attribution(
+                src['work_author'],
+                body_index=body_index,
+                require_body_index=True,
+            )
+        safe_src: dict[str, Any] = {
+            'work_id': work_id,
+            'work_title': str(src.get('work_title') or '') if in_catalog else '',
+            'work_author': safe_author,
+            'work_year': str(src.get('work_year') or '') if in_catalog else '',
+            'work_edition': str(src.get('work_edition') or '') if in_catalog else '',
+            'work_formats': [
+                str(fmt) for fmt in (src.get('work_formats') or []) if isinstance(fmt, str)
+            ] if in_catalog else [],
+            'section_id': str(src.get('section_id') or ''),
+            'section_title': safe_section_title,
+            'contribution_title': safe_contrib_title,
+            'passage_id': str(src.get('passage_id') or ''),
+            'receipt_id': src.get('receipt_id') if isinstance(src.get('receipt_id'), str) else None,
+            'selection_id': src.get('selection_id') if isinstance(src.get('selection_id'), str) else None,
+            'book_path': str(src.get('book_path') or ''),
+            'read_path': str(src.get('read_path') or ''),
+            'cite_path': str(src.get('cite_path') or ''),
+            'read_url': str(src.get('read_url') or ''),
+            'cite_url': str(src.get('cite_url') or ''),
+            'pointer_only': True,
+        }
+        self._strip_in_app_private_paths(safe_src)
+        return safe_src
+
+    @staticmethod
+    def _safe_pointer_footnote_ack(ack: Any) -> dict[str, Any] | None:
+        if not isinstance(ack, dict):
+            return None
+        out: dict[str, Any] = {
+            'acknowledgment_id': str(ack.get('acknowledgment_id') or ''),
+            'project_id': str(ack.get('project_id') or ''),
+            'finding_kind': str(ack.get('finding_kind') or ''),
+            'target_key': str(ack.get('target_key') or ''),
+            'target_sha256': str(ack.get('target_sha256') or ''),
+            'finding_label': '',
+            'reason': '',
+            'acknowledged_at': str(ack.get('acknowledged_at') or ''),
+            'active': bool(ack.get('active')),
+            'revoked_at': ack.get('revoked_at'),
+            'revoke_reason': '',
+            'bounded': True,
+            'pointer_only': True,
+        }
+        if 'expired' in ack:
+            out['expired'] = bool(ack.get('expired'))
+        if 'expired_reason' in ack:
+            out['expired_reason'] = str(ack.get('expired_reason') or '')
+        if isinstance(ack.get('actor'), dict):
+            out['actor'] = copy.deepcopy(ack['actor'])
+        return out
+
+    def _scrub_local_footnote_item_pointer_only(
+        self,
+        fn_item: dict[str, Any],
+        *,
+        primary_wid: str,
+    ) -> dict[str, Any]:
+        """Rebuild a Local only footnote report item strictly from pointer-safe allowlisted fields."""
+        src = fn_item.get('source_match') if isinstance(fn_item.get('source_match'), dict) else None
+        body_idx = (
+            self._work_body_index(primary_wid)
+            if primary_wid and self._work_exists_in_catalog(primary_wid)
+            else None
+        )
+        safe_src = (
+            self._safe_pointer_footnote_source_match(src, work_id=primary_wid, body_index=body_idx)
+            if src is not None
+            else None
+        )
+        raw_pc = fn_item.get('parsed_citation') if isinstance(fn_item.get('parsed_citation'), dict) else {}
+        safe_parsed_citation = {
+            'citation_kind': str(raw_pc.get('citation_kind') or 'book'),
+            'is_ibid': bool(raw_pc.get('is_ibid')),
+            'is_full_note': bool(raw_pc.get('is_full_note')),
+            'authors': [],
+            'editors': [],
+            'translators': [],
+            'title': '',
+            'contribution_title': '',
+            'year': '',
+            'edition': '',
+            'formats': [],
+            'zotero_detected': bool(raw_pc.get('zotero_detected')),
+            'quoted_in': bool(raw_pc.get('quoted_in')),
+        }
+        safe_item: dict[str, Any] = {
+            'item_id': str(fn_item.get('item_id') or ''),
+            'index': int(fn_item.get('index', 0)),
+            'note_type': str(fn_item.get('note_type') or 'footnote'),
+            'note_id': str(fn_item.get('note_id') or ''),
+            'note_label': str(fn_item.get('note_label') or ''),
+            'short_note_label': str(fn_item.get('short_note_label') or ''),
+            'note_text': '',
+            'note_sha256': str(fn_item.get('note_sha256') or ''),
+            'status': str(fn_item.get('status') or ''),
+            'status_label': str(fn_item.get('status_label') or ''),
+            'severity_rank': int(fn_item.get('severity_rank', 0)),
+            'finding_kind': str(fn_item.get('finding_kind') or ''),
+            'acknowledgeable': bool(fn_item.get('acknowledgeable')),
+            'target_key': str(fn_item.get('target_key') or ''),
+            'target_sha256': str(fn_item.get('target_sha256') or ''),
+            'match_method': str(fn_item.get('match_method') or ''),
+            'match_method_label': str(fn_item.get('match_method_label') or ''),
+            'match_reason': 'Footnote check references a Local only source (details withheld).',
+            'metadata_verification': str(fn_item.get('metadata_verification') or 'not_applicable'),
+            'metadata_verification_label': str(fn_item.get('metadata_verification_label') or ''),
+            'summary': 'Footnote check references a Local only source (wording withheld).',
+            'parsed_citation': safe_parsed_citation,
+            'field_comparisons': self._safe_pointer_footnote_comparisons(fn_item.get('field_comparisons')),
+            'mismatched_fields': [
+                str(f) for f in (fn_item.get('mismatched_fields') or []) if isinstance(f, str)
+            ],
+            'source_match': safe_src,
+            'candidates': self._safe_pointer_footnote_candidates(fn_item.get('candidates')),
+            'acknowledged': bool(fn_item.get('acknowledged')),
+            'effective_status': str(fn_item.get('effective_status') or ''),
+            'acknowledgment': self._safe_pointer_footnote_ack(fn_item.get('acknowledgment')),
+            'expired_acknowledgment': self._safe_pointer_footnote_ack(fn_item.get('expired_acknowledgment')),
+            'pointer_only': True,
+            'bounded': True,
+        }
+        return safe_item
+
+    def _scrub_local_footnote_finding_pointer_only(
+        self,
+        finding: dict[str, Any],
+        *,
+        f_wid: str | None,
+    ) -> None:
+        """Rebuild a Local only footnote pre-submission finding target from a pointer-safe allowlist."""
+        f_target = finding.get('target') if isinstance(finding.get('target'), dict) else {}
+        src_wid = str(f_target.get('source_work_id') or f_wid or '').strip()
+        in_catalog = bool(src_wid and self._work_exists_in_catalog(src_wid))
+        finding['target'] = {
+            'item_id': str(f_target.get('item_id') or ''),
+            'note_type': str(f_target.get('note_type') or 'footnote'),
+            'note_id': str(f_target.get('note_id') or ''),
+            'note_label': str(f_target.get('note_label') or ''),
+            'note_text': '',
+            'status': str(f_target.get('status') or ''),
+            'status_label': str(f_target.get('status_label') or ''),
+            'match_method': str(f_target.get('match_method') or ''),
+            'match_method_label': str(f_target.get('match_method_label') or ''),
+            'metadata_verification': str(f_target.get('metadata_verification') or 'not_applicable'),
+            'metadata_verification_label': str(f_target.get('metadata_verification_label') or ''),
+            'mismatched_fields': [
+                str(f) for f in (f_target.get('mismatched_fields') or []) if isinstance(f, str)
+            ],
+            'field_comparisons': self._safe_pointer_footnote_comparisons(f_target.get('field_comparisons')),
+            'candidates': self._safe_pointer_footnote_candidates(f_target.get('candidates')),
+            'source_work_id': src_wid,
+            'source_work_title': str(f_target.get('source_work_title') or '') if in_catalog else '',
+            'finding_kind': str(f_target.get('finding_kind') or ''),
+            'target_key': str(f_target.get('target_key') or ''),
+            'target_sha256': str(f_target.get('target_sha256') or ''),
+        }
+        finding['summary'] = 'Finding references a Local only source (wording withheld).'
+        if isinstance(finding.get('acknowledgment'), dict):
+            finding['acknowledgment'] = self._safe_pointer_footnote_ack(finding['acknowledgment'])
+        if isinstance(finding.get('expired_acknowledgment'), dict):
+            finding['expired_acknowledgment'] = self._safe_pointer_footnote_ack(finding['expired_acknowledgment'])
+        finding['pointer_only'] = True
+        finding['bounded'] = True
+
     def apply_pre_submission_bounds(self, raw_result: dict[str, Any]) -> dict[str, Any]:
         """Apply source and Project AI policy excerpt or pointer bounds across the entire pre-submission response."""
         result = copy.deepcopy(raw_result)
@@ -9979,6 +10227,10 @@ class AgentCheckpoint:
         quot_sec = sections.get('quotations') if isinstance(sections, dict) else None
         q_bounded = bool(isinstance(quot_sec, dict) and quot_sec.get('bounded'))
         q_reason = quot_sec.get('bound_reason') if isinstance(quot_sec, dict) else None
+        fn_any_bounded = False
+        fn_bound_reason = (
+            'Local only footnote-check findings carry pointer-safe status metadata with source and note wording withheld.'
+        )
 
         if self.is_pointer_mode:
             # Scrub any finding targeting a local-only or unresolved work before applying general cap.
@@ -10006,6 +10258,10 @@ class AgentCheckpoint:
                                 is_local_finding = True
                                 break
                     if is_local_finding:
+                        if finding.get('section') == 'footnotes':
+                            fn_any_bounded = True
+                            self._scrub_local_footnote_finding_pointer_only(finding, f_wid=f_wid)
+                            continue
                         for tk in (
                             'quote_text',
                             'cited_locator',
@@ -10018,22 +10274,6 @@ class AgentCheckpoint:
                         ):
                             if isinstance(f_target.get(tk), str):
                                 f_target[tk] = ''
-                        if isinstance(f_target.get('field_comparisons'), list):
-                            f_body_idx = (
-                                self._work_body_index(f_wid)
-                                if f_wid and self._work_exists_in_catalog(f_wid)
-                                else None
-                            )
-                            for fc in f_target['field_comparisons']:
-                                if isinstance(fc, dict) and fc.get('field') == 'title' and isinstance(fc.get('library_value'), str):
-                                    safe_lv, changed_lv = sanitize_pointer_heading(
-                                        fc['library_value'],
-                                        body_index=f_body_idx,
-                                        require_body_index=True,
-                                    )
-                                    if changed_lv:
-                                        fc['library_value'] = safe_lv
-                                        fc['message'] = 'Title comparison summarized without Local only section heading wording.'
                         if isinstance(finding.get('summary'), str):
                             finding['summary'] = 'Finding references a Local only source (wording withheld).'
                         finding['pointer_only'] = True
@@ -10041,8 +10281,7 @@ class AgentCheckpoint:
                 fn_section = sections['footnotes']
                 fn_items = fn_section.get('items')
                 if isinstance(fn_items, list):
-                    fn_any_bounded = False
-                    for fn_item in fn_items:
+                    for fn_idx, fn_item in enumerate(fn_items):
                         if not isinstance(fn_item, dict):
                             continue
                         src = fn_item.get('source_match') if isinstance(fn_item.get('source_match'), dict) else None
@@ -10063,57 +10302,13 @@ class AgentCheckpoint:
                                 break
                         if is_local_fn:
                             fn_any_bounded = True
-                            if isinstance(fn_item.get('note_text'), str):
-                                fn_item['note_text'] = ''
-                            body_idx = (
-                                self._work_body_index(primary_wid)
-                                if primary_wid and self._work_exists_in_catalog(primary_wid)
-                                else None
+                            fn_items[fn_idx] = self._scrub_local_footnote_item_pointer_only(
+                                fn_item,
+                                primary_wid=primary_wid,
                             )
-                            if src is not None:
-                                self._sanitize_pointer_heading_fields(
-                                    src,
-                                    body_index=body_idx,
-                                    require_body_index=True,
-                                )
-                                self._sanitize_pointer_attribution_fields(
-                                    src,
-                                    body_index=body_idx,
-                                    require_body_index=True,
-                                )
-                                if isinstance(src.get('contribution_title'), str) and src['contribution_title'].strip():
-                                    safe_ct, changed_ct = sanitize_pointer_heading(
-                                        src['contribution_title'],
-                                        body_index=body_idx,
-                                        require_body_index=True,
-                                    )
-                                    if changed_ct:
-                                        src['contribution_title'] = safe_ct
-                                        fn_item['summary'] = (
-                                            'Footnote check summarized without Local only section heading wording.'
-                                        )
-                            if isinstance(fn_item.get('field_comparisons'), list):
-                                work_title_val = str(src.get('work_title') or '') if src else ''
-                                for fc in fn_item['field_comparisons']:
-                                    if (
-                                        isinstance(fc, dict)
-                                        and fc.get('field') == 'title'
-                                        and isinstance(fc.get('library_value'), str)
-                                        and fc['library_value'] != work_title_val
-                                    ):
-                                        safe_lv, changed_lv = sanitize_pointer_heading(
-                                            fc['library_value'],
-                                            body_index=body_idx,
-                                            require_body_index=True,
-                                        )
-                                        if changed_lv:
-                                            fc['library_value'] = safe_lv
-                                            fc['message'] = 'Title comparison summarized without Local only section heading wording.'
-                                            fn_item['summary'] = 'Footnote check summarized without Local only section heading wording.'
-                            fn_item['pointer_only'] = True
-                            fn_item['bounded'] = True
                     if fn_any_bounded:
                         fn_section['bounded'] = True
+                        fn_section['bound_reason'] = fn_bound_reason
                 fn_section['dispatch_mode'] = DISPATCH_MODE_IN_APP_POINTER
                 fn_section['pointer_only_mode'] = True
             self._strip_in_app_private_paths(result)
@@ -10121,8 +10316,12 @@ class AgentCheckpoint:
             result['pointer_only_mode'] = True
 
         proj_cap = self._project_excerpt_cap()
-        any_bounded = q_bounded
-        reasons: list[str] = [str(q_reason)] if q_bounded and q_reason else []
+        any_bounded = q_bounded or fn_any_bounded
+        reasons: list[str] = []
+        if q_bounded and q_reason:
+            reasons.append(str(q_reason))
+        if fn_any_bounded:
+            reasons.append(fn_bound_reason)
 
         if proj_cap is not None:
             remaining = proj_cap

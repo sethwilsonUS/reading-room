@@ -1609,7 +1609,7 @@ function StudioContent({
           <p className="hint">
             Acknowledging a footnote finding records your editorial reason without verifying the
             citation and automatically expires whenever the note text, check status, or recorded
-            library metadata changes. Acknowledgments are shared with the pre-submission check.
+            library metadata changes. Acknowledgments are shared with the Ready-to-submit check.
           </p>
           <FootnoteAcknowledgmentsList
             acknowledgments={footnoteAcknowledgments}

@@ -273,7 +273,12 @@ export function FootnoteCheckItemCard({
                   ·{' '}
                 </>
               ) : null}
-              <Link to={text(sourceMatch.book_path, `/book/${text(sourceMatch.work_id)}`)}>
+              <Link
+                to={text(
+                  sourceMatch.book_path,
+                  `/books/${encodeURIComponent(text(sourceMatch.work_id))}`,
+                )}
+              >
                 Open book details
               </Link>
             </p>
@@ -293,7 +298,7 @@ export function FootnoteCheckItemCard({
                 );
                 return (
                   <li key={cid}>
-                    <Link to={`/book/${encodeURIComponent(cid)}`}>{text(cand.title, cid)}</Link>
+                    <Link to={`/books/${encodeURIComponent(cid)}`}>{text(cand.title, cid)}</Link>
                     {metaParts.length > 0 ? ` — ${metaParts.join(', ')}` : ''}
                   </li>
                 );
@@ -434,11 +439,7 @@ export function FootnoteCheckItemCard({
                   onChange={(event) => setAckReason(event.target.value)}
                   required
                 />
-                {ackError ? (
-                  <p className="notice review-error" role="alert">
-                    {ackError}
-                  </p>
-                ) : null}
+                {ackError ? <p className="notice review-error">{ackError}</p> : null}
                 <div className="form-actions">
                   <button type="submit" aria-disabled={busy}>
                     {busy ? 'Saving…' : 'Save acknowledgment'}

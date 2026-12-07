@@ -943,20 +943,50 @@ def test_pointer_mode_pre_submission_scrubs_local_only_footnote_prose_and_paths(
     bounded = cp.apply_pre_submission_bounds(raw_report)
     assert bounded['pointer_only_mode'] is True
 
-    # Local only footnote finding and section item must scrub note_text and private UI paths
+    # Local only footnote finding and section item must scrub ALL derived prose, not just note_text
     fn_findings = [f for f in bounded['findings'] if f['section'] == 'footnotes']
     assert len(fn_findings) == 1
     assert fn_findings[0]['target']['note_text'] == ''
     assert fn_findings[0]['pointer_only'] is True
+    assert fn_findings[0]['bounded'] is True
+    for fc in fn_findings[0]['target']['field_comparisons']:
+        assert fc['note_value'] == ''
+        assert fc['library_value'] == ''
+        assert '1997' not in fc['message']
+        assert '2004' not in fc['message']
 
     fn_items = bounded['sections']['footnotes']['items']
     assert len(fn_items) == 1
     assert fn_items[0]['note_text'] == ''
     assert fn_items[0]['pointer_only'] is True
+    assert fn_items[0]['bounded'] is True
+    assert fn_items[0]['parsed_citation']['title'] == ''
+    assert fn_items[0]['parsed_citation']['authors'] == []
+    assert fn_items[0]['parsed_citation']['year'] == ''
+    assert '1997' not in fn_items[0]['summary']
+    assert '1997' not in fn_items[0]['match_reason']
+    for fc in fn_items[0]['field_comparisons']:
+        assert fc['note_value'] == ''
+        assert fc['library_value'] == ''
+        assert '1997' not in fc['message']
     assert 'book_path' not in fn_items[0]['source_match']
     assert 'read_path' not in fn_items[0]['source_match']
     assert 'cite_path' not in fn_items[0]['source_match']
     assert 'Revised river currents' not in json.dumps(fn_items[0])
+    assert 'Revised river currents' not in json.dumps(fn_findings[0])
+
+    # Footnote-only Local only draft (zero quotations!) must ALSO set top-level bounded=True and scrub title/note prose
+    fn_only_draft = (
+        'A paraphrase without quotes.[^1]\n\n'
+        '[^1]: Elena Vance, *River Chronicles Secret Wording* (Harbor Press, 1997), 42.\n'
+    )
+    raw_fn_only = lib.pre_submission_check(pid, text=fn_only_draft, fmt='md', filename='fn-only-local.md')
+    bounded_fn_only = cp.apply_pre_submission_bounds(raw_fn_only)
+    assert bounded_fn_only['bounded'] is True
+    assert bounded_fn_only.get('bound_reason')
+    assert bounded_fn_only['sections']['footnotes']['bounded'] is True
+    assert 'Secret Wording' not in json.dumps(bounded_fn_only['sections']['footnotes'])
+    assert 'Secret Wording' not in json.dumps(bounded_fn_only['findings'])
 
 
 def test_semicolon_quoted_in_short_note_first_edition_txt_mixed_and_cross_kind_expiry(
@@ -1043,6 +1073,529 @@ def test_semicolon_quoted_in_short_note_first_edition_txt_mixed_and_cross_kind_e
     assert item_fixed['status'] == 'matched_verified'
     assert item_fixed['acknowledged'] is False
     assert item_fixed['expired_acknowledgment'] is None
+
+
+def test_receipt_binding_body_order_ibid_note_free_unindexed_and_books_route(tmp_path: Path) -> None:
+    # 1. Note-free draft in a fresh UNINDEXED library must short-circuit without raising or opening SQLite
+    fresh_root = tmp_path / 'fresh-unindexed'
+    fresh_root.mkdir()
+    fresh_lib = Library(fresh_root)
+    empty_rep = fresh_lib.check_footnotes(text='Just plain prose with no footnotes at all.\n', fmt='md', filename='plain.md')
+    assert empty_rep['total_notes'] == 0
+    assert empty_rep['items'] == []
+
+    # 2. Receipt beside [^1] must NOT leak onto [^2] in the same paragraph; ambiguous straddling stays unassigned
+    fx = _build_synthetic_library(tmp_path)
+    lib: Library = fx['lib']  # type: ignore[assignment]
+    project = fx['project']  # type: ignore[assignment]
+    rc_2004 = fx['rc_2004']  # type: ignore[assignment]
+    pid = project['id']
+
+    sel = _create_selection_for_work(lib, rc_2004['id'], pid)
+    receipt_id = sel['quotation_receipt']['receipt_id']
+
+    md_same_para = (
+        f'First claim[^1] [{receipt_id}] and second claim[^2].\n\n'
+        '[^1]: Elena Vance, *River Chronicles*, 2nd ed. (Harbor Press, 2004), 42.\n'
+        '[^2]: Martin Brandt, *Northern Letters* (Harbor Press, 2019), 8.\n'
+    )
+    rep_para = lib.check_footnotes(text=md_same_para, fmt='md', filename='same-para.md', project_id=pid)
+    by_id = {it['note_id']: it for it in rep_para['items']}
+    assert by_id['1']['match_method'] == 'quotation_receipt'
+    assert by_id['1']['status'] == 'matched_verified'
+    assert by_id['1']['source_match']['book_path'] == f'/books/{rc_2004["id"]}'
+    assert by_id['2']['match_method'] == 'bibliographic'
+    assert by_id['2']['status'] == 'matched_verified'
+    assert by_id['2']['source_match']['work_title'] == 'Northern Letters'
+    assert by_id['2']['source_match']['book_path'].startswith('/books/')
+
+    # Straddling receipt between [^1] and [^2] must remain unassigned (not falsely pinning either)
+    md_straddle = (
+        f'Two adjacent notes[^1][{receipt_id}][^2].\n\n'
+        '[^1]: Martin Brandt, *Northern Letters* (Harbor Press, 2019), 8.\n'
+        '[^2]: Tessa Brooks, *Cedar Watch* (Harbor Press, 2022), 14.\n'
+    )
+    rep_straddle = lib.check_footnotes(text=md_straddle, fmt='md', filename='straddle.md', project_id=pid)
+    assert all(it['match_method'] == 'bibliographic' and it['status'] == 'matched_verified' for it in rep_straddle['items'])
+
+    # 3. Body-order Ibid. resolution ([^z] referenced before [^a]) and separate footnote vs endnote state
+    md_order = (
+        'First reference[^z]. Second reference[^a].\n\n'
+        '[^a]: Ibid., 14.\n'
+        '[^z]: Martin Brandt, *Northern Letters* (Harbor Press, 2019), 8.\n'
+    )
+    rep_order = lib.check_footnotes(text=md_order, fmt='md', filename='body-order.md', project_id=pid)
+    order_by_id = {it['note_id']: it for it in rep_order['items']}
+    assert order_by_id['z']['status'] == 'matched_verified'
+    assert order_by_id['a']['match_method'] == 'ibid'
+    assert order_by_id['a']['status'] == 'matched_verified'
+    assert order_by_id['a']['source_match']['work_title'] == 'Northern Letters'
+
+    # Endnote 1 "Ibid." must NEVER inherit Footnote 1's source!
+    docx_sep = _make_docx_bytes(
+        [
+            [{'text': 'Body sentence one.'}, {'footnote_id': '1'}],
+            [{'text': 'Body sentence two.'}, {'endnote_id': '1'}],
+        ],
+        footnotes={'1': 'Martin Brandt, Northern Letters (Harbor Press, 2019), 8.'},
+        endnotes={'1': 'Ibid., 12.'},
+    )
+    rep_sep = lib.check_footnotes(raw_bytes=docx_sep, fmt='docx', filename='sep-ibid.docx', project_id=pid)
+    sep_by_key = {(it['note_type'], it['note_id']): it for it in rep_sep['items']}
+    assert sep_by_key[('footnote', '1')]['status'] == 'matched_verified'
+    assert sep_by_key[('endnote', '1')]['status'] == 'uncertain_match'
+
+
+def test_component_boundaries_withhold_credit_for_mixed_and_quoted_segments(tmp_path: Path) -> None:
+    root = tmp_path / 'seg-lib'
+    root.mkdir()
+    doc_path = docx(
+        root / 'Commentary' / 'commentary.docx',
+        [
+            ('Heading1', 'Psalm 1'),
+            'Blessed are those who walk beside quiet harbor waters in peace.',
+            'Miriam Hale observes that the psalmist opens with a vivid coastal metaphor of steadiness.',
+            'An ancient traveler remarked that the lighthouse never sleeps during winter gales.',
+        ],
+    )
+    (root / '.catalog').mkdir(parents=True, exist_ok=True)
+    (root / '.catalog' / 'library.json').write_text(
+        json.dumps({
+            'books': [
+                {
+                    'title': 'Commentary on Harbor Psalms',
+                    'author': 'Miriam Hale',
+                    'folder': str(doc_path.parent),
+                    'files': [{'path': str(doc_path), 'name': doc_path.name, 'format': 'docx'}],
+                    'publication_year': '2020',
+                },
+            ]
+        }),
+        encoding='utf-8',
+    )
+    lib = Library(root)
+    lib.sync(semantic=False)
+    work = lib.books()[0]
+    lib.annotate(
+        work['id'],
+        {
+            'field': 'bibliography',
+            'value': {
+                'title': 'Commentary on Harbor Psalms',
+                'authors': [{'given': 'Miriam', 'family': 'Hale'}],
+                'year': '2020',
+            },
+            'verified_fields': ['title', 'authors', 'year'],
+            'evidence': 'Verified from title page.',
+            'status': 'confirmed',
+        },
+    )
+
+    from book_library import block_records
+
+    with lib._db() as db:
+        p_row = db.execute('SELECT id, first_ordinal, last_ordinal FROM passages WHERE work_id = ?', (work['id'],)).fetchone()
+        p_id = p_row['id']
+        u_row = db.execute('SELECT id FROM reading_units WHERE work_id = ? LIMIT 1', (work['id'],)).fetchone()
+        unit_id = u_row['id']
+        b_rows = block_records.blocks_in_range(db, work['id'], p_row['first_ordinal'], p_row['last_ordinal'])
+    decoded_blocks = [block_records.decode_block_row(r) for r in b_rows]
+    nonblank_blocks = [
+        (b['id'], str(b.get('text') or ''))
+        for b in decoded_blocks
+        if str(b.get('text') or '').strip()
+    ]
+    # Segment 0: heading/scripture, Segment 1: commentary by Miriam Hale, Segment 2: quotation
+    scripture_idx = next(i for i, (_, t) in enumerate(nonblank_blocks) if 'Blessed are those' in t)
+    commentary_idx = next(i for i, (_, t) in enumerate(nonblank_blocks) if 'Miriam Hale observes' in t)
+    quotation_idx = next(i for i, (_, t) in enumerate(nonblank_blocks) if 'ancient traveler' in t)
+
+    lib.annotate(
+        p_id,
+        {
+            'field': 'segments',
+            'value': [
+                {
+                    'first_block_id': nonblank_blocks[0][0],
+                    'last_block_id': nonblank_blocks[scripture_idx][0],
+                    'text_type': 'scripture',
+                    'attribution': 'Psalm 1 (Synthetic Translation)',
+                    'bibliography': {'type': 'scripture', 'standard_reference': 'Psalm 1:1', 'bible_translation': 'Synthetic Translation'},
+                },
+                {
+                    'first_block_id': nonblank_blocks[commentary_idx][0],
+                    'last_block_id': nonblank_blocks[commentary_idx][0],
+                    'text_type': 'commentary',
+                    'attribution': 'Miriam Hale',
+                    'bibliography': {
+                        'type': 'chapter',
+                        'title': 'Psalm 1 Commentary',
+                        'authors': [{'given': 'Miriam', 'family': 'Hale'}],
+                    },
+                },
+                {
+                    'first_block_id': nonblank_blocks[quotation_idx][0],
+                    'last_block_id': nonblank_blocks[-1][0],
+                    'text_type': 'quotation',
+                    'attribution': 'Ancient Traveler',
+                    'bibliography': {'type': 'book'},
+                },
+            ],
+            'evidence': 'Verified segment boundaries in source text.',
+            'status': 'confirmed',
+        },
+    )
+
+    project = lib.create_project(title='Segment Boundary Check')
+    pid = project['id']
+
+    # Selection A: mixed commentary + Scripture -> single author credit MUST be withheld
+    sel_mixed = lib.create_selection(
+        unit_id,
+        [
+            {'block_id': nonblank_blocks[scripture_idx][0], 'start': 0, 'end': len(nonblank_blocks[scripture_idx][1])},
+            {'block_id': nonblank_blocks[commentary_idx][0], 'start': 0, 'end': len(nonblank_blocks[commentary_idx][1])},
+        ],
+        project_id=pid,
+    )
+    rcpt_mixed = sel_mixed['quotation_receipt']['receipt_id']
+
+    # Selection B: purely inside excluded quotation segment -> enclosing credit MUST NOT leak through
+    sel_quote = lib.create_selection(
+        unit_id,
+        [{'block_id': nonblank_blocks[quotation_idx][0], 'start': 0, 'end': len(nonblank_blocks[quotation_idx][1])}],
+        project_id=pid,
+    )
+    rcpt_quote = sel_quote['quotation_receipt']['receipt_id']
+
+    # Selection C: purely inside commentary segment -> credits Miriam Hale cleanly
+    sel_comm = lib.create_selection(
+        unit_id,
+        [{'block_id': nonblank_blocks[commentary_idx][0], 'start': 0, 'end': len(nonblank_blocks[commentary_idx][1])}],
+        project_id=pid,
+    )
+    rcpt_comm = sel_comm['quotation_receipt']['receipt_id']
+
+    md = (
+        f'Mixed[^1] Quotation[^2] Commentary[^3]\n\n'
+        f'[^1]: Miriam Hale, *Commentary on Harbor Psalms* (Harbor Press, 2020), 10. [{rcpt_mixed}]\n'
+        f'[^2]: Miriam Hale, *Commentary on Harbor Psalms* (Harbor Press, 2020), 10. [{rcpt_quote}]\n'
+        f'[^3]: Miriam Hale, *Commentary on Harbor Psalms* (Harbor Press, 2020), 10. [{rcpt_comm}]\n'
+    )
+    rep = lib.check_footnotes(text=md, fmt='md', filename='seg.md', project_id=pid)
+    by_id = {it['note_id']: it for it in rep['items']}
+
+    for bad_id in ('1', '2'):
+        assert by_id[bad_id]['status'] != 'matched_verified'
+        auth_fc = next(fc for fc in by_id[bad_id]['field_comparisons'] if fc['field'] == 'author')
+        assert auth_fc['status'] == 'unknown_in_library'
+        assert 'withheld' in auth_fc['message'].lower()
+
+    assert by_id['3']['status'] == 'matched_verified'
+
+
+def test_multi_clause_fuzzy_title_zotero_display_unknown_fact_format_and_parser_regressions(
+    tmp_path: Path,
+) -> None:
+    fx = _build_synthetic_library(tmp_path)
+    lib: Library = fx['lib']  # type: ignore[assignment]
+    project = fx['project']  # type: ignore[assignment]
+    pid = project['id']
+
+    # 1. Multi-clause mixed library + outside source NEVER reports matched_verified and blocks following Ibid.
+    # 2. Multi-clause contradictory 2nd clause for same work catches the 2015 mismatch!
+    # 3. Misspelled title ("Northern Letterz") matches candidate but fails title check as mismatch!
+    # 4. Stated unrecorded edition ("Cedar Watch, 2nd ed.") must NOT report matched_verified!
+    # 5. Plain comma prose ("If anything, my conclusion is tentative.") is skipped, NOT not_in_library!
+    # 6. Leading inline quoted phrase preserves citation and catches 2019 mismatch!
+    md_draft = (
+        'Mixed semi[^1] Follow ibid[^2] Contradictory semi[^3] Misspelled title[^4] '
+        'Unrecorded edition[^5] Comma prose[^6] Leading quote[^7]\n\n'
+        '[^1]: Martin Brandt, *Northern Letters* (Harbor Press, 2019), 8; Dora Halstead, *Unowned Atlas* (Distant Press, 2020), 10.\n'
+        '[^2]: Ibid., 12.\n'
+        '[^3]: Martin Brandt, *Northern Letters* (Harbor Press, 2019), 8; Brandt, *Northern Letters* (Harbor Press, 2015), 14.\n'
+        '[^4]: Martin Brandt, *Northern Letterz* (Harbor Press, 2019), 8.\n'
+        '[^5]: Tessa Brooks, *Cedar Watch*, 2nd ed. (Harbor Press, 2022), 14.\n'
+        '[^6]: If anything, my conclusion is tentative.\n'
+        '[^7]: On "grace alone," see Elena Vance, *River Chronicles*, 2nd ed. (Harbor Press, 2019), 42.\n'
+    )
+    rep = lib.check_footnotes(text=md_draft, fmt='md', filename='regressions.md', project_id=pid)
+    by_id = {it['note_id']: it for it in rep['items']}
+
+    assert by_id['1']['status'] == 'uncertain_match'
+    assert 'Not checked: not in your library' in by_id['1']['summary']
+    assert by_id['2']['status'] == 'uncertain_match'
+    assert by_id['3']['status'] == 'mismatch'
+    assert 'year' in by_id['3']['mismatched_fields']
+    assert by_id['4']['status'] == 'mismatch'
+    assert 'title' in by_id['4']['mismatched_fields']
+    assert by_id['5']['status'] == 'matched_unverified'
+    assert by_id['5']['metadata_verification'] == 'mixed'
+    assert '6' not in by_id
+    assert rep['skipped_non_citation_count'] == 1
+    assert by_id['7']['status'] == 'mismatch'
+    assert 'year' in by_id['7']['mismatched_fields']
+    assert '2019' in by_id['7']['summary'] and '2004' in by_id['7']['summary']
+
+    # 7. Zotero displayed text vs hidden CSL itemData + bare numeric CSL edition "2"
+    assert footnote_check._normalize_edition_value('2') == '2nd'
+    assert footnote_check._normalize_edition_value('2nd edition') == '2nd'
+    assert footnote_check._normalize_edition_value('2d ed.') == '2nd'
+
+    docx_zot = _make_docx_bytes(
+        [
+            [{'text': 'Edited visible Zotero year.'}, {'footnote_id': '1'}],
+            [{'text': 'Numeric CSL edition disambiguates cleanly.'}, {'footnote_id': '2'}],
+            [{'text': 'Visible matches library but hidden CSL is stale.'}, {'footnote_id': '3'}],
+        ],
+        footnotes={
+            '1': [
+                {
+                    'zotero_csl': {
+                        'citationItems': [
+                            {
+                                'itemData': {
+                                    'title': 'River Chronicles',
+                                    'author': [{'given': 'Elena', 'family': 'Vance'}],
+                                    'edition': '2',
+                                    'issued': {'date-parts': [[2004]]},
+                                }
+                            }
+                        ]
+                    },
+                    'display': 'Elena Vance, River Chronicles, 2nd ed. (Harbor Press, 2019), 42.',
+                }
+            ],
+            '2': [
+                {
+                    'zotero_csl': {
+                        'citationItems': [
+                            {
+                                'itemData': {
+                                    'title': 'River Chronicles',
+                                    'author': [{'given': 'Elena', 'family': 'Vance'}],
+                                    'edition': '2',
+                                    'issued': {'date-parts': [[2004]]},
+                                }
+                            }
+                        ]
+                    },
+                    'display': 'Elena Vance, River Chronicles, 2nd ed. (Harbor Press, 2004), 42.',
+                }
+            ],
+            '3': [
+                {
+                    'zotero_csl': {
+                        'citationItems': [
+                            {
+                                'itemData': {
+                                    'title': 'Northern Letters',
+                                    'author': [{'given': 'Martin', 'family': 'Brandt'}],
+                                    'issued': {'date-parts': [[2015]]},
+                                }
+                            }
+                        ]
+                    },
+                    'display': 'Martin Brandt, Northern Letters (Harbor Press, 2019), 8.',
+                }
+            ],
+        },
+    )
+    rep_zot = lib.check_footnotes(raw_bytes=docx_zot, fmt='docx', filename='zot-check.docx', project_id=pid)
+    zot_by_id = {it['note_id']: it for it in rep_zot['items']}
+    assert zot_by_id['1']['status'] == 'mismatch'
+    assert 'year' in zot_by_id['1']['mismatched_fields']
+    assert '2019' in zot_by_id['1']['summary'] and '2004' in zot_by_id['1']['summary']
+    assert 'Zotero CSL' in zot_by_id['1']['summary']
+    assert zot_by_id['2']['status'] == 'matched_verified'
+    assert zot_by_id['3']['status'] == 'mismatch'
+    assert 'year' in zot_by_id['3']['mismatched_fields']
+    assert 'Zotero CSL' in zot_by_id['3']['summary']
+
+
+def test_contributors_verification_explicit_null_coauthors_formats_nonlatin_and_candidate_ack_expiry(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / 'extra-lib'
+    root.mkdir()
+    p_digital = docx(root / 'Digital' / 'digital.docx', [('Heading1', 'Ch 1'), 'Digital methods study.'])
+    p_coauth = docx(root / 'Coauth' / 'coauth.docx', [('Heading1', 'Ch 1'), 'Two coauthors examine bridges.'])
+    p_greek = docx(root / 'Greek' / 'greek.docx', [('Heading1', 'Ch 1'), 'Greek text note.'])
+    p_hebrew = docx(root / 'Hebrew' / 'hebrew.docx', [('Heading1', 'Ch 1'), 'Hebrew text note.'])
+    p_cjk = docx(root / 'CJK' / 'cjk.docx', [('Heading1', 'Ch 1'), 'Classical Chinese text note.'])
+    p_contrib = docx(root / 'Contrib' / 'contrib_fix.docx', [('Heading1', 'Ch 1'), 'Archival text.'])
+    p_null = docx(root / 'NullAuth' / 'null_auth.docx', [('Heading1', 'Ch 1'), 'Anonymous text.'])
+
+    cat_dir = root / '.catalog'
+    cat_dir.mkdir(parents=True, exist_ok=True)
+    (cat_dir / 'library.json').write_text(
+        json.dumps({
+            'books': [
+                {'title': 'Digital Humanities', 'authors': ['Paula Reed'], 'publication_year': '2020', 'folder': str(p_digital.parent), 'files': [{'path': str(p_digital), 'name': p_digital.name, 'format': 'docx'}]},
+                {'title': 'Harbor Bridges', 'authors': ['Hannah Cole', 'David Patel'], 'publication_year': '2021', 'folder': str(p_coauth.parent), 'files': [{'path': str(p_coauth), 'name': p_coauth.name, 'format': 'docx'}]},
+                {'title': 'Καινὴ Διαθήκη', 'authors': ['Eberhard Nestle'], 'publication_year': '2012', 'folder': str(p_greek.parent), 'files': [{'path': str(p_greek), 'name': p_greek.name, 'format': 'docx'}]},
+                {'title': 'בראשית', 'authors': ['Rudolf Kittel'], 'publication_year': '1997', 'folder': str(p_hebrew.parent), 'files': [{'path': str(p_hebrew), 'name': p_hebrew.name, 'format': 'docx'}]},
+                {'title': '論語', 'authors': ['Yang Bojun'], 'publication_year': '1980', 'folder': str(p_cjk.parent), 'files': [{'path': str(p_cjk), 'name': p_cjk.name, 'format': 'docx'}]},
+                {'title': 'Archival Harbor Echoes', 'authors': ['Old Wrong Acquisition'], 'publication_year': '2018', 'folder': str(p_contrib.parent), 'files': [{'path': str(p_contrib), 'name': p_contrib.name, 'format': 'docx'}]},
+                {'title': 'Anonymous Harbor Tract', 'authors': ['Mistaken Acquisition'], 'publication_year': '2017', 'folder': str(p_null.parent), 'files': [{'path': str(p_null), 'name': p_null.name, 'format': 'docx'}]},
+            ]
+        }),
+        encoding='utf-8',
+    )
+
+    lib = Library(root)
+    lib.sync(semantic=False)
+    by_title = {w['title']: w for w in lib.books()}
+
+    # Verify Digital Humanities, Harbor Bridges (2 coauthors), Greek/Hebrew/CJK
+    lib.annotate(by_title['Digital Humanities']['id'], {
+        'field': 'bibliography',
+        'value': {'title': 'Digital Humanities', 'authors': [{'given': 'Paula', 'family': 'Reed'}], 'year': '2020'},
+        'verified_fields': ['title', 'authors', 'year'],
+        'evidence': 'Verified title page.',
+        'status': 'confirmed',
+    })
+    lib.annotate(by_title['Harbor Bridges']['id'], {
+        'field': 'bibliography',
+        'value': {
+            'title': 'Harbor Bridges',
+            'authors': [{'given': 'Hannah', 'family': 'Cole'}, {'given': 'David', 'family': 'Patel'}],
+            'year': '2021',
+        },
+        'verified_fields': ['title', 'authors', 'year'],
+        'evidence': 'Verified title page.',
+        'status': 'confirmed',
+    })
+    for t_key, g_name, f_name, yr in (
+        ('Καινὴ Διαθήκη', 'Eberhard', 'Nestle', '2012'),
+        ('בראשית', 'Rudolf', 'Kittel', '1997'),
+        ('論語', 'Yang', 'Bojun', '1980'),
+    ):
+        lib.annotate(by_title[t_key]['id'], {
+            'field': 'bibliography',
+            'value': {'title': t_key, 'authors': [{'given': g_name, 'family': f_name}], 'year': yr},
+            'verified_fields': ['title', 'authors', 'year'],
+            'evidence': 'Verified title page.',
+            'status': 'confirmed',
+        })
+
+    # Confirmed contributors edit supersedes stale acquisition metadata.authors
+    lib.annotate(by_title['Archival Harbor Echoes']['id'], {
+        'field': 'contributors',
+        'value': [{'name': 'Corrected Author', 'role': 'author'}],
+        'evidence': 'Confirmed from title page.',
+        'status': 'confirmed',
+    })
+    lib.annotate(by_title['Archival Harbor Echoes']['id'], {
+        'field': 'bibliography',
+        'value': {'title': 'Archival Harbor Echoes', 'year': '2018'},
+        'verified_fields': ['title', 'year'],
+        'evidence': 'Confirmed from title page.',
+        'status': 'confirmed',
+    })
+
+    # Explicit bibliography.authors = None must withhold author instead of resurrecting acquisition metadata
+    lib.annotate(by_title['Anonymous Harbor Tract']['id'], {
+        'field': 'bibliography',
+        'value': {'title': 'Anonymous Harbor Tract', 'authors': None, 'year': '2017'},
+        'verified_fields': ['title', 'year'],
+        'evidence': 'Author explicitly marked unknown.',
+        'status': 'confirmed',
+    })
+
+    # Direct verification of _resolve_work_contributors_by_role for curated contributors and explicit unknown
+    eff_works, eff_edits = lib._effective(lib._catalog())
+    roles_contrib = footnote_check._resolve_work_contributors_by_role(
+        eff_works[by_title['Archival Harbor Echoes']['id']], eff_edits
+    )
+    assert roles_contrib['authors'] == ([{'literal': 'Corrected Author'}], 'verified')
+    roles_null = footnote_check._resolve_work_contributors_by_role(
+        eff_works[by_title['Anonymous Harbor Tract']['id']], eff_edits
+    )
+    assert roles_null['authors'] == ([], 'unknown')
+
+    project = lib.create_project(title='Extra Regressions')
+    pid = project['id']
+
+    # Verify non-Latin normalization directly
+    assert footnote_check._norm_title('Καινὴ Διαθήκη') == 'καινη διαθηκη'
+    assert footnote_check._norm_title('בראשית') == 'בראשית'
+    assert footnote_check._norm_title('論語') == '論語'
+
+    md_all = (
+        'Digital[^1] Coauth ok[^2] Coauth missing[^3] Coauth reversed[^4] Coauth short[^5] Coauth etal[^6] '
+        'Greek[^7] Hebrew[^8] CJK[^9] Contrib fixed[^10] Contrib old[^11] Null auth[^12]\n\n'
+        '[^1]: Paula Reed, *Digital Humanities* (Harbor Press, 2020), 12.\n'
+        '[^2]: Hannah Cole and David Patel, *Harbor Bridges* (Harbor Press, 2021), 5.\n'
+        '[^3]: Hannah Cole, *Harbor Bridges* (Harbor Press, 2021), 5.\n'
+        '[^4]: David Patel and Hannah Cole, *Harbor Bridges* (Harbor Press, 2021), 5.\n'
+        '[^5]: Cole, *Harbor Bridges*, 10.\n'
+        '[^6]: Hannah Cole et al., *Harbor Bridges* (Harbor Press, 2021), 15.\n'
+        '[^7]: Eberhard Nestle, *Καινὴ Διαθήκη* (Harbor Press, 2012), 1.\n'
+        '[^8]: Rudolf Kittel, *בראשית* (Harbor Press, 1997), 1.\n'
+        '[^9]: Yang Bojun, *論語* (Harbor Press, 1980), 1.\n'
+        '[^10]: Corrected Author, *Archival Harbor Echoes* (Harbor Press, 2018), 3.\n'
+        '[^11]: Old Wrong Acquisition, *Archival Harbor Echoes* (Harbor Press, 2018), 3.\n'
+        '[^12]: Mistaken Acquisition, *Anonymous Harbor Tract* (Harbor Press, 2017), 3.\n'
+    )
+    rep = lib.check_footnotes(text=md_all, fmt='md', filename='extra.md', project_id=pid)
+    by_id = {it['note_id']: it for it in rep['items']}
+
+    # *Digital Humanities* keeps full title and zero spurious formats
+    assert by_id['1']['status'] == 'matched_verified'
+    assert by_id['1']['parsed_citation']['title'] == 'Digital Humanities'
+    assert by_id['1']['parsed_citation']['formats'] == []
+
+    # Coauthor completeness and order in full notes; short/et al. still accepted
+    assert by_id['2']['status'] == 'matched_verified'
+    assert by_id['3']['status'] == 'mismatch'
+    assert 'author' in by_id['3']['mismatched_fields']
+    assert by_id['4']['status'] == 'mismatch'
+    assert 'author' in by_id['4']['mismatched_fields']
+    assert by_id['5']['status'] == 'matched_verified'
+    assert by_id['6']['status'] == 'matched_verified'
+
+    # Non-Latin titles match cleanly
+    assert by_id['7']['status'] == 'matched_verified'
+    assert by_id['8']['status'] == 'matched_verified'
+    assert by_id['9']['status'] == 'matched_verified'
+
+    # Curated contributors supersede acquisition authors; explicit authors=None stays unknown
+    assert by_id['10']['status'] == 'matched_verified'
+    assert by_id['11']['status'] == 'mismatch'
+    assert 'author' in by_id['11']['mismatched_fields']
+    auth_12 = next(fc for fc in by_id['12']['field_comparisons'] if fc['field'] == 'author')
+    assert auth_12['status'] == 'unknown_in_library'
+    assert by_id['12']['status'] == 'matched_unverified'
+
+    # Updating displayed candidate metadata expires uncertain_match acknowledgment
+    md_unc = 'Author only.[^1]\n\n[^1]: Reed, 44.\n'
+    rep_unc1 = lib.check_footnotes(text=md_unc, fmt='md', filename='unc.md', project_id=pid)
+    unc1 = rep_unc1['items'][0]
+    assert unc1['status'] == 'uncertain_match'
+    sha_before = unc1['target_sha256']
+    lib.acknowledge_pre_submission_finding(
+        pid,
+        finding_kind=unc1['finding_kind'],
+        target_key=unc1['target_key'],
+        target_sha256=sha_before,
+        reason='Verified manually offline.',
+        finding_label='Footnote 1 — Uncertain match',
+    )
+    # Correct displayed candidate year -> target_sha256 must change and expire the acknowledgment!
+    lib.annotate(by_title['Digital Humanities']['id'], {
+        'field': 'bibliography',
+        'value': {'year': '2023'},
+        'verified_fields': ['year'],
+        'evidence': 'Corrected publication year from colophon.',
+        'status': 'confirmed',
+    })
+    rep_unc2 = lib.check_footnotes(text=md_unc, fmt='md', filename='unc.md', project_id=pid)
+    unc2 = rep_unc2['items'][0]
+    assert unc2['status'] == 'uncertain_match'
+    assert unc2['target_sha256'] != sha_before
+    assert unc2['acknowledged'] is False
+    assert unc2['expired_acknowledgment'] is not None
 
 
 def test_modified_modules_resolve_type_hints_cleanly() -> None:

@@ -37,7 +37,8 @@ from .ai_policy import (
     validate_json_depth,
 )
 from .local_server import local_base_url
-from .passage_segments import segments_for_passage
+from .passage_curation import passage_credit
+from .passage_segments import segment_conflict, segments_for_passage
 from .pre_submission_check import list_pre_submission_acknowledgments
 from .projects import _clean_id, _require_project, load_store
 from .storage import stable
@@ -111,6 +112,10 @@ _PUB_PAREN_RE = re.compile(r'\(([^()]{2,220})\)')
 _QUOTED_IN_RE = re.compile(r'\b(?:quoted|qtd\.?|cited)\s+in\b', re.I)
 
 # Format terms (Book format per GLOSSARY.md — NEVER edition errors!)
+# Bare words that routinely appear in book titles ("digital", "online", "electronic",
+# "print", "accessible", "cloth", "logos") require an explicit format noun ("edition",
+# "ed.", "copy", "export", "version", "format") so titles like *Digital Humanities* are
+# never stripped or misclassified as formats.
 _FORMAT_PHRASES_RE = re.compile(
     r'\b(?:'
     r'bookshare\s+word\s+(?:edition|ed\.?|export|copy)'
@@ -119,24 +124,26 @@ _FORMAT_PHRASES_RE = re.compile(
     r'|mass\s+market\s+paperback(?:\s+(?:edition|ed\.?))?'
     r'|kindle(?:\s+(?:edition|ed\.?|e-?book))?'
     r'|e-?book(?:\s+(?:edition|ed\.?))?'
-    r'|electronic(?:\s+(?:edition|ed\.?))?'
-    r'|digital(?:\s+(?:edition|ed\.?))?'
-    r'|online(?:\s+(?:edition|ed\.?))?'
-    r'|logos(?:\s+bible\s+software)?(?:\s+(?:edition|ed\.?))?'
+    r'|electronic\s+(?:edition|ed\.?|copy|version|format)'
+    r'|digital\s+(?:edition|ed\.?|copy|version|format)'
+    r'|online\s+(?:edition|ed\.?|copy|version|format)'
+    r'|logos\s+bible\s+software(?:\s+(?:edition|ed\.?))?'
+    r'|logos\s+(?:edition|ed\.?)'
     r'|apple\s+books(?:\s+(?:edition|ed\.?))?'
-    r'|accessible(?:\s+(?:export|edition|ed\.?|copy))?'
+    r'|accessible\s+(?:export|edition|ed\.?|copy|version|format)'
     r'|hardback(?:\s+(?:edition|ed\.?))?'
     r'|hardcover(?:\s+(?:edition|ed\.?))?'
-    r'|cloth(?:bound)?(?:\s+(?:edition|ed\.?))?'
+    r'|clothbound(?:\s+(?:edition|ed\.?))?'
+    r'|cloth\s+(?:edition|ed\.?|copy)'
     r'|paperback(?:\s+(?:edition|ed\.?))?'
     r'|softcover(?:\s+(?:edition|ed\.?))?'
-    r'|print(?:\s+(?:edition|ed\.?|copy))?'
+    r'|print\s+(?:edition|ed\.?|copy|version)'
     r'|epub(?:\s+(?:edition|ed\.?|copy|export))?'
     r'|e-pub(?:\s+(?:edition|ed\.?|copy|export))?'
     r'|pdf(?:\s+(?:edition|ed\.?|copy|export|scan))?'
     r'|docx(?:\s+(?:edition|ed\.?|copy|export))?'
-    r'|bookshare(?:\s+(?:export|copy))?'
-    r'|daisy(?:\s+(?:export|copy))?'
+    r'|bookshare(?:\s+(?:export|copy|edition|ed\.?))?'
+    r'|daisy(?:\s+(?:export|copy|edition|ed\.?))?'
     r'|audiobook(?:\s+(?:edition|ed\.?))?'
     r'|nook(?:\s+(?:edition|ed\.?))?'
     r'|kobo(?:\s+(?:edition|ed\.?))?'
@@ -158,7 +165,7 @@ _EDITION_QUALIFIERS = (
 )
 _SUBSTANTIVE_EDITION_RE = re.compile(
     rf'\b(?:'
-    rf'(?:(?:\d{{1,2}}(?:st|nd|rd|th)|{_EDITION_ORDINAL_WORDS})'
+    rf'(?:(?:\d{{1,2}}(?:st|nd|rd|th|d)|{_EDITION_ORDINAL_WORDS})'
     rf'(?:\s+(?:and\s+)?(?:{_EDITION_QUALIFIERS})\.?)*'
     rf'\s+(?:ed(?:n)?\.?|edition))'
     rf'|(?:(?:{_EDITION_QUALIFIERS})\.?'
@@ -238,9 +245,26 @@ def _fold(value: str) -> str:
     )
 
 
+def _keep_alnum_spaces(text: str) -> str:
+    """Keep Unicode alphanumeric characters and whitespace; replace punctuation with spaces."""
+    return ''.join(ch if (ch.isalnum() or ch.isspace()) else ' ' for ch in text)
+
+
+def _keep_alnum(text: str) -> str:
+    """Keep Unicode alphanumeric characters only."""
+    return ''.join(ch for ch in text if ch.isalnum())
+
+
+def _starts_with_nonlower_letter(text: str) -> bool:
+    """Return True if the first alphabetic character in ``text`` is uppercase or non-cased (e.g. Hebrew/CJK)."""
+    for ch in text:
+        if ch.isalpha():
+            return not ch.islower()
+    return False
+
+
 def _norm_title(value: str) -> str:
-    folded = _fold(value)
-    folded = re.sub(r'[^a-z0-9\s]', ' ', folded)
+    folded = _keep_alnum_spaces(_fold(value))
     return re.sub(r'\s+', ' ', folded).strip()
 
 
@@ -250,8 +274,17 @@ def _strip_leading_article(norm_title: str) -> str:
 
 def _title_content_words(value: str) -> list[str]:
     words = _norm_title(value).split()
-    content = [w for w in words if w not in _TITLE_STOPWORDS and len(w) >= 2]
+    content = [w for w in words if w not in _TITLE_STOPWORDS]
     return content or words
+
+
+def _ordinal_token(num: int) -> str:
+    """Convert positive integer ``num`` to canonical English ordinal ('1st', '2nd', '3rd', '4th', ...)."""
+    if 10 <= (num % 100) <= 20:
+        suffix = 'th'
+    else:
+        suffix = {1: 'st', 2: 'nd', 3: 'rd'}.get(num % 10, 'th')
+    return f'{num}{suffix}'
 
 
 def _extract_format_terms(text: str) -> list[str]:
@@ -280,7 +313,7 @@ def _extract_substantive_edition(text: str) -> tuple[str, str]:
 
 
 def _normalize_edition_value(value: str) -> str:
-    """Normalize a substantive edition string (e.g. 'Second Revised Edition' -> '2nd rev').
+    """Normalize a substantive edition string (e.g. 'Second Revised Edition' -> '2nd rev', '2' -> '2nd').
 
     Returns '' for pure book-format labels ('EPUB edition', 'Kindle', 'Paperback').
     """
@@ -293,6 +326,17 @@ def _normalize_edition_value(value: str) -> str:
         if tok in ('edition', 'ed', 'edn', 'and', '&'):
             continue
         if tok in _FORMAT_CANON_WORDS:
+            continue
+        if tok.isdigit():
+            num_val = int(tok)
+            if num_val > 0:
+                tokens.append(_ordinal_token(num_val))
+            continue
+        m_ord = re.fullmatch(r'(\d+)(?:st|nd|rd|th|d)', tok)
+        if m_ord:
+            num_val = int(m_ord.group(1))
+            if num_val > 0:
+                tokens.append(_ordinal_token(num_val))
             continue
         mapped = _EDITION_WORD_MAP.get(tok, tok)
         if mapped in ('edition', 'ed', 'edn'):
@@ -412,13 +456,13 @@ def _parse_person_tokens(name: str) -> tuple[list[str], str]:
     folded = _fold(raw)
     if ',' in folded:
         left, right = [p.strip() for p in folded.split(',', 1)]
-        surname_parts = [re.sub(r'[^a-z0-9]', '', t) for t in left.split()]
+        surname_parts = [_keep_alnum(t) for t in left.split()]
         surname_parts = [t for t in surname_parts if t]
-        given_parts = [re.sub(r'[^a-z0-9]', '', t) for t in right.split()]
+        given_parts = [_keep_alnum(t) for t in right.split()]
         given_parts = [t for t in given_parts if t]
         if surname_parts:
             return given_parts, surname_parts[-1]
-    parts = [re.sub(r'[^a-z0-9]', '', t) for t in folded.split()]
+    parts = [_keep_alnum(t) for t in folded.split()]
     parts = [t for t in parts if t]
     if not parts:
         return [], ''
@@ -477,13 +521,13 @@ def _person_matches_person(note_person: str, lib_person: dict[str, Any] | str) -
         return True
 
     n_given, n_surname = _parse_person_tokens(note_person)
-    if not n_surname or len(n_surname) < 2:
+    if not n_surname or (len(n_surname) < 2 and all(ord(c) < 128 for c in n_surname)):
         return False
 
     if lib_family:
-        l_fam_parts = [re.sub(r'[^a-z0-9]', '', t) for t in _fold(lib_family).split()]
+        l_fam_parts = [_keep_alnum(t) for t in _fold(lib_family).split()]
         l_fam_parts = [t for t in l_fam_parts if t]
-        l_given_parts = [re.sub(r'[^a-z0-9]', '', t) for t in _fold(lib_given).split()]
+        l_given_parts = [_keep_alnum(t) for t in _fold(lib_given).split()]
         l_given_parts = [t for t in l_given_parts if t]
         if l_fam_parts and n_surname == l_fam_parts[-1]:
             return _given_tokens_compatible(n_given, l_given_parts)
@@ -491,7 +535,7 @@ def _person_matches_person(note_person: str, lib_person: dict[str, Any] | str) -
 
     # Literal name (may be Western "Jane Doe" or East Asian "Liu Xinwu"):
     # Check both end token and first token (for family-first literal names)
-    l_parts = [re.sub(r'[^a-z0-9]', '', t) for t in _fold(lib_literal or lib_display).split()]
+    l_parts = [_keep_alnum(t) for t in _fold(lib_literal or lib_display).split()]
     l_parts = [t for t in l_parts if t]
     if not l_parts:
         return False
@@ -505,35 +549,57 @@ def _person_matches_person(note_person: str, lib_person: dict[str, Any] | str) -
     return False
 
 
-def _people_list_matches(note_names: Sequence[str], lib_people: Sequence[dict[str, Any]], *, has_et_al: bool = False) -> bool:
-    """Return True when the note's named people match the library's recorded role list."""
+def _any_person_matches(note_names: Sequence[str], lib_people: Sequence[dict[str, Any]]) -> bool:
+    """Return True if every note person matches some person in ``lib_people`` (used for role-confusion hints)."""
     if not note_names or not lib_people:
         return False
-    matched_indices: list[int] = []
-    for n_name in note_names:
-        hit_idx = next(
-            (i for i, lp in enumerate(lib_people) if _person_matches_person(n_name, lp)),
-            None,
-        )
-        if hit_idx is None:
-            return False
-        matched_indices.append(hit_idx)
-    # Reject duplicate mentions of the same person pretending to be multiple distinct co-authors
-    if len(note_names) > 1 and len(set(matched_indices)) < len(note_names):
+    return all(any(_person_matches_person(n, lp) for lp in lib_people) for n in note_names)
+
+
+def _people_list_matches(
+    note_names: Sequence[str],
+    lib_people: Sequence[dict[str, Any]],
+    *,
+    has_et_al: bool = False,
+    is_full_note: bool = False,
+) -> bool:
+    """Return True when the note's named people match the library's recorded role list.
+
+    Full notes without ``et al.`` require the complete ordered list of coauthors/editors.
+    Abbreviated matching (lead author only) is reserved for short notes and ``et al.`` forms.
+    """
+    if not note_names or not lib_people:
         return False
-    # If the note used "et al.", matching the first listed person(s) is sufficient
+    if len(note_names) > len(lib_people):
+        return False
     if has_et_al:
+        if len(lib_people) < 2:
+            return False
+        return all(_person_matches_person(n, l) for n, l in zip(note_names, lib_people))
+    if is_full_note:
+        return len(note_names) == len(lib_people) and all(
+            _person_matches_person(n, l) for n, l in zip(note_names, lib_people)
+        )
+    # Short note without "et al.": allow lead author alone OR full ordered list
+    if len(note_names) == 1:
         return _person_matches_person(note_names[0], lib_people[0])
-    # In short/full notes with 1 author, require matching the single author; for 2+, lead author match
-    if len(lib_people) == 1:
-        return len(note_names) == 1 and _person_matches_person(note_names[0], lib_people[0])
-    if len(note_names) == 1 and len(lib_people) >= 2:
-        return _person_matches_person(note_names[0], lib_people[0])
-    return True
+    return len(note_names) == len(lib_people) and all(
+        _person_matches_person(n, l) for n, l in zip(note_names, lib_people)
+    )
 
 
-def _title_match_strength(cited_title: str, lib_title: str, *, short_title: str = '', is_short_note: bool = False) -> tuple[str, float]:
-    """Classify title match strength as ``('exact' | 'strong' | 'weak' | 'none', similarity)``."""
+def _title_match_strength(
+    cited_title: str,
+    lib_title: str,
+    *,
+    short_title: str = '',
+    is_short_note: bool = False,
+) -> tuple[str, float]:
+    """Classify title match strength as ``('exact' | 'shortened' | 'fuzzy' | 'weak' | 'none', similarity)``.
+
+    ``'exact'`` and ``'shortened'`` represent verified/supported title forms suitable for passing
+    title comparison. ``'fuzzy'`` is strictly for candidate discovery and MUST fail title verification.
+    """
     ct = _norm_title(cited_title)
     lt = _norm_title(lib_title)
     if not ct or not lt:
@@ -557,15 +623,15 @@ def _title_match_strength(cited_title: str, lib_title: str, *, short_title: str 
         if var and (ct == var or ct_no_art == var):
             return 'exact', 1.0
 
-    # Check exact match when cited title itself includes subtitle and library has main title
-    if ':' in cited_title:
+    # Check exact main-title match when cited title includes a subtitle while library records main title only
+    if ':' in cited_title and ':' not in lib_title:
         c_main = _norm_title(cited_title.split(':', 1)[0])
         c_main_no_art = _strip_leading_article(c_main)
         for var in variants:
             if var and (c_main == var or c_main_no_art == var):
-                return 'strong', 0.95
+                return 'shortened', 0.95
 
-    # Shortened Chicago title: all content words of cited title appear in order in library title
+    # Shortened Chicago title: all content words of cited title appear verbatim and in order in library title
     c_words = _title_content_words(cited_title)
     l_words = _title_content_words(lib_title)
     if c_words and l_words:
@@ -573,11 +639,16 @@ def _title_match_strength(cited_title: str, lib_title: str, *, short_title: str 
         in_order = all(w in it for w in c_words)
         if in_order and len(c_words) >= 2:
             if is_short_note or len(c_words) / max(1, len(l_words)) >= 0.5:
-                return 'strong', 0.92
-        if in_order and len(c_words) == 1 and len(c_words[0]) >= 5 and is_short_note:
-            return 'strong', 0.88
+                return 'shortened', 0.92
+        if (
+            in_order
+            and len(c_words) == 1
+            and (len(c_words[0]) >= 5 or any(ord(ch) > 127 for ch in c_words[0]))
+            and is_short_note
+        ):
+            return 'shortened', 0.88
 
-    # Word-level Jaccard + character similarity for slight typos or shortened variants
+    # Word-level Jaccard + character similarity — candidate discovery ONLY (never a verified title match!)
     c_set = set(c_words)
     l_set = set(l_words)
     overlap = len(c_set & l_set)
@@ -593,9 +664,9 @@ def _title_match_strength(cited_title: str, lib_title: str, *, short_title: str 
             )
 
     if jaccard >= 0.8 and overlap >= 2:
-        return 'strong', max(jaccard, seq_sim)
+        return 'fuzzy', max(jaccard, seq_sim)
     if seq_sim >= 0.85 and overlap >= 1:
-        return 'strong', seq_sim
+        return 'fuzzy', seq_sim
     if (overlap >= 2 and jaccard >= 0.45) or seq_sim >= 0.65:
         return 'weak', max(jaccard, seq_sim)
     return 'none', max(jaccard, seq_sim)
@@ -620,6 +691,9 @@ class _ParsedCitationClause:
     formats: list[str] = field(default_factory=list)
     zotero_detected: bool = False
     quoted_in: bool = False
+    csl_conflicts: dict[str, tuple[str, str]] = field(default_factory=dict)
+    csl_hint_year: str = ''
+    csl_hint_edition_norm: str = ''
 
 
 def _clean_title_fragment(raw: str) -> str:
@@ -628,68 +702,158 @@ def _clean_title_fragment(raw: str) -> str:
     return cleaned
 
 
-def _parse_single_clause(
+def _strip_inline_quoted_phrases(cleaned: str, italic_spans: Sequence[str]) -> str:
+    """Strip non-title inline quoted prose without discarding citations that follow a quoted phrase."""
+    folded_italics = [_fold(sp) for sp in italic_spans if len(sp.strip()) >= 3]
+    for _ in range(4):
+        spans = quotation_check._find_quoted_spans(cleaned)
+        non_title_span: tuple[int, int, str] | None = None
+        for qs, qe, qtxt in spans:
+            if not quotation_check._is_citation_title_span(cleaned, qs, qe, [], in_citation_context=True):
+                non_title_span = (qs, qe, qtxt)
+                break
+        if non_title_span is None:
+            break
+        qs, qe, _qtxt = non_title_span
+        before_raw = cleaned[:qs]
+        before_q = before_raw.strip()
+        after_q = cleaned[qe:].strip()
+        before_fold = _fold(before_q)
+        after_fold = _fold(after_q)
+        before_has_cit = bool(
+            before_q
+            and (
+                _PUB_PAREN_RE.search(before_q)
+                or _YEAR_RE.search(before_q)
+                or ',' in before_q
+                or any(fi in before_fold for fi in folded_italics)
+            )
+        )
+        after_has_cit = bool(
+            after_q
+            and (
+                _PUB_PAREN_RE.search(after_q)
+                or _YEAR_RE.search(after_q)
+                or _QUOTED_IN_RE.search(after_q)
+                or re.match(r'^[,;:]?\s*(?:see(?:\s+also)?|cf\.?|compare)\b', after_q, re.I)
+                or any(fi in after_fold for fi in folded_italics)
+            )
+        )
+        if after_has_cit and not before_has_cit:
+            next_cleaned = after_q.lstrip(' ,;:')
+            next_cleaned = _LEADING_SIGNAL_RE.sub('', next_cleaned).strip()
+            if re.match(r'^(?:compare|contrast)\b', before_q, re.I):
+                next_cleaned = re.sub(r'^(?:with|to)\s+', '', next_cleaned, flags=re.I).strip()
+            if next_cleaned and next_cleaned != cleaned:
+                cleaned = next_cleaned
+                continue
+            break
+        if before_has_cit or (before_q and ':' in before_raw and not after_has_cit):
+            trimmed = before_q.rstrip(':;,').strip()
+            if trimmed:
+                cleaned = trimmed
+            break
+        if after_q and ',' in after_q and not before_has_cit:
+            next_cleaned = _LEADING_SIGNAL_RE.sub('', after_q.lstrip(' ,;:')).strip()
+            if next_cleaned and next_cleaned != cleaned:
+                cleaned = next_cleaned
+                continue
+        break
+    return cleaned
+
+
+def _extract_and_strip_delimited_formats(
+    bib_head: str,
+    italic_spans: Sequence[str],
+) -> tuple[str, list[str]]:
+    """Extract and remove standalone comma-delimited format segments from ``bib_head`` without touching titles."""
+    segments = _split_top_level(bib_head, ',')
+    if not segments:
+        return bib_head, []
+    folded_italics = [_fold(sp) for sp in italic_spans if len(sp.strip()) >= 3]
+    kept: list[str] = []
+    formats: list[str] = []
+    for seg in segments:
+        seg_fold = _fold(seg)
+        prot_italic = bool(
+            seg_fold
+            and any(fi in seg_fold or seg_fold in fi for fi in folded_italics)
+        )
+        has_quote = any(ch in seg for ch in ('"', '“', '”'))
+        if (
+            not prot_italic
+            and not has_quote
+            and _FORMAT_PHRASES_RE.search(seg)
+            and _FORMAT_PHRASES_RE.sub('', seg).strip(' ,.;:-()') == ''
+        ):
+            for fmt in _extract_format_terms(seg):
+                if fmt.casefold() not in {f.casefold() for f in formats}:
+                    formats.append(fmt)
+            continue
+        kept.append(seg)
+    return ', '.join(kept), formats
+
+
+def _extract_csl_clause(csl_item: dict[str, Any]) -> _ParsedCitationClause:
+    """Extract structured bibliographic fields from a Zotero CSL itemData payload."""
+    csl = _ParsedCitationClause(raw_text='', zotero_detected=True)
+    item_data = csl_item.get('itemData') if isinstance(csl_item.get('itemData'), dict) else csl_item
+    if not isinstance(item_data, dict):
+        return csl
+    csl_authors = _extract_csl_people(item_data.get('author'))
+    csl_editors = _extract_csl_people(item_data.get('editor'))
+    csl_translators = _extract_csl_people(item_data.get('translator'))
+    csl_title = str(item_data.get('title') or '').strip()
+    csl_container = str(item_data.get('container-title') or '').strip()
+    csl_year = _extract_csl_year(item_data)
+    raw_ed = str(item_data.get('edition') or '').strip()
+    if csl_authors:
+        csl.authors = csl_authors
+    if csl_editors:
+        csl.editors = csl_editors
+    if csl_translators:
+        csl.translators = csl_translators
+    if csl_container:
+        csl.citation_kind = 'contribution'
+        csl.title = csl_container
+        csl.contribution_title = csl_title
+    elif csl_title:
+        csl.title = csl_title
+        if csl_editors and not csl_authors:
+            csl.citation_kind = 'edited_book'
+    if csl_year:
+        csl.year = csl_year
+        csl.is_full_note = True
+    if raw_ed:
+        csl.formats.extend(_extract_format_terms(raw_ed))
+        ed_norm = _normalize_edition_value(raw_ed)
+        if ed_norm:
+            csl.edition_raw = raw_ed
+            csl.edition_norm = ed_norm
+            csl.is_full_note = True
+    if item_data.get('publisher'):
+        csl.is_full_note = True
+    return csl
+
+
+def _parse_visible_clause(
     clause_text: str,
     *,
     italic_spans: Sequence[str] = (),
-    csl_item: dict[str, Any] | None = None,
     zotero_detected: bool = False,
 ) -> _ParsedCitationClause:
-    """Parse one bibliographic citation clause into structured fields."""
+    """Parse the visibly displayed text of one citation clause into structured fields."""
     norm = quotation_check._collapse_ws(_RECEIPT_STRIP_RE.sub(' ', clause_text))
     norm = quotation_check._collapse_ws(norm)
     parsed = _ParsedCitationClause(raw_text=norm, zotero_detected=zotero_detected)
-
-    # 1. Zotero CSL JSON supplies structured fields directly when present
-    if isinstance(csl_item, dict):
-        item_data = csl_item.get('itemData') if isinstance(csl_item.get('itemData'), dict) else csl_item
-        if isinstance(item_data, dict):
-            csl_authors = _extract_csl_people(item_data.get('author'))
-            csl_editors = _extract_csl_people(item_data.get('editor'))
-            csl_translators = _extract_csl_people(item_data.get('translator'))
-            csl_title = str(item_data.get('title') or '').strip()
-            csl_container = str(item_data.get('container-title') or '').strip()
-            csl_year = _extract_csl_year(item_data)
-            raw_ed = str(item_data.get('edition') or '').strip()
-            if csl_authors:
-                parsed.authors = csl_authors
-            if csl_editors:
-                parsed.editors = csl_editors
-            if csl_translators:
-                parsed.translators = csl_translators
-            if csl_container:
-                parsed.citation_kind = 'contribution'
-                parsed.title = csl_container
-                parsed.contribution_title = csl_title
-            elif csl_title:
-                parsed.title = csl_title
-                if csl_editors and not csl_authors:
-                    parsed.citation_kind = 'edited_book'
-            if csl_year:
-                parsed.year = csl_year
-                parsed.is_full_note = True
-            if raw_ed:
-                parsed.formats.extend(_extract_format_terms(raw_ed))
-                ed_norm = _normalize_edition_value(raw_ed)
-                if ed_norm:
-                    parsed.edition_raw = raw_ed
-                    parsed.edition_norm = ed_norm
-                    parsed.is_full_note = True
-            if item_data.get('publisher'):
-                parsed.is_full_note = True
 
     # Strip leading signal words ("See", "See also", "Cf.", etc.)
     cleaned = _LEADING_SIGNAL_RE.sub('', norm).strip()
     if not cleaned:
         return parsed
 
-    # Strip trailing inline quotation inside note (leaving quoted titles intact)
-    for qs, qe, _qtxt in quotation_check._find_quoted_spans(cleaned):
-        if not quotation_check._is_citation_title_span(cleaned, qs, qe, [], in_citation_context=True):
-            before_q = cleaned[:qs].strip().rstrip(':').strip()
-            if before_q:
-                cleaned = before_q
-            break
+    # Handle inline quoted phrases (preserving citations after a leading quote; trimming trailing excerpts)
+    cleaned = _strip_inline_quoted_phrases(cleaned, italic_spans)
 
     # Handle "quoted in" / "cited in": compare against the enclosing consulted copy
     qi_match = _QUOTED_IN_RE.search(cleaned)
@@ -703,11 +867,6 @@ def _parse_single_clause(
         parsed.is_ibid = True
         return parsed
 
-    # Collect format descriptors anywhere in the citation clause (never treated as edition errors)
-    for fmt in _extract_format_terms(cleaned):
-        if fmt.casefold() not in {f.casefold() for f in parsed.formats}:
-            parsed.formats.append(fmt)
-
     # Extract publication parenthesis (e.g. "(Example Press, 2004)" or "(1997; repr., Press, 2004)")
     pub_paren_span: tuple[int, int] | None = None
     pub_paren_inner = ''
@@ -720,26 +879,31 @@ def _parse_single_clause(
 
     if pub_paren_span is not None:
         parsed.is_full_note = True
-        if not parsed.year:
-            # Handle reprint notation: "(1997; repr., Example Press, 2004)" or "(2004 [1997])"
-            repr_match = re.search(r'\brepr\.?\b[^0-9]*(1[4-9]\d{2}|20\d{2})\b', pub_paren_inner, re.I)
-            bracket_orig = re.search(r'\[\s*(1[4-9]\d{2}|20\d{2})\s*\]', pub_paren_inner)
-            all_years = _YEAR_RE.findall(pub_paren_inner)
-            if repr_match:
-                parsed.year = repr_match.group(1)
-                if all_years and all_years[0] != parsed.year:
-                    parsed.original_year = all_years[0]
-            elif bracket_orig and len(all_years) >= 2:
-                parsed.original_year = bracket_orig.group(1)
-                non_orig = [y for y in all_years if y != parsed.original_year]
-                parsed.year = non_orig[0] if non_orig else all_years[-1]
-            elif all_years:
-                parsed.year = all_years[-1]
-        if not parsed.edition_norm:
-            ed_raw, ed_norm = _extract_substantive_edition(pub_paren_inner)
-            if ed_norm:
-                parsed.edition_raw = ed_raw
-                parsed.edition_norm = ed_norm
+        for fmt in _extract_format_terms(pub_paren_inner):
+            if fmt.casefold() not in {f.casefold() for f in parsed.formats}:
+                parsed.formats.append(fmt)
+        after_paren = cleaned[pub_paren_span[1]:]
+        for fmt in _extract_format_terms(after_paren):
+            if fmt.casefold() not in {f.casefold() for f in parsed.formats}:
+                parsed.formats.append(fmt)
+        # Handle reprint notation: "(1997; repr., Example Press, 2004)" or "(2004 [1997])"
+        repr_match = re.search(r'\brepr\.?\b[^0-9]*(1[4-9]\d{2}|20\d{2})\b', pub_paren_inner, re.I)
+        bracket_orig = re.search(r'\[\s*(1[4-9]\d{2}|20\d{2})\s*\]', pub_paren_inner)
+        all_years = _YEAR_RE.findall(pub_paren_inner)
+        if repr_match:
+            parsed.year = repr_match.group(1)
+            if all_years and all_years[0] != parsed.year:
+                parsed.original_year = all_years[0]
+        elif bracket_orig and len(all_years) >= 2:
+            parsed.original_year = bracket_orig.group(1)
+            non_orig = [y for y in all_years if y != parsed.original_year]
+            parsed.year = non_orig[0] if non_orig else all_years[-1]
+        elif all_years:
+            parsed.year = all_years[-1]
+        ed_raw, ed_norm = _extract_substantive_edition(pub_paren_inner)
+        if ed_norm:
+            parsed.edition_raw = ed_raw
+            parsed.edition_norm = ed_norm
 
     # Extract bibliographic head (everything before publication parenthesis, or full clause)
     if pub_paren_span is not None:
@@ -755,57 +919,55 @@ def _parse_single_clause(
             flags=re.I,
         ).strip(' ,;:')
 
-    # Check for edition statement in bib_head (e.g. "Jane Doe, Title, 2nd ed.")
-    if not parsed.edition_norm:
-        ed_raw, ed_norm = _extract_substantive_edition(bib_head)
-        if ed_norm:
-            parsed.edition_raw = ed_raw
-            parsed.edition_norm = ed_norm
-            parsed.is_full_note = True
+    # Extract standalone comma-delimited format segments from bib_head (never touching italic/quoted titles!)
+    work_head, head_formats = _extract_and_strip_delimited_formats(bib_head, italic_spans)
+    for fmt in head_formats:
+        if fmt.casefold() not in {f.casefold() for f in parsed.formats}:
+            parsed.formats.append(fmt)
 
-    # Also check year in bib_head if no pub_paren (e.g. "Doe 2004" or "Jane Doe, Title, 2004")
+    # Check for edition statement in work_head (e.g. "Jane Doe, Title, 2nd ed.")
+    if not parsed.edition_norm:
+        ed_raw, ed_norm = _extract_substantive_edition(work_head)
+        if ed_norm:
+            # Ensure we don't strip an edition word embedded inside an italicized title
+            folded_italics = [_fold(sp) for sp in italic_spans if len(sp.strip()) >= 3]
+            if not any(_fold(ed_raw) in fi for fi in folded_italics):
+                parsed.edition_raw = ed_raw
+                parsed.edition_norm = ed_norm
+                parsed.is_full_note = True
+                work_head = re.sub(re.escape(ed_raw), ' ', work_head, count=1, flags=re.I)
+
+    work_head = re.sub(r'\s*,\s*,+', ',', work_head)
+    work_head = re.sub(r'\s+', ' ', work_head).strip(' ,;:')
+
+    # Also check year in cleaned if no pub_paren (e.g. "Doe 2004" or "Jane Doe, Title, 2004")
     if not parsed.year and pub_paren_span is None:
-        # Parenthetical author-year "(Doe 2004, 42)" or standalone comma-year ", 2004"
         m_yr = re.search(r'(?:^|\s|,|\()(1[4-9]\d{2}|20\d{2})(?:\s*[,.)]|$)', cleaned)
         if m_yr:
-            # Ensure not immediately preceded by page/section marker like "p. 1997"
             prefix = cleaned[:m_yr.start()].rstrip()
             if not re.search(r'\b(?:pp?|pages?|sec|chap|para|vol|no)\.?\s*$', prefix, re.I):
                 parsed.year = m_yr.group(1)
-
-    if parsed.authors or parsed.editors or parsed.title:
-        # CSL already populated core fields; we still check et al. from raw text
-        if re.search(r'\bet\s+al\.?\b', bib_head, re.I):
-            parsed.has_et_al = True
-        return parsed
-
-    # Remove format phrases and edition phrases from bib_head for clean author/title/role parsing
-    work_head = _FORMAT_PHRASES_RE.sub(' ', bib_head)
-    if parsed.edition_raw:
-        work_head = re.sub(re.escape(parsed.edition_raw), ' ', work_head, count=1, flags=re.I)
-    work_head = re.sub(r'\s*,\s*,+', ',', work_head)
-    work_head = re.sub(r'\s+', ' ', work_head).strip(' ,;:')
 
     # Handle bare parenthetical citation: "(Jane Doe 2004, 42)" or "(Doe, Title, 42)"
     paren_whole = re.fullmatch(r'\(([^()]+)\)', cleaned)
     if paren_whole:
         inner = paren_whole.group(1).strip()
-        m_p = re.match(r'^([A-Z][^,;()\d]{1,80}?)(?:\s+(1[4-9]\d{2}|20\d{2}))?(?:\s*,|$)', inner)
-        if m_p:
-            lead = m_p.group(1).strip()
-            if re.search(r'\bet\s+al\.?\b', lead, re.I):
-                parsed.has_et_al = True
-            parsed.authors = _split_person_list(lead)
-            if m_p.group(2) and not parsed.year:
-                parsed.year = m_p.group(2)
-        m_qt = re.search(r'"([^"]{2,180})"', inner)
+        if inner and _starts_with_nonlower_letter(inner):
+            m_p = re.match(r'^([^,;()\d]{1,80}?)(?:\s+(1[4-9]\d{2}|20\d{2}))?(?:\s*,|$)', inner)
+            if m_p:
+                lead = m_p.group(1).strip()
+                if re.search(r'\bet\s+al\.?\b', lead, re.I):
+                    parsed.has_et_al = True
+                parsed.authors = _split_person_list(lead)
+                if m_p.group(2) and not parsed.year:
+                    parsed.year = m_p.group(2)
+        m_qt = re.search(r'["“]([^"”]{2,180})["”]', inner)
         if m_qt:
             parsed.title = _clean_title_fragment(m_qt.group(1))
         return parsed
 
     # Extract trailing role clauses from work_head: ", ed. Bob Editor", ", edited by ...", ", trans. Alex Translator"
     def _peel_role_clauses(segment: str) -> str:
-        # Loop to peel ", trans. X" and ", ed. Y" in either order
         changed = True
         while changed:
             changed = False
@@ -845,7 +1007,6 @@ def _parse_single_clause(
         parsed.authors = _split_person_list(lead_people)
         parsed.contribution_title = _clean_title_fragment(m_contrib.group(2))
         container_rest = _peel_role_clauses(m_contrib.group(3).strip())
-        # Prefer matching italic span inside container_rest if available
         matched_italic = _best_italic_in_text(italic_spans, container_rest)
         parsed.title = _clean_title_fragment(
             matched_italic
@@ -937,7 +1098,6 @@ def _parse_single_clause(
         lead = m_std.group(1).strip()
         rest = m_std.group(2).strip()
         # Handle "Jane Doe, John Roe, and Sam Poe, Book Title"
-        # If `rest` starts with "and <Name>, <Title>" or "<Name>, and <Name>, <Title>"
         m_multi_auth = re.match(
             r'^((?:[A-Z][A-Za-z.\'’\-]+(?:\s+[A-Z][A-Za-z.\'’\-]+){0,3},\s+)*'
             r'(?:and|&)\s+[A-Z][A-Za-z.\'’\-]+(?:\s+[A-Z][A-Za-z.\'’\-]+){0,3}),\s+(.+)$',
@@ -949,20 +1109,120 @@ def _parse_single_clause(
         if re.search(r'\bet\s+al\.?\b', lead, re.I):
             parsed.has_et_al = True
         parsed.authors = _split_person_list(lead)
-        # Strip any trailing locator/volume fragment from title
         rest_clean = re.sub(r',\s*vol\.\s*\S+.*$', '', rest, flags=re.I).strip(' ,;:')
         parsed.title = _clean_title_fragment(rest_clean)
         return parsed
 
     # Case G: Single-segment author-only or title-only note (e.g. "Doe, 42." -> peeled == "Doe")
-    if peeled and len(peeled.split()) <= 5 and re.match(r'^[A-Z]', peeled):
-        # If there was a trailing locator in cleaned (e.g. "Doe, 42."), treat peeled as author
+    if peeled and len(peeled.split()) <= 5 and _starts_with_nonlower_letter(peeled):
         if quotation_check.parse_draft_locator(cleaned) is not None:
             parsed.authors = _split_person_list(peeled)
         else:
             parsed.title = _clean_title_fragment(peeled)
 
     return parsed
+
+
+def _parse_single_clause(
+    clause_text: str,
+    *,
+    italic_spans: Sequence[str] = (),
+    csl_item: dict[str, Any] | None = None,
+    zotero_detected: bool = False,
+) -> _ParsedCitationClause:
+    """Parse one bibliographic citation clause, verifying visibly displayed text even when Zotero CSL is present."""
+    visible = _parse_visible_clause(
+        clause_text,
+        italic_spans=italic_spans,
+        zotero_detected=zotero_detected or isinstance(csl_item, dict),
+    )
+    if not isinstance(csl_item, dict):
+        return visible
+
+    csl = _extract_csl_clause(csl_item)
+    if visible.is_ibid:
+        return visible
+
+    # If display text parsed nothing substantive at all (e.g. blank Zotero display field), fall back to CSL
+    has_visible_core = bool(
+        visible.authors
+        or visible.editors
+        or visible.translators
+        or visible.title
+        or visible.contribution_title
+        or visible.year
+        or visible.edition_norm
+    )
+    if not has_visible_core:
+        csl.raw_text = visible.raw_text
+        csl.csl_hint_year = csl.year
+        csl.csl_hint_edition_norm = csl.edition_norm
+        return csl
+
+    # Otherwise, ALWAYS verify visibly displayed fields and flag any disagreement against hidden CSL itemData!
+    visible.csl_hint_year = csl.year
+    visible.csl_hint_edition_norm = csl.edition_norm
+
+    if csl.formats:
+        for fmt in csl.formats:
+            if fmt.casefold() not in {f.casefold() for f in visible.formats}:
+                visible.formats.append(fmt)
+
+    # 1. Year disagreement
+    if visible.year and csl.year and visible.year != csl.year:
+        visible.csl_conflicts['year'] = (visible.year, csl.year)
+
+    # 2. Edition disagreement
+    if visible.edition_norm and csl.edition_norm and visible.edition_norm != csl.edition_norm:
+        visible.csl_conflicts['edition'] = (visible.edition_raw, csl.edition_raw)
+    elif (
+        visible.is_full_note
+        and not visible.edition_norm
+        and csl.edition_norm
+        and not _is_first_edition_norm(csl.edition_norm)
+    ):
+        visible.csl_conflicts['edition'] = ('(omitted)', csl.edition_raw)
+
+    # 3. Title / contribution title disagreement
+    if visible.title and csl.title:
+        t_str, _ = _title_match_strength(
+            visible.title, csl.title, is_short_note=not visible.is_full_note
+        )
+        if t_str not in ('exact', 'shortened'):
+            visible.csl_conflicts['title'] = (visible.title, csl.title)
+    if visible.contribution_title and csl.contribution_title:
+        c_str, _ = _title_match_strength(
+            visible.contribution_title, csl.contribution_title, is_short_note=not visible.is_full_note
+        )
+        if c_str not in ('exact', 'shortened'):
+            visible.csl_conflicts['title'] = (visible.contribution_title, csl.contribution_title)
+
+    # 4. Author / editor disagreement
+    if visible.authors and csl.authors:
+        csl_auth_dicts = [{'literal': a} for a in csl.authors]
+        if not _people_list_matches(
+            visible.authors,
+            csl_auth_dicts,
+            has_et_al=visible.has_et_al,
+            is_full_note=visible.is_full_note,
+        ):
+            visible.csl_conflicts['author'] = (', '.join(visible.authors), ', '.join(csl.authors))
+    elif visible.authors and csl.editors and not csl.authors:
+        visible.csl_conflicts['author'] = (', '.join(visible.authors), f'ed. {", ".join(csl.editors)}')
+    elif visible.editors and csl.editors:
+        csl_ed_dicts = [{'literal': e} for e in csl.editors]
+        if not _people_list_matches(
+            visible.editors,
+            csl_ed_dicts,
+            has_et_al=visible.has_et_al,
+            is_full_note=visible.is_full_note,
+        ):
+            visible.csl_conflicts['author'] = (
+                f'ed. {", ".join(visible.editors)}',
+                f'ed. {", ".join(csl.editors)}',
+            )
+
+    return visible
 
 
 def _best_italic_in_text(italic_spans: Sequence[str], target_text: str) -> str:
@@ -989,12 +1249,86 @@ def _is_scripture_only_note(text: str) -> bool:
     m = quotation_check._SCRIPTURE_BOOK_RE.search(norm)
     if not m:
         return False
-    # Remove leading signal, scripture ref, and optional translation paren like (NRSV)
     rem = _LEADING_SIGNAL_RE.sub('', norm).strip()
     rem = quotation_check._SCRIPTURE_BOOK_RE.sub('', rem)
     rem = re.sub(r'\(\s*[A-Z]{2,12}\s*\)', '', rem)
     rem = re.sub(r'[\s.,;:–\-and]+', '', rem, flags=re.I)
     return len(rem) == 0
+
+
+_PROSE_LEAD_WORDS: frozenset[str] = frozenset({
+    'if', 'when', 'while', 'although', 'though', 'because', 'since', 'unless',
+    'until', 'after', 'before', 'however', 'moreover', 'furthermore', 'nevertheless',
+    'nonetheless', 'therefore', 'thus', 'hence', 'indeed', 'meanwhile', 'otherwise',
+    'instead', 'besides', 'still', 'yet', 'so', 'but', 'and', 'or', 'nor', 'for',
+    'in', 'on', 'at', 'by', 'to', 'from', 'with', 'without', 'under', 'over',
+    'between', 'among', 'during', 'through', 'against', 'within', 'beyond',
+    'about', 'above', 'below', 'across', 'around', 'toward', 'towards', 'despite',
+    'this', 'that', 'these', 'those', 'there', 'here', 'it', 'its', 'they',
+    'their', 'we', 'our', 'i', 'my', 'you', 'your', 'he', 'his', 'she', 'her',
+    'one', 'some', 'many', 'most', 'all', 'both', 'each', 'every', 'few', 'no',
+    'not', 'only', 'even', 'just', 'also', 'already', 'often', 'usually', 'always',
+    'never', 'perhaps', 'maybe', 'clearly', 'certainly', 'obviously', 'similarly',
+    'conversely', 'finally', 'first', 'second', 'third', 'next', 'then', 'now',
+    'note', 'recall', 'notice', 'remember', 'consider', 'suppose', 'assume',
+    'as', 'like', 'unlike', 'given', 'according', 'regarding', 'concerning',
+    'following', 'strictly', 'broadly', 'generally', 'specifically', 'historically',
+    'theologically', 'actually', 'frankly', 'importantly', 'interestingly',
+    'significantly', 'notably', 'crucially', 'ironically', 'here', 'elsewhere',
+})
+
+_NAME_PARTICLES: frozenset[str] = frozenset({
+    'van', 'von', 'de', 'del', 'della', 'der', 'den', 'du', 'la', 'le', 'da', 'di',
+    'al', 'ibn', 'bin', 'and', '&',
+})
+
+
+def _looks_like_plausible_person_name(name: str) -> bool:
+    """Return True if ``name`` looks like a real person/author credit rather than a prose clause opener."""
+    cleaned = quotation_check._collapse_ws(name).strip(' ,.;:')
+    if not cleaned:
+        return False
+    words = cleaned.split()
+    if not (1 <= len(words) <= 6):
+        return False
+    first_alpha = _keep_alnum(_fold(words[0]))
+    if not first_alpha or first_alpha in _PROSE_LEAD_WORDS:
+        return False
+    has_proper_token = False
+    for tok in words:
+        tok_clean = tok.strip(' ,.;:()')
+        if not tok_clean:
+            continue
+        tok_fold = _keep_alnum(_fold(tok_clean))
+        if tok_fold in _NAME_PARTICLES:
+            continue
+        if not _starts_with_nonlower_letter(tok_clean):
+            return False
+        has_proper_token = True
+    return has_proper_token
+
+
+def _looks_like_plausible_author_list(names: Sequence[str]) -> bool:
+    return bool(names) and all(_looks_like_plausible_person_name(n) for n in names)
+
+
+def _looks_like_plausible_title_cue(title: str) -> bool:
+    """Return True if an unstyled title string looks like a Title-Case/non-Latin title rather than prose."""
+    cleaned = quotation_check._collapse_ws(title).strip(' ,.;:')
+    if not cleaned or not _starts_with_nonlower_letter(cleaned):
+        return False
+    words = cleaned.split()
+    if not (1 <= len(words) <= 14):
+        return False
+    content_tokens = [
+        w.strip(' ,.;:()"\'“”')
+        for w in words
+        if _keep_alnum(_fold(w)) and _keep_alnum(_fold(w)) not in _TITLE_STOPWORDS
+    ]
+    if not content_tokens:
+        return False
+    title_cased = sum(1 for tok in content_tokens if _starts_with_nonlower_letter(tok))
+    return title_cased / len(content_tokens) >= 0.6
 
 
 def _is_citation_note(
@@ -1003,6 +1337,7 @@ def _is_citation_note(
     *,
     has_receipt: bool,
     has_attached_quote: bool,
+    profiles: Sequence[dict[str, Any]] = (),
 ) -> bool:
     """Return True when a footnote/endnote appears to cite a source rather than pure editorial prose."""
     if has_receipt or has_attached_quote or bool(note.zotero_spans):
@@ -1016,12 +1351,18 @@ def _is_citation_note(
             return True
         if cl.citation_kind in ('contribution', 'edited_book'):
             return True
-        if (cl.authors or cl.editors) and cl.title:
-            return True
-        if (cl.authors or cl.editors) and quotation_check.parse_draft_locator(cl.raw_text) is not None:
-            return True
         if cl.title and bool(note.italic_spans):
             return True
+        people = [*cl.authors, *cl.editors]
+        if people and _looks_like_plausible_author_list(people):
+            if quotation_check.parse_draft_locator(cl.raw_text) is not None:
+                return True
+            if cl.title and _looks_like_plausible_title_cue(cl.title):
+                return True
+            if cl.title and profiles:
+                outcome, _p, _s, _c, _r = _bibliographic_match_clause(cl, profiles)
+                if outcome in ('matched', 'uncertain'):
+                    return True
     return False
 
 
@@ -1090,7 +1431,11 @@ def _resolve_selection_scope(
     db: Any,
     selection_rec: dict[str, Any],
 ) -> tuple[str | None, str | None, list[str]]:
-    """Resolve `(section_id, passage_id, block_ids)` for a saved selection record."""
+    """Resolve `(section_id, passage_id, block_ids)` for a saved selection record.
+
+    Inspects all selected blocks rather than only the first block so cross-section
+    or cross-passage selections do not collapse to one section or passage.
+    """
     work_id = str(selection_rec.get('work_id') or '').strip()
     if not work_id:
         return None, None, []
@@ -1099,32 +1444,50 @@ def _resolve_selection_scope(
     if isinstance(ranges, list):
         for item in ranges:
             if isinstance(item, dict) and isinstance(item.get('block_id'), str) and item['block_id'].strip():
-                block_ids.append(item['block_id'].strip())
+                bid = item['block_id'].strip()
+                if bid not in block_ids:
+                    block_ids.append(bid)
     section_id: str | None = None
     passage_id: str | None = None
-    if block_ids:
-        first_bid = block_ids[0]
-        try:
-            b_row = db.execute(
-                'SELECT section_id, ordinal FROM blocks WHERE id = ? AND work_id = ? LIMIT 1',
-                (first_bid, work_id),
-            ).fetchone()
-        except Exception:
-            b_row = None
-        if b_row is not None:
-            section_id = str(b_row['section_id'] or '') or None
+    if block_ids and db is not None:
+        sec_ids: list[str] = []
+        pass_ids: list[str] = []
+        for bid in block_ids:
+            try:
+                b_row = db.execute(
+                    'SELECT section_id, ordinal FROM blocks WHERE id = ? AND work_id = ? LIMIT 1',
+                    (bid, work_id),
+                ).fetchone()
+            except Exception:
+                b_row = None
+            if b_row is None:
+                continue
+            sid = str(b_row['section_id'] or '')
+            if sid and sid not in sec_ids:
+                sec_ids.append(sid)
             ordinal = b_row['ordinal']
             if isinstance(ordinal, int):
                 try:
                     p_row = db.execute(
-                        'SELECT id FROM passages WHERE work_id = ? AND first_ordinal <= ? AND last_ordinal >= ? LIMIT 1',
-                        (work_id, ordinal, ordinal),
+                        'SELECT id FROM passages WHERE work_id = ? AND section_id = ? AND first_ordinal <= ? AND last_ordinal >= ? LIMIT 1',
+                        (work_id, sid, ordinal, ordinal),
                     ).fetchone()
+                    if p_row is None:
+                        p_row = db.execute(
+                            'SELECT id FROM passages WHERE work_id = ? AND first_ordinal <= ? AND last_ordinal >= ? LIMIT 1',
+                            (work_id, ordinal, ordinal),
+                        ).fetchone()
                 except Exception:
                     p_row = None
                 if p_row is not None:
-                    passage_id = str(p_row['id'] or '') or None
-    if section_id is None and isinstance(selection_rec.get('unit_id'), str) and selection_rec['unit_id'].strip():
+                    pid = str(p_row['id'] or '')
+                    if pid and pid not in pass_ids:
+                        pass_ids.append(pid)
+        if len(sec_ids) == 1:
+            section_id = sec_ids[0]
+        if len(pass_ids) == 1:
+            passage_id = pass_ids[0]
+    if section_id is None and not block_ids and isinstance(selection_rec.get('unit_id'), str) and selection_rec['unit_id'].strip():
         try:
             u_row = db.execute(
                 'SELECT data FROM reading_units WHERE id = ? AND work_id = ? LIMIT 1',
@@ -1224,26 +1587,40 @@ def _resolve_work_contributors_by_role(
         return out
 
     result: dict[str, tuple[list[dict[str, Any]], str]] = {}
+    has_contrib_edit = isinstance(contrib_edit, dict)
     for bib_key, role in (('authors', 'author'), ('editors', 'editor'), ('translators', 'translator')):
-        if bib_key in wb and wb[bib_key] is not None:
-            people = _normalize_person_dicts(wb[bib_key])
-            is_ver = citations._verified(work_event, bib_key)
-            status = 'verified' if is_ver else ('recorded_unverified' if people or wb[bib_key] == [] else 'unknown')
-            result[bib_key] = (people, status)
+        if bib_key in wb:
+            if wb[bib_key] is None:
+                # Explicit curated "unknown" — do not fall back to acquisition metadata or work['author']
+                result[bib_key] = ([], 'unknown')
+            else:
+                people = _normalize_person_dicts(wb[bib_key])
+                is_ver = citations._verified(work_event, bib_key)
+                status = 'verified' if is_ver else ('recorded_unverified' if people or wb[bib_key] == [] else 'unknown')
+                result[bib_key] = (people, status)
+        elif has_contrib_edit:
+            # Prefer effective curated work['contributors'] and tie verification strictly to contrib_edit
+            curated_people = _from_contributors_list(role)
+            if curated_people:
+                status = 'verified' if contrib_edit_verified else 'recorded_unverified'
+                result[bib_key] = (curated_people, status)
+            else:
+                result[bib_key] = ([], 'unknown')
         else:
             candidates = citations._name_candidates(work, role)
             if not candidates:
                 candidates = _from_contributors_list(role)
             if candidates:
-                status = 'verified' if contrib_edit_verified else 'recorded_unverified'
-                result[bib_key] = (candidates, status)
+                # Acquisition metadata / unedited contributors are always unverified candidates
+                result[bib_key] = (candidates, 'recorded_unverified')
             else:
                 result[bib_key] = ([], 'unknown')
 
     # Only fall back to work['author'] as an unverified author candidate if:
-    # - 'authors' was NOT explicitly set in bibliography curation (including explicit []), AND
+    # - 'authors' was NOT explicitly set in bibliography curation (including explicit [] or None), AND
+    # - contributors were NOT explicitly curated via a contributors edit, AND
     # - no explicit authors/editors/translators already claim that name under a non-author role.
-    if 'authors' not in wb and not result['authors'][0]:
+    if 'authors' not in wb and not has_contrib_edit and not result['authors'][0]:
         raw_author = str(work.get('author') or '').strip()
         if raw_author and raw_author.casefold() != 'unknown':
             non_author_names = {
@@ -1279,9 +1656,13 @@ def _resolve_library_bib(
     title_edit = edits.get((work['id'], 'title'))
 
     # 1. Book title & short_title
-    if 'title' in wb and wb['title']:
-        book_title = str(wb['title']).strip()
-        title_status = 'verified' if citations._verified(work_event, 'title') else 'recorded_unverified'
+    if 'title' in wb:
+        if wb['title'] is None or not str(wb['title']).strip():
+            book_title = ''
+            title_status = 'unknown'
+        else:
+            book_title = str(wb['title']).strip()
+            title_status = 'verified' if citations._verified(work_event, 'title') else 'recorded_unverified'
     else:
         book_title = str(work.get('title') or '').strip()
         title_edit_ver = bool(
@@ -1293,10 +1674,14 @@ def _resolve_library_bib(
     short_title = str(wb.get('short_title') or '').strip()
 
     # 2. Year
-    if 'year' in wb and wb['year'] is not None and str(wb['year']).strip():
-        year_raw = str(wb['year']).strip()
-        year_val = _extract_year_digits(year_raw) or year_raw
-        year_status = 'verified' if citations._verified(work_event, 'year') else 'recorded_unverified'
+    if 'year' in wb:
+        if wb['year'] is None or not str(wb['year']).strip():
+            year_val = ''
+            year_status = 'unknown'
+        else:
+            year_raw = str(wb['year']).strip()
+            year_val = _extract_year_digits(year_raw) or year_raw
+            year_status = 'verified' if citations._verified(work_event, 'year') else 'recorded_unverified'
     else:
         raw_cat_year = meta.get('publication_year') or meta.get('year')
         year_val = _extract_year_digits(raw_cat_year)
@@ -1314,9 +1699,13 @@ def _resolve_library_bib(
             if suf and suf.upper() not in {f.upper() for f in formats}:
                 formats.append(suf.upper())
 
-    if 'edition' in wb and wb['edition'] is not None and str(wb['edition']).strip():
-        ed_raw = str(wb['edition']).strip()
-        ed_status = 'verified' if citations._verified(work_event, 'edition') else 'recorded_unverified'
+    if 'edition' in wb:
+        if wb['edition'] is None or not str(wb['edition']).strip():
+            ed_raw = ''
+            ed_status = 'unknown'
+        else:
+            ed_raw = str(wb['edition']).strip()
+            ed_status = 'verified' if citations._verified(work_event, 'edition') else 'recorded_unverified'
     else:
         ed_raw = str(meta.get('edition') or '').strip()
         ed_status = 'recorded_unverified' if ed_raw else 'unknown'
@@ -1337,7 +1726,8 @@ def _resolve_library_bib(
     work_editors, work_editors_status = roles['editors']
     work_translators, work_translators_status = roles['translators']
 
-    # 5. Scoped contribution metadata (segment -> passage -> section)
+    # 5. Scoped contribution metadata (component/segment -> passage -> section),
+    # preserving component boundaries consistent with unit_citations._credit_groups.
     is_contribution = False
     contrib_authors: list[dict[str, Any]] = []
     contrib_authors_status = 'unknown'
@@ -1346,29 +1736,104 @@ def _resolve_library_bib(
     contrib_title_status = 'unknown'
     effective_translators = work_translators
     effective_translators_status = work_translators_status
+    credit_withheld_reason = ''
     section_id = str(section.get('id') or '') if isinstance(section, dict) else ''
     section_title = str(section.get('title') or '') if isinstance(section, dict) else ''
 
-    # Segment-level override when passage + matched blocks exist
     seg_matched = False
-    if passage_id and matched_block_ids and db is not None:
-        p_row = db.execute(
-            'SELECT work_id, first_ordinal, last_ordinal FROM passages WHERE id = ? AND work_id = ?',
-            (passage_id, work['id']),
-        ).fetchone()
-        if p_row is not None:
-            p_blocks = block_records.blocks_in_range(db, p_row['work_id'], p_row['first_ordinal'], p_row['last_ordinal'])
-            segs = segments_for_passage(passage_id, edits, p_blocks)
-            mid_set = set(matched_block_ids)
-            overlapping = [
-                seg for seg in segs
-                if ({b.get('id') for b in seg.get('blocks', [])} & mid_set)
-                and str(seg.get('text_type') or '') not in ('quotation', 'scripture')
-            ]
-            if len(overlapping) == 1:
-                seg = overlapping[0]
-                seg_bib = seg.get('bibliography') if isinstance(seg.get('bibliography'), dict) else {}
-                seg_ev = seg.get('event') if isinstance(seg.get('event'), dict) else {}
+    withhold_single_credit = False
+    if matched_block_ids and db is not None:
+        all_passages = [
+            dict(r)
+            for r in db.execute(
+                'SELECT id, section_id, first_ordinal, last_ordinal FROM passages WHERE work_id = ? ORDER BY ordinal',
+                (work['id'],),
+            ).fetchall()
+        ]
+        placeholders = ','.join('?' for _ in matched_block_ids)
+        b_rows = [
+            dict(r)
+            for r in db.execute(
+                f'SELECT id, section_id, ordinal FROM blocks WHERE work_id = ? AND id IN ({placeholders})',
+                (work['id'], *matched_block_ids),
+            ).fetchall()
+        ]
+        # Map passages touched by matched blocks to their segment definitions & conflict status
+        block_passage_map: dict[str, dict[str, Any] | None] = {}
+        touched_passages: dict[str, dict[str, Any]] = {}
+        for br in b_rows:
+            matched_p = next(
+                (
+                    p for p in all_passages
+                    if p['section_id'] == br['section_id']
+                    and p['first_ordinal'] <= br['ordinal'] <= p['last_ordinal']
+                ),
+                None,
+            )
+            block_passage_map[br['id']] = matched_p
+            if matched_p is not None:
+                touched_passages[matched_p['id']] = matched_p
+
+        block_segment_map: dict[str, dict[str, Any]] = {}
+        has_seg_conflict = False
+        for pid_t, p_rec in touched_passages.items():
+            if segment_conflict(pid_t, edits):
+                has_seg_conflict = True
+                continue
+            if not edits.get((pid_t, 'segments')):
+                continue
+            p_blocks = block_records.blocks_in_range(
+                db, work['id'], p_rec['first_ordinal'], p_rec['last_ordinal']
+            )
+            for seg in segments_for_passage(pid_t, edits, p_blocks):
+                for sb_blk in seg.get('blocks', []):
+                    sb_bid = sb_blk.get('id')
+                    if isinstance(sb_bid, str):
+                        block_segment_map[sb_bid] = seg
+
+        scope_keys: list[tuple[str, ...]] = []
+        matched_segs: dict[tuple[str, ...], dict[str, Any]] = {}
+        for br in b_rows:
+            bid = br['id']
+            p_rec = block_passage_map.get(bid)
+            pid_b = str(p_rec['id']) if p_rec else ''
+            seg_b = block_segment_map.get(bid)
+            if seg_b is not None:
+                skey: tuple[str, ...] = ('segment', pid_b, str(seg_b.get('segment_id') or ''))
+                matched_segs[skey] = seg_b
+            elif pid_b and (
+                edits.get((pid_b, 'bibliography'))
+                or passage_credit(pid_b, edits)
+                or edits.get((pid_b, 'segments'))
+            ):
+                skey = ('passage', pid_b)
+            else:
+                skey = ('section', str(br['section_id'] or ''))
+            if skey not in scope_keys:
+                scope_keys.append(skey)
+
+        if has_seg_conflict:
+            withhold_single_credit = True
+            credit_withheld_reason = (
+                'This passage has conflicting segment and user attribution edits; single contributor credit is withheld.'
+            )
+        elif len(scope_keys) > 1:
+            withhold_single_credit = True
+            credit_withheld_reason = (
+                'The quoted selection crosses distinct source components; single contributor credit is withheld.'
+            )
+        elif len(scope_keys) == 1 and scope_keys[0][0] == 'segment':
+            only_seg = matched_segs[scope_keys[0]]
+            seg_text_type = str(only_seg.get('text_type') or '')
+            if seg_text_type in ('quotation', 'scripture'):
+                withhold_single_credit = True
+                credit_withheld_reason = (
+                    f'The quoted selection lies inside a {seg_text_type} segment; '
+                    'enclosing commentary or volume author credit is withheld.'
+                )
+            else:
+                seg_bib = only_seg.get('bibliography') if isinstance(only_seg.get('bibliography'), dict) else {}
+                seg_ev = only_seg.get('event') if isinstance(only_seg.get('event'), dict) else {}
                 if seg_bib.get('type') not in (None, 'book') or seg_bib.get('authors'):
                     is_contribution = True
                     seg_matched = True
@@ -1384,7 +1849,16 @@ def _resolve_library_bib(
                         effective_translators = _normalize_person_dicts(seg_bib.get('translators'))
                         effective_translators_status = 'verified' if seg_ver else ('recorded_unverified' if effective_translators else 'unknown')
 
-    if not seg_matched and (section is not None or passage_id):
+    if withhold_single_credit:
+        is_contribution = True
+        contrib_authors = []
+        contrib_authors_status = 'unknown'
+        contrib_title = ''
+        contrib_short_title = ''
+        contrib_title_status = 'unknown'
+        effective_translators = []
+        effective_translators_status = 'unknown'
+    elif not seg_matched and (section is not None or passage_id):
         sec_event: dict[str, Any] = {}
         sb: dict[str, Any] = {}
         if section is not None and section_id:
@@ -1432,6 +1906,7 @@ def _resolve_library_bib(
         'passage_id': passage_id or '',
         'is_contribution': is_contribution,
         'is_edited_volume': is_edited_volume,
+        'credit_withheld_reason': credit_withheld_reason,
         'title': book_title,
         'short_title': short_title,
         'title_status': title_status,
@@ -1468,7 +1943,8 @@ def _find_matching_section_for_contribution(
         rows = db.execute('SELECT id, data FROM sections WHERE work_id = ?', (work_id,)).fetchall()
     except Exception:
         return None
-    matches: list[dict[str, Any]] = []
+    exact_matches: list[dict[str, Any]] = []
+    fuzzy_matches: list[dict[str, Any]] = []
     for row in rows:
         try:
             sec = json.loads(row['data'])
@@ -1479,19 +1955,27 @@ def _find_matching_section_for_contribution(
         sec_bib_title = str(sb.get('title') or '').strip()
         sec_bib_short = str(sb.get('short_title') or '').strip()
         sec_heading = str(sec.get('title') or '').strip()
-        matched = False
+        best = 'none'
         for candidate_title in (sec_bib_title, sec_heading):
             if not candidate_title:
                 continue
             strength, _ = _title_match_strength(
                 contrib_title, candidate_title, short_title=sec_bib_short, is_short_note=True
             )
-            if strength in ('exact', 'strong'):
-                matched = True
+            if strength in ('exact', 'shortened'):
+                best = 'exact'
                 break
-        if matched:
-            matches.append(sec)
-    return matches[0] if len(matches) == 1 else None
+            if strength == 'fuzzy':
+                best = 'fuzzy'
+        if best == 'exact':
+            exact_matches.append(sec)
+        elif best == 'fuzzy':
+            fuzzy_matches.append(sec)
+    if len(exact_matches) == 1:
+        return exact_matches[0]
+    if not exact_matches and len(fuzzy_matches) == 1:
+        return fuzzy_matches[0]
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -1507,10 +1991,22 @@ def _work_search_profile(
     """Build lightweight searchable bibliographic index entry for one library work."""
     meta = work.get('metadata') if isinstance(work.get('metadata'), dict) else {}
     _, wb = citations._annotation(edits, work['id'])
-    title = str(wb.get('title') or work.get('title') or '').strip()
+    title = (
+        str(wb['title'] or '').strip()
+        if 'title' in wb
+        else str(work.get('title') or '').strip()
+    )
     short_title = str(wb.get('short_title') or '').strip()
-    year = _extract_year_digits(wb.get('year') or meta.get('publication_year') or meta.get('year'))
-    ed_raw = str(wb.get('edition') or meta.get('edition') or '').strip()
+    year = (
+        _extract_year_digits(wb['year'])
+        if 'year' in wb
+        else _extract_year_digits(meta.get('publication_year') or meta.get('year'))
+    )
+    ed_raw = (
+        str(wb['edition'] or '').strip()
+        if 'edition' in wb
+        else str(meta.get('edition') or '').strip()
+    )
     ed_norm = _normalize_edition_value(ed_raw)
     roles = _resolve_work_contributors_by_role(work, edits)
     all_people: list[dict[str, Any]] = [
@@ -1547,7 +2043,7 @@ def _work_search_profile(
         _format_people_display(roles['authors'][0])
         or (f"ed. {_format_people_display(roles['editors'][0])}" if roles['editors'][0] else '')
         or _format_people_display(roles['translators'][0])
-        or str(work.get('author') or '').strip()
+        or ('' if ('authors' in wb or isinstance(edits.get((work['id'], 'contributors')), dict)) else str(work.get('author') or '').strip())
     )
     return {
         'work': work,
@@ -1612,17 +2108,22 @@ def _bibliographic_match_clause(
         c_sim = 0.0
         if cited_contrib:
             sec_hits: list[tuple[str, float, dict[str, Any]]] = []
+            fuzzy_sec_hits: list[tuple[str, float, dict[str, Any]]] = []
             for sc in prof['section_contribs']:
                 st, sim = _title_match_strength(
                     cited_contrib, sc['title'], short_title=sc['short_title'], is_short_note=is_short
                 )
-                if st in ('exact', 'strong'):
+                if st in ('exact', 'shortened'):
                     sec_hits.append((st, sim, sc['section']))
+                elif st == 'fuzzy':
+                    fuzzy_sec_hits.append((st, sim, sc['section']))
             if len(sec_hits) == 1:
                 c_strength, c_sim, matched_sec = sec_hits[0]
+            elif not sec_hits and len(fuzzy_sec_hits) == 1:
+                c_strength, c_sim, matched_sec = fuzzy_sec_hits[0]
 
         # Decide whether this work is a strong candidate, weak candidate, or non-match
-        if t_strength in ('exact', 'strong'):
+        if t_strength in ('exact', 'shortened'):
             if person_hit or not note_people:
                 tier_score = 3 if t_strength == 'exact' else 2
                 strong_matches.append((tier_score, t_sim, prof, matched_sec))
@@ -1631,10 +2132,21 @@ def _bibliographic_match_clause(
                 strong_matches.append((1, t_sim, prof, matched_sec))
             else:
                 weak_matches.append((t_sim, prof, matched_sec))
-        elif c_strength in ('exact', 'strong') and not cited_title:
+        elif t_strength == 'fuzzy':
+            if person_hit:
+                # Misspelled title with matching creator -> candidate discovery (title check will flag mismatch!)
+                strong_matches.append((1, t_sim, prof, matched_sec))
+            else:
+                weak_matches.append((t_sim, prof, matched_sec))
+        elif c_strength in ('exact', 'shortened') and not cited_title:
             # Short contribution note ("Morning Light") matching a recorded anthology essay
             if person_hit or not note_people:
                 strong_matches.append((2, c_sim, prof, matched_sec))
+            else:
+                weak_matches.append((c_sim, prof, matched_sec))
+        elif c_strength == 'fuzzy' and not cited_title:
+            if person_hit:
+                strong_matches.append((1, c_sim, prof, matched_sec))
             else:
                 weak_matches.append((c_sim, prof, matched_sec))
         elif person_hit:
@@ -1662,12 +2174,27 @@ def _bibliographic_match_clause(
             return 'matched', prof, sec, [_candidate_summary(prof)], 'Matched uniquely via bibliographic details.'
 
         # Multiple copies/editions of the same work in the library:
-        # Disambiguate ONLY if the note's explicit year or edition uniquely selects one copy!
+        # Disambiguate ONLY if explicit year/edition (or Zotero CSL hint) uniquely selects one copy!
+        disambig_attempts: list[tuple[str, str]] = []
         if clause.year or clause.edition_norm:
+            disambig_attempts.append((clause.year, clause.edition_norm))
+        if clause.edition_norm and clause.year:
+            disambig_attempts.append(('', clause.edition_norm))
+            disambig_attempts.append((clause.year, ''))
+        if clause.csl_hint_year or clause.csl_hint_edition_norm:
+            disambig_attempts.append((clause.csl_hint_year, clause.csl_hint_edition_norm))
+            if clause.csl_hint_edition_norm:
+                disambig_attempts.append(('', clause.csl_hint_edition_norm))
+            if clause.csl_hint_year:
+                disambig_attempts.append((clause.csl_hint_year, ''))
+
+        for try_year, try_ed in disambig_attempts:
+            if not try_year and not try_ed:
+                continue
             narrowed = [
                 item for item in top
-                if (not clause.year or item[2]['year'] == clause.year)
-                and (not clause.edition_norm or item[2]['edition_norm'] == clause.edition_norm)
+                if (not try_year or item[2]['year'] == try_year)
+                and (not try_ed or item[2]['edition_norm'] == try_ed)
             ]
             if len(narrowed) == 1:
                 _, _, prof, sec = narrowed[0]
@@ -1758,8 +2285,9 @@ def _compare_author_field(
     note_disp = _note_credit_display()
     lib_disp = _lib_credit_display()
 
-    # Case 1: Contribution inside an edited/multi-author volume
+    # Case 1: Contribution inside an edited/multi-author volume (or component with withheld single credit)
     if is_contribution:
+        credit_withheld_reason = str(lib_bib.get('credit_withheld_reason') or '')
         if lib_authors:
             lib_auth_str = _format_people_display(lib_authors)
             lib_ed_str = _format_people_display(lib_editors)
@@ -1771,7 +2299,7 @@ def _compare_author_field(
             meta_phrase = _meta_inline_phrase(lib_authors_status)
 
             # Trap: Note credited volume editor as author (or cited edited volume without contribution author)
-            if not note_authors and note_editors and _people_list_matches(note_editors, lib_editors):
+            if not note_authors and note_editors and _any_person_matches(note_editors, lib_editors):
                 return {
                     'field': 'author',
                     'status': 'mismatch',
@@ -1784,7 +2312,9 @@ def _compare_author_field(
                         f'the quoted contribution{contrib_label} is by {lib_auth_str} ({meta_phrase}).'
                     ),
                 }
-            if note_authors and lib_editors and _people_list_matches(note_authors, lib_editors) and not _people_list_matches(note_authors, lib_authors):
+            if note_authors and lib_editors and _any_person_matches(note_authors, lib_editors) and not _people_list_matches(
+                note_authors, lib_authors, has_et_al=clause.has_et_al, is_full_note=clause.is_full_note
+            ):
                 return {
                     'field': 'author',
                     'status': 'mismatch',
@@ -1798,9 +2328,13 @@ def _compare_author_field(
                         f'(edited by {lib_ed_str}; {meta_phrase}).'
                     ),
                 }
-            if note_authors and _people_list_matches(note_authors, lib_authors, has_et_al=clause.has_et_al):
+            if note_authors and _people_list_matches(
+                note_authors, lib_authors, has_et_al=clause.has_et_al, is_full_note=clause.is_full_note
+            ):
                 # Also verify explicitly named editor if present in both note and library
-                if note_editors and lib_editors and not _people_list_matches(note_editors, lib_editors):
+                if note_editors and lib_editors and not _people_list_matches(
+                    note_editors, lib_editors, has_et_al=clause.has_et_al, is_full_note=clause.is_full_note
+                ):
                     ed_phrase = _meta_inline_phrase(lib_editors_status)
                     return {
                         'field': 'author',
@@ -1814,7 +2348,9 @@ def _compare_author_field(
                             f'the library records {lib_ed_str} ({ed_phrase}).'
                         ),
                     }
-                if note_translators and lib_translators and not _people_list_matches(note_translators, lib_translators):
+                if note_translators and lib_translators and not _people_list_matches(
+                    note_translators, lib_translators, has_et_al=clause.has_et_al, is_full_note=clause.is_full_note
+                ):
                     tr_phrase = _meta_inline_phrase(lib_translators_status)
                     return {
                         'field': 'author',
@@ -1852,11 +2388,23 @@ def _compare_author_field(
                 ),
             }
 
+        # Single contributor credit was explicitly withheld (mixed selection or quotation/Scripture segment)
+        if credit_withheld_reason:
+            return {
+                'field': 'author',
+                'status': 'unknown_in_library',
+                'note_value': note_disp,
+                'library_value': 'Single author credit withheld across component boundary',
+                'library_metadata_status': 'unknown',
+                'library_metadata_label': _meta_status_label('unknown'),
+                'message': f'{short_label} names {note_disp}; {credit_withheld_reason}',
+            }
+
         # Contribution author is NOT yet recorded in library, only volume editors exist:
         if lib_editors:
             lib_ed_str = _format_people_display(lib_editors)
             ed_phrase = _meta_inline_phrase(lib_editors_status)
-            if note_authors and _people_list_matches(note_authors, lib_editors):
+            if note_authors and _any_person_matches(note_authors, lib_editors):
                 return {
                     'field': 'author',
                     'status': 'mismatch',
@@ -1888,7 +2436,9 @@ def _compare_author_field(
     if is_edited_volume:
         lib_ed_str = _format_people_display(lib_editors)
         ed_phrase = _meta_inline_phrase(lib_editors_status)
-        if not note_authors and note_editors and _people_list_matches(note_editors, lib_editors, has_et_al=clause.has_et_al):
+        if not note_authors and note_editors and _people_list_matches(
+            note_editors, lib_editors, has_et_al=clause.has_et_al, is_full_note=clause.is_full_note
+        ):
             return {
                 'field': 'author',
                 'status': 'match',
@@ -1898,7 +2448,7 @@ def _compare_author_field(
                 'library_metadata_label': _meta_status_label(lib_editors_status),
                 'message': f'{short_label} matches editor {lib_ed_str} ({ed_phrase}).',
             }
-        if note_authors and _people_list_matches(note_authors, lib_editors):
+        if note_authors and _any_person_matches(note_authors, lib_editors):
             return {
                 'field': 'author',
                 'status': 'mismatch',
@@ -1913,7 +2463,9 @@ def _compare_author_field(
             }
         if note_authors and clause.citation_kind == 'contribution':
             # Contribution note in edited volume whose section wasn't individually cataloged
-            if note_editors and not _people_list_matches(note_editors, lib_editors):
+            if note_editors and not _people_list_matches(
+                note_editors, lib_editors, has_et_al=clause.has_et_al, is_full_note=clause.is_full_note
+            ):
                 return {
                     'field': 'author',
                     'status': 'mismatch',
@@ -1957,7 +2509,9 @@ def _compare_author_field(
         auth_phrase = _meta_inline_phrase(lib_authors_status)
 
         # Trap: Note listed translator or editor as author instead of actual author
-        if note_authors and lib_translators and _people_list_matches(note_authors, lib_translators) and not _people_list_matches(note_authors, lib_authors):
+        if note_authors and lib_translators and _any_person_matches(note_authors, lib_translators) and not _people_list_matches(
+            note_authors, lib_authors, has_et_al=clause.has_et_al, is_full_note=clause.is_full_note
+        ):
             return {
                 'field': 'author',
                 'status': 'mismatch',
@@ -1971,7 +2525,9 @@ def _compare_author_field(
                     f'(author is {lib_auth_str}; {auth_phrase}).'
                 ),
             }
-        if note_authors and lib_editors and _people_list_matches(note_authors, lib_editors) and not _people_list_matches(note_authors, lib_authors):
+        if note_authors and lib_editors and _any_person_matches(note_authors, lib_editors) and not _people_list_matches(
+            note_authors, lib_authors, has_et_al=clause.has_et_al, is_full_note=clause.is_full_note
+        ):
             return {
                 'field': 'author',
                 'status': 'mismatch',
@@ -1985,8 +2541,12 @@ def _compare_author_field(
                     f'(author is {lib_auth_str}; {auth_phrase}).'
                 ),
             }
-        if note_authors and _people_list_matches(note_authors, lib_authors, has_et_al=clause.has_et_al):
-            if note_editors and lib_editors and not _people_list_matches(note_editors, lib_editors):
+        if note_authors and _people_list_matches(
+            note_authors, lib_authors, has_et_al=clause.has_et_al, is_full_note=clause.is_full_note
+        ):
+            if note_editors and lib_editors and not _people_list_matches(
+                note_editors, lib_editors, has_et_al=clause.has_et_al, is_full_note=clause.is_full_note
+            ):
                 ed_phrase = _meta_inline_phrase(lib_editors_status)
                 return {
                     'field': 'author',
@@ -2000,7 +2560,9 @@ def _compare_author_field(
                         f'the library records {_format_people_display(lib_editors)} ({ed_phrase}).'
                     ),
                 }
-            if note_translators and lib_translators and not _people_list_matches(note_translators, lib_translators):
+            if note_translators and lib_translators and not _people_list_matches(
+                note_translators, lib_translators, has_et_al=clause.has_et_al, is_full_note=clause.is_full_note
+            ):
                 tr_phrase = _meta_inline_phrase(lib_translators_status)
                 return {
                     'field': 'author',
@@ -2037,7 +2599,9 @@ def _compare_author_field(
     if lib_translators:
         lib_tr_str = _format_people_display(lib_translators)
         tr_phrase = _meta_inline_phrase(lib_translators_status)
-        if not note_authors and note_translators and _people_list_matches(note_translators, lib_translators):
+        if not note_authors and note_translators and _people_list_matches(
+            note_translators, lib_translators, has_et_al=clause.has_et_al, is_full_note=clause.is_full_note
+        ):
             return {
                 'field': 'author',
                 'status': 'match',
@@ -2047,7 +2611,7 @@ def _compare_author_field(
                 'library_metadata_label': _meta_status_label(lib_translators_status),
                 'message': f'{short_label} matches translator {lib_tr_str} ({tr_phrase}).',
             }
-        if note_authors and _people_list_matches(note_authors, lib_translators):
+        if note_authors and _any_person_matches(note_authors, lib_translators):
             return {
                 'field': 'author',
                 'status': 'mismatch',
@@ -2116,7 +2680,7 @@ def _compare_title_field(
             }
         c_str, _ = _title_match_strength(note_contrib, lib_contrib, short_title=lib_contrib_short, is_short_note=True)
         c_phrase = _meta_inline_phrase(lib_contrib_status)
-        if c_str in ('exact', 'strong'):
+        if c_str in ('exact', 'shortened'):
             return {
                 'field': 'title',
                 'status': 'match',
@@ -2150,7 +2714,7 @@ def _compare_title_field(
     t_strength, _ = _title_match_strength(note_title, lib_title, short_title=lib_short, is_short_note=is_short)
     t_phrase = _meta_inline_phrase(lib_title_status)
 
-    if t_strength not in ('exact', 'strong'):
+    if t_strength not in ('exact', 'shortened'):
         return {
             'field': 'title',
             'status': 'mismatch',
@@ -2165,7 +2729,7 @@ def _compare_title_field(
     if note_contrib and lib_contrib:
         c_str, _ = _title_match_strength(note_contrib, lib_contrib, short_title=lib_contrib_short, is_short_note=is_short)
         c_phrase = _meta_inline_phrase(lib_contrib_status)
-        if c_str not in ('exact', 'strong'):
+        if c_str not in ('exact', 'shortened'):
             return {
                 'field': 'title',
                 'status': 'mismatch',
@@ -2427,6 +2991,88 @@ def _compare_edition_field(
     }
 
 
+def _apply_csl_conflict_overlay(
+    comparisons: list[dict[str, Any]],
+    clause: _ParsedCitationClause,
+    *,
+    short_label: str,
+) -> list[dict[str, Any]]:
+    """Surface any disagreement between visibly displayed Zotero text and hidden CSL itemData."""
+    if not clause.csl_conflicts:
+        return comparisons
+    updated: list[dict[str, Any]] = []
+    for fc in comparisons:
+        field_name = fc['field']
+        if field_name not in clause.csl_conflicts:
+            updated.append(fc)
+            continue
+        vis_val, csl_val = clause.csl_conflicts[field_name]
+        fc_copy = dict(fc)
+        if fc_copy['status'] == 'mismatch':
+            fc_copy['message'] = (
+                f'{fc_copy["message"]} Displayed text (“{vis_val}”) also disagrees with hidden Zotero CSL data (“{csl_val}”).'
+            )
+        else:
+            fc_copy['status'] = 'mismatch'
+            fc_copy['note_value'] = fc_copy['note_value'] or vis_val
+            fc_copy['message'] = (
+                f'{short_label} displays {field_name} “{vis_val}”, which disagrees with hidden Zotero CSL data '
+                f'(“{csl_val}”); refreshing Zotero fields could overwrite the visible note.'
+            )
+        updated.append(fc_copy)
+    return updated
+
+
+def _compare_clause_against_lib_bib(
+    clause: _ParsedCitationClause,
+    lib_bib: dict[str, Any],
+    *,
+    short_label: str,
+    copy_phrase: str,
+) -> list[dict[str, Any]]:
+    """Compare all four bibliographic facts for one parsed clause against a resolved library copy."""
+    raw = [
+        _compare_author_field(clause, lib_bib, short_label=short_label),
+        _compare_title_field(clause, lib_bib, short_label=short_label),
+        _compare_year_field(clause, lib_bib, short_label=short_label, copy_phrase=copy_phrase),
+        _compare_edition_field(clause, lib_bib, short_label=short_label, copy_phrase=copy_phrase),
+    ]
+    return _apply_csl_conflict_overlay(raw, clause, short_label=short_label)
+
+
+_FIELD_STATUS_PRIORITY: dict[str, int] = {
+    'mismatch': 0,
+    'unknown_in_library': 1,
+    'match': 2,
+    'format_only_difference': 3,
+    'not_stated_in_note': 4,
+}
+
+
+def _merge_clause_comparisons(
+    clause_comparison_sets: Sequence[list[dict[str, Any]]],
+) -> list[dict[str, Any]]:
+    """Merge per-clause comparison lists for the same library work, keeping worst status per field."""
+    if not clause_comparison_sets:
+        return []
+    if len(clause_comparison_sets) == 1:
+        return clause_comparison_sets[0]
+    field_order = [fc['field'] for fc in clause_comparison_sets[0]]
+    merged: list[dict[str, Any]] = []
+    for fname in field_order:
+        candidates = [
+            fc
+            for comp_set in clause_comparison_sets
+            for fc in comp_set
+            if fc['field'] == fname
+        ]
+        if not candidates:
+            continue
+        candidates.sort(key=lambda fc: _FIELD_STATUS_PRIORITY.get(fc['status'], 99))
+        merged.append(candidates[0])
+    return merged
+
+
 def _build_plain_mismatch_summary(
     *,
     short_label: str,
@@ -2439,7 +3085,7 @@ def _build_plain_mismatch_summary(
     mismatches = [c for c in comparisons if c['status'] == 'mismatch']
     parts: list[str] = []
 
-    # Combine year + edition naturally (e.g. "Note 7 says 1997; the copy you quoted is the 2nd edition, 2004 (verified).")
+    # Combine year + edition naturally when neither carries an extra CSL disagreement note
     year_c = by_field.get('year')
     ed_c = by_field.get('edition')
     if (
@@ -2447,6 +3093,10 @@ def _build_plain_mismatch_summary(
         and year_c['status'] == 'mismatch'
         and ed_c is not None
         and ed_c['status'] == 'mismatch'
+        and 'Zotero CSL' not in year_c['message']
+        and 'Zotero CSL' not in ed_c['message']
+        and lib_bib.get('edition')
+        and lib_bib.get('year')
     ):
         both_verified = (
             year_c['library_metadata_status'] == 'verified'
@@ -2489,7 +3139,7 @@ def _compute_footnote_target_sha256(
     matched_work_id: str,
     matched_section_id: str,
     field_comparisons: Sequence[dict[str, Any]],
-    candidate_work_ids: Sequence[str],
+    candidates: Sequence[dict[str, Any]],
 ) -> str:
     payload = {
         'note_type': note_type,
@@ -2508,7 +3158,16 @@ def _compute_footnote_target_sha256(
             }
             for fc in field_comparisons
         ],
-        'candidate_work_ids': list(candidate_work_ids),
+        'candidates': [
+            {
+                'work_id': str(c.get('work_id') or ''),
+                'title': str(c.get('title') or ''),
+                'author': str(c.get('author') or ''),
+                'year': str(c.get('year') or ''),
+                'edition': str(c.get('edition') or ''),
+            }
+            for c in candidates
+        ],
     }
     encoded = json.dumps(payload, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
     return hashlib.sha256(encoded).hexdigest()
@@ -2580,6 +3239,74 @@ def _attach_footnote_ack(
 # ---------------------------------------------------------------------------
 
 
+_RECEIPT_ADJACENT_GAP_RE = re.compile(r'^[\s.,;:()\[\]<>!-]*$')
+
+
+def _extract_body_receipt_tokens_by_note(
+    body_items: Sequence[quotation_check._DraftParagraph],
+) -> tuple[dict[tuple[str, str], list[str]], dict[tuple[str, str], tuple[int, int]]]:
+    """Bind body quotation receipts strictly to their own adjacent note reference offset.
+
+    Also returns ``first_ref_order`` mapping ``(note_type, note_id)`` to its first
+    ``(paragraph_index, char_offset)`` appearance in the draft body for body-order traversal.
+    """
+    tokens_by_note: dict[tuple[str, str], list[str]] = {}
+    first_ref_order: dict[tuple[str, str], tuple[int, int]] = {}
+    for para_idx, para in enumerate(body_items):
+        if not para.note_refs:
+            continue
+        sorted_refs = sorted(para.note_refs, key=lambda r: r[0])
+        for ref_off, ntype, nid in sorted_refs:
+            key = (ntype, nid)
+            if key not in first_ref_order:
+                first_ref_order[key] = (para_idx, ref_off)
+
+        for m in _RECEIPT_TOKEN_RE.finditer(para.text):
+            m_start, m_end, tok = m.start(), m.end(), m.group(1)
+            adjacent: list[tuple[str, str]] = []
+
+            # Find all refs at the nearest offset strictly <= m_start (with wrapper-only gap)
+            before_refs = [r for r in sorted_refs if r[0] <= m_start]
+            if before_refs:
+                nearest_before_off = before_refs[-1][0]
+                if _RECEIPT_ADJACENT_GAP_RE.fullmatch(para.text[nearest_before_off:m_start]):
+                    for r_off, r_type, r_id in before_refs:
+                        if r_off == nearest_before_off:
+                            adjacent.append((r_type, r_id))
+
+            # Find all refs at the nearest offset strictly >= m_end (with wrapper-only gap)
+            after_refs = [r for r in sorted_refs if r[0] >= m_end]
+            if after_refs:
+                nearest_after_off = after_refs[0][0]
+                if _RECEIPT_ADJACENT_GAP_RE.fullmatch(para.text[m_end:nearest_after_off]):
+                    for r_off, r_type, r_id in after_refs:
+                        if r_off == nearest_after_off:
+                            adjacent.append((r_type, r_id))
+
+            # Bind ONLY when unambiguously attached to a single note reference
+            unique_adjacent = list(dict.fromkeys(adjacent))
+            if len(unique_adjacent) == 1:
+                bucket = tokens_by_note.setdefault(unique_adjacent[0], [])
+                if tok not in bucket:
+                    bucket.append(tok)
+
+    return tokens_by_note, first_ref_order
+
+
+def _clause_has_citation_content(clause: _ParsedCitationClause) -> bool:
+    """Return True if a semicolon clause carries parsed citation fields (ignoring trailing prose like 'emphasis added')."""
+    return bool(
+        clause.is_ibid
+        or clause.authors
+        or clause.editors
+        or clause.translators
+        or clause.title
+        or clause.contribution_title
+        or clause.year
+        or clause.edition_norm
+    )
+
+
 def _note_sort_key(item: tuple[tuple[str, str], quotation_check._DraftNote]) -> tuple[int, int, str]:
     (ntype, nid), _ = item
     return (0 if ntype == 'footnote' else 1, int(nid) if nid.isdigit() else 999999, nid)
@@ -2619,7 +3346,31 @@ def check_footnotes(
         filename=resolved_filename,
     )
 
-    if quotation_report is None and notes:
+    # Short-circuit cleanly when the draft contains no footnotes or endnotes,
+    # before loading receipts, work history, catalog state, or opening SQLite.
+    if not notes:
+        return {
+            'project_id': cleaned_project_id,
+            'draft_name': resolved_filename or 'Draft text',
+            'total_notes': 0,
+            'total_notes_found': 0,
+            'skipped_non_citation_count': 0,
+            'truncated': False,
+            'max_footnote_items': MAX_FOOTNOTE_ITEMS,
+            'receipts_unavailable': False,
+            'severity_order': list(FOOTNOTE_SEVERITY_ORDER),
+            'by_status': {st: 0 for st in FOOTNOTE_SEVERITY_ORDER},
+            'open_mismatches_count': 0,
+            'uncertain_count': 0,
+            'not_in_library_count': 0,
+            'matched_verified_count': 0,
+            'matched_unverified_count': 0,
+            'acknowledged_count': 0,
+            'expired_acknowledgment_count': 0,
+            'items': [],
+        }
+
+    if quotation_report is None:
         quotation_report = quotation_check.check_quotations(
             lib,
             file_path=file_path,
@@ -2649,11 +3400,8 @@ def check_footnotes(
                     ntype = 'endnote' if f'(endnote {nid.lower()})' in loc else 'footnote'
             qc_by_note.setdefault((ntype, nid.strip()), []).append(q_item)
 
-    # Index referencing body paragraphs by (note_type, note_id) so receipts beside a note ref are found
-    body_refs_by_note: dict[tuple[str, str], list[str]] = {}
-    for para in body_items:
-        for _off, ntype, nid in para.note_refs:
-            body_refs_by_note.setdefault((ntype, nid), []).append(para.text)
+    # Bind body quotation receipts strictly by note-reference offset and record body reference order
+    body_receipts_by_note, first_ref_order = _extract_body_receipt_tokens_by_note(body_items)
 
     catalog = lib._catalog()
     works, edits = lib._effective(catalog)
@@ -2661,7 +3409,17 @@ def check_footnotes(
     project_receipt_ids = _load_project_receipt_ids(lib, cleaned_project_id)
     base_url = local_base_url(lib)
 
-    sorted_notes = sorted(notes.items(), key=_note_sort_key)
+    def _body_order_sort_key(
+        item: tuple[tuple[str, str], quotation_check._DraftNote],
+    ) -> tuple[int, tuple[int, int], tuple[int, int, str]]:
+        (ntype, nid), _ = item
+        return (
+            0 if ntype == 'footnote' else 1,
+            first_ref_order.get((ntype, nid), (10**9, 10**9)),
+            _note_sort_key(item),
+        )
+
+    sorted_notes = sorted(notes.items(), key=_body_order_sort_key)
     checked_items: list[dict[str, Any]] = []
     total_notes_found = 0
     skipped_non_citation_count = 0
@@ -2689,19 +3447,21 @@ def check_footnotes(
             sections_cache[sec_id] = sec
             return sec
 
-        # Track previous note's resolution for conservative Ibid. resolution
-        prev_note_resolution: dict[str, Any] | None = None
+        # Track previous note's resolution separately for footnotes vs endnotes (never mix!)
+        prev_resolution_by_type: dict[str, dict[str, Any] | None] = {
+            'footnote': None,
+            'endnote': None,
+        }
 
         for note_order, ((ntype, nid), note) in enumerate(sorted_notes, start=1):
-            # Extract explicit receipt / selection tokens from note text and referencing body paragraphs
+            # Extract explicit receipt / selection tokens from note text and strictly bound body ref
             explicit_tokens: list[str] = []
             for tok in _RECEIPT_TOKEN_RE.findall(note.text):
                 if tok not in explicit_tokens:
                     explicit_tokens.append(tok)
-            for btxt in body_refs_by_note.get((ntype, nid), []):
-                for tok in _RECEIPT_TOKEN_RE.findall(btxt):
-                    if tok not in explicit_tokens:
-                        explicit_tokens.append(tok)
+            for tok in body_receipts_by_note.get((ntype, nid), []):
+                if tok not in explicit_tokens:
+                    explicit_tokens.append(tok)
 
             linked_qc_items = qc_by_note.get((ntype, nid), [])
 
@@ -2713,24 +3473,32 @@ def check_footnotes(
                         if isinstance(ci, dict):
                             csl_items.append(ci)
 
-            raw_clauses = _split_top_level(note.text, ';')
-            # Avoid splitting reprint notation "(1997; repr., 2004)" (already inside parens) or trailing fragments
+            raw_clauses = [rc for rc in _split_top_level(note.text, ';') if rc.strip()]
             parsed_clauses: list[_ParsedCitationClause] = []
             if len(csl_items) > 1:
-                for ci in csl_items:
-                    parsed_clauses.append(
-                        _parse_single_clause(
-                            note.text,
-                            italic_spans=note.italic_spans,
-                            csl_item=ci,
-                            zotero_detected=True,
+                if len(raw_clauses) == len(csl_items):
+                    for rc, ci in zip(raw_clauses, csl_items):
+                        parsed_clauses.append(
+                            _parse_single_clause(
+                                rc,
+                                italic_spans=note.italic_spans,
+                                csl_item=ci,
+                                zotero_detected=True,
+                            )
                         )
-                    )
+                else:
+                    for ci in csl_items:
+                        parsed_clauses.append(
+                            _parse_single_clause(
+                                note.text,
+                                italic_spans=note.italic_spans,
+                                csl_item=ci,
+                                zotero_detected=True,
+                            )
+                        )
             else:
                 first_csl = csl_items[0] if csl_items else None
                 for rc_idx, rc in enumerate(raw_clauses):
-                    if not rc.strip():
-                        continue
                     parsed_clauses.append(
                         _parse_single_clause(
                             rc,
@@ -2742,6 +3510,12 @@ def check_footnotes(
             if not parsed_clauses:
                 parsed_clauses = [_parse_single_clause(note.text, italic_spans=note.italic_spans)]
 
+            # Drop non-citation trailing prose clauses (e.g. "; emphasis added.") when other clauses exist
+            if len(parsed_clauses) > 1:
+                substantive = [cl for cl in parsed_clauses if _clause_has_citation_content(cl)]
+                if substantive:
+                    parsed_clauses = substantive
+
             has_receipt = bool(explicit_tokens)
             has_attached_quote = bool(linked_qc_items)
             if not _is_citation_note(
@@ -2749,9 +3523,10 @@ def check_footnotes(
                 parsed_clauses,
                 has_receipt=has_receipt,
                 has_attached_quote=has_attached_quote,
+                profiles=profiles,
             ):
                 skipped_non_citation_count += 1
-                prev_note_resolution = None
+                prev_resolution_by_type[ntype] = None
                 continue
 
             total_notes_found += 1
@@ -2779,6 +3554,9 @@ def check_footnotes(
             candidates: list[dict[str, Any]] = []
             match_reason = NOT_IN_LIBRARY_MESSAGE
             chosen_clause = parsed_clauses[0]
+            clauses_to_compare: list[_ParsedCitationClause] = [chosen_clause]
+            is_multi_source_note = False
+            multi_source_extra_note = ''
 
             # --- Tier 1a: Explicit receipt / selection IDs ---
             receipt_recs: list[dict[str, Any]] = []
@@ -2853,7 +3631,6 @@ def check_footnotes(
                     match_method = 'quotation_check'
                     match_reason = 'Matched to the library copy quoted in this note via quotation check.'
                 elif len(distinct_qc_wids) > 1:
-                    # Narrow among the matched quotation works via bibliographic hints if unambiguous
                     sub_profiles = [profiles_by_id[wid] for wid in distinct_qc_wids if wid in profiles_by_id]
                     outcome, prof, sec, cands, reason = _bibliographic_match_clause(chosen_clause, sub_profiles)
                     if outcome == 'matched' and prof is not None:
@@ -2872,26 +3649,57 @@ def check_footnotes(
                         candidates = [_candidate_summary(p) for p in sub_profiles[:MAX_CANDIDATES_SHOWN]]
                         match_reason = 'Multiple library sources were quoted under this note; could not match unambiguously.'
 
-            # Pick the clause aligned with a pinned receipt/quotation-check work when note has `;` clauses
-            if matched_work_id and len(parsed_clauses) > 1 and matched_work_id in profiles_by_id:
-                pinned_prof = [profiles_by_id[matched_work_id]]
+            # Account for EVERY clause in multi-clause notes (even when pinned by receipt or quotation check!)
+            if len(parsed_clauses) > 1 and match_method in ('quotation_receipt', 'quotation_check') and matched_work_id in profiles_by_id:
+                pinned_matches: list[_ParsedCitationClause] = []
+                other_outside_count = 0
+                other_library_cands: list[dict[str, Any]] = []
                 for cl in parsed_clauses:
-                    out_cl, _p, _s, _c, _r = _bibliographic_match_clause(cl, pinned_prof)
-                    if out_cl == 'matched':
-                        chosen_clause = cl
-                        break
+                    out_cl, prof_cl, _sec_cl, cands_cl, _r = _bibliographic_match_clause(cl, profiles)
+                    if out_cl == 'matched' and prof_cl is not None and prof_cl['work_id'] == matched_work_id:
+                        pinned_matches.append(cl)
+                    elif out_cl == 'matched' and prof_cl is not None:
+                        other_library_cands.append(_candidate_summary(prof_cl))
+                    elif out_cl == 'uncertain':
+                        other_library_cands.extend(cands_cl)
+                    else:
+                        other_outside_count += 1
+                if pinned_matches and not other_library_cands and other_outside_count == 0:
+                    # All clauses cite the same pinned work: verify EVERY clause!
+                    chosen_clause = pinned_matches[0]
+                    clauses_to_compare = pinned_matches
+                elif other_library_cands or other_outside_count > 0:
+                    is_multi_source_note = True
+                    chosen_clause = pinned_matches[0] if pinned_matches else parsed_clauses[0]
+                    clauses_to_compare = pinned_matches if pinned_matches else [chosen_clause]
+                    if other_outside_count > 0:
+                        multi_source_extra_note = (
+                            f'Additional cited source(s) in {short_label} could not be checked ({NOT_IN_LIBRARY_MESSAGE}).'
+                        )
+                    else:
+                        multi_source_extra_note = (
+                            f'{short_label} also cites another source; the full note cannot be certified as a single source.'
+                        )
+                    seen_c: set[str] = {matched_work_id}
+                    candidates = [_candidate_summary(profiles_by_id[matched_work_id])]
+                    for c in other_library_cands:
+                        if c['work_id'] not in seen_c:
+                            seen_c.add(c['work_id'])
+                            candidates.append(c)
+                    candidates = candidates[:MAX_CANDIDATES_SHOWN]
 
             # --- Tier 3: Conservative bibliographic matching (and Ibid.) ---
             if match_method == 'not_in_library':
+                prev_for_type = prev_resolution_by_type.get(ntype)
                 if chosen_clause.is_ibid and len(parsed_clauses) == 1:
-                    if prev_note_resolution is not None and prev_note_resolution['outcome'] == 'matched':
-                        matched_work_id = prev_note_resolution['work_id']
-                        matched_section_id = prev_note_resolution.get('section_id')
-                        matched_passage_id = prev_note_resolution.get('passage_id')
-                        matched_block_ids = list(prev_note_resolution.get('block_ids') or [])
+                    if prev_for_type is not None and prev_for_type['outcome'] == 'matched':
+                        matched_work_id = prev_for_type['work_id']
+                        matched_section_id = prev_for_type.get('section_id')
+                        matched_passage_id = prev_for_type.get('passage_id')
+                        matched_block_ids = list(prev_for_type.get('block_ids') or [])
                         match_method = 'ibid'
-                        match_reason = f'Refers to the same library copy as {prev_note_resolution["short_label"]}.'
-                    elif prev_note_resolution is not None and prev_note_resolution['outcome'] == 'not_in_library':
+                        match_reason = f'Refers to the same library copy as {prev_for_type["short_label"]}.'
+                    elif prev_for_type is not None and prev_for_type['outcome'] == 'not_in_library':
                         match_method = 'not_in_library'
                         match_reason = NOT_IN_LIBRARY_MESSAGE
                     else:
@@ -2901,39 +3709,98 @@ def check_footnotes(
                         )
                 elif len(parsed_clauses) > 1:
                     # Multi-citation semicolon note without receipt/quote pinning:
-                    # check each clause conservatively without mixing fields across clauses
+                    # account for EVERY clause — never discard outside or contradictory clauses!
                     clause_matches: list[tuple[_ParsedCitationClause, dict[str, Any], dict[str, Any] | None]] = []
                     clause_uncertain: list[dict[str, Any]] = []
+                    clause_outside_count = 0
                     for cl in parsed_clauses:
                         out_cl, prof_cl, sec_cl, cands_cl, _r = _bibliographic_match_clause(cl, profiles)
                         if out_cl == 'matched' and prof_cl is not None:
                             clause_matches.append((cl, prof_cl, sec_cl))
                         elif out_cl == 'uncertain':
                             clause_uncertain.extend(cands_cl)
+                        else:
+                            clause_outside_count += 1
+
                     distinct_cl_wids = list(dict.fromkeys(p['work_id'] for _, p, _ in clause_matches))
-                    if len(distinct_cl_wids) == 1 and not clause_uncertain:
+                    if len(distinct_cl_wids) == 1 and not clause_uncertain and clause_outside_count == 0:
+                        # Every clause refers to the ONE same library work — compare ALL clauses!
                         chosen_clause, prof_cl, sec_cl = clause_matches[0]
+                        clauses_to_compare = [cl for cl, _p, _s in clause_matches]
                         matched_work_id = prof_cl['work_id']
                         matched_section_id = str(sec_cl.get('id') or '') if isinstance(sec_cl, dict) else None
                         match_method = 'bibliographic'
                         match_reason = 'Matched uniquely via bibliographic details.'
                     elif distinct_cl_wids or clause_uncertain:
-                        match_method = 'uncertain'
-                        seen_c: set[str] = set()
+                        is_multi_source_note = True
+                        seen_c_ids: set[str] = set()
                         merged_cands: list[dict[str, Any]] = []
                         for _, p, _ in clause_matches:
-                            if p['work_id'] not in seen_c:
-                                seen_c.add(p['work_id'])
+                            if p['work_id'] not in seen_c_ids:
+                                seen_c_ids.add(p['work_id'])
                                 merged_cands.append(_candidate_summary(p))
                         for c in clause_uncertain:
-                            if c['work_id'] not in seen_c:
-                                seen_c.add(c['work_id'])
+                            if c['work_id'] not in seen_c_ids:
+                                seen_c_ids.add(c['work_id'])
                                 merged_cands.append(c)
                         candidates = merged_cands[:MAX_CANDIDATES_SHOWN]
-                        match_reason = (
-                            f'{short_label} cites multiple sources; match is uncertain without a quotation receipt.'
-                        )
+
+                        # Check if any uniquely matched library clause has a factual mismatch so we never hide real errors
+                        mismatch_hit: tuple[_ParsedCitationClause, dict[str, Any], dict[str, Any] | None] | None = None
+                        for cl_m, prof_m, sec_m in clause_matches:
+                            w_m = works[prof_m['work_id']]
+                            sec_obj_m = sec_m
+                            if sec_obj_m is None and cl_m.contribution_title:
+                                sec_obj_m = _find_matching_section_for_contribution(
+                                    db, prof_m['work_id'], cl_m.contribution_title, edits
+                                )
+                            bib_m = _resolve_library_bib(
+                                work=w_m,
+                                section=sec_obj_m,
+                                passage_id=None,
+                                matched_block_ids=(),
+                                catalog=catalog,
+                                edits=edits,
+                                db=db,
+                            )
+                            comps_m = _compare_clause_against_lib_bib(
+                                cl_m,
+                                bib_m,
+                                short_label=short_label,
+                                copy_phrase='the matched library copy',
+                            )
+                            if any(fc['status'] == 'mismatch' for fc in comps_m):
+                                mismatch_hit = (cl_m, prof_m, sec_obj_m)
+                                break
+
+                        if mismatch_hit is not None:
+                            chosen_clause, prof_m, sec_obj_m = mismatch_hit
+                            clauses_to_compare = [chosen_clause]
+                            matched_work_id = prof_m['work_id']
+                            matched_section_id = str(sec_obj_m.get('id') or '') if isinstance(sec_obj_m, dict) else None
+                            match_method = 'bibliographic'
+                            match_reason = (
+                                f'Matched one clause in {short_label} via bibliographic details '
+                                '(multi-source note; additional clause(s) remain unchecked or separate).'
+                            )
+                            multi_source_extra_note = (
+                                f'Additional cited source(s) in {short_label} were not checked ({NOT_IN_LIBRARY_MESSAGE}).'
+                                if clause_outside_count > 0
+                                else f'{short_label} cites multiple sources; verify the remaining clause(s) separately.'
+                            )
+                        else:
+                            match_method = 'uncertain'
+                            if clause_outside_count > 0 and clause_matches:
+                                match_reason = (
+                                    f'{short_label} cites multiple sources (including {clause_outside_count} outside '
+                                    f'your library — {NOT_IN_LIBRARY_MESSAGE}); cannot verify the whole note as a single library copy.'
+                                )
+                            else:
+                                match_reason = (
+                                    f'{short_label} cites multiple sources; match is uncertain without a quotation receipt.'
+                                )
                     else:
+                        is_multi_source_note = True
                         match_method = 'not_in_library'
                         match_reason = NOT_IN_LIBRARY_MESSAGE
                 else:
@@ -2972,12 +3839,16 @@ def check_footnotes(
                     f'Uncertain match (not reported as an error): {match_reason}'
                     + (f' Candidates: {cand_desc}.' if cand_desc else '')
                 )
-                prev_note_resolution = {'outcome': 'uncertain', 'short_label': short_label}
+                prev_resolution_by_type[ntype] = {'outcome': 'uncertain', 'short_label': short_label}
 
             elif match_method == 'not_in_library' or not matched_work_id or matched_work_id not in works:
                 status = 'not_in_library'
                 summary = f'{NOT_IN_LIBRARY_MESSAGE}.'
-                prev_note_resolution = {'outcome': 'not_in_library', 'short_label': short_label}
+                prev_resolution_by_type[ntype] = (
+                    {'outcome': 'uncertain', 'short_label': short_label}
+                    if is_multi_source_note
+                    else {'outcome': 'not_in_library', 'short_label': short_label}
+                )
 
             else:
                 work = works[matched_work_id]
@@ -3005,104 +3876,158 @@ def check_footnotes(
                     else 'the matched library copy'
                 )
 
-                field_comparisons = [
-                    _compare_author_field(chosen_clause, lib_bib, short_label=short_label),
-                    _compare_title_field(chosen_clause, lib_bib, short_label=short_label),
-                    _compare_year_field(chosen_clause, lib_bib, short_label=short_label, copy_phrase=copy_phrase),
-                    _compare_edition_field(chosen_clause, lib_bib, short_label=short_label, copy_phrase=copy_phrase),
-                ]
-
-                # Determine overall metadata verification status across actively compared fields
-                active_statuses = [
-                    fc['library_metadata_status']
-                    for fc in field_comparisons
-                    if fc['status'] in ('match', 'mismatch')
-                    and fc['library_metadata_status'] in ('verified', 'recorded_unverified')
-                ]
-                if not active_statuses:
-                    # E.g. Ibid. note: derive from core work fields (title, authors/editors, year)
-                    core_statuses = [
-                        s for s in (
-                            lib_bib['title_status'],
-                            lib_bib['authors_status'] if lib_bib['authors'] else lib_bib['editors_status'],
-                            lib_bib['year_status'],
-                        )
-                        if s in ('verified', 'recorded_unverified')
-                    ]
-                    active_statuses = core_statuses
-
-                if active_statuses and all(s == 'verified' for s in active_statuses):
-                    metadata_verification = 'verified'
-                    metadata_verification_label = 'Verified library metadata'
-                elif active_statuses and any(s == 'verified' for s in active_statuses):
-                    metadata_verification = 'mixed'
-                    metadata_verification_label = 'Partially verified (some fields recorded, unverified)'
-                else:
-                    metadata_verification = 'recorded_unverified'
-                    metadata_verification_label = 'Recorded library metadata (not yet verified)'
-
-                has_mismatch = any(fc['status'] == 'mismatch' for fc in field_comparisons)
-                if has_mismatch:
-                    status = 'mismatch'
-                    summary = _build_plain_mismatch_summary(
+                clause_comp_sets = [
+                    _compare_clause_against_lib_bib(
+                        cl_item,
+                        lib_bib,
                         short_label=short_label,
                         copy_phrase=copy_phrase,
-                        comparisons=field_comparisons,
-                        lib_bib=lib_bib,
                     )
-                elif metadata_verification == 'verified':
-                    status = 'matched_verified'
-                    if match_method == 'ibid':
-                        summary = f'{short_label} ({match_reason}) matches verified library metadata for “{lib_bib["title"]}”.'
-                    else:
-                        summary = f'{short_label} matches verified library metadata for “{lib_bib["title"]}”.'
+                    for cl_item in clauses_to_compare
+                ]
+                field_comparisons = _merge_clause_comparisons(clause_comp_sets)
+                has_mismatch = any(fc['status'] == 'mismatch' for fc in field_comparisons)
+
+                # If a multi-source note (e.g. pinned library copy + outside source) has NO factual mismatch
+                # on the matched library clause, DO NOT certify the whole note as matched_verified/unverified!
+                if is_multi_source_note and not has_mismatch:
+                    match_method = 'uncertain'
+                    status = 'uncertain_match'
+                    field_comparisons = []
+                    cand_desc = '; '.join(
+                        f'“{c["title"]}”'
+                        + (f' ({", ".join(p for p in (c.get("edition"), c.get("year")) if p)})' if (c.get('edition') or c.get('year')) else '')
+                        for c in candidates[:3]
+                    )
+                    match_reason = (
+                        multi_source_extra_note
+                        or f'{short_label} cites multiple sources and cannot be verified as a single library copy.'
+                    )
+                    summary = (
+                        f'Uncertain match (not reported as an error): {match_reason}'
+                        + (f' Candidates: {cand_desc}.' if cand_desc else '')
+                    )
+                    prev_resolution_by_type[ntype] = {'outcome': 'uncertain', 'short_label': short_label}
                 else:
-                    status = 'matched_unverified'
-                    if match_method == 'ibid':
-                        summary = (
-                            f'{short_label} ({match_reason}) agrees with recorded library metadata '
-                            f'for “{lib_bib["title"]}” (recorded, not yet verified).'
+                    # Determine overall metadata verification status across actively compared fields.
+                    # Distinguish writer-omitted fields (`not_stated_in_note`) from stated facts the
+                    # library does not record (`unknown_in_library`) — never report `matched_verified`
+                    # when a stated fact could not be verified!
+                    unknown_stated_fields = [
+                        fc['field']
+                        for fc in field_comparisons
+                        if fc['status'] == 'unknown_in_library'
+                    ]
+                    active_statuses = [
+                        fc['library_metadata_status']
+                        for fc in field_comparisons
+                        if fc['status'] in ('match', 'mismatch')
+                        and fc['library_metadata_status'] in ('verified', 'recorded_unverified')
+                    ]
+                    if not active_statuses and not unknown_stated_fields:
+                        # E.g. Ibid. note: derive from core work fields (title, authors/editors, year)
+                        core_statuses = [
+                            s for s in (
+                                lib_bib['title_status'],
+                                lib_bib['authors_status'] if lib_bib['authors'] else lib_bib['editors_status'],
+                                lib_bib['year_status'],
+                            )
+                            if s in ('verified', 'recorded_unverified')
+                        ]
+                        active_statuses = core_statuses
+
+                    if active_statuses and all(s == 'verified' for s in active_statuses) and not unknown_stated_fields:
+                        metadata_verification = 'verified'
+                        metadata_verification_label = 'Verified library metadata'
+                    elif active_statuses and any(s == 'verified' for s in active_statuses):
+                        metadata_verification = 'mixed'
+                        metadata_verification_label = (
+                            'Partially verified (some stated facts are not recorded in library)'
+                            if unknown_stated_fields
+                            else 'Partially verified (some fields recorded, unverified)'
                         )
                     else:
-                        summary = (
-                            f'{short_label} agrees with recorded library metadata '
-                            f'for “{lib_bib["title"]}” (recorded, not yet verified).'
+                        metadata_verification = 'recorded_unverified'
+                        metadata_verification_label = (
+                            'Stated facts not recorded in library'
+                            if unknown_stated_fields and not active_statuses
+                            else 'Recorded library metadata (not yet verified)'
                         )
 
-                book_path = f'/book/{matched_work_id}'
-                read_path = f'/read/{matched_passage_id}' if matched_passage_id else book_path
-                cite_path = f'/cite/{matched_passage_id}' if matched_passage_id else book_path
-                source_match = {
-                    'work_id': matched_work_id,
-                    'work_title': lib_bib['title'],
-                    'work_author': (
-                        _format_people_display(lib_bib['authors'])
-                        or (f'ed. {_format_people_display(lib_bib["editors"])}' if lib_bib['editors'] else '')
-                        or _format_people_display(lib_bib['translators'])
-                    ),
-                    'work_year': lib_bib['year'],
-                    'work_edition': lib_bib['edition'],
-                    'work_formats': lib_bib['formats'],
-                    'section_id': lib_bib['section_id'],
-                    'section_title': lib_bib['section_title'],
-                    'contribution_title': lib_bib['contribution_title'],
-                    'passage_id': lib_bib['passage_id'],
-                    'receipt_id': matched_receipt_id,
-                    'selection_id': matched_selection_id,
-                    'book_path': book_path,
-                    'read_path': read_path,
-                    'cite_path': cite_path,
-                    'read_url': f'{base_url}{read_path}',
-                    'cite_url': f'{base_url}{cite_path}',
-                }
-                prev_note_resolution = {
-                    'outcome': 'matched',
-                    'work_id': matched_work_id,
-                    'section_id': matched_section_id,
-                    'passage_id': matched_passage_id,
-                    'block_ids': matched_block_ids,
-                    'short_label': short_label,
-                }
+                    if has_mismatch:
+                        status = 'mismatch'
+                        summary = _build_plain_mismatch_summary(
+                            short_label=short_label,
+                            copy_phrase=copy_phrase,
+                            comparisons=field_comparisons,
+                            lib_bib=lib_bib,
+                        )
+                        if multi_source_extra_note:
+                            summary = f'{summary} {multi_source_extra_note}'
+                    elif metadata_verification == 'verified':
+                        status = 'matched_verified'
+                        if match_method == 'ibid':
+                            summary = f'{short_label} ({match_reason}) matches verified library metadata for “{lib_bib["title"]}”.'
+                        else:
+                            summary = f'{short_label} matches verified library metadata for “{lib_bib["title"]}”.'
+                    else:
+                        status = 'matched_unverified'
+                        if unknown_stated_fields:
+                            missing_list = ', '.join(unknown_stated_fields)
+                            summary = (
+                                f'{short_label} agrees with recorded library metadata for “{lib_bib["title"]}”, '
+                                f'but {missing_list} could not be verified (not recorded for this copy).'
+                            )
+                        elif match_method == 'ibid':
+                            summary = (
+                                f'{short_label} ({match_reason}) agrees with recorded library metadata '
+                                f'for “{lib_bib["title"]}” (recorded, not yet verified).'
+                            )
+                        else:
+                            summary = (
+                                f'{short_label} agrees with recorded library metadata '
+                                f'for “{lib_bib["title"]}” (recorded, not yet verified).'
+                            )
+
+                    book_path = f'/books/{matched_work_id}'
+                    read_path = f'/read/{matched_passage_id}' if matched_passage_id else book_path
+                    cite_path = f'/cite/{matched_passage_id}' if matched_passage_id else book_path
+                    source_match = {
+                        'work_id': matched_work_id,
+                        'work_title': lib_bib['title'],
+                        'work_author': (
+                            _format_people_display(lib_bib['authors'])
+                            or (f'ed. {_format_people_display(lib_bib["editors"])}' if lib_bib['editors'] else '')
+                            or _format_people_display(lib_bib['translators'])
+                        ),
+                        'work_year': lib_bib['year'],
+                        'work_edition': lib_bib['edition'],
+                        'work_formats': lib_bib['formats'],
+                        'section_id': lib_bib['section_id'],
+                        'section_title': lib_bib['section_title'],
+                        'contribution_title': lib_bib['contribution_title'],
+                        'passage_id': lib_bib['passage_id'],
+                        'receipt_id': matched_receipt_id,
+                        'selection_id': matched_selection_id,
+                        'book_path': book_path,
+                        'read_path': read_path,
+                        'cite_path': cite_path,
+                        'read_url': f'{base_url}{read_path}',
+                        'cite_url': f'{base_url}{cite_path}',
+                    }
+                    # Multi-source notes NEVER serve as an unambiguous Ibid. predecessor!
+                    prev_resolution_by_type[ntype] = (
+                        {'outcome': 'uncertain', 'short_label': short_label}
+                        if is_multi_source_note
+                        else {
+                            'outcome': 'matched',
+                            'work_id': matched_work_id,
+                            'section_id': matched_section_id,
+                            'passage_id': matched_passage_id,
+                            'block_ids': matched_block_ids,
+                            'short_label': short_label,
+                        }
+                    )
 
             finding_kind = FOOTNOTE_STATUS_TO_FINDING_KIND.get(status, '')
             target_key = f'footnote:{ntype}:{nid}'
@@ -3111,10 +4036,10 @@ def check_footnotes(
                 note_id=nid,
                 note_sha256=note_sha256,
                 status=status,
-                matched_work_id=matched_work_id,
-                matched_section_id=matched_section_id or '',
+                matched_work_id=matched_work_id if status != 'uncertain_match' else '',
+                matched_section_id=(matched_section_id or '') if status != 'uncertain_match' else '',
                 field_comparisons=field_comparisons,
-                candidate_work_ids=[c['work_id'] for c in candidates],
+                candidates=candidates,
             )
             item_id = stable('fn', ntype, nid, target_sha256[:16])
 
