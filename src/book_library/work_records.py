@@ -36,16 +36,14 @@ from .projects import (
     _build_project_record_locked,
     _clean_id,
     _decorate_project,
-    _migrate_series_store_in_memory,
     _require_project,
     _save_store,
-    _store_has_legacy_series,
     get_project,
     list_projects,
     load_store,
 )
 from . import storage as _storage
-from .storage import jsonl, now, stable, uid, writer
+from .storage import jsonl, stable, uid, writer
 from .work_record import (
     Actor,
     ExportContext,
@@ -1421,8 +1419,6 @@ def create_project_with_work_record(
     wr_store = work_record_store(lib)
     with _work_records_writer(lib):
         store = load_store(lib)
-        if _store_has_legacy_series(store):
-            _migrate_series_store_in_memory(store, stamp=now())
         record, decorated = _build_project_record_locked(
             store,
             title=title,
@@ -1481,8 +1477,6 @@ def _toggle_and_update_project_locked(
         if project.get('work_record_pending_delete') or project.get('work_record_pending_event'):
             _flush_pending_governance_locked(lib, store, project, wr_store)
         _flush_pending_activities_locked(lib, wr_store, project_id=cleaned_id)
-        if _store_has_legacy_series(store):
-            _migrate_series_store_in_memory(store, stamp=now())
 
         before_decorated = _decorate_project(store, project)
         effective_before = bool(before_decorated['work_record_enabled'])

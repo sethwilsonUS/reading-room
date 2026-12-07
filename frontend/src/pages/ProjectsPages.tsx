@@ -877,13 +877,33 @@ export function ProjectsIndexPage() {
                   value={effectiveProjectParent}
                   onChange={(event) => {
                     const nextParent = event.target.value;
+                    const wasCourse = effectiveProjectParent.startsWith('course:');
+                    const nextIsCourse = nextParent.startsWith('course:');
                     setProjectParent(nextParent);
-                    setProjectWorkRecord('default');
-                    announcePrompt(
-                      nextParent.startsWith('course:')
-                        ? 'Course project selected. Work record is on by default.'
-                        : 'Standalone project selected. Work record is off by default.',
-                    );
+                    if (wasCourse !== nextIsCourse) {
+                      setProjectWorkRecord('default');
+                      announcePrompt(
+                        nextIsCourse
+                          ? 'Course project selected. Work record is on by default.'
+                          : 'Standalone project selected. Work record is off by default.',
+                      );
+                    } else {
+                      const effectiveAfter =
+                        projectWorkRecord === 'true'
+                          ? true
+                          : projectWorkRecord === 'false'
+                            ? false
+                            : nextIsCourse;
+                      announcePrompt(
+                        nextIsCourse
+                          ? effectiveAfter
+                            ? 'Course changed. Work record will be kept for this project.'
+                            : 'Course changed. Work record will stay off for this project.'
+                          : effectiveAfter
+                            ? 'Standalone project selected. Work record will be kept for this project.'
+                            : 'Standalone project selected. Work record is off by default.',
+                      );
+                    }
                   }}
                 >
                   <option value="standalone">Standalone project</option>

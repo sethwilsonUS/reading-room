@@ -892,7 +892,7 @@ def test_split_existing_series_casing_and_partial_write_revert_status(tmp_path, 
     plan_path = Path(proposal['plan_path'])
     data = json.loads(plan_path.read_text(encoding='utf-8'))
     by_label = {m['legacy_label']: m for m in data['mappings']}
-    # Legacy parent_type='series' maps to standalone, so conflicting project capitalization still fails validation.
+    # Conflicting project capitalization under the same legacy series parent fails validation.
     by_label['label-one']['target'] = {
         'parent_type': 'series',
         'course_id': None,
@@ -903,8 +903,10 @@ def test_split_existing_series_casing_and_partial_write_revert_status(tmp_path, 
         'project_date': None,
     }
     by_label['label-two']['target'] = {
-        'parent_type': 'standalone',
+        'parent_type': 'series',
         'course_id': None,
+        'series_id': 'series_legacy_1',
+        'series_title': 'Harbor Journal',
         'project_id': None,
         'project_title': 'SESSION 1',
         'project_date': None,
@@ -3865,7 +3867,8 @@ def test_duplicate_active_titles_create_new_record_instead_of_arbitrary_reuse(tm
         assert store_after['projects'][pid]['course_id'] is None
         assert 'series_id' not in store_after['projects'][pid]
 
-    # Conflicting capitalization on new standalone projects (including legacy parent_type='series') fails validation.
+    # Conflicting capitalization under the same legacy series parent fails validation,
+    # whereas distinct legacy series parents keep independent target identities.
     lib_val = Library(tmp_path / 'dup_standalone_val')
     _seed_events(lib_val, [
         {'id': 'dv1', 'kind': 'used', 'project': 'shared_track:session-a', 'evidence': 'E1'},
@@ -3875,10 +3878,13 @@ def test_duplicate_active_titles_create_new_record_instead_of_arbitrary_reuse(tm
     val_path = Path(prop_val['plan_path'])
     val_doc = json.loads(val_path.read_text(encoding='utf-8'))
     val_doc['mappings'][0]['target'] = {'parent_type': 'series', 'series_title': 'Shared Track', 'project_title': 'Session Alpha'}
-    val_doc['mappings'][1]['target'] = {'parent_type': 'standalone', 'project_title': 'session alpha'}
+    val_doc['mappings'][1]['target'] = {'parent_type': 'series', 'series_title': 'Shared Track', 'project_title': 'session alpha'}
     val_path.write_text(json.dumps(val_doc, indent=2) + '\n', encoding='utf-8')
     with pytest.raises(ValueError, match='Conflicting capitalization for new project title'):
         lib_val.validate_usage_migration(prop_val['plan_relative_path'])
+    val_doc['mappings'][1]['target'] = {'parent_type': 'series', 'series_title': 'Other Track', 'project_title': 'session alpha'}
+    val_path.write_text(json.dumps(val_doc, indent=2) + '\n', encoding='utf-8')
+    assert lib_val.validate_usage_migration(prop_val['plan_relative_path'])['valid'] is True
 
     # 3. Duplicate active course-scoped Projects both titled "Reading Response".
     lib_course = Library(tmp_path / 'dup_course_projects')
@@ -4365,4 +4371,71 @@ def test_legacy_series_plan_maps_to_standalone_and_writes_zero_series(tmp_path):
     assert persisted['projects'][new_pid]['title'] == 'Evening Study — Session 2'
     assert persisted['projects'][new_pid]['course_id'] is None
     assert 'series_id' not in persisted['projects'][new_pid]
+    assert 'Formerly in series: Evening Study' in persisted['projects'][new_pid]['description']
     assert lib.project(new_pid)['parent_type'] is None
+
+    # Authored legacy Series metadata was archived privately at 0o600 before removing `series`.
+    import stat as _stat
+    from book_library.projects import LEGACY_SERIES_ARCHIVE_FILENAME
+    archive_path = lib.state / LEGACY_SERIES_ARCHIVE_FILENAME
+    assert archive_path.is_file()
+    assert _stat.S_IMODE(os.stat(archive_path).st_mode) == 0o600
+    archive_doc = json.loads(archive_path.read_text(encoding='utf-8'))
+    assert archive_doc['snapshots'][0]['series']['series_old']['title'] == 'Evening Study'
+
+
+def test_legacy_series_plan_preserves_distinct_series_targets_and_never_hijacks_standalone(tmp_path):
+    """Two legacy Series mapping to the same project_title stay separate standalone projects and never hijack an unrelated standalone project."""
+    from book_library.storage import jsonl
+
+    lib = Library(tmp_path / 'distinct_legacy_series_targets')
+    unrelated_standalone = lib.create_project(title='Introduction')
+    _seed_events(lib, [
+        {'id': 'da1', 'kind': 'used', 'project': 'alpha-intro-1', 'evidence': 'Alpha 1'},
+        {'id': 'da2', 'kind': 'used', 'project': 'alpha-intro-2', 'evidence': 'Alpha 2'},
+        {'id': 'db1', 'kind': 'used', 'project': 'beta-intro-1', 'evidence': 'Beta 1'},
+    ])
+    prop = lib.propose_usage_migration(out='distinct-legacy-series.json')
+    plan_path = Path(prop['plan_path'])
+    plan = json.loads(plan_path.read_text(encoding='utf-8'))
+    by_label = {m['legacy_label']: m for m in plan['mappings']}
+    for lbl in ('alpha-intro-1', 'alpha-intro-2'):
+        by_label[lbl]['target'] = {
+            'parent_type': 'series',
+            'course_id': None,
+            'series_id': None,
+            'series_title': 'Series Alpha',
+            'project_id': None,
+            'project_title': 'Introduction',
+            'project_date': None,
+        }
+    by_label['beta-intro-1']['target'] = {
+        'parent_type': 'series',
+        'course_id': None,
+        'series_id': None,
+        'series_title': 'Series Beta',
+        'project_id': None,
+        'project_title': 'Introduction',
+        'project_date': None,
+    }
+    plan_path.write_text(json.dumps(plan, indent=2) + '\n', encoding='utf-8')
+
+    assert lib.validate_usage_migration(plan_path)['valid'] is True
+    applied = lib.apply_usage_migration(plan_path, confirm=True)
+    assert applied['applied'] is True
+    assert applied['receipt']['reused_project_ids'] == []
+    assert len(applied['receipt']['created_project_ids']) == 2
+
+    migrated = {ev['id']: ev['project_id'] for ev in jsonl(lib.state / USAGE_FILENAME)}
+    assert migrated['da1'] == migrated['da2']
+    assert migrated['da1'] != migrated['db1']
+    assert unrelated_standalone['id'] not in migrated.values()
+
+    alpha_proj = lib.project(migrated['da1'])
+    beta_proj = lib.project(migrated['db1'])
+    assert alpha_proj['parent_type'] is None
+    assert beta_proj['parent_type'] is None
+    assert 'Formerly in series: Series Alpha' in alpha_proj['description']
+    assert 'Formerly in series: Series Beta' in beta_proj['description']
+    persisted = json.loads((lib.state / PROJECTS_STORE_FILENAME).read_text(encoding='utf-8'))
+    assert 'series' not in persisted

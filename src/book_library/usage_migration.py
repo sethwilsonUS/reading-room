@@ -41,10 +41,12 @@ from .projects import (
     SCHEMA_VERSION as PROJECTS_SCHEMA_VERSION,
     STORE_FILENAME as PROJECTS_STORE_FILENAME,
     _ID_RE,
+    _archive_legacy_series_records,
     _build_project_record_locked,
     _clean_id,
     _clean_line,
     _empty_store as _empty_projects_store,
+    _format_former_series_note,
     _migrate_series_store_in_memory,
     _store_has_legacy_series,
     validate_store_data as validate_projects_store_data,
@@ -3193,6 +3195,8 @@ def _validate_plan_document(
         resolved_course_id: str | None = None
         resolved_project_id: str | None = None
         resolved_project_title: str | None = None
+        resolved_legacy_series_key: str | None = None
+        resolved_legacy_series_note: str | None = None
 
         if project_id is not None:
             existing_proj = store['projects'].get(project_id)
@@ -3269,9 +3273,25 @@ def _validate_plan_document(
                     raise ValueError(
                         f'Mapping target for {normalized_label!r} with parent_type standalone cannot set series fields.'
                     )
+                if legacy_series_parent or series_id or series_title:
+                    store_series = store.get('series') if isinstance(store.get('series'), dict) else {}
+                    if series_id is not None:
+                        resolved_legacy_series_key = f'id:{series_id}'
+                        existing_s = store_series.get(series_id)
+                        note_title = series_title or (
+                            existing_s.get('title') if isinstance(existing_s, dict) else ''
+                        )
+                        resolved_legacy_series_note = _format_former_series_note(note_title, fallback=series_id)
+                    elif series_title is not None:
+                        resolved_legacy_series_key = f'title:{series_title.casefold()}'
+                        resolved_legacy_series_note = _format_former_series_note(series_title, fallback='')
 
-            parent_identity = (resolved_course_id or '') if resolved_parent_type == 'course' else ''
-            proj_key = (resolved_parent_type, parent_identity, resolved_project_title.casefold())
+            if resolved_parent_type == 'course':
+                proj_key = ('course', resolved_course_id or '', resolved_project_title.casefold())
+            elif resolved_legacy_series_key is not None:
+                proj_key = ('legacy_series', resolved_legacy_series_key, resolved_project_title.casefold())
+            else:
+                proj_key = ('standalone', '', resolved_project_title.casefold())
             prev_proj = new_project_casing.get(proj_key)
             if prev_proj is not None and prev_proj != resolved_project_title:
                 raise ValueError(
@@ -3289,6 +3309,8 @@ def _validate_plan_document(
                 'project_id': resolved_project_id,
                 'project_title': resolved_project_title,
                 'project_date': project_date,
+                'legacy_series_key': resolved_legacy_series_key,
+                'legacy_series_note': resolved_legacy_series_note,
             },
             'reason': reason,
         }
@@ -3690,8 +3712,38 @@ def apply_usage_migration(
         migration_id = validated['migration_id']
 
         # Build the complete updated projects store in memory first.
-        # Migrate any legacy Series records in the store so migrated stores never write Series records.
+        # Capture legacy Series records and pre-migration Series->Project ownership BEFORE
+        # migrating in memory so reviewed legacy plans keep distinct Series targets separate
+        # and authored Series metadata is archived privately before removing `series`.
         new_store = copy.deepcopy(store)
+        raw_legacy_series = store.get('series')
+        legacy_series_snapshot = (
+            copy.deepcopy(raw_legacy_series)
+            if isinstance(raw_legacy_series, dict) and raw_legacy_series
+            else {}
+        )
+        legacy_series_proj_buckets: dict[tuple[str, str], list[str]] = defaultdict(list)
+        if legacy_series_snapshot:
+            for existing_pid, existing_proj in store.get('projects', {}).items():
+                if not isinstance(existing_proj, dict) or existing_proj.get('archived'):
+                    continue
+                existing_sid = existing_proj.get('series_id')
+                existing_title = existing_proj.get('title')
+                if not (isinstance(existing_sid, str) and existing_sid and isinstance(existing_title, str)):
+                    continue
+                legacy_series_proj_buckets[(f'id:{existing_sid}', existing_title.casefold())].append(existing_pid)
+                s_rec = legacy_series_snapshot.get(existing_sid)
+                if isinstance(s_rec, dict) and not s_rec.get('archived'):
+                    s_title = s_rec.get('title')
+                    if isinstance(s_title, str) and s_title.strip():
+                        legacy_series_proj_buckets[
+                            (f'title:{s_title.strip().casefold()}', existing_title.casefold())
+                        ].append(existing_pid)
+        legacy_series_project_map: dict[tuple[str, str], str] = {
+            key: pids[0]
+            for key, pids in legacy_series_proj_buckets.items()
+            if len(pids) == 1
+        }
         migrated_legacy_series = False
         if _store_has_legacy_series(new_store):
             _migrate_series_store_in_memory(new_store, stamp=stamp)
@@ -3723,8 +3775,35 @@ def apply_usage_migration(
                 resolved_label_targets[label] = {'action': 'map', 'project_id': project_id}
                 continue
 
-            parent_ref = course_id if parent_type == 'course' else None
             p_title = target['project_title']
+            legacy_series_key = target.get('legacy_series_key')
+            if parent_type == 'standalone' and isinstance(legacy_series_key, str) and legacy_series_key:
+                # Retain legacy Series parent identity so distinct Series targets with the same
+                # project_title never merge with each other or hijack unrelated standalone projects.
+                legacy_key = (legacy_series_key, p_title.casefold())
+                existing_legacy_pid = legacy_series_project_map.get(legacy_key)
+                if existing_legacy_pid is not None:
+                    project_id = existing_legacy_pid
+                    if project_id not in created_project_ids and project_id not in reused_project_ids:
+                        reused_project_ids.append(project_id)
+                else:
+                    legacy_note = target.get('legacy_series_note') or ''
+                    record, decorated = _build_project_record_locked(
+                        new_store,
+                        title=p_title,
+                        course_id=None,
+                        description=legacy_note,
+                    )
+                    project_id = record['id']
+                    new_store['projects'][project_id] = record
+                    legacy_series_project_map[legacy_key] = project_id
+                    created_project_ids.append(project_id)
+                    if decorated.get('work_record_enabled'):
+                        work_record_init_projects.append(decorated)
+                resolved_label_targets[label] = {'action': 'map', 'project_id': project_id}
+                continue
+
+            parent_ref = course_id if parent_type == 'course' else None
             proj_key = (parent_type, parent_ref, p_title.casefold())
             existing_pid = active_project_by_key.get(proj_key)
             if existing_pid is not None:
@@ -3941,6 +4020,8 @@ def apply_usage_migration(
                     )
             if projects_changed:
                 assert projects_after_bytes is not None
+                if legacy_series_snapshot:
+                    _archive_legacy_series_records(lib, legacy_series_snapshot, stamp=stamp)
                 _atomic_bytes(projects_path, projects_after_bytes)
                 projects_written = True
             _atomic_bytes(usage_path, usage_payload)

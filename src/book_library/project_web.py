@@ -421,10 +421,16 @@ def register_project_routes(app, library, page, form, call, identifier):
 
     @app.get('/api/projects')
     async def api_projects(
+        request: Request,
         include_archived: bool = False,
         course_id: str = Query('', max_length=160),
         standalone: bool = False,
     ) -> Any:
+        if 'series_id' in request.query_params:
+            raise HTTPException(
+                400,
+                'Series filtering has been removed. Filter by course_id or standalone instead.',
+            )
         try:
             return await call(
                 'list_projects',

@@ -736,6 +736,7 @@ def test_series_migration_safety_net_preserves_settings_notes_and_work_records_i
         'series_removed': 0,
         'projects_migrated': 0,
         'migrated_projects': [],
+        'archive_filename': None,
     }
     assert store_path.read_bytes() == migrated_bytes
     assert lib.project(ids['inherited_on'])['description'].count('Formerly in series:') == 1
@@ -751,6 +752,7 @@ def test_series_migration_empty_library_and_write_path_never_writes_series(tmp_p
         'series_removed': 0,
         'projects_migrated': 0,
         'migrated_projects': [],
+        'archive_filename': None,
     }
     assert not (empty_lib.state / STORE_FILENAME).exists()
 
@@ -898,3 +900,208 @@ def test_series_migration_preserves_near_max_description_and_pending_course_move
     assert flushed['work_record_source'] == 'course_default'
     assert lib.verify_work_record('proj_moving')['valid'] is True
     assert migrate_series_store(lib)['migrated'] is False
+
+
+def test_series_migration_archives_authored_series_and_handles_pending_governance_without_touching_work_records(tmp_path):
+    """Series migration archives authored descriptions/childless Series at 0o600, translates pending governance accurately, and never touches work-record files."""
+    import os
+    import stat
+    from book_library.projects import LEGACY_SERIES_ARCHIVE_FILENAME, migrate_series_store
+
+    lib = Library(tmp_path / 'books')
+    course = lib.create_course(term='Spring 2027', title='Ethics Seminar')
+    # Create a Course project with an intact work record AND a staged work_record_pending_delete.
+    course_pending_del = lib.create_project(title='Pending Delete Course Paper', course_id=course['id'])
+    wr_log_path = lib.state / 'work-records' / course_pending_del['id'] / 'entries.jsonl'
+    wr_bytes_before = wr_log_path.read_bytes()
+    course_to_series = lib.create_project(title='Moving Into Legacy Series', course_id=course['id'])
+
+    store_path = lib.state / STORE_FILENAME
+    store = json.loads(store_path.read_text(encoding='utf-8'))
+    store['series'] = {
+        'series_on': {
+            'id': 'series_on',
+            'title': 'Tracked Study',
+            'description': 'Authored study overview that must not be lost.',
+            'work_record_enabled': True,
+            'archived': False,
+            'created_at': '2026-10-01T12:00:00+00:00',
+            'updated_at': '2026-10-01T12:00:00+00:00',
+        },
+        'series_off': {
+            'id': 'series_off',
+            'title': 'Quiet Workshop',
+            'description': 'Informal workshop notes.',
+            'work_record_enabled': False,
+            'archived': False,
+            'created_at': '2026-10-01T12:01:00+00:00',
+            'updated_at': '2026-10-01T12:01:00+00:00',
+        },
+        'series_childless': {
+            'id': 'series_childless',
+            'title': 'Planned Essay Series',
+            'description': 'Outline for future essays with no projects yet.',
+            'work_record_enabled': False,
+            'archived': False,
+            'created_at': '2026-10-01T12:02:00+00:00',
+            'updated_at': '2026-10-01T12:02:00+00:00',
+        },
+    }
+    # Course project with unrelated pending delete — migrate_series_store must NEVER touch its work-record files!
+    store['projects'][course_pending_del['id']]['work_record_pending_delete'] = {
+        'requested_at': '2026-10-02T12:00:00+00:00',
+        'target_generation': 1,
+    }
+    # Course project with crashed move into series_off (Finding #5 & #6: reported accurately, stays untouched on disk).
+    store['projects'][course_to_series['id']]['work_record_pending_event'] = {
+        'entry_id': 'wre_course_to_series_1',
+        'entry_type': 'work_record_disabled',
+        'producer': 'reading_room',
+        'summary': 'Paused Project work record.',
+        'details': {'enabled': False, 'source': 'series_default'},
+        'target_updates': {
+            'course_id': None,
+            'series_id': 'series_off',
+        },
+    }
+    # Finding #1a: Series ON child inheriting True, crashed move to standalone (work_record_disabled staged).
+    store['projects']['proj_series_to_standalone'] = {
+        'id': 'proj_series_to_standalone',
+        'title': 'Leaving Series ON',
+        'description': 'Draft notes.',
+        'course_id': None,
+        'series_id': 'series_on',
+        'ai_policy': '',
+        'work_record_enabled': None,
+        'work_record_pending_event': {
+            'entry_id': 'wre_leave_series_on_1',
+            'entry_type': 'work_record_disabled',
+            'producer': 'reading_room',
+            'summary': 'Paused Project work record.',
+            'details': {'enabled': False, 'source': 'default'},
+            'target_updates': {
+                'course_id': None,
+                'series_id': None,
+            },
+        },
+        'archived': False,
+        'created_at': '2026-10-01T12:05:00+00:00',
+        'updated_at': '2026-10-01T12:05:00+00:00',
+    }
+    # Finding #1b: Series ON child with explicit opt-out (False), crashed reset back to Series default (work_record_enabled staged).
+    store['projects']['proj_reset_to_series_on'] = {
+        'id': 'proj_reset_to_series_on',
+        'title': 'Rejoining Series Default',
+        'description': '',
+        'course_id': None,
+        'series_id': 'series_on',
+        'ai_policy': '',
+        'work_record_enabled': False,
+        'work_record_pending_event': {
+            'entry_id': 'wre_reset_series_on_1',
+            'entry_type': 'work_record_enabled',
+            'producer': 'reading_room',
+            'summary': 'Enabled Project work record.',
+            'details': {'enabled': True, 'source': 'series_default'},
+            'target_updates': {
+                'work_record_enabled': None,
+            },
+        },
+        'archived': False,
+        'created_at': '2026-10-01T12:06:00+00:00',
+        'updated_at': '2026-10-01T12:06:00+00:00',
+    }
+    # Finding #4: Legacy Series project with staged description edit (without series_id in target_updates).
+    store['projects']['proj_staged_desc'] = {
+        'id': 'proj_staged_desc',
+        'title': 'Staged Description Edit',
+        'description': 'Original notes.',
+        'course_id': None,
+        'series_id': 'series_on',
+        'ai_policy': '',
+        'work_record_enabled': None,
+        'work_record_pending_event': {
+            'entry_id': 'wre_staged_desc_1',
+            'entry_type': 'work_record_disabled',
+            'producer': 'reading_room',
+            'summary': 'Paused Project work record.',
+            'details': {'enabled': False, 'source': 'project'},
+            'target_updates': {
+                'work_record_enabled': False,
+                'description': 'Edited notes before crash.',
+            },
+        },
+        'archived': False,
+        'created_at': '2026-10-01T12:07:00+00:00',
+        'updated_at': '2026-10-01T12:07:00+00:00',
+    }
+    store_path.write_text(json.dumps(store, indent=2) + '\n', encoding='utf-8')
+
+    result = migrate_series_store(lib)
+    assert result['migrated'] is True
+    assert result['series_removed'] == 3
+    assert result['projects_migrated'] == 4  # 3 direct Series projects + 1 pending Course->Series move
+    assert result['archive_filename'] == LEGACY_SERIES_ARCHIVE_FILENAME
+
+    # Finding #3: Private append-only archive at 0o600 preserves authored Series descriptions & childless Series titles.
+    archive_path = lib.state / LEGACY_SERIES_ARCHIVE_FILENAME
+    assert archive_path.is_file()
+    assert stat.S_IMODE(os.stat(archive_path).st_mode) == 0o600
+    archive_data = json.loads(archive_path.read_text(encoding='utf-8'))
+    assert len(archive_data['snapshots']) == 1
+    archived_series = archive_data['snapshots'][0]['series']
+    assert archived_series['series_on']['description'] == 'Authored study overview that must not be lost.'
+    assert archived_series['series_childless']['title'] == 'Planned Essay Series'
+    assert archived_series['series_childless']['description'] == 'Outline for future essays with no projects yet.'
+
+    # Finding #5: migrate_series_store did NOT touch ANY work-record files or flush unrelated pending delete/events!
+    assert wr_log_path.read_bytes() == wr_bytes_before
+    persisted = json.loads(store_path.read_text(encoding='utf-8'))
+    assert 'series' not in persisted
+    assert persisted['projects'][course_pending_del['id']]['work_record_pending_delete'] is not None
+    assert not (lib.state / 'work-records' / 'proj_series_to_standalone').exists()
+    assert not (lib.state / 'work-records' / 'proj_reset_to_series_on').exists()
+    assert not (lib.state / 'work-records' / 'proj_staged_desc').exists()
+
+    # Finding #1a recovery: flushing proj_series_to_standalone appends work_record_disabled AND sets work_record_enabled=False.
+    flushed_leave = lib.update_project('proj_series_to_standalone', title='Left Series Cleanly')
+    assert flushed_leave['work_record_enabled'] is False
+    assert 'Formerly in series: Tracked Study' in flushed_leave['description']
+    assert lib.project_work_record('proj_series_to_standalone')['entries'][-1]['entry_type'] == 'work_record_disabled'
+
+    # Finding #1b recovery: flushing proj_reset_to_series_on appends work_record_enabled AND sets work_record_enabled=True.
+    flushed_rejoin = lib.update_project('proj_reset_to_series_on', title='Rejoined Default Cleanly')
+    assert flushed_rejoin['work_record_enabled'] is True
+    assert 'Formerly in series: Tracked Study' in flushed_rejoin['description']
+    assert lib.project_work_record('proj_reset_to_series_on')['entries'][-1]['entry_type'] == 'work_record_enabled'
+
+    # Finding #4 recovery: staged description edit keeps BOTH edited text AND "Formerly in series: Tracked Study"!
+    flushed_desc = lib.update_project('proj_staged_desc', title='Staged Desc Flushed')
+    assert flushed_desc['work_record_enabled'] is False
+    assert 'Edited notes before crash.' in flushed_desc['description']
+    assert 'Formerly in series: Tracked Study' in flushed_desc['description']
+
+    # Finding #6 recovery: pending Course->Series move finishes as standalone OFF with "Formerly in series: Quiet Workshop".
+    flushed_c2s = lib.update_project(course_to_series['id'], title='Course Moved Cleanly')
+    assert flushed_c2s['parent_type'] is None
+    assert flushed_c2s['work_record_enabled'] is False
+    assert 'Formerly in series: Quiet Workshop' in flushed_c2s['description']
+
+    # Finding #3 append-only/no-clobber check: re-migrating a second distinct legacy Series snapshot appends without clobbering snapshot #1.
+    restored = json.loads(store_path.read_text(encoding='utf-8'))
+    restored['series'] = {
+        'series_second': {
+            'id': 'series_second',
+            'title': 'Second Restored Series',
+            'description': 'Restored from older backup.',
+            'work_record_enabled': False,
+            'archived': False,
+        },
+    }
+    store_path.write_text(json.dumps(restored, indent=2) + '\n', encoding='utf-8')
+    res2 = migrate_series_store(lib)
+    assert res2['migrated'] is True
+    archive_after = json.loads(archive_path.read_text(encoding='utf-8'))
+    assert len(archive_after['snapshots']) == 2
+    assert 'series_childless' in archive_after['snapshots'][0]['series']
+    assert 'series_second' in archive_after['snapshots'][1]['series']

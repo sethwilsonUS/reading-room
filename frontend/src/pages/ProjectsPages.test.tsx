@@ -308,14 +308,23 @@ describe('Courses and Projects pages', () => {
       project_count: 0,
       archived: false,
     };
+    const courseTwo = {
+      id: 'course_2',
+      term: 'Fall 2027',
+      title: 'Church History',
+      ai_policy: '',
+      reading_count: 0,
+      project_count: 0,
+      archived: false,
+    };
     const initial: UiPage = {
       page: 'projects',
       title: 'Courses and projects',
       nav: 'projects',
       data: {
-        courses: [course],
+        courses: [course, courseTwo],
         projects: [],
-        active_courses: [course],
+        active_courses: [course, courseTwo],
         show_archived: false,
         message: '',
         error: '',
@@ -334,13 +343,16 @@ describe('Courses and Projects pages', () => {
               {
                 id: 'project_new',
                 title: String(fields.title),
-                parent_type: fields.parent === 'course:course_1' ? 'course' : null,
-                parent_id: fields.parent === 'course:course_1' ? 'course_1' : null,
-                parent_title: fields.parent === 'course:course_1' ? 'Ethics' : '',
-                parent_term: fields.parent === 'course:course_1' ? 'Spring 2027' : '',
+                parent_type: String(fields.parent ?? '').startsWith('course:') ? 'course' : null,
+                parent_id: String(fields.parent ?? '').startsWith('course:')
+                  ? String(fields.parent).replace(/^course:/, '')
+                  : null,
+                parent_title: fields.parent === 'course:course_2' ? 'Church History' : 'Ethics',
+                parent_term: fields.parent === 'course:course_2' ? 'Fall 2027' : 'Spring 2027',
                 work_record_enabled:
                   fields.work_record_enabled === 'true' ||
-                  (fields.parent === 'course:course_1' && fields.work_record_enabled !== 'false'),
+                  (String(fields.parent ?? '').startsWith('course:') &&
+                    fields.work_record_enabled !== 'false'),
                 archived: false,
               },
             ],
@@ -406,9 +418,19 @@ describe('Courses and Projects pages', () => {
       ),
     );
 
-    // Turning it off explicitly on a Course project sends 'false'.
+    // Turning it off explicitly on Course A and switching to Course B preserves the opt-out.
     fireEvent.click(checkbox);
     expect(checkbox).not.toBeChecked();
+    fireEvent.change(screen.getByLabelText('Course (optional)'), {
+      target: { value: 'course:course_2' },
+    });
+    expect(checkbox).not.toBeChecked();
+    await waitFor(() =>
+      expect(promptLiveRegion).toHaveTextContent(
+        'Course changed. Work record will stay off for this project.',
+      ),
+    );
+
     fireEvent.change(screen.getByLabelText('Project title'), {
       target: { value: 'Paused Course Draft' },
     });
@@ -416,7 +438,7 @@ describe('Courses and Projects pages', () => {
     await waitFor(() => expect(requests).toHaveLength(2));
     expect(requests[1].fields).toMatchObject({
       title: 'Paused Course Draft',
-      parent: 'course:course_1',
+      parent: 'course:course_2',
       work_record_enabled: 'false',
     });
   });

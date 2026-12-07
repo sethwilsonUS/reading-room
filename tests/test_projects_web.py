@@ -132,11 +132,16 @@ def test_courses_and_projects_web_ui_lifecycle_and_csrf(project_client):
     assert standalone_on['parent_type'] is None
     assert standalone_on['work_record_enabled'] is True
 
-    # Series parent assignment is rejected with 400.
+    # Series parent assignment and retired series_id API filter fail closed with 400.
     bad_series_parent = action(client, '/projects', {'title': 'Legacy Attempt', 'parent': 'series:series_1'})
     assert bad_series_parent.status_code == 400
     bad_series_field = action(client, '/projects', {'title': 'Legacy Attempt 2', 'series_id': 'series_1'})
     assert bad_series_field.status_code == 400
+    bad_series_query = client.get('/api/projects?series_id=series_1')
+    assert bad_series_query.status_code == 400
+    assert 'series filtering has been removed' in bad_series_query.json()['error'].lower()
+    bad_empty_series_query = client.get('/api/projects?series_id=')
+    assert bad_empty_series_query.status_code == 400
 
     # Inline rename from index returns projects page with announcement.
     renamed_index = page_data(
