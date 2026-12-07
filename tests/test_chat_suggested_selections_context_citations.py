@@ -2175,6 +2175,97 @@ def test_confirming_suggestion_reusing_existing_selection_persists_provenance_on
     assert reloaded_after_2['provenance']['suggestion_id'] == s1['id']
 
 
+def test_persist_selection_provenance_preserves_unicode_line_separators_in_selections_jsonl(
+    tmp_path: Path,
+) -> None:
+    """Rewriting selections.jsonl when persisting accepted provenance must split strictly on
+    physical LF bytes so sibling rows containing literal U+2028, U+2029, or U+0085 stay valid
+    single JSONL lines and remain readable by strict JSONL loaders."""
+    from book_library.agent_checkpoint import _load_selection_records_map
+    from book_library.storage import append_jsonl, jsonl
+
+    lib, keychain, meta = _setup_research_library(tmp_path)
+    project = lib.create_project(title='Unicode Separator JSONL Study', work_record_enabled=True)
+    pchat = create_project_chat(lib, project['id'], title='Unicode JSONL')
+
+    local_coords = unit_citations.resolve_passage_selection_coordinates(
+        lib, passage_id=meta['local_passage_id']
+    )
+    existing_sel = lib.create_selection(
+        local_coords['unit_id'], local_coords['source_ranges'], project_id=project['id']
+    )
+
+    # Append a sibling selection row whose JSON text contains literal U+2028, U+2029, and U+0085.
+    unicode_sibling = {
+        'id': 'selection_unicode_sibling_01',
+        'receipt_id': 'receipt_unicode_sibling_01',
+        'target_scope': 'selection',
+        'work_id': meta['ext_work_id'],
+        'unit_id': 'unit_unicode_sibling_01',
+        'title': 'Line\u2028Break\u2029And\u0085Nel',
+        'work_title': 'Civic Rhetoric',
+        'quotation': 'First\u2028Second\u2029Third\u0085Fourth',
+        'quotation_sha256': '0' * 64,
+        'source_ranges': [],
+        'source_files': [],
+        'source_identity': {},
+        'source_anchors': [],
+        'created_at': '2026-12-07T12:00:00+00:00',
+    }
+    append_jsonl(lib.state / 'selections.jsonl', unicode_sibling)
+
+    provider = _ScriptedToolProvider(
+        [
+            lambda req: CompletionResponse(
+                provider='openai',
+                model=req.model,
+                requested_model=req.model,
+                text='',
+                finish_reason='tool_calls',
+                usage=TokenUsage(input_tokens=40, output_tokens=15),
+                tool_calls=(
+                    ToolCall(
+                        id='uni_s1',
+                        name=TOOL_SUGGEST_SELECTION,
+                        arguments={'passage_id': meta['local_passage_id']},
+                    ),
+                ),
+            ),
+            lambda req: CompletionResponse(
+                provider='openai',
+                model=req.model,
+                requested_model=req.model,
+                text='Suggested passage.',
+                finish_reason='stop',
+                usage=TokenUsage(input_tokens=70, output_tokens=15),
+            ),
+        ],
+        provider_id='openai',
+        available_models={'gpt-6.2-sol'},
+    )
+    out = send_project_chat_message(
+        lib, project['id'], pchat['id'], 'Suggest the passage.', keychain=keychain, adapter=provider
+    )
+    s1 = out['assistant_turn']['suggested_selections'][0]
+
+    confirmed = confirm_project_chat_selection_suggestion(lib, project['id'], pchat['id'], s1['id'])
+    assert confirmed['status'] == 'confirmed'
+
+    # Physical LF lines must equal 2 valid JSON rows, and strict checkpoint JSONL loader must
+    # parse both rows intact without raising PolicyStateError!
+    raw_physical_lines = [
+        ln for ln in (lib.state / 'selections.jsonl').read_text(encoding='utf-8').split('\n') if ln.strip()
+    ]
+    assert len(raw_physical_lines) == 2
+    rows = list(jsonl(lib.state / 'selections.jsonl'))
+    assert len(rows) == 2
+    sibling_after = next(r for r in rows if r['id'] == 'selection_unicode_sibling_01')
+    assert sibling_after == unicode_sibling
+    strict_map = _load_selection_records_map(lib)
+    assert strict_map['selection_unicode_sibling_01']['quotation'] == 'First\u2028Second\u2029Third\u0085Fourth'
+    assert strict_map[existing_sel['id']]['provenance']['label'] == SELECTION_SUGGESTED_ACCEPTED_PROVENANCE
+
+
 def test_draft_citation_strips_nested_locator_evidence_and_witness_notes_under_forbid_reading(
     tmp_path: Path,
 ) -> None:

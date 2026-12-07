@@ -434,17 +434,20 @@ def _persist_selection_provenance_locked(
     sel_path = lib.state / 'selections.jsonl'
     if sel_path.is_symlink() or not sel_path.is_file():
         return False
-    raw_lines = sel_path.read_text(encoding='utf-8').splitlines()
+    # Split strictly on physical LF boundaries so valid JSON strings containing
+    # Unicode line separators (U+2028, U+2029, U+0085) are never fractured.
+    raw_lines = sel_path.read_text(encoding='utf-8').split('\n')
     out_lines: list[str] = []
     updated = False
     for raw_line in raw_lines:
-        stripped = raw_line.strip()
+        line = raw_line[:-1] if raw_line.endswith('\r') else raw_line
+        stripped = line.strip()
         if not stripped:
             continue
         try:
             row = json.loads(stripped)
         except json.JSONDecodeError:
-            out_lines.append(raw_line)
+            out_lines.append(line)
             continue
         if isinstance(row, dict) and row.get('id') == selection_id:
             if isinstance(row.get('provenance'), dict):
@@ -453,14 +456,14 @@ def _persist_selection_provenance_locked(
             out_lines.append(json.dumps(patched, ensure_ascii=False))
             updated = True
         else:
-            out_lines.append(raw_line)
+            out_lines.append(line)
     if not updated:
         return False
     sel_path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix='.' + sel_path.name, dir=sel_path.parent)
     try:
-        with os.fdopen(fd, 'w', encoding='utf-8') as f:
-            f.write('\n'.join(out_lines) + '\n')
+        with os.fdopen(fd, 'wb') as f:
+            f.write(('\n'.join(out_lines) + '\n').encode('utf-8'))
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp_name, sel_path)
