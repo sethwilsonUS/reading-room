@@ -749,4 +749,116 @@ describe('StudioPage', () => {
     const afterCode = screen.getByLabelText('empty string');
     expect(afterCode).toHaveTextContent('(empty)');
   });
+
+  it('clears the quotation check report and draft-scoped inputs when clearing or switching drafts', async () => {
+    const projectAck = {
+      acknowledgment_id: 'qca_proj_keep',
+      project_id: 'proj_1',
+      quote_sha256: 'c'.repeat(64),
+      locator_sha256: 'd'.repeat(64),
+      quote_excerpt: 'Existing project-level quote.',
+      cited_locator: 'chap. 1',
+      issue_status: 'wording_drift',
+      reason: 'Recorded previously for project.',
+      draft_label: 'Body, paragraph 1',
+      created_at: '2026-12-06T18:00:00Z',
+      active: true,
+    };
+
+    const page = makeBaseStudioPage({ acknowledgments: [projectAck] });
+    renderStudioPage(<StudioPage />, page, '/projects/proj_1/studio', {
+      post: (url) => {
+        if (url.endsWith('/studio/check-quotations')) {
+          return Response.json({
+            ok: true,
+            message: 'Checked 1 quotation in “draft-one.md”: 1 open discrepancy.',
+            report: {
+              project_id: 'proj_1',
+              draft_name: 'draft-one.md',
+              total_quotations: 1,
+              open_discrepancies_count: 1,
+              acknowledged_count: 0,
+              expired_acknowledgment_count: 0,
+              by_status: {
+                not_in_library: 1,
+                embedded_quotation: 0,
+                locator_mismatch: 0,
+                wording_drift: 0,
+                verified: 0,
+              },
+              items: [
+                {
+                  item_id: 'qc_clear_1',
+                  index: 1,
+                  draft_location: 'Body, paragraph 1',
+                  quote_text: 'Draft-one temporary quotation.',
+                  citation_text: '(Unknown, 12)',
+                  cited_locator_display: 'page:12',
+                  zotero_detected: false,
+                  status: 'not_in_library',
+                  status_label: 'Not in library',
+                  quote_sha256: 'e'.repeat(64),
+                  locator_sha256: 'f'.repeat(64),
+                  acknowledged: false,
+                },
+              ],
+            },
+            acknowledgments: [projectAck],
+            acknowledgments_unavailable: false,
+            acknowledgments_error: '',
+          });
+        }
+        return Response.json({ ok: true });
+      },
+    });
+
+    const draftOne = new File(['Draft one'], 'draft-one.md', { type: 'text/markdown' });
+    Object.defineProperty(draftOne, 'arrayBuffer', {
+      value: () => Promise.resolve(new TextEncoder().encode('Draft one').buffer),
+    });
+    const input = screen.getByLabelText(/Choose a draft file/i);
+    fireEvent.change(input, { target: { files: [draftOne] } });
+    await screen.findByRole('heading', { name: /Selected draft: draft-one\.md/i });
+
+    // Type a snapshot note and run a quotation check
+    const noteInput = screen.getByLabelText(/Snapshot note/i);
+    fireEvent.change(noteInput, { target: { value: 'Note for draft one' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Check quotations' }));
+    await screen.findByRole('heading', { name: /Quotation check report — draft-one\.md/i });
+    expect(screen.getByText(/Draft-one temporary quotation\./)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Acknowledge discrepancy' })).toBeInTheDocument();
+
+    // Clear draft: report, acknowledgment controls, and selected draft must vanish, while project acknowledgments remain
+    const clearBtn = screen.getByRole('button', { name: 'Clear draft' });
+    clearBtn.focus();
+    fireEvent.click(clearBtn);
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('heading', { name: /Quotation check report — draft-one\.md/i }),
+      ).not.toBeInTheDocument();
+    });
+    expect(
+      screen.queryByRole('heading', { name: /Selected draft: draft-one\.md/i }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText(/Draft-one temporary quotation\./)).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Acknowledge discrepancy' }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText('Recorded previously for project.')).toBeInTheDocument();
+    expect(input).toHaveFocus();
+
+    // Switching directly from draft-one (with a note) to draft-two also clears the stale snapshot note
+    fireEvent.change(input, { target: { files: [draftOne] } });
+    await screen.findByRole('heading', { name: /Selected draft: draft-one\.md/i });
+    fireEvent.change(screen.getByLabelText(/Snapshot note/i), {
+      target: { value: 'Stale note from draft one' },
+    });
+    const draftTwo = new File(['Draft two'], 'draft-two.md', { type: 'text/markdown' });
+    Object.defineProperty(draftTwo, 'arrayBuffer', {
+      value: () => Promise.resolve(new TextEncoder().encode('Draft two').buffer),
+    });
+    fireEvent.change(input, { target: { files: [draftTwo] } });
+    await screen.findByRole('heading', { name: /Selected draft: draft-two\.md/i });
+    expect(screen.getByLabelText(/Snapshot note/i)).toHaveValue('');
+  });
 });

@@ -565,6 +565,7 @@ function StudioContent({
       if (!prepareDraftSwitch()) return;
       snapshotReqIdRef.current = null;
       setReport(null);
+      setSnapshotNote('');
       setSelectedDraft({
         kind: 'upload',
         intakeMethod,
@@ -710,6 +711,7 @@ function StudioContent({
     snapshotReqIdRef.current = null;
     pendingFocusTargetRef.current = 'selected-draft';
     setReport(null);
+    setSnapshotNote('');
     setSelectedDraft({
       kind: 'downloads',
       filename: candidate.filename,
@@ -735,6 +737,7 @@ function StudioContent({
       fileInputRef.current.value = '';
     }
     pendingFocusTargetRef.current = 'file-input';
+    setReport(null);
     setSelectedDraft(null);
     setSnapshotNote('');
     announce('Cleared the selected draft.', '');
@@ -1270,7 +1273,7 @@ function StudioContent({
                 <button
                   type="button"
                   className="secondary"
-                  aria-disabled={isBusy}
+                  aria-disabled={isBusy && busyAction !== 'check'}
                   onClick={handleClearDraft}
                 >
                   Clear draft
