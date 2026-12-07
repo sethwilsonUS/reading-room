@@ -557,7 +557,18 @@ def _extract_docx_outgoing(raw_bytes: bytes, *, draft_name: str, input_kind: str
 
 def _iter_lines_with_offsets(text: str) -> list[tuple[str, int, int]]:
     """Return `(line_without_eol, start, end)` in a single O(N) pass preserving exact LF/CRLF/CR offsets."""
+    if not text:
+        return []
     lines: list[tuple[str, int, int]] = []
+    if '\r' not in text:
+        pos = 0
+        for part in text.split('\n'):
+            end = pos + len(part)
+            lines.append((part, pos, end))
+            pos = end + 1
+        if text.endswith('\n'):
+            lines.pop()
+        return lines
     pos = 0
     for m in _EOL_RE.finditer(text):
         end = m.start()

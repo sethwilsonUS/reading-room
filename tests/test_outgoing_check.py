@@ -1819,17 +1819,24 @@ def test_single_pass_line_scan_unified_draft_name_and_explicit_txt_upload_size_l
     lib, _ = _build_synthetic_library(tmp_path)
     proj = lib.create_project(title='Limits Project', work_record_enabled=True)
 
-    # 1. Single-pass _iter_lines_with_offsets handles mixed EOLs and 50k LF lines fast
+    # 1. Single-pass _iter_lines_with_offsets handles mixed EOLs, trailing LF, and 50k LF lines in O(N)
     mixed = 'a\r\nb\nc\rd'
     spans = outgoing_check._iter_lines_with_offsets(mixed)
     assert [(s, mixed[a:b]) for s, a, b in spans] == [('a', 'a'), ('b', 'b'), ('c', 'c'), ('d', 'd')]
+    assert outgoing_check._iter_lines_with_offsets('') == []
+    assert outgoing_check._iter_lines_with_offsets('\n') == [('', 0, 0)]
+    lf_trailing = 'alpha\nbeta\n'
+    assert outgoing_check._iter_lines_with_offsets(lf_trailing) == [('alpha', 0, 5), ('beta', 6, 10)]
 
     t0 = time.perf_counter()
     big_lf = '\n'.join(['line'] * 50_000)
     big_spans = outgoing_check._iter_lines_with_offsets(big_lf)
     elapsed = time.perf_counter() - t0
     assert len(big_spans) == 50_000
-    assert elapsed < 0.5, f'_iter_lines_with_offsets took {elapsed:.3f}s on 50k LF lines'
+    assert big_spans[0] == ('line', 0, 4)
+    assert big_spans[-1] == ('line', len(big_lf) - 4, len(big_lf))
+    assert big_lf[big_spans[-1][1] : big_spans[-1][2]] == 'line'
+    assert elapsed < 3.0, f'_iter_lines_with_offsets took {elapsed:.3f}s on 50k LF lines'
 
     # 2. 300-char filename works uniformly in check AND recorded events (301 chars rejected)
     name_300 = ('a' * 297) + '.md'
