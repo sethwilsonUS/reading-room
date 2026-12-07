@@ -182,6 +182,13 @@ _STRUCTURAL_HEADING_PREFIX_RE = re.compile(
     r'letter|sermon|homily|unit|lesson|week|lecture|essay|article|notes|bibliography)\b',
     re.I,
 )
+_STRUCTURAL_PREFIX_STRIP_RE = re.compile(
+    r'^(?:chapter|chap\.?|part|section|sec\.?|book|appendix|introduction|preface|'
+    r'foreword|afterword|conclusion|epilogue|prologue|act|scene|canto|psalm|'
+    r'letter|sermon|homily|unit|lesson|week|lecture|essay|article|notes|bibliography)'
+    r'(?:\s+(?:[ivxlcdm]+|\d+|[a-z]))?\s*[:.\-–—]?\s*',
+    re.I,
+)
 _BODY_FLOW_AREAS: frozenset[str] = frozenset({'text', 'heading', 'body', 'blockquote'})
 
 
@@ -2355,8 +2362,74 @@ def _collect_local_only_candidates(
 # ---------------------------------------------------------------------------
 
 
-def _heading_is_structural(raw_heading: str, passage_blocks: Sequence[dict[str, Any]]) -> bool:
-    """Return False when a heading appears to carry quoted or verbatim body/poem wording (ADR 0018)."""
+@dataclass(frozen=True)
+class _WorkBodyIndex:
+    """Normalized full-work body index used to prevent body-derived headings from leaking."""
+
+    shingles_3: frozenset[str]
+    shingles_4: frozenset[str]
+    short_lines: frozenset[str]
+    block_count: int
+
+
+def _build_work_body_index(db: Any, work_id: str) -> _WorkBodyIndex | None:
+    """Build a full-work body shingle/line index across all non-heading blocks of `work_id`.
+
+    Returns `None` when body evidence cannot be loaded or no non-heading body blocks exist,
+    so callers fail closed to safe structural labels (`Section N` / `Section`).
+    """
+    shingles_3: set[str] = set()
+    shingles_4: set[str] = set()
+    short_lines: set[str] = set()
+    block_count = 0
+    try:
+        for blk in block_records.iter_blocks_for_work(db, work_id):
+            if blk.get('kind') == 'heading' or blk.get('is_boilerplate'):
+                continue
+            raw_text = str(blk.get('text') or '')
+            if not raw_text.strip():
+                continue
+            block_count += 1
+            for line in raw_text.splitlines():
+                l_words = [
+                    _normalize_word_token(w, markdown=False).casefold()
+                    for w in line.split()
+                ]
+                l_words = [w for w in l_words if w]
+                if 2 <= len(l_words) <= 12:
+                    short_lines.add(' '.join(l_words))
+            b_words = [
+                _normalize_word_token(w, markdown=False).casefold()
+                for w in raw_text.split()
+            ]
+            b_words = [w for w in b_words if w]
+            n_w = len(b_words)
+            if 2 <= n_w <= 12:
+                short_lines.add(' '.join(b_words))
+            if n_w >= 3:
+                for k in range(n_w - 2):
+                    shingles_3.add(' '.join(b_words[k : k + 3]))
+            if n_w >= 4:
+                for k in range(n_w - 3):
+                    shingles_4.add(' '.join(b_words[k : k + 4]))
+    except (OSError, ValueError, sqlite3.Error):
+        return None
+    if block_count == 0:
+        return None
+    return _WorkBodyIndex(
+        shingles_3=frozenset(shingles_3),
+        shingles_4=frozenset(shingles_4),
+        short_lines=frozenset(short_lines),
+        block_count=block_count,
+    )
+
+
+def _heading_is_structural(raw_heading: str, work_body_index: _WorkBodyIndex | None) -> bool:
+    """Return False when a heading appears to carry quoted or verbatim body/poem wording
+    anywhere in the work, or when full-work body evidence is unavailable (ADR 0018).
+    """
+    if work_body_index is None:
+        return False
     cleaned = re.sub(r'\s+', ' ', str(raw_heading or '')).strip()
     if not cleaned:
         return False
@@ -2376,28 +2449,33 @@ def _heading_is_structural(raw_heading: str, passage_blocks: Sequence[dict[str, 
     has_struct_prefix = bool(_STRUCTURAL_HEADING_PREFIX_RE.match(cleaned))
     if len(words) >= 6 and cleaned[-1] in '.!?' and not has_struct_prefix:
         return False
-    # Check overlap against non-heading body blocks (e.g. poem opening line or body excerpt used as heading)
-    if len(words) >= 3:
-        heading_phrase = ' '.join(words)
-        for blk in passage_blocks:
-            if blk.get('kind') == 'heading' or blk.get('is_boilerplate'):
-                continue
-            b_words = [
-                _normalize_word_token(w, markdown=False).casefold()
-                for w in str(blk.get('text') or '').split()
-            ]
-            b_words = [w for w in b_words if w]
-            if len(b_words) < 3:
-                continue
-            b_phrase = ' '.join(b_words)
-            if not has_struct_prefix and heading_phrase in b_phrase:
-                return False
-            if len(words) >= 4:
-                if heading_phrase in b_phrase:
+    # Check overlap against all non-heading body blocks across the full work so a heading
+    # repeating an opening poem/body line cannot leak even when the match occurs far below.
+    heading_phrase = ' '.join(words)
+    if not has_struct_prefix:
+        if heading_phrase in work_body_index.short_lines:
+            return False
+        if len(words) >= 3:
+            for k in range(len(words) - 2):
+                if ' '.join(words[k : k + 3]) in work_body_index.shingles_3:
                     return False
-                for k in range(len(words) - 3):
-                    sub4 = ' '.join(words[k : k + 4])
-                    if sub4 in b_phrase:
+    else:
+        if len(words) >= 4:
+            for k in range(len(words) - 3):
+                if ' '.join(words[k : k + 4]) in work_body_index.shingles_4:
+                    return False
+        remainder = _STRUCTURAL_PREFIX_STRIP_RE.sub('', cleaned, count=1).strip()
+        if remainder:
+            rem_words = [
+                _normalize_word_token(w, markdown=False).casefold()
+                for w in remainder.split()
+            ]
+            rem_words = [w for w in rem_words if w]
+            if len(rem_words) >= 2 and ' '.join(rem_words) in work_body_index.short_lines:
+                return False
+            if len(rem_words) >= 3:
+                for k in range(len(rem_words) - 2):
+                    if ' '.join(rem_words[k : k + 3]) in work_body_index.shingles_3:
                         return False
     return True
 
@@ -2405,7 +2483,7 @@ def _heading_is_structural(raw_heading: str, passage_blocks: Sequence[dict[str, 
 def _sanitize_section_for_pointer(
     section: Mapping[str, Any],
     *,
-    passage_blocks: Sequence[dict[str, Any]],
+    work_body_index: _WorkBodyIndex | None,
     fallback_heading: str = '',
     section_ordinal: int | None = None,
 ) -> tuple[dict[str, Any], str]:
@@ -2413,12 +2491,13 @@ def _sanitize_section_for_pointer(
     raw_title = str(section.get('title') or fallback_heading or '').strip()
     sec_num = section_ordinal if is_strict_int(section_ordinal) and section_ordinal > 0 else (section.get('ordinal') or section.get('number'))
     fallback_label = f'Section {sec_num}' if is_strict_int(sec_num) and sec_num > 0 else 'Section'
-    if _heading_is_structural(raw_title, passage_blocks):
+    if _heading_is_structural(raw_title, work_body_index):
         safe_title = raw_title
     else:
         safe_title = fallback_label
     sanitized = dict(section)
     sanitized['title'] = safe_title
+    sanitized.pop('heading_path', None)
     return sanitized, safe_title
 
 
@@ -2429,7 +2508,7 @@ def _resolve_match_locator(
     section: dict[str, Any],
     passage_row: Any,
     matched_blocks: Sequence[dict[str, Any]],
-    passage_blocks: Sequence[dict[str, Any]],
+    work_body_index: _WorkBodyIndex | None,
     catalog: dict[str, Any],
     edits: dict[tuple[str, str], dict[str, Any]],
 ) -> dict[str, Any]:
@@ -2437,7 +2516,7 @@ def _resolve_match_locator(
     passage_id = str(passage_row['id'])
     sanitized_section, safe_section_title = _sanitize_section_for_pointer(
         section,
-        passage_blocks=passage_blocks,
+        work_body_index=work_body_index,
         fallback_heading=_row_str(passage_row, 'heading'),
     )
     section_event, sb = citations._annotation(edits, sanitized_section['id'], sanitized_section.get('source_bibliography'))
@@ -2475,7 +2554,7 @@ def _resolve_match_locator(
     value = str(resolved.get('value') or '').strip()
 
     # Defense in depth: ensure chapter/section fallbacks never leak non-structural heading text
-    if rung == 'chapter_or_section' and value and not _heading_is_structural(value, passage_blocks):
+    if rung == 'chapter_or_section' and value and not _heading_is_structural(value, work_body_index):
         value = safe_section_title
         display = safe_section_title
 
@@ -2637,6 +2716,7 @@ def _build_source_and_locator_for_cand(
     db: Any,
     sections_cache: dict[str, dict[str, Any]],
     perm_cache: dict[str, dict[str, Any]],
+    work_body_cache: dict[str, _WorkBodyIndex | None],
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     wid = str(cand['work_id'])
     work = works[wid]
@@ -2672,9 +2752,13 @@ def _build_source_and_locator_for_cand(
         if loaded_owner:
             owner_blocks = loaded_owner
 
+    if wid not in work_body_cache:
+        work_body_cache[wid] = _build_work_body_index(db, wid)
+    work_body_index = work_body_cache[wid]
+
     sanitized_section, safe_section_title = _sanitize_section_for_pointer(
         section,
-        passage_blocks=owner_blocks,
+        work_body_index=work_body_index,
         fallback_heading=_row_str(row, 'heading'),
     )
     locator = _resolve_match_locator(
@@ -2683,7 +2767,7 @@ def _build_source_and_locator_for_cand(
         section=sanitized_section,
         passage_row=row,
         matched_blocks=matched_blocks,
-        passage_blocks=owner_blocks,
+        work_body_index=work_body_index,
         catalog=catalog,
         edits=edits,
     )
@@ -2844,6 +2928,7 @@ def check_outgoing_text(
                         passage_cache: dict[str, _PassageIndex] = {}
                         sections_cache: dict[str, dict[str, Any]] = {}
                         perm_cache: dict[str, dict[str, Any]] = {}
+                        work_body_cache: dict[str, _WorkBodyIndex | None] = {}
                         raw_candidates: list[dict[str, Any]] = []
 
                         for row in candidate_rows:
@@ -2905,6 +2990,7 @@ def check_outgoing_text(
                                 db=db,
                                 sections_cache=sections_cache,
                                 perm_cache=perm_cache,
+                                work_body_cache=work_body_cache,
                             )
 
                             # Preserve distinct overlapping source pointers on merged union spans
@@ -2924,6 +3010,7 @@ def check_outgoing_text(
                                     db=db,
                                     sections_cache=sections_cache,
                                     perm_cache=perm_cache,
+                                    work_body_cache=work_body_cache,
                                 )
                                 additional_sources.append({
                                     'source': extra_src,

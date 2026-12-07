@@ -2015,3 +2015,82 @@ def test_restore_translates_position_independently_alongside_start_and_end(tmp_p
     )
     assert flagged['touches_withheld_quotations'] is True
     assert any(a['reason'] == 'offset_inside_withheld_placeholder' and a['number'] == 1 for a in flagged['altered_placeholders'])
+
+
+def test_long_section_body_derived_title_withheld_far_from_opening_line_and_fails_closed(tmp_path, monkeypatch):
+    """A Local only section whose title repeats its opening body line (with or without a
+    structural prefix) must remain withheld even when the matched quotation occurs many
+    passages later; unavailable full-work body evidence must fail closed to a structural label.
+    """
+    root = tmp_path / 'long-heading-books'
+    opening_poem_line = 'Silver herons glide silently past reed marshes at dawn'
+    prefixed_body_line = 'Crimson lanterns drift over frozen channels'
+    distant_quote_1 = 'Copper bells sound faintly above northern sluices whenever autumn tides ebb.'
+    distant_quote_2 = 'Timber weavers stack seasoned cedar planks beside granite breakwaters before dusk.'
+
+    # Multi-passage padding (>=1800 chars per paragraph) so opening line & distant match live in separate passages
+    pad_1 = ' '.join(f'marsh{i} quiet observations across distant inlets' for i in range(90))
+    pad_2 = ' '.join(f'estuary{i} seasonal surveys near tidal channels' for i in range(90))
+    pad_3 = ' '.join(f'harbor{i} winter measurements along stone piers' for i in range(90))
+
+    doc_path = make_source_docx(
+        root / 'Long Verse' / 'long_verse.docx',
+        [
+            ('Heading1', 'Long Verse Archive'),
+            'Nora Poet',
+            ('Heading1', opening_poem_line),
+            f'{opening_poem_line} while mist gathers across the outer weir.',
+            pad_1,
+            pad_2,
+            pad_3,
+            f'Concluding stanza: {distant_quote_1}',
+            ('Heading1', f'Chapter 3: {prefixed_body_line}'),
+            f'{prefixed_body_line} toward sheltered moorings along the quay.',
+            pad_1,
+            pad_2,
+            f'Final note: {distant_quote_2}',
+            ('Heading1', 'Chapter 4: Safe Title'),
+            f'Independent body passage: {LOCAL_QUOTE_A}',
+        ],
+    )
+    lib = seed(root, [{'title': 'Long Verse Archive', 'author': 'Nora Poet', 'paths': [doc_path]}])
+    wid = next(iter(lib._catalog()['works']))
+    ai_permissions.set_work_permission(lib, wid, permission='local_only', origin='user_choice', reason='Local only')
+
+    # Verify the opening line and distant quote live in distinct passages far apart in the DB
+    with lib._db() as db:
+        rows = db.execute('SELECT id, text, first_ordinal, last_ordinal FROM passages WHERE work_id = ?', (wid,)).fetchall()
+    open_pids = {r['id'] for r in rows if opening_poem_line in r['text']}
+    dist_pids = {r['id'] for r in rows if distant_quote_1 in r['text']}
+    assert open_pids and dist_pids and open_pids.isdisjoint(dist_pids)
+
+    # 1. Distant match in bare body-derived section title: raw title MUST NOT appear anywhere in result/events
+    res1 = lib.check_outgoing_text(text=f'Check: “{distant_quote_1}”', input_kind='chat_message')
+    assert res1['match_count'] == 1
+    m1 = res1['matches'][0]
+    assert m1['source']['passage_id'] in dist_pids
+    assert m1['source']['section_title'].startswith('Section ')
+    serialized_1 = json.dumps(res1)
+    assert opening_poem_line not in serialized_1
+    assert 'Silver herons' not in serialized_1
+
+    # 2. Distant match in prefixed body-derived title ("Chapter 3: <body line>"): raw body line MUST NOT leak
+    res2 = lib.check_outgoing_text(text=f'Check: “{distant_quote_2}”', input_kind='chat_message')
+    assert res2['match_count'] == 1
+    m2 = res2['matches'][0]
+    assert m2['source']['section_title'].startswith('Section ')
+    serialized_2 = json.dumps(res2)
+    assert prefixed_body_line not in serialized_2
+    assert 'Crimson lanterns' not in serialized_2
+
+    # 3. Normal non-overlapping title stays intact when full-work body evidence IS available
+    res_safe = lib.check_outgoing_text(text=f'Check: “{LOCAL_QUOTE_A}”', input_kind='chat_message')
+    assert res_safe['match_count'] == 1
+    assert res_safe['matches'][0]['source']['section_title'] == 'Chapter 4: Safe Title'
+
+    # 4. Fail-closed: when full-work body evidence is unavailable (`None`), even ordinary titles fall back to structural label
+    monkeypatch.setattr(outgoing_check, '_build_work_body_index', lambda _db, _wid: None)
+    res_closed = lib.check_outgoing_text(text=f'Check: “{LOCAL_QUOTE_A}”', input_kind='chat_message')
+    assert res_closed['match_count'] == 1
+    assert res_closed['matches'][0]['source']['section_title'].startswith('Section ')
+    assert 'Safe Title' not in json.dumps(res_closed)
