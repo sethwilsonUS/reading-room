@@ -3126,37 +3126,13 @@ class Library:
         from .projects import remove_course_reading
         return remove_course_reading(self, course_id, reading_id)
 
-    def list_series(self, *, include_archived=False):
-        from .projects import list_series
-        return list_series(self, include_archived=include_archived)
+    def migrate_series(self):
+        from .projects import migrate_series_store
+        return migrate_series_store(self)
 
-    def series(self, series_id):
-        from .projects import get_series
-        return get_series(self, series_id)
-
-    def create_series(self, *, title, description='', work_record_enabled=False):
-        from .projects import create_series
-        return create_series(self, title=title, description=description, work_record_enabled=work_record_enabled)
-
-    def update_series(self, series_id, **kwargs):
-        from .projects import update_series
-        return update_series(self, series_id, **kwargs)
-
-    def rename_series(self, series_id, title):
-        from .projects import rename_series
-        return rename_series(self, series_id, title)
-
-    def archive_series(self, series_id):
-        from .projects import archive_series
-        return archive_series(self, series_id)
-
-    def unarchive_series(self, series_id):
-        from .projects import unarchive_series
-        return unarchive_series(self, series_id)
-
-    def list_projects(self, *, include_archived=False, course_id=None, series_id=None, standalone=False):
+    def list_projects(self, *, include_archived=False, course_id=None, standalone=False):
         from .projects import list_projects
-        return list_projects(self, include_archived=include_archived, course_id=course_id, series_id=series_id, standalone=standalone)
+        return list_projects(self, include_archived=include_archived, course_id=course_id, standalone=standalone)
 
     def project(self, project_id):
         from .projects import get_project
@@ -3167,7 +3143,6 @@ class Library:
         *,
         title,
         course_id=None,
-        series_id=None,
         description='',
         ai_policy='',
         ai_policy_restrictions=None,
@@ -3180,7 +3155,6 @@ class Library:
             self,
             title=title,
             course_id=course_id,
-            series_id=series_id,
             description=description,
             ai_policy=ai_policy,
             ai_policy_restrictions=ai_policy_restrictions,

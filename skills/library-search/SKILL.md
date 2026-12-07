@@ -100,7 +100,7 @@ local agent host:
    `--agent-name` on commands that accept it) is set, author-only governance,
    author-attestation, and paid-authorization commands fail closed with
    `code: "policy_refused"` (`rule: "author_only_governance"`):
-   `agent policy configure`, all `course`/`series`/`project` mutations
+   `agent policy configure`, all `course`/`project` mutations
    (`create`, `rename`, `update` including `--retain-until`/`--clear-retain-until`,
    `archive`, `unarchive`, `reading-*`, `override-add`, `override-revoke`),
    `work-record` author-only mutations and export (`enable`, `disable`, `default`,

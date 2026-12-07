@@ -173,31 +173,30 @@ The initial focuses are general-purpose. Optional theology/teaching examples liv
 
 You can edit focuses and classifications in the interface. Existing user edits are retained; missing deleted focuses are not repeatedly reinstated as defaults. The **Subjects & connections** view also browses classified books and sections. A classification is a discovery aid, not a new factual claim about a source.
 
-## Organize Courses, Series, and Projects
+## Organize Courses and Projects
 
-Use **Courses & projects** in the interface (or `library course`, `library series`, and `library project`) to keep private work structures separate from source books:
+Use **Courses & projects** in the interface (or `library course` and `library project`) to keep private work structures separate from source books:
 
 - A **Course** is a term-bound class with its pasted syllabus **Project AI policy** text and a reading list (`title`, `author`, `edition`, `isbn`, and `required` or `recommended`). Required and recommended readings are expectations for the Course, not evidence that the library holds or has inspected those copies.
-- A **Series** is a recurring body of related projects without a syllabus, such as a weekly study or lesson series.
-- A **Project** is a single piece of work—optionally inside a Course or Series, or standing alone—referenced by a stable `project_id` in research-use events.
+- A **Project** is a single piece of work—either inside a Course or standing alone—referenced by a stable `project_id` in research-use events.
 
 ```sh
 ./bin/library course create --term 'Spring 2027' --title 'Ethics Seminar' --ai-policy 'Disclose proofreading.' --json
 ./bin/library course reading-add COURSE_ID --title 'Moral Foundations' --author 'A. Scholar' --edition '2nd ed.' --isbn '978-0-00-000500-1' --requirement required --json
-./bin/library series create --title 'Weekly Study' --json
 ./bin/library project create --title 'Midterm Essay' --course COURSE_ID --json
+./bin/library project create --title 'Community Workshop' --json
 ./bin/library project rename PROJECT_ID --title 'Final Ethics Essay' --json
 ./bin/library project archive PROJECT_ID --json
 ```
 
-All Course, Series, and Project records stay in your library's private `.library` state and are included in backups. Archiving hides an item from active lists without deleting its projects or research history.
+All Course and Project records stay in your library's private `.library` state and are included in backups. Archiving hides an item from active lists without deleting its projects or research history.
 
 ## Keep a Project work record
 
 A **Project work record** is a private, append-only, SHA-256 hash-chained log stored under `.library/work-records/`. It attributes every entry to its actor (the author or a named agent), puts a process summary of the author's own work before AI assistance in exports, and is never deleted automatically.
 
 - **Course projects** enable the Project work record by default.
-- **Standalone Projects** and **Series** start with recording off and can enable it at any time (enabling it on a Series turns it on by default for projects in that Series). Projects with recording off record no library activity.
+- **Standalone Projects** ask `"Keep a work record for this project?"` when created (off by default) and can enable or pause recording at any time. Projects with recording off record no library activity.
 - **Explicit “Mark as read” (unit or passage scope only):** Opening a page, reading in context, or starting read-aloud never records reading automatically. Select an active Project with recording enabled on a reading unit or passage page—or run `library work-record mark-read`—to mark that specific reading unit or passage as read with its exact source locator (never marking a whole book from one section or passage).
 - **Selections, verifications, and notes in a Project context:** When you create a source selection, verify a quotation or citation locator, save verified citation/bibliography details, or record a research note linked to an enabled Project, the library appends a library-recorded entry under **Author's work** attributed to the author.
 - **Work notes (off-app work & agent-dictated notes):** Record reading, drafting, research, and discussion notes (`reading`, `drafting`, `research`, `discussion`) with a date, concise text, and an optional source/surface (such as `Bookshare Web Reader`, `Logos`, or `Google Docs`). Notes recorded in the browser UI or directly by the author CLI are attested by the author and appear under **Author's work**. Notes dictated through an Agent CLI session (`--agent-name` or `LIBRARY_AGENT_NAME`) are attributed as **recorded by agent, pending author confirmation** under **AI assistance** until Seth explicitly confirms, edits (appending a revision entry without altering earlier versions), or dismisses them in the UI or author CLI.
@@ -268,7 +267,7 @@ Local agents—including **Antigravity (Gemini)**, **Codex**, and **Claude Code*
 2. Keep `LIBRARY_PROJECT` and `LIBRARY_AGENT_NAME` exported—or pass `--project` and `--agent-name`—on `search`, `read`, `contents`, `read-unit`, `cite`, `cite-unit`, `cite-selection`, `create-selection`, `selection`, `annotate` (`--origin codex --status provisional`), `usage record`, `usage list`, and agent-dictated `work-record add-note`. Of those, `search`, `read`, `contents`, `read-unit`, `cite*`, `create-selection`, `selection`, `annotate`, `usage record`, and `work-record add-note` automatically log attributed `ai_assistance` entries (where agent-dictated `add-note` entries stay `pending_confirmation` until Seth confirms or edits them) plus checkpoint `agent_policy_refusal` entries when the project's work record is enabled; exporting both variables also binds `status`, `books`, `browse`, `book`, `project show`, `work-record show`, `work-record list-conversations`, `work-record list-evidence`, `usage list`, `hybrid status`, `local-embed candidates|status|estimate`, read-only aggregate `eval status|baseline|report`, `correction show|preview|set|evidence`, and author-only governance guards (policy-checked and excerpt-bounded without appending allowed timeline entries).
 3. Agent-mode search defaults to wholly local exact-text retrieval (`--exact`) with zero paid requests unless `--semantic`, `--engine openai`, or `--local-candidate` is explicitly requested, authorized, and permitted by Project AI policy.
 4. Sources marked **Local only** (and projects with narrowing `--ai-restrictions` caps) are capped to `max_excerpt_chars` / `max_excerpt_blocks` (default 600 characters / 3 blocks, configurable by the author via `./bin/library agent policy configure`) and refuse continuation offsets/cursors or oversized selections with exit code `1` and `code: "policy_refused"`. Top-level `bounded: true` / `bound_reason` markers appear on `search`, `read`, `read-unit`, `contents`, `cite*`, `create-selection`, `selection`, `usage record`, `work-record show`, `correction show`, and `correction preview` (and on the refreshed `review` returned by `correction set|evidence`); `status`, `books`/`browse`/`book`, `usage list` (per-item), and `project show` (nested `usage_entries`/`work_record`) scrub or bound nested fields without adding a top-level `bounded` key.
-5. Governance, author-attestation, and paid-authorization commands (`agent policy configure`, all `course`/`series`/`project` mutations including `--retain-until`/`--clear-retain-until`, author-only `work-record` mutations and `export` including `confirm-note`, `edit-note`, `dismiss-note`, `attach-evidence`, `unlink-evidence`, `redact`, `unredact`, `seal-submission`, `export-bundle`, and `delete` — while allowing `work-record show|list-conversations|list-evidence|verify`, agent-dictated `work-record add-note` which records `pending_confirmation`, and agent-requested `work-record fingerprint` recorded with `delivery_claimed: false` while the author pastes it manually — `ai-permission set`, `budget configure`, `semantic|review enable|disable`, `local-embed download|build`, `hybrid enable|disable`, `intake` mutations, `sync` without `--exact`, `focus set`, `taxonomy set`, `usage import`, `usage migrate-*`, `eval extract|list|show|add|judge|review|run`, `eval baseline --import|--from-file`, non-provisional `annotate`, and `correction unset|decide|recommendation|apply|discard|rebase` or `--verified yes`) are author-only and fail closed with `code: "policy_refused"` when `LIBRARY_AGENT_NAME` (or `--agent-name`) is set. Inspect effective project rules with `./bin/library project ai-policy PROJECT_ID --json`, and verify multi-host attribution with `./bin/library work-record verify PROJECT_ID --json`.
+5. Governance, author-attestation, and paid-authorization commands (`agent policy configure`, all `course`/`project` mutations including `--retain-until`/`--clear-retain-until`, author-only `work-record` mutations and `export` including `confirm-note`, `edit-note`, `dismiss-note`, `attach-evidence`, `unlink-evidence`, `redact`, `unredact`, `seal-submission`, `export-bundle`, and `delete` — while allowing `work-record show|list-conversations|list-evidence|verify`, agent-dictated `work-record add-note` which records `pending_confirmation`, and agent-requested `work-record fingerprint` recorded with `delivery_claimed: false` while the author pastes it manually — `ai-permission set`, `budget configure`, `semantic|review enable|disable`, `local-embed download|build`, `hybrid enable|disable`, `intake` mutations, `sync` without `--exact`, `focus set`, `taxonomy set`, `usage import`, `usage migrate-*`, `eval extract|list|show|add|judge|review|run`, `eval baseline --import|--from-file`, non-provisional `annotate`, and `correction unset|decide|recommendation|apply|discard|rebase` or `--verified yes`) are author-only and fail closed with `code: "policy_refused"` when `LIBRARY_AGENT_NAME` (or `--agent-name`) is set. Inspect effective project rules with `./bin/library project ai-policy PROJECT_ID --json`, and verify multi-host attribution with `./bin/library work-record verify PROJECT_ID --json`.
 
 See [Agent CLI and skills](codex.md) for host-specific skill setup and rules.
 
@@ -285,7 +284,7 @@ A CLI example for an inspected work linked to a Project:
 ./bin/library usage list --project PROJECT_ID --json
 ```
 
-To map existing free-text project labels into **Series** and **Projects** (or mark them explicitly unassigned) without losing original labels, use the reviewable migration workflow:
+To map existing free-text project labels into **Projects** (or mark them explicitly unassigned) without losing original labels, use the reviewable migration workflow:
 
 ```sh
 ./bin/library usage migrate-status --json

@@ -590,13 +590,12 @@ function ResearchForm({
               ) : projects.length > 0 ? (
                 <>
                   Link this note to a Project identity (and its Project work record when enabled).{' '}
-                  <Link to="/projects">Manage courses, series, and projects</Link>.
+                  <Link to="/projects">Manage courses and projects</Link>.
                 </>
               ) : (
                 <>
-                  No active projects yet.{' '}
-                  <Link to="/projects">Create a course, series, or project</Link> to link research
-                  use by project identity.
+                  No active projects yet. <Link to="/projects">Create a course or project</Link> to
+                  link research use by project identity.
                 </>
               )}
             </p>

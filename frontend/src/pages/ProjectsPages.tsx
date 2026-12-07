@@ -330,7 +330,6 @@ function parentLabel(project: JsonObject): string {
   const title = text(project.parent_title);
   const term = text(project.parent_term);
   if (kind === 'course') return `Course: ${title}${term ? ` (${term})` : ''}`;
-  if (kind === 'series') return `Series: ${title}`;
   return 'Standalone project';
 }
 
@@ -344,7 +343,7 @@ function InlineRename({
   onSubmitRename,
 }: {
   id: string;
-  entityKind: 'course' | 'series' | 'project';
+  entityKind: 'course' | 'project';
   currentTitle: string;
   actionPath: string;
   showArchived: boolean;
@@ -456,7 +455,6 @@ function InlineRename({
 export function ProjectsIndexPage() {
   const s = useProjectsPage();
   const [showNewCourse, setShowNewCourse] = useState(false);
-  const [showNewSeries, setShowNewSeries] = useState(false);
   const [showNewProject, setShowNewProject] = useState(false);
 
   const [courseTerm, setCourseTerm] = useState('');
@@ -464,27 +462,34 @@ export function ProjectsIndexPage() {
   const [coursePolicy, setCoursePolicy] = useState('');
   const [courseRetainUntil, setCourseRetainUntil] = useState('');
 
-  const [seriesTitle, setSeriesTitle] = useState('');
-  const [seriesDescription, setSeriesDescription] = useState('');
-  const [seriesWorkRecord, setSeriesWorkRecord] = useState(false);
-
   const [projectTitle, setProjectTitle] = useState('');
   const [projectParent, setProjectParent] = useState('standalone');
   const [projectDescription, setProjectDescription] = useState('');
   const [projectPolicy, setProjectPolicy] = useState('');
-  const [projectWorkRecord, setProjectWorkRecord] = useState('default');
+  const [projectWorkRecord, setProjectWorkRecord] = useState<'default' | 'true' | 'false'>(
+    'default',
+  );
   const [projectRetainUntil, setProjectRetainUntil] = useState('');
+  const [promptAnnouncement, setPromptAnnouncement] = useState('');
 
   const coursesHeadingRef = useRef<HTMLHeadingElement>(null);
-  const seriesHeadingRef = useRef<HTMLHeadingElement>(null);
   const projectsHeadingRef = useRef<HTMLHeadingElement>(null);
+  const promptFrameRef = useRef<number | null>(null);
+  const promptMountedRef = useRef(false);
   const courseDraftRef = useRef({
     term: '',
     title: '',
     policy: '',
     retainUntil: '',
   });
-  const projectDraftRef = useRef({
+  const projectDraftRef = useRef<{
+    title: string;
+    parent: string;
+    description: string;
+    policy: string;
+    workRecord: 'default' | 'true' | 'false';
+    retainUntil: string;
+  }>({
     title: '',
     parent: 'standalone',
     description: '',
@@ -493,22 +498,53 @@ export function ProjectsIndexPage() {
     retainUntil: '',
   });
 
+  useEffect(() => {
+    promptMountedRef.current = true;
+    return () => {
+      promptMountedRef.current = false;
+      if (promptFrameRef.current !== null) {
+        cancelAnimationFrame(promptFrameRef.current);
+        promptFrameRef.current = null;
+      }
+    };
+  }, []);
+
+  function announcePrompt(message: string) {
+    if (promptFrameRef.current !== null) {
+      cancelAnimationFrame(promptFrameRef.current);
+      promptFrameRef.current = null;
+    }
+    setPromptAnnouncement('');
+    if (!message) return;
+    promptFrameRef.current = requestAnimationFrame(() => {
+      promptFrameRef.current = null;
+      if (promptMountedRef.current) setPromptAnnouncement(message);
+    });
+  }
+
   if (!s.page) {
     return <ProjectsLoading query={s.query} status={s.statusMessage} error={s.errorMessage} />;
   }
 
   const courses = records(s.data.courses);
-  const seriesList = records(s.data.series);
   const projects = records(s.data.projects);
   const activeCourses = records(s.data.active_courses);
-  const activeSeries = records(s.data.active_series);
   const showArchived = s.data.show_archived === true;
   const validParents = new Set<string>([
     'standalone',
     ...activeCourses.map((course) => `course:${text(course.id)}`),
-    ...activeSeries.map((item) => `series:${text(item.id)}`),
   ]);
   const effectiveProjectParent = validParents.has(projectParent) ? projectParent : 'standalone';
+  const isCourseProject = effectiveProjectParent.startsWith('course:');
+  const keepWorkRecord =
+    projectWorkRecord === 'true' ? true : projectWorkRecord === 'false' ? false : isCourseProject;
+  const effectiveWorkRecordField: 'default' | 'true' | 'false' = isCourseProject
+    ? keepWorkRecord
+      ? 'default'
+      : 'false'
+    : keepWorkRecord
+      ? 'true'
+      : 'default';
   courseDraftRef.current = {
     term: courseTerm,
     title: courseTitle,
@@ -520,7 +556,7 @@ export function ProjectsIndexPage() {
     parent: effectiveProjectParent,
     description: projectDescription,
     policy: projectPolicy,
-    workRecord: projectWorkRecord,
+    workRecord: effectiveWorkRecordField,
     retainUntil: projectRetainUntil,
   };
 
@@ -541,10 +577,10 @@ export function ProjectsIndexPage() {
     <div className="projects-page">
       <section className="page-intro">
         <p className="eyebrow">Organize your research</p>
-        <h1>Courses, series, and projects.</h1>
+        <h1>Courses and projects.</h1>
         <p className="lede">
-          Group term-bound classes, recurring series, and individual pieces of work under stable
-          identities. Records stay in your library’s private state.
+          Group term-bound classes and individual pieces of work under stable identities. Records
+          stay in your library’s private state.
         </p>
         <div className="projects-toolbar">
           {showArchived ? (
@@ -745,154 +781,6 @@ export function ProjectsIndexPage() {
         )}
       </section>
 
-      <section className="projects-section" aria-labelledby="series-heading">
-        <div className="projects-section-header">
-          <div>
-            <h2 id="series-heading" tabIndex={-1} ref={seriesHeadingRef}>
-              Series
-            </h2>
-            <p className="hint">
-              Recurring bodies of related projects without a syllabus, such as a weekly study or
-              lesson series.
-            </p>
-          </div>
-          <button
-            type="button"
-            className="secondary"
-            aria-expanded={showNewSeries}
-            aria-controls="new-series-panel"
-            onClick={() => setShowNewSeries((open) => !open)}
-          >
-            {showNewSeries ? 'Close new series form' : 'Create a series'}
-          </button>
-        </div>
-
-        <div id="new-series-panel" hidden={!showNewSeries} className="projects-create-panel">
-          <form
-            className="editor-form"
-            onSubmit={(event) => {
-              event.preventDefault();
-              void s.runAction(
-                '/series',
-                {
-                  title: seriesTitle,
-                  description: seriesDescription,
-                  work_record_enabled: String(seriesWorkRecord),
-                  show_archived: String(showArchived),
-                },
-                {
-                  onSuccess: () => {
-                    setSeriesTitle('');
-                    setSeriesDescription('');
-                    setSeriesWorkRecord(false);
-                    setShowNewSeries(false);
-                  },
-                  focusFallback: () => seriesHeadingRef.current,
-                  focusScope: () => document.getElementById('new-series-panel'),
-                },
-              );
-            }}
-          >
-            <label htmlFor="new-series-title">Series title</label>
-            <input
-              id="new-series-title"
-              name="title"
-              value={seriesTitle}
-              onChange={(event) => setSeriesTitle(event.target.value)}
-              maxLength={240}
-              required
-            />
-            <label htmlFor="new-series-description">
-              Description <span className="optional">(optional)</span>
-            </label>
-            <textarea
-              id="new-series-description"
-              name="description"
-              rows={3}
-              maxLength={4000}
-              value={seriesDescription}
-              onChange={(event) => setSeriesDescription(event.target.value)}
-            />
-            <label className="checkbox-label" htmlFor="new-series-work-record">
-              <input
-                id="new-series-work-record"
-                type="checkbox"
-                name="work_record_enabled"
-                checked={seriesWorkRecord}
-                onChange={(event) => setSeriesWorkRecord(event.target.checked)}
-              />
-              Enable Project work record by default for projects in this Series
-            </label>
-            <div className="form-actions">
-              <button type="submit" aria-disabled={s.busy}>
-                {s.busy ? 'Creating…' : 'Create series'}
-              </button>
-            </div>
-          </form>
-        </div>
-
-        {seriesList.length > 0 ? (
-          <ul className="project-card-list">
-            {seriesList.map((item) => {
-              const id = text(item.id);
-              const title = text(item.title);
-              const archived = item.archived === true;
-              const projectCount = number(item.project_count);
-              return (
-                <li key={id}>
-                  <article className="project-card">
-                    <div className="project-card-header">
-                      <h3>
-                        <Link to={`/series/${encodeURIComponent(id)}`}>{title}</Link>
-                      </h3>
-                      {archived && <span className="status-badge">Archived</span>}
-                    </div>
-                    {Boolean(text(item.description)) && <p>{text(item.description)}</p>}
-                    <p className="project-card-meta">
-                      {projectCount} active {projectCount === 1 ? 'project' : 'projects'} ·{' '}
-                      {item.work_record_enabled === true
-                        ? 'Work record on by default'
-                        : 'Work record off by default'}
-                    </p>
-                    <div className="project-card-actions">
-                      <InlineRename
-                        id={id}
-                        entityKind="series"
-                        currentTitle={title}
-                        actionPath={`/series/${encodeURIComponent(id)}/update`}
-                        showArchived={showArchived}
-                        busy={s.busy}
-                        onSubmitRename={handleInlineRename}
-                      />
-                      <button
-                        type="button"
-                        className="secondary"
-                        aria-disabled={s.busy}
-                        onClick={() =>
-                          void s.runAction(
-                            `/series/${encodeURIComponent(id)}/${archived ? 'unarchive' : 'archive'}`,
-                            { return_to: 'index', show_archived: String(showArchived) },
-                            { focusFallback: () => seriesHeadingRef.current },
-                          )
-                        }
-                      >
-                        {archived ? `Restore ${title}` : `Archive ${title}`}
-                      </button>
-                    </div>
-                  </article>
-                </li>
-              );
-            })}
-          </ul>
-        ) : (
-          <p className="empty-state">
-            {showArchived
-              ? 'No series recorded yet.'
-              : 'No active series yet. Create a series for recurring work without a syllabus.'}
-          </p>
-        )}
-      </section>
-
       <section className="projects-section" aria-labelledby="projects-heading">
         <div className="projects-section-header">
           <div>
@@ -900,7 +788,7 @@ export function ProjectsIndexPage() {
               Projects
             </h2>
             <p className="hint">
-              Individual pieces of work, optionally inside a Course or Series, or standing alone.
+              Individual pieces of work, either inside a Course or standing alone.
             </p>
           </div>
           <button
@@ -908,7 +796,12 @@ export function ProjectsIndexPage() {
             className="secondary"
             aria-expanded={showNewProject}
             aria-controls="new-project-panel"
-            onClick={() => setShowNewProject((open) => !open)}
+            onClick={() => {
+              setShowNewProject((open) => {
+                if (open) announcePrompt('');
+                return !open;
+              });
+            }}
           >
             {showNewProject ? 'Close new project form' : 'Create a project'}
           </button>
@@ -923,7 +816,8 @@ export function ProjectsIndexPage() {
               const submittedParent = effectiveProjectParent;
               const submittedDescription = projectDescription;
               const submittedPolicy = projectPolicy;
-              const submittedWorkRecord = projectWorkRecord;
+              const submittedWorkRecord = effectiveWorkRecordField;
+              const submittedRawWorkRecord = projectWorkRecord;
               const submittedRetainUntil = projectRetainUntil;
               void s.runAction(
                 '/projects',
@@ -951,9 +845,10 @@ export function ProjectsIndexPage() {
                     setProjectDescription((prev) => (prev === submittedDescription ? '' : prev));
                     setProjectPolicy((prev) => (prev === submittedPolicy ? '' : prev));
                     setProjectWorkRecord((prev) =>
-                      prev === submittedWorkRecord ? 'default' : prev,
+                      prev === submittedRawWorkRecord ? 'default' : prev,
                     );
                     setProjectRetainUntil((prev) => (prev === submittedRetainUntil ? '' : prev));
+                    announcePrompt('');
                     if (untouched) setShowNewProject(false);
                   },
                   focusFallback: () => projectsHeadingRef.current,
@@ -975,12 +870,41 @@ export function ProjectsIndexPage() {
                 />
               </div>
               <div>
-                <label htmlFor="new-project-parent">Course or Series (optional)</label>
+                <label htmlFor="new-project-parent">Course (optional)</label>
                 <select
                   id="new-project-parent"
                   name="parent"
                   value={effectiveProjectParent}
-                  onChange={(event) => setProjectParent(event.target.value)}
+                  onChange={(event) => {
+                    const nextParent = event.target.value;
+                    const wasCourse = effectiveProjectParent.startsWith('course:');
+                    const nextIsCourse = nextParent.startsWith('course:');
+                    setProjectParent(nextParent);
+                    if (wasCourse !== nextIsCourse) {
+                      setProjectWorkRecord('default');
+                      announcePrompt(
+                        nextIsCourse
+                          ? 'Course project selected. Work record is on by default.'
+                          : 'Standalone project selected. Work record is off by default.',
+                      );
+                    } else {
+                      const effectiveAfter =
+                        projectWorkRecord === 'true'
+                          ? true
+                          : projectWorkRecord === 'false'
+                            ? false
+                            : nextIsCourse;
+                      announcePrompt(
+                        nextIsCourse
+                          ? effectiveAfter
+                            ? 'Course changed. Work record will be kept for this project.'
+                            : 'Course changed. Work record will stay off for this project.'
+                          : effectiveAfter
+                            ? 'Standalone project selected. Work record will be kept for this project.'
+                            : 'Standalone project selected. Work record is off by default.',
+                      );
+                    }
+                  }}
                 >
                   <option value="standalone">Standalone project</option>
                   {activeCourses.length > 0 && (
@@ -992,17 +916,44 @@ export function ProjectsIndexPage() {
                       ))}
                     </optgroup>
                   )}
-                  {activeSeries.length > 0 && (
-                    <optgroup label="Series">
-                      {activeSeries.map((item) => (
-                        <option key={text(item.id)} value={`series:${text(item.id)}`}>
-                          {text(item.title)}
-                        </option>
-                      ))}
-                    </optgroup>
-                  )}
                 </select>
               </div>
+            </div>
+            <div className="project-work-record-prompt">
+              <label className="checkbox-label" htmlFor="new-project-work-record">
+                <input
+                  id="new-project-work-record"
+                  type="checkbox"
+                  name="work_record_enabled"
+                  checked={keepWorkRecord}
+                  aria-describedby="new-project-work-record-help"
+                  onChange={(event) => {
+                    const checked = event.target.checked;
+                    const nextChoice: 'default' | 'true' | 'false' = isCourseProject
+                      ? checked
+                        ? 'default'
+                        : 'false'
+                      : checked
+                        ? 'true'
+                        : 'default';
+                    setProjectWorkRecord(nextChoice);
+                    announcePrompt(
+                      checked
+                        ? 'Work record will be kept for this project.'
+                        : 'Work record will stay off for this project.',
+                    );
+                  }}
+                />
+                <span>Keep a work record for this project?</span>
+              </label>
+              <p id="new-project-work-record-help" className="hint">
+                {isCourseProject
+                  ? 'Keeps a dated record of your reading, notes, and AI assistance. On by default for Course projects; you can pause it later.'
+                  : 'Keeps a dated record of your reading, notes, and AI assistance. Off by default; you can turn it on or off later.'}
+              </p>
+              <span className="visually-hidden" aria-live="polite" aria-atomic="true">
+                {promptAnnouncement}
+              </span>
             </div>
             <label htmlFor="new-project-description">
               Description <span className="optional">(optional)</span>
@@ -1026,19 +977,6 @@ export function ProjectsIndexPage() {
               value={projectPolicy}
               onChange={(event) => setProjectPolicy(event.target.value)}
             />
-            <label htmlFor="new-project-work-record">Project work record</label>
-            <select
-              id="new-project-work-record"
-              name="work_record_enabled"
-              value={projectWorkRecord}
-              onChange={(event) => setProjectWorkRecord(event.target.value)}
-            >
-              <option value="default">
-                Follow default (on for Course projects, or Series setting)
-              </option>
-              <option value="true">Enable Project work record</option>
-              <option value="false">Keep off for now</option>
-            </select>
             <label htmlFor="new-project-retain-until">
               Retain work record until <span className="optional">(optional)</span>
             </label>
@@ -1082,7 +1020,9 @@ export function ProjectsIndexPage() {
                       {project.parent_archived === true ? ' (parent archived)' : ''} ·{' '}
                       {project.work_record_enabled === true ? 'Work record on' : 'Work record off'}
                     </p>
-                    {Boolean(text(project.description)) && <p>{text(project.description)}</p>}
+                    {Boolean(text(project.description)) && (
+                      <p className="project-card-description">{text(project.description)}</p>
+                    )}
                     <div className="project-card-actions">
                       <InlineRename
                         id={id}
@@ -1367,7 +1307,7 @@ function CourseDetailContent({
   return (
     <div className="projects-page">
       <p className="breadcrumb">
-        <Link to="/projects">Courses, series, and projects</Link> / Course
+        <Link to="/projects">Courses and projects</Link> / Course
       </p>
       <section className="page-intro">
         <p className="eyebrow">Course · {text(course.term)}</p>
@@ -1692,204 +1632,6 @@ export function CourseDetailPage() {
   );
 }
 
-function SeriesDetailContent({
-  series,
-  projects,
-  s,
-}: {
-  series: JsonObject;
-  projects: JsonObject[];
-  s: ReturnType<typeof useProjectsPage>;
-}) {
-  const seriesId = text(series.id);
-  const archived = series.archived === true;
-  const [title, setTitle] = useState(text(series.title));
-  const [description, setDescription] = useState(text(series.description));
-  const [workRecordEnabled, setWorkRecordEnabled] = useState(series.work_record_enabled === true);
-  const [newProjectTitle, setNewProjectTitle] = useState('');
-  const [newProjectDescription, setNewProjectDescription] = useState('');
-
-  useEffect(() => {
-    setTitle(text(series.title));
-    setDescription(text(series.description));
-    setWorkRecordEnabled(series.work_record_enabled === true);
-  }, [seriesId, series.title, series.description, series.work_record_enabled]);
-
-  return (
-    <div className="projects-page">
-      <p className="breadcrumb">
-        <Link to="/projects">Courses, series, and projects</Link> / Series
-      </p>
-      <section className="page-intro">
-        <p className="eyebrow">Series</p>
-        <h1>{text(series.title)}</h1>
-        {archived && <p className="status-badge">Archived</p>}
-        <p className="lede">Recurring work without a syllabus or reading list.</p>
-      </section>
-
-      <LiveRegions status={s.statusMessage} error={s.errorMessage} />
-
-      <section className="projects-section" aria-labelledby="series-details-heading">
-        <h2 id="series-details-heading">Series details</h2>
-        <form
-          className="editor-form"
-          onSubmit={(event) => {
-            event.preventDefault();
-            void s.runAction(`/series/${encodeURIComponent(seriesId)}/update`, {
-              title,
-              description,
-              work_record_enabled: String(workRecordEnabled),
-              return_to: 'detail',
-            });
-          }}
-        >
-          <label htmlFor="series-detail-title">Series title</label>
-          <input
-            id="series-detail-title"
-            name="title"
-            value={title}
-            onChange={(event) => setTitle(event.target.value)}
-            maxLength={240}
-            required
-          />
-          <label htmlFor="series-detail-description">
-            Description <span className="optional">(optional)</span>
-          </label>
-          <textarea
-            id="series-detail-description"
-            name="description"
-            rows={4}
-            maxLength={4000}
-            value={description}
-            onChange={(event) => setDescription(event.target.value)}
-          />
-          <label className="checkbox-label" htmlFor="series-detail-work-record">
-            <input
-              id="series-detail-work-record"
-              type="checkbox"
-              name="work_record_enabled"
-              checked={workRecordEnabled}
-              onChange={(event) => setWorkRecordEnabled(event.target.checked)}
-            />
-            Enable Project work record by default for projects in this Series
-          </label>
-          <p className="hint">
-            Projects in this Series without a per-project override inherit this setting. Turning it
-            off never deletes existing work records.
-          </p>
-          <div className="form-actions">
-            <button type="submit" aria-disabled={s.busy}>
-              {s.busy ? 'Saving…' : 'Save series details'}
-            </button>
-            <button
-              type="button"
-              className="secondary"
-              aria-disabled={s.busy}
-              onClick={() =>
-                void s.runAction(
-                  `/series/${encodeURIComponent(seriesId)}/${archived ? 'unarchive' : 'archive'}`,
-                  { return_to: 'detail' },
-                )
-              }
-            >
-              {archived ? 'Restore series' : 'Archive series'}
-            </button>
-          </div>
-        </form>
-      </section>
-
-      <section className="projects-section" aria-labelledby="series-projects-heading">
-        <h2 id="series-projects-heading">Projects in this Series</h2>
-        {projects.length > 0 ? (
-          <ul className="project-card-list">
-            {projects.map((project) => (
-              <li key={text(project.id)}>
-                <article className="project-card">
-                  <div className="project-card-header">
-                    <h3>
-                      <Link to={`/projects/${encodeURIComponent(text(project.id))}`}>
-                        {text(project.title)}
-                      </Link>
-                    </h3>
-                    {project.archived === true && <span className="status-badge">Archived</span>}
-                  </div>
-                  {Boolean(text(project.description)) && <p>{text(project.description)}</p>}
-                </article>
-              </li>
-            ))}
-          </ul>
-        ) : (
-          <p className="empty-state">No projects belong to this Series yet.</p>
-        )}
-
-        {archived ? (
-          <p className="hint">Restore this Series before creating new projects inside it.</p>
-        ) : (
-          <form
-            className="editor-form projects-subform"
-            onSubmit={(event) => {
-              event.preventDefault();
-              void s.runAction(
-                `/series/${encodeURIComponent(seriesId)}/projects`,
-                { title: newProjectTitle, description: newProjectDescription },
-                {
-                  onSuccess: () => {
-                    setNewProjectTitle('');
-                    setNewProjectDescription('');
-                  },
-                },
-              );
-            }}
-          >
-            <h3>Create a project in this Series</h3>
-            <label htmlFor="series-project-title">Project title</label>
-            <input
-              id="series-project-title"
-              name="title"
-              value={newProjectTitle}
-              onChange={(event) => setNewProjectTitle(event.target.value)}
-              maxLength={240}
-              required
-            />
-            <label htmlFor="series-project-description">
-              Description <span className="optional">(optional)</span>
-            </label>
-            <textarea
-              id="series-project-description"
-              name="description"
-              rows={3}
-              maxLength={4000}
-              value={newProjectDescription}
-              onChange={(event) => setNewProjectDescription(event.target.value)}
-            />
-            <div className="form-actions">
-              <button type="submit" aria-disabled={s.busy}>
-                {s.busy ? 'Creating…' : 'Create project'}
-              </button>
-            </div>
-          </form>
-        )}
-      </section>
-    </div>
-  );
-}
-
-export function SeriesDetailPage() {
-  const s = useProjectsPage();
-  if (!s.page) {
-    return <ProjectsLoading query={s.query} status={s.statusMessage} error={s.errorMessage} />;
-  }
-  const series = object(s.data.series);
-  return (
-    <SeriesDetailContent
-      key={text(series.id)}
-      series={series}
-      projects={records(s.data.projects)}
-      s={s}
-    />
-  );
-}
-
 const POLICY_RULE_LABELS: Record<string, string> = {
   forbid_all_ai: 'Forbid all agent AI commands',
   forbid_proofreading: 'Forbid BYO-agent proofreading passes',
@@ -2161,19 +1903,19 @@ function ProjectDetailContent({
     setRetainUntil(text(project.retain_until));
   }, [projectId, project.title, project.description, project.ai_policy, project.retain_until]);
 
+  const formerSeriesNotes = text(project.description)
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.startsWith('Formerly in series:'));
+
   return (
     <div className="projects-page">
       <p className="breadcrumb">
-        <Link to="/projects">Courses, series, and projects</Link>
+        <Link to="/projects">Courses and projects</Link>
         {parentType === 'course' && parentId ? (
           <>
             {' '}
             / <Link to={`/courses/${encodeURIComponent(parentId)}`}>{parentTitle}</Link>
-          </>
-        ) : parentType === 'series' && parentId ? (
-          <>
-            {' '}
-            / <Link to={`/series/${encodeURIComponent(parentId)}`}>{parentTitle}</Link>
           </>
         ) : null}{' '}
         / Project
@@ -2190,14 +1932,15 @@ function ProjectDetailContent({
                 {parentTerm ? ` (${parentTerm})` : ''}
               </Link>
             </>
-          ) : parentType === 'series' && parentId ? (
-            <>
-              Series: <Link to={`/series/${encodeURIComponent(parentId)}`}>{parentTitle}</Link>
-            </>
           ) : (
             'Standalone project'
           )}
         </p>
+        {formerSeriesNotes.map((note, idx) => (
+          <p key={idx} className="hint">
+            {note}
+          </p>
+        ))}
         {archived && <p className="status-badge">Archived</p>}
         {submitted && <p className="status-badge">Submitted</p>}
       </section>

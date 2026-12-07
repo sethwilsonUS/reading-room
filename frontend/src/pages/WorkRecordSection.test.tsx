@@ -4,7 +4,7 @@ import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ReactNode } from 'react';
 import { pageKey, type Fields, type UiPage } from '../api';
-import { ProjectDetailPage, SeriesDetailPage } from './ProjectsPages';
+import { ProjectDetailPage } from './ProjectsPages';
 
 function makeProjectPage(overrides?: {
   project?: Record<string, unknown>;
@@ -268,7 +268,7 @@ describe('Project work record UI controls', () => {
     expect(screen.getByText('content_hash_mismatch')).toBeInTheDocument();
   });
 
-  it('toggles recording on a standalone project, exports timelines, and toggles Series defaults', async () => {
+  it('toggles recording on a standalone project and exports timelines', async () => {
     const standalone = makeProjectPage({
       project: {
         parent_type: null,
@@ -371,52 +371,6 @@ describe('Project work record UI controls', () => {
     expect(requests.some((r) => r.path.endsWith('/work-record/export'))).toBe(true);
     unmount();
     revokeObjectUrl.mockRestore();
-
-    // Series detail page submits work_record_enabled toggle.
-    const seriesPage: UiPage = {
-      page: 'series',
-      title: 'Weekly Study',
-      nav: 'projects',
-      data: {
-        series: {
-          id: 'series_01',
-          title: 'Weekly Study',
-          description: '',
-          work_record_enabled: false,
-          archived: false,
-        },
-        projects: [],
-        message: '',
-        error: '',
-      },
-    };
-    const seriesView = renderWithMockFetch(
-      <SeriesDetailPage />,
-      seriesPage,
-      '/series/series_01',
-      (_url, fields) =>
-        Response.json({
-          ...seriesPage,
-          data: {
-            ...seriesPage.data,
-            series: {
-              ...(seriesPage.data.series as Record<string, unknown>),
-              work_record_enabled: fields.work_record_enabled === 'true',
-            },
-            message: 'Saved series “Weekly Study”.',
-          },
-        }),
-    );
-    const checkbox = screen.getByLabelText(
-      'Enable Project work record by default for projects in this Series',
-    );
-    expect(checkbox).not.toBeChecked();
-    fireEvent.click(checkbox);
-    fireEvent.click(screen.getByRole('button', { name: 'Save series details' }));
-    await waitFor(() =>
-      expect(screen.getByRole('status')).toHaveTextContent('Saved series “Weekly Study”.'),
-    );
-    expect(seriesView.requests[0].fields.work_record_enabled).toBe('true');
   });
 
   it('distinguishes non-manual user_attested entries and handles duplicate tampered entry IDs', () => {

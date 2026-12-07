@@ -103,13 +103,12 @@ function formatLabel(fmt: string): string {
 
 function sourceDescription(enabled: boolean, source: string): string {
   if (source === 'course_default') return 'On by default for Course projects';
-  if (source === 'series_default') return 'On by Series default';
   if (source === 'project') {
     return enabled
       ? 'Enabled explicitly for this project'
       : 'Paused for this project (existing entries retained)';
   }
-  return 'Off by default for standalone projects and Series without work records enabled';
+  return 'Off by default for standalone projects';
 }
 
 function actorLabel(actor: JsonObject): string {

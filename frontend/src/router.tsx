@@ -211,8 +211,9 @@ const admin =
   ) =>
   async () => ({ Component: (await import('./pages/AdminPages'))[name] });
 const projectsPages =
-  (name: 'ProjectsIndexPage' | 'CourseDetailPage' | 'SeriesDetailPage' | 'ProjectDetailPage') =>
-  async () => ({ Component: (await import('./pages/ProjectsPages'))[name] });
+  (name: 'ProjectsIndexPage' | 'CourseDetailPage' | 'ProjectDetailPage') => async () => ({
+    Component: (await import('./pages/ProjectsPages'))[name],
+  });
 export const router = createBrowserRouter([
   {
     element: <Layout />,
@@ -270,7 +271,6 @@ export const router = createBrowserRouter([
       { path: '/focus/:focusId/books', lazy: admin('FocusBooksPage') },
       { path: '/projects', lazy: projectsPages('ProjectsIndexPage') },
       { path: '/courses/:courseId', lazy: projectsPages('CourseDetailPage') },
-      { path: '/series/:seriesId', lazy: projectsPages('SeriesDetailPage') },
       { path: '/projects/:projectId', lazy: projectsPages('ProjectDetailPage') },
       {
         path: '/projects/:projectId/studio',

@@ -1,4 +1,4 @@
-"""CLI flows for `library course`, `library series`, `library project`, and `library usage --project`."""
+"""CLI flows for `library course`, `library project`, standalone work-record prompts, and `library usage --project`."""
 from __future__ import annotations
 
 import json
@@ -14,7 +14,7 @@ def _cmd(root, *args):
     return run(parser().parse_args(['--root', str(root), *args]))
 
 
-def test_cli_course_series_project_lifecycle_and_reading_list(tmp_path):
+def test_cli_course_and_project_lifecycle_and_reading_list(tmp_path):
     root = tmp_path / 'books'
     root.mkdir()
     policy_file = tmp_path / 'syllabus-policy.txt'
@@ -59,16 +59,14 @@ def test_cli_course_series_project_lifecycle_and_reading_list(tmp_path):
     removed = _cmd(root, 'course', 'reading-remove', course['id'], '--reading-id', reading_id)
     assert removed['course']['reading_count'] == 1
 
-    series = _cmd(root, 'series', 'create', '--title', 'Parish Study', '--description', 'Weekly sessions')
-    _cmd(root, 'series', 'rename', series['id'], '--title', 'Parish Study Series')
-    assert _cmd(root, 'series', 'list')[0]['title'] == 'Parish Study Series'
-
     p_course = _cmd(root, 'project', 'create', '--title', 'Paper One', '--course', course['id'])
-    p_series = _cmd(root, 'project', 'create', '--title', 'Lesson One', '--series', series['id'])
     p_alone = _cmd(root, 'project', 'create', '--title', 'Standalone Note')
+    assert p_course['work_record_enabled'] is True
+    assert p_course['work_record_source'] == 'course_default'
+    assert p_alone['work_record_enabled'] is False
+    assert p_alone['work_record_source'] == 'default'
 
     assert [p['id'] for p in _cmd(root, 'project', 'list', '--course', course['id'])] == [p_course['id']]
-    assert [p['id'] for p in _cmd(root, 'project', 'list', '--series', series['id'])] == [p_series['id']]
     assert [p['id'] for p in _cmd(root, 'project', 'list', '--standalone')] == [p_alone['id']]
 
     _cmd(root, 'project', 'rename', p_course['id'], '--title', 'Paper One (Revised)')
@@ -86,9 +84,68 @@ def test_cli_course_series_project_lifecycle_and_reading_list(tmp_path):
     assert _cmd(root, 'course', 'list') == []
     assert len(_cmd(root, 'course', 'list', '--include-archived')) == 1
 
-    _cmd(root, 'series', 'archive', series['id'])
-    assert _cmd(root, 'series', 'list') == []
-    assert len(_cmd(root, 'series', 'list', '--include-archived')) == 1
+    # Series command and --series flag no longer exist in the CLI.
+    with pytest.raises(SystemExit) as series_exc:
+        parser().parse_args(['--root', str(root), 'series', 'list'])
+    assert series_exc.value.code != 0
+    with pytest.raises(SystemExit) as flag_exc:
+        parser().parse_args(['--root', str(root), 'project', 'create', '--title', 'Old', '--series', 'series_1'])
+    assert flag_exc.value.code != 0
+
+
+def test_cli_standalone_project_create_prompts_for_work_record_default_off(tmp_path, monkeypatch, capsys):
+    root = tmp_path / 'books'
+    root.mkdir()
+
+    class _FakeTTY:
+        def isatty(self) -> bool:
+            return True
+
+    monkeypatch.setattr(sys, 'stdin', _FakeTTY())
+
+    # Default Enter keeps work record off and prints the prompt + one-line jargon-free explanation on stderr (never stdout).
+    monkeypatch.setattr('builtins.input', lambda _p='': '')
+    default_off = _cmd(root, 'project', 'create', '--title', 'Workshop Default')
+    captured = capsys.readouterr()
+    assert captured.out == ''
+    assert 'Keep a work record for this project? [y/N]: ' in captured.err
+    assert 'dated record of your reading, notes, and AI assistance' in captured.err
+    assert default_off['work_record_enabled'] is False
+    assert default_off['work_record_source'] == 'default'
+    assert not (root / '.library' / 'work-records' / default_off['id']).exists()
+
+    # Answering yes turns the work record on explicitly.
+    monkeypatch.setattr('builtins.input', lambda _p='': 'y')
+    enabled = _cmd(root, 'project', 'create', '--title', 'Workshop Recorded')
+    captured_yes = capsys.readouterr()
+    assert captured_yes.out == ''
+    assert 'Keep a work record for this project? [y/N]: ' in captured_yes.err
+    assert enabled['work_record_enabled'] is True
+    assert enabled['work_record_source'] == 'project'
+    assert (root / '.library' / 'work-records' / enabled['id'] / 'entries.jsonl').is_file()
+
+    # Explicit flags (--work-record / --no-work-record) and --course or --json skip the prompt.
+    def _fail_if_prompted(_prompt: str) -> str:
+        raise AssertionError('Should not prompt when flag, --course, or --json is provided')
+
+    monkeypatch.setattr('builtins.input', _fail_if_prompted)
+    flagged_on = _cmd(root, 'project', 'create', '--title', 'Flagged On', '--work-record')
+    assert flagged_on['work_record_enabled'] is True
+    flagged_off = _cmd(root, 'project', 'create', '--title', 'Flagged Off', '--no-work-record')
+    assert flagged_off['work_record_enabled'] is False
+    json_standalone = _cmd(root, 'project', 'create', '--title', 'JSON Standalone', '--json')
+    assert json_standalone['work_record_enabled'] is False
+
+    course = _cmd(root, 'course', 'create', '--term', 'Spring 2027', '--title', 'Seminary Ethics')
+    course_proj = _cmd(root, 'project', 'create', '--title', 'Course Paper', '--course', course['id'])
+    assert course_proj['work_record_enabled'] is True
+    assert course_proj['work_record_source'] == 'course_default'
+
+    # Invalid interactive answer fails cleanly without creating a project.
+    monkeypatch.setattr('builtins.input', lambda _p: 'maybe')
+    with pytest.raises(ValueError, match='Answer yes or no'):
+        _cmd(root, 'project', 'create', '--title', 'Invalid Answer')
+    assert all(p['title'] != 'Invalid Answer' for p in _cmd(root, 'project', 'list'))
 
 
 def test_cli_usage_records_and_filters_by_project_id(tmp_path):
@@ -484,10 +541,11 @@ def test_cli_course_show_with_holdings_respects_cleared_credits_and_legacy_extra
 def test_cli_main_json_outputs_and_clean_errors(tmp_path, monkeypatch, capsys):
     root = tmp_path / 'books'
     root.mkdir()
-    monkeypatch.setattr(sys, 'argv', ['library', '--root', str(root), 'series', 'create', '--title', 'Reading Group', '--json'])
+    monkeypatch.setattr(sys, 'argv', ['library', '--root', str(root), 'project', 'create', '--title', 'Reading Group', '--json'])
     assert main() == 0
     created = json.loads(capsys.readouterr().out)
     assert created['title'] == 'Reading Group'
+    assert created['work_record_enabled'] is False
 
     monkeypatch.setattr(sys, 'argv', ['library', '--root', str(root), 'course', 'show', 'course_missing', '--json'])
     assert main() == 1

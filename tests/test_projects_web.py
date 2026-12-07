@@ -1,4 +1,4 @@
-"""Web and typed UI API contracts for Courses, Series, Projects, and project-linked usage."""
+"""Web and typed UI API contracts for Courses, Projects, Series removal, and project-linked usage."""
 from __future__ import annotations
 
 import json
@@ -41,12 +41,19 @@ def project_client(tmp_path):
         yield client, lib, work_id, unit_id, hit
 
 
-def test_courses_series_projects_web_ui_lifecycle_and_csrf(project_client):
+def test_courses_and_projects_web_ui_lifecycle_and_csrf(project_client):
     client, lib, _, _, _ = project_client
 
     # Initial read-only index returns empty lists without writing private state.
     index = page_data(client.get('/api/ui/projects'), 'projects')
-    assert index['courses'] == [] and index['series'] == [] and index['projects'] == []
+    assert index['courses'] == [] and index['projects'] == []
+    assert 'series' not in index and 'active_series' not in index
+
+    # Series routes are removed.
+    assert client.get('/api/series').status_code == 404
+    assert client.get('/api/series/series_1').status_code == 404
+    assert client.get('/api/ui/series/series_1').status_code == 404
+    assert action(client, '/series', {'title': 'Removed'}).status_code == 404
 
     # Missing CSRF token is rejected with 403.
     unauth = client.post('/api/ui/courses', json={'fields': {'term': 'Spring 2027', 'title': 'No Token'}}, headers={'Origin': ORIGIN})
@@ -96,24 +103,45 @@ def test_courses_series_projects_web_ui_lifecycle_and_csrf(project_client):
     assert after_edit['course']['reading_list'][0]['requirement'] == 'recommended'
     assert after_edit['course']['reading_list'][0]['edition'] == '3rd ed.'
 
-    # Create Series and Projects (course, series, standalone).
-    series_index = page_data(
-        action(client, '/series', {'title': 'Weekly Study', 'description': 'No syllabus here'}),
-        'projects',
-    )
-    series_id = series_index['series'][0]['id']
-    series_view = page_data(client.get(f'/api/ui/series/{series_id}'), 'series')
-    assert series_view['series']['title'] == 'Weekly Study'
-
+    # Create Projects (course default-on, standalone default-off, standalone explicitly on).
     proj_index = page_data(
         action(client, '/projects', {'title': 'Midterm Essay', 'parent': f'course:{course_id}'}),
         'projects',
     )
     course_project = next(p for p in proj_index['projects'] if p['title'] == 'Midterm Essay')
     assert course_project['parent_type'] == 'course' and course_project['parent_id'] == course_id
+    assert course_project['work_record_enabled'] is True
 
-    page_data(action(client, '/projects', {'title': 'Week 1 Lesson', 'parent': f'series:{series_id}'}), 'projects')
-    page_data(action(client, '/projects', {'title': 'Standalone Draft', 'parent': 'standalone'}), 'projects')
+    standalone_off_index = page_data(
+        action(client, '/projects', {'title': 'Standalone Draft', 'parent': 'standalone'}),
+        'projects',
+    )
+    standalone_off = next(p for p in standalone_off_index['projects'] if p['title'] == 'Standalone Draft')
+    assert standalone_off['parent_type'] is None
+    assert standalone_off['work_record_enabled'] is False
+
+    standalone_on_index = page_data(
+        action(client, '/projects', {
+            'title': 'Workshop Recorded',
+            'parent': 'standalone',
+            'work_record_enabled': 'true',
+        }),
+        'projects',
+    )
+    standalone_on = next(p for p in standalone_on_index['projects'] if p['title'] == 'Workshop Recorded')
+    assert standalone_on['parent_type'] is None
+    assert standalone_on['work_record_enabled'] is True
+
+    # Series parent assignment and retired series_id API filter fail closed with 400.
+    bad_series_parent = action(client, '/projects', {'title': 'Legacy Attempt', 'parent': 'series:series_1'})
+    assert bad_series_parent.status_code == 400
+    bad_series_field = action(client, '/projects', {'title': 'Legacy Attempt 2', 'series_id': 'series_1'})
+    assert bad_series_field.status_code == 400
+    bad_series_query = client.get('/api/projects?series_id=series_1')
+    assert bad_series_query.status_code == 400
+    assert 'series filtering has been removed' in bad_series_query.json()['error'].lower()
+    bad_empty_series_query = client.get('/api/projects?series_id=')
+    assert bad_empty_series_query.status_code == 400
 
     # Inline rename from index returns projects page with announcement.
     renamed_index = page_data(
@@ -127,18 +155,19 @@ def test_courses_series_projects_web_ui_lifecycle_and_csrf(project_client):
     bad_return = action(client, f'/courses/{course_id}/archive', {'return_to': 'https://evil.example'})
     assert bad_return.status_code == 400
 
-    # Archive and restore from index and detail pages.
+    # Archive and restore a project from index and detail pages.
     archived_index = page_data(
-        action(client, f'/series/{series_id}/archive', {'return_to': 'index', 'show_archived': 'false'}),
+        action(client, f"/projects/{standalone_off['id']}/archive", {'return_to': 'index', 'show_archived': 'false'}),
         'projects',
     )
-    assert 'Archived series' in archived_index['message']
-    assert archived_index['series'] == []
+    assert 'Archived project' in archived_index['message']
+    assert standalone_off['id'] not in [p['id'] for p in archived_index['projects']]
     with_archived = page_data(client.get('/api/ui/projects?archived=true'), 'projects')
-    assert len(with_archived['series']) == 1 and with_archived['series'][0]['archived'] is True
+    archived_item = next(p for p in with_archived['projects'] if p['id'] == standalone_off['id'])
+    assert archived_item['archived'] is True
 
-    restored_series = page_data(action(client, f'/series/{series_id}/unarchive', {}), 'series')
-    assert restored_series['series']['archived'] is False
+    restored_proj = page_data(action(client, f"/projects/{standalone_off['id']}/unarchive", {}), 'project')
+    assert restored_proj['project']['archived'] is False
 
     # Remove reading entry.
     after_remove = page_data(action(client, f'/courses/{course_id}/readings/{reading_id}/remove', {}), 'course')
@@ -151,9 +180,32 @@ def test_courses_series_projects_web_ui_lifecycle_and_csrf(project_client):
     with_holdings_resp = client.get(f'/api/courses/{course_id}?with_holdings=true')
     assert with_holdings_resp.status_code == 200
     assert with_holdings_resp.json()['holdings']['read_only'] is True
-    assert client.get('/api/series').json()[0]['id'] == series_id
     assert len(client.get('/api/projects').json()) == 3
     assert client.get('/api/courses/course_missing').status_code == 404
+
+
+def test_legacy_series_store_opens_cleanly_over_http_without_mutating_on_get(project_client):
+    from test_projects import _seed_legacy_series_store
+
+    client, lib, _, _, _ = project_client
+    ids = _seed_legacy_series_store(lib)
+    store_path = lib.state / 'projects.json'
+    raw_before = store_path.read_bytes()
+
+    index = page_data(client.get('/api/ui/projects'), 'projects')
+    assert store_path.read_bytes() == raw_before
+    assert 'series' not in index
+    proj = next(p for p in index['projects'] if p['id'] == ids['inherited_on'])
+    assert proj['parent_type'] is None
+    assert proj['work_record_enabled'] is True
+    assert 'Formerly in series: Weekly Study' in proj['description']
+
+    detail = page_data(client.get(f"/api/ui/projects/{ids['inherited_on']}"), 'project')
+    assert store_path.read_bytes() == raw_before
+    assert detail['project']['parent_type'] is None
+    assert detail['project']['work_record_enabled'] is True
+    assert detail['work_record']['verification']['valid'] is True
+    assert 'Formerly in series: Weekly Study' in detail['project']['description']
 
 
 def test_usage_routes_record_project_identity_and_preserve_legacy_history(project_client):
@@ -250,7 +302,7 @@ def test_direct_browser_loads_of_project_routes_serve_spa_shell(tmp_path):
     (bundle / 'assets' / 'app.js').write_text('export const ok = true;', encoding='utf-8')
     lib = Library(tmp_path / 'books')
     with TestClient(create_app(lib, enable_intake_worker=False, frontend_dir=bundle), base_url=ORIGIN) as client:
-        for path in ['/projects', '/courses/course_1', '/series/series_1', '/projects/project_1']:
+        for path in ['/projects', '/courses/course_1', '/projects/project_1']:
             response = client.get(path)
             assert response.status_code == 200, path
             assert '<div id="root"></div>' in response.text

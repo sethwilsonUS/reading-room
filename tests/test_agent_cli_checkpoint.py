@@ -1727,7 +1727,7 @@ def test_usage_record_and_list_resolve_target_scope_and_filter_by_library_projec
     assert 'UNRELATED_PROJECT_B_TEXT' not in json.dumps(listed_a)
 
 
-def test_author_only_governance_guards_block_series_policy_paid_and_intake_in_agent_mode(
+def test_author_only_governance_guards_block_policy_paid_and_intake_in_agent_mode(
     synth_library, monkeypatch, capsys
 ):
     root = synth_library['root']
@@ -1737,7 +1737,6 @@ def test_author_only_governance_guards_block_series_policy_paid_and_intake_in_ag
         title='Policy Course',
         ai_policy='Keep original syllabus policy intact.',
     )
-    series = lib.create_series(title='Weekly Study', work_record_enabled=True)
     project = lib.create_project(
         title='Policy Paper',
         course_id=course['id'],
@@ -1747,7 +1746,7 @@ def test_author_only_governance_guards_block_series_policy_paid_and_intake_in_ag
 
     book_file = next((root / 'Clara Vance - Harbor Lantern Manual').glob('*.epub'))
     forbidden_commands = [
-        ['series', 'update', series['id'], '--no-work-record'],
+        ['project', 'update', project['id'], '--no-work-record'],
         ['course', 'update', course['id'], '--ai-policy', ''],
         ['project', 'update', project['id'], '--ai-policy', ''],
         ['budget', 'configure', '--accept-budget'],
@@ -1762,8 +1761,8 @@ def test_author_only_governance_guards_block_series_policy_paid_and_intake_in_ag
         assert res['code'] == 'policy_refused', f'Expected policy_refused for {argv}, got {res}'
         assert res['policy_refusal']['override_allowed'] is False
 
-    # Verify zero mutations occurred on series, course, project, or paid settings.
-    assert lib.series(series['id'])['work_record_enabled'] is True
+    # Verify zero mutations occurred on course, project, or paid settings.
+    assert lib.project(project['id'])['work_record_enabled'] is True
     assert lib.course(course['id'])['ai_policy'] == 'Keep original syllabus policy intact.'
     assert lib.project(project['id'])['ai_policy'] == 'Keep project policy note intact.'
     cfg_path = lib.state / 'config.json'
@@ -1945,7 +1944,6 @@ def test_author_only_verification_and_governance_guards_in_agent_mode(
         ['work-record', 'add-entry', pid, '--type', 'author_note', '--summary', 'Forged note'],
         ['project', 'create', '--title', 'Unrestricted Shadow Project', '--no-work-record'],
         ['course', 'create', '--term', 'Fall 2027', '--title', 'Shadow Course'],
-        ['series', 'create', '--title', 'Shadow Series'],
         ['usage', 'import', str(root / 'missing.jsonl')],
         ['focus', 'set', 'test-focus', '--value', '{}'],
         ['taxonomy', 'set', 'test-term', '--value', '{}'],
@@ -2366,7 +2364,6 @@ def test_annotate_correction_and_project_cli_author_only_guards_and_no_file_read
         reading_list=[{'title': 'Required Handbook', 'author': 'A. Author', 'requirement': 'required'}],
     )
     reading_id = course['reading_list'][0]['id']
-    series = lib.create_series(title='Seminar Series')
     proj = lib.create_project(title='Guardrails Paper', course_id=course['id'])
     agent_env = {'LIBRARY_AGENT_NAME': 'Codex'}
 
@@ -2446,15 +2443,13 @@ def test_annotate_correction_and_project_cli_author_only_guards_and_no_file_read
         assert err_oracle['policy_refusal']['rule'] == 'author_only_governance'
         assert 'existing readable file' not in err_oracle['error']
 
-    # 4. All course/series/project mutations (including rename, title/description, reading-list) are author-only.
+    # 4. All course and project mutations (including rename, title/description, reading-list) are author-only.
     for argv in (
         ['course', 'rename', course['id'], '--title', 'Renamed Course'],
         ['course', 'update', course['id'], '--title', 'Updated Course'],
         ['course', 'reading-add', course['id'], '--title', 'Extra Reading'],
         ['course', 'reading-update', course['id'], '--reading-id', reading_id, '--title', 'Edited Reading'],
         ['course', 'reading-remove', course['id'], '--reading-id', reading_id],
-        ['series', 'rename', series['id'], '--title', 'Renamed Series'],
-        ['series', 'update', series['id'], '--title', 'Updated Series'],
         ['project', 'rename', proj['id'], '--title', 'Renamed Project'],
         ['project', 'update', proj['id'], '--title', 'Updated Project'],
     ):

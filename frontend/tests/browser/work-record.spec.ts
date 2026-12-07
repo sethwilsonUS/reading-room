@@ -211,10 +211,13 @@ test('project work record defaults, manual AI entry, verification, exports, and 
   ).toBe(true);
   await exportPage.close();
 
-  // 7. Standalone project starts OFF and can be enabled; Series toggle propagates default ON.
+  // 7. Standalone project starts OFF by default and can be enabled; opting in during creation starts ON.
   await page.goto('/projects');
   await page.getByRole('button', { name: 'Create a project', exact: true }).click();
   await page.getByLabel('Project title', { exact: true }).fill('Standalone Study');
+  await expect(
+    page.getByRole('checkbox', { name: 'Keep a work record for this project?', exact: true }),
+  ).not.toBeChecked();
   await page.getByRole('button', { name: 'Create project', exact: true }).click();
   await page.getByRole('link', { name: 'Standalone Study', exact: true }).click();
   await expect(page.locator('.work-record-section')).toContainText('Recording off');
@@ -228,20 +231,17 @@ test('project work record defaults, manual AI entry, verification, exports, and 
   await expect(page.locator('.work-record-entry')).toHaveCount(2);
 
   await page.goto('/projects');
-  await page.getByRole('button', { name: 'Create a series', exact: true }).click();
-  await page.getByLabel('Series title', { exact: true }).fill('Recorded Lessons');
+  await page.getByRole('button', { name: 'Create a project', exact: true }).click();
+  await page.getByLabel('Project title', { exact: true }).fill('Recorded Standalone');
   await page
-    .getByLabel('Enable Project work record by default for projects in this Series', {
-      exact: true,
-    })
+    .getByRole('checkbox', { name: 'Keep a work record for this project?', exact: true })
     .check();
-  await page.getByRole('button', { name: 'Create series', exact: true }).click();
-  await page.getByRole('link', { name: 'Recorded Lessons', exact: true }).click();
-  await page.getByLabel('Project title', { exact: true }).fill('Lesson One');
   await page.getByRole('button', { name: 'Create project', exact: true }).click();
-  await page.getByRole('link', { name: 'Lesson One', exact: true }).click();
+  await page.getByRole('link', { name: 'Recorded Standalone', exact: true }).click();
   await expect(page.locator('.work-record-section')).toContainText('Recording on');
-  await expect(page.locator('.work-record-section')).toContainText('On by Series default');
+  await expect(page.locator('.work-record-section')).toContainText(
+    'Enabled explicitly for this project',
+  );
 });
 
 test('explicit mark-as-read, selections, verifications, and notes capture author work only for enabled projects', async ({

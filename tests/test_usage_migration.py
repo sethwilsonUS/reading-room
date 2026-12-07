@@ -104,7 +104,7 @@ def test_read_only_status_and_dry_run_proposal_do_not_mutate_library_state(tmp_p
     assert plan['source_snapshot']['unmigrated_events'] == 26
     by_label = {m['legacy_label']: m for m in plan['mappings']}
 
-    # All six 2026-03-14 Harbor Journal variants collapse into one Series + one dated Project.
+    # All six 2026-03-14 Harbor Journal variants collapse into one standalone dated Project.
     for variant in (
         'harbor-journal:2026-03-14',
         'harbor-journal:2026-03-14-notes',
@@ -115,34 +115,36 @@ def test_read_only_status_and_dry_run_proposal_do_not_mutate_library_state(tmp_p
     ):
         entry = by_label[variant]
         assert entry['action'] == 'map'
-        assert entry['target']['parent_type'] == 'series'
-        assert entry['target']['series_title'] == 'Harbor Journal'
+        assert entry['target']['parent_type'] == 'standalone'
+        assert 'series_id' not in entry['target']
+        assert 'series_title' not in entry['target']
         assert entry['target']['project_title'] == 'Harbor Journal — 2026-03-14'
         assert entry['target']['project_date'] == '2026-03-14'
 
     # Path through transparent `lessons/` and destination-only label both match Harbor Journal 2026-03-21.
     for variant in ('/tmp/work/harbor-journal/lessons/2026-03-21-reading', 'harbor-journal:2026-03-21'):
-        assert by_label[variant]['target']['series_title'] == 'Harbor Journal'
+        assert by_label[variant]['target']['parent_type'] == 'standalone'
         assert by_label[variant]['target']['project_title'] == 'Harbor Journal — 2026-03-21'
     assert by_label['harbor-journal:2026-03-21']['label_fields'] == ['destination']
 
-    # Date-prefixed variant and `/Users/<username>/dev/harbor-journal/...` both cluster under Harbor Journal.
-    assert by_label['2026-03-28-harbor-journal']['target']['series_title'] == 'Harbor Journal'
+    # Date-prefixed variant and `/Users/<username>/dev/harbor-journal/...` both map to standalone dated projects.
+    assert by_label['2026-03-28-harbor-journal']['target']['parent_type'] == 'standalone'
     assert by_label['2026-03-28-harbor-journal']['target']['project_title'] == 'Harbor Journal — 2026-03-28'
-    assert by_label['/Users/sampleuser/dev/harbor-journal/2026-04-04-draft']['target']['series_title'] == 'Harbor Journal'
+    assert by_label['/Users/sampleuser/dev/harbor-journal/2026-04-04-draft']['target']['parent_type'] == 'standalone'
     assert by_label['/Users/sampleuser/dev/harbor-journal/2026-04-04-draft']['target']['project_title'] == 'Harbor Journal — 2026-04-04'
 
-    # Bare series label joins Harbor Journal as general project flagged for review.
+    # Bare recurring stem label becomes a general standalone project flagged for review.
     bare_hj = by_label['harbor-journal']
-    assert bare_hj['target']['series_title'] == 'Harbor Journal'
+    assert bare_hj['target']['parent_type'] == 'standalone'
     assert bare_hj['target']['project_title'] == 'Harbor Journal (general)'
     assert bare_hj['confidence'] == 'needs_review'
 
-    # Mixed-case acronym ARC clusters `ARC`, `arc:session-1`, and `arc-year-2` under Series "ARC".
-    assert by_label['ARC']['target']['series_title'] == 'ARC'
-    assert by_label['arc:session-1']['target']['series_title'] == 'ARC'
+    # Mixed-case acronym ARC formats `ARC`, `arc:session-1`, and `arc-year-2` consistently as standalone projects.
+    assert by_label['ARC']['target']['parent_type'] == 'standalone'
+    assert by_label['ARC']['target']['project_title'] == 'ARC (general)'
+    assert by_label['arc:session-1']['target']['parent_type'] == 'standalone'
     assert by_label['arc:session-1']['target']['project_title'] == 'ARC — Session 1'
-    assert by_label['arc-year-2']['target']['series_title'] == 'ARC'
+    assert by_label['arc-year-2']['target']['parent_type'] == 'standalone'
     assert by_label['arc-year-2']['target']['project_title'] == 'ARC — Year 2'
 
     # Delimiter boundary check: `art` does NOT swallow `article-review`.
@@ -155,7 +157,7 @@ def test_read_only_status_and_dry_run_proposal_do_not_mutate_library_state(tmp_p
     assert by_label['seminar-fall']['target']['parent_type'] == 'standalone'
     assert by_label['seminar-fall']['target']['project_title'] == 'Seminar Fall'
 
-    # `/Users/sampleuser/2026-04-11` NEVER invents a series named after the username.
+    # `/Users/sampleuser/2026-04-11` NEVER invents a project prefix named after the username.
     home_dated = by_label['/Users/sampleuser/2026-04-11']
     assert home_dated['target']['parent_type'] == 'standalone'
     assert home_dated['target']['project_title'] == '2026-04-11'
@@ -163,7 +165,8 @@ def test_read_only_status_and_dry_run_proposal_do_not_mutate_library_state(tmp_p
 
     # Generic transparent parent folder `lessons/` flags for review.
     generic_path = by_label['/tmp/work/lessons/2026-04-18-generic']
-    assert generic_path['target']['series_title'] == 'Lessons'
+    assert generic_path['target']['parent_type'] == 'standalone'
+    assert generic_path['target']['project_title'] == 'Lessons — 2026-04-18'
     assert generic_path['confidence'] == 'needs_review'
 
     # Isolated date-prefixed label becomes standalone dated project.
@@ -192,14 +195,13 @@ def test_read_only_status_and_dry_run_proposal_do_not_mutate_library_state(tmp_p
 
 def test_configurable_rules_and_existing_projects_reuse(tmp_path):
     lib = Library(tmp_path / 'books')
-    existing_series = lib.create_series(title='Harbor Journal')
-    existing_project = lib.create_project(title='Harbor Journal — 2026-03-14', series_id=existing_series['id'])
-    archived_series = lib.create_series(title='Old Circle')
-    lib.archive_series(archived_series['id'])
+    existing_project = lib.create_project(title='Harbor Journal — 2026-03-14')
+    archived_project = lib.create_project(title='Old Circle — Week 1')
+    lib.archive_project(archived_project['id'])
 
     _seed_events(lib, [
         {'id': 'r1', 'kind': 'used', 'project': 'hj:2026-03-14', 'evidence': 'Alias to existing project'},
-        {'id': 'r2', 'kind': 'used', 'project': 'hj:2026-03-21', 'evidence': 'Alias to existing series'},
+        {'id': 'r2', 'kind': 'used', 'project': 'hj:2026-03-21', 'evidence': 'Alias to new standalone project'},
         {'id': 'r3', 'kind': 'inspected', 'project': 'scratch-note', 'evidence': 'Rule unassigned'},
         {'id': 'r4', 'kind': 'inspected', 'project': 'solo-essay', 'evidence': 'Rule standalone'},
         {'id': 'r5', 'kind': 'inspected', 'project': 'old-circle:week-1', 'evidence': 'Collides with archived'},
@@ -218,23 +220,24 @@ def test_configurable_rules_and_existing_projects_reuse(tmp_path):
     plan = json.loads(Path(proposal['plan_path']).read_text(encoding='utf-8'))
     by_label = {m['legacy_label']: m for m in plan['mappings']}
 
-    assert by_label['hj:2026-03-14']['target']['series_id'] == existing_series['id']
+    assert by_label['hj:2026-03-14']['target']['parent_type'] == 'standalone'
     assert by_label['hj:2026-03-14']['target']['project_id'] == existing_project['id']
-    assert by_label['hj:2026-03-21']['target']['series_id'] == existing_series['id']
+    assert by_label['hj:2026-03-21']['target']['parent_type'] == 'standalone'
     assert by_label['hj:2026-03-21']['target']['project_id'] is None
+    assert by_label['hj:2026-03-21']['target']['project_title'] == 'Harbor Journal — 2026-03-21'
     assert by_label['scratch-note']['action'] == 'unassigned'
     assert by_label['solo-essay']['target']['parent_type'] == 'standalone'
-    assert by_label['old-circle:week-1']['target']['series_id'] is None
-    assert 'archived Series' in by_label['old-circle:week-1']['review_note']
-    assert by_label['/vault/custom-bucket/harbor-journal/2026-03-28']['target']['series_id'] == existing_series['id']
+    assert by_label['old-circle:week-1']['target']['project_id'] is None
+    assert 'archived Project' in by_label['old-circle:week-1']['review_note']
+    assert by_label['/vault/custom-bucket/harbor-journal/2026-03-28']['target']['project_title'] == 'Harbor Journal — 2026-03-28'
 
-    # Applying reuses existing series and project without duplicating them.
+    # Applying reuses existing project without duplicating it and writes zero Series records.
     applied = lib.apply_usage_migration(proposal['plan_relative_path'], confirm=True, confirmed_by='Reviewer')
     assert applied['applied'] is True
-    assert existing_series['id'] in applied['receipt']['reused_series_ids']
     assert existing_project['id'] in applied['receipt']['reused_project_ids']
-    assert len([s for s in lib.list_series() if s['title'] == 'Harbor Journal']) == 1
-    assert len([p for p in lib.list_projects(series_id=existing_series['id']) if p['title'] == 'Harbor Journal — 2026-03-14']) == 1
+    assert len([p for p in lib.list_projects() if p['title'] == 'Harbor Journal — 2026-03-14']) == 1
+    persisted_store = json.loads((lib.state / PROJECTS_STORE_FILENAME).read_text(encoding='utf-8'))
+    assert 'series' not in persisted_store
 
 
 def test_confirmation_gate_hand_edits_coverage_fidelity_idempotency_and_rollback(tmp_path):
@@ -269,18 +272,15 @@ def test_confirmation_gate_hand_edits_coverage_fidelity_idempotency_and_rollback
     assert (lib.state / USAGE_FILENAME).read_bytes() == usage_before_bytes
     assert (lib.state / PROJECTS_STORE_FILENAME).read_bytes() == projects_before_bytes
 
-    # Hand-edit the plan: rename series, route `ethics-prep` into the existing Course, mark `scratch-pad` unassigned.
+    # Hand-edit the plan: customize project title, route `ethics-prep` into the existing Course, mark `scratch-pad` unassigned.
     plan_data = json.loads(plan_path.read_text(encoding='utf-8'))
     for entry in plan_data['mappings']:
         if entry['legacy_label'] in ('harbor-journal:2026-03-14', '/tmp/work/harbor-journal/2026-03-14-notes'):
-            entry['target']['series_title'] = 'The Harbor Journal'
             entry['target']['project_title'] = 'The Harbor Journal — 2026-03-14'
         elif entry['legacy_label'] == 'ethics-prep':
             entry['target'] = {
                 'parent_type': 'course',
                 'course_id': course['id'],
-                'series_id': None,
-                'series_title': None,
                 'project_id': None,
                 'project_title': 'Ethics Preparation',
                 'project_date': None,
@@ -367,7 +367,8 @@ def test_confirmation_gate_hand_edits_coverage_fidelity_idempotency_and_rollback
     hj_project_id = by_id['use_old_1']['project_id']
     hj_events = lib.usage(limit=50, project_id=hj_project_id)
     assert len(hj_events) == 3
-    assert all(e['project_summary']['parent_title'] == 'The Harbor Journal' for e in hj_events)
+    assert all(e['project_summary']['parent_type'] is None for e in hj_events)
+    assert all(e['project_summary']['title'] == 'The Harbor Journal — 2026-03-14' for e in hj_events)
     lib.rename_project(hj_project_id, 'Harbor Journal Session 1')
     assert all(
         e['project_summary']['title'] == 'Harbor Journal Session 1'
@@ -517,11 +518,17 @@ def test_strict_validation_rejects_corrupt_plans_bad_dates_paths_and_symlinks(tm
         lib.propose_usage_migration(out='blocked-plan.json')
     blocking_md_dir.rmdir()
 
-    # Conflicting course + series dual parent
+    # Conflicting course + legacy series dual parent (and standalone + course_id mismatch)
     def _dual_parent(d):
+        d['mappings'][0]['target']['parent_type'] = 'series'
         d['mappings'][0]['target']['course_id'] = course['id']
     with pytest.raises(ValueError, match='both a course and a series'):
         lib.validate_usage_migration(_write_mutated(_dual_parent))
+
+    def _standalone_with_course(d):
+        d['mappings'][0]['target']['course_id'] = course['id']
+    with pytest.raises(ValueError, match='standalone.*cannot set course_id'):
+        lib.validate_usage_migration(_write_mutated(_standalone_with_course))
 
     # Archived target project & unknown target project
     def _archived_target(d):
@@ -710,7 +717,7 @@ def test_cli_end_to_end_durability_and_usage_import_compatibility(tmp_path, monk
     all_usage = lib.usage(limit=50)
     assert len(all_usage) == 3
     assert all(e.get('project_id') for e in all_usage)
-    assert all(e['project_summary']['parent_title'] == 'Harbor Journal' for e in all_usage)
+    assert all(e['project_summary']['parent_type'] is None for e in all_usage)
     assert all(e['project_summary']['title'] == 'Harbor Journal — 2026-03-14' for e in all_usage)
 
     # Full rebuild and storage compaction preserve migrated records, confirmation receipts, and backups.
@@ -758,7 +765,7 @@ def test_case_drifted_titles_and_punctuation_path_segments_propose_cleanly(tmp_p
     # Punctuation-only path leaf degrades cleanly to unassigned; punctuation-only intermediate segment is skipped.
     assert by_label['/tmp/work/---']['action'] == 'unassigned'
     assert by_label['/tmp/work/---']['confidence'] == 'needs_review'
-    assert by_label['/tmp/work/harbor-journal/---/2026-03-14']['target']['series_title'] == 'Harbor Journal'
+    assert by_label['/tmp/work/harbor-journal/---/2026-03-14']['target']['parent_type'] == 'standalone'
     assert by_label['/tmp/work/harbor-journal/---/2026-03-14']['target']['project_title'] == 'Harbor Journal — 2026-03-14'
 
     # Applying succeeds cleanly and merges each case-drifted pair onto the exact same Project ID.
@@ -773,7 +780,7 @@ def test_case_drifted_titles_and_punctuation_path_segments_propose_cleanly(tmp_p
 
 
 def test_series_aliases_on_fresh_library_and_alias_prefix_clustering(tmp_path):
-    # (a) Alias title beats ALL-CAPS surface forms on a fresh library (no pre-existing Series).
+    # (a) Alias title beats ALL-CAPS surface forms on a fresh library and maps to standalone projects.
     lib_a = Library(tmp_path / 'books_a')
     _seed_events(lib_a, [
         {'id': 'a1', 'kind': 'used', 'project': 'hj:2026-03-14', 'evidence': 'Alias'},
@@ -784,9 +791,10 @@ def test_series_aliases_on_fresh_library_and_alias_prefix_clustering(tmp_path):
     prop_a = lib_a.propose_usage_migration(rules={'series_aliases': {'hj': 'Harbor-Journal'}})
     plan_a = json.loads(Path(prop_a['plan_path']).read_text(encoding='utf-8'))
     for entry in plan_a['mappings']:
-        assert entry['target']['series_title'] == 'Harbor-Journal'
+        assert entry['target']['parent_type'] == 'standalone'
+        assert entry['target']['project_title'].startswith('Harbor-Journal — ')
 
-    # (b) Alias keys cluster bare, hyphen-prefixed, dated-suffix, and dated-prefix variants.
+    # (b) Alias keys cluster bare, hyphen-prefixed, dated-suffix, and dated-prefix variants as standalone projects.
     lib_b = Library(tmp_path / 'books_b')
     _seed_events(lib_b, [
         {'id': 'b1', 'kind': 'used', 'project': 'hj:2026-03-14', 'evidence': 'Colon date'},
@@ -798,11 +806,9 @@ def test_series_aliases_on_fresh_library_and_alias_prefix_clustering(tmp_path):
     plan_b = json.loads(Path(prop_b['plan_path']).read_text(encoding='utf-8'))
     by_label = {m['legacy_label']: m for m in plan_b['mappings']}
     for variant in ('hj:2026-03-14', 'hj-notes-2026-03-14', '2026-03-14-hj-outline'):
-        assert by_label[variant]['target']['parent_type'] == 'series'
-        assert by_label[variant]['target']['series_title'] == 'The Harbor Journal'
+        assert by_label[variant]['target']['parent_type'] == 'standalone'
         assert by_label[variant]['target']['project_title'] == 'The Harbor Journal — 2026-03-14'
-    assert by_label['hj-year-2']['target']['parent_type'] == 'series'
-    assert by_label['hj-year-2']['target']['series_title'] == 'The Harbor Journal'
+    assert by_label['hj-year-2']['target']['parent_type'] == 'standalone'
     assert by_label['hj-year-2']['target']['project_title'] == 'The Harbor Journal — Year 2'
 
     # Conflicting canonical titles in series_aliases are rejected explicitly.
@@ -877,7 +883,7 @@ def test_rollback_to_earlier_backup_invalidates_later_applies_and_external_resto
 
 def test_split_existing_series_casing_and_partial_write_revert_status(tmp_path, monkeypatch):
     lib = Library(tmp_path / 'books')
-    existing_series = lib.create_series(title='Harbor Journal')
+    lib.create_project(title='Harbor Journal')
     _seed_events(lib, [
         {'id': 's1', 'kind': 'used', 'project': 'label-one', 'evidence': 'E1'},
         {'id': 's2', 'kind': 'used', 'project': 'label-two', 'evidence': 'E2'},
@@ -886,10 +892,11 @@ def test_split_existing_series_casing_and_partial_write_revert_status(tmp_path, 
     plan_path = Path(proposal['plan_path'])
     data = json.loads(plan_path.read_text(encoding='utf-8'))
     by_label = {m['legacy_label']: m for m in data['mappings']}
+    # Conflicting project capitalization under the same legacy series parent fails validation.
     by_label['label-one']['target'] = {
         'parent_type': 'series',
         'course_id': None,
-        'series_id': existing_series['id'],
+        'series_id': 'series_legacy_1',
         'series_title': 'Harbor Journal',
         'project_id': None,
         'project_title': 'Session 1',
@@ -898,7 +905,7 @@ def test_split_existing_series_casing_and_partial_write_revert_status(tmp_path, 
     by_label['label-two']['target'] = {
         'parent_type': 'series',
         'course_id': None,
-        'series_id': None,
+        'series_id': 'series_legacy_1',
         'series_title': 'Harbor Journal',
         'project_id': None,
         'project_title': 'SESSION 1',
@@ -980,7 +987,7 @@ def test_work_record_governance_flush_course_init_and_lock_ordering(tmp_path, mo
 
     lib = Library(tmp_path / 'books')
     course = lib.create_course(term='Spring 2027', title='Ethics Seminar')
-    enabled_series = lib.create_series(title='Tracked Series', work_record_enabled=True)
+    course_two = lib.create_course(term='Fall 2027', title='Church History')
     standalone = lib.create_project(title='Pending Toggle Project')
 
     # Stage an interrupted work_record_pending_event directly in projects.json (simulating crash mid-toggle).
@@ -998,7 +1005,7 @@ def test_work_record_governance_flush_course_init_and_lock_ordering(tmp_path, mo
 
     _seed_events(lib, [
         {'id': 'wr1', 'kind': 'used', 'project': 'ethics-paper', 'evidence': 'Course project event'},
-        {'id': 'wr2', 'kind': 'used', 'project': 'tracked-series:2026-03-14', 'evidence': 'Series project event'},
+        {'id': 'wr2', 'kind': 'used', 'project': 'history-paper', 'evidence': 'Second course project event'},
     ])
     proposal = lib.propose_usage_migration()
     plan_path = Path(proposal['plan_path'])
@@ -1008,10 +1015,16 @@ def test_work_record_governance_flush_course_init_and_lock_ordering(tmp_path, mo
             entry['target'] = {
                 'parent_type': 'course',
                 'course_id': course['id'],
-                'series_id': None,
-                'series_title': None,
                 'project_id': None,
                 'project_title': 'Ethics Essay',
+                'project_date': None,
+            }
+        elif entry['legacy_label'] == 'history-paper':
+            entry['target'] = {
+                'parent_type': 'course',
+                'course_id': course_two['id'],
+                'project_id': None,
+                'project_title': 'History Essay',
                 'project_date': None,
             }
     plan_path.write_text(json.dumps(plan, indent=2) + '\n', encoding='utf-8')
@@ -1372,7 +1385,7 @@ def test_crash_recovery_for_interrupted_apply_and_rollback(tmp_path, monkeypatch
 
     # --- Case 1b: Hard crash between projects.json and usage.jsonl when projects.json ALREADY existed before. ---
     lib1b = Library(tmp_path / 'books_crash_mid_apply_existing_store')
-    existing_s = lib1b.create_series(title='Preexisting Series')
+    existing_p = lib1b.create_project(title='Preexisting Project')
     _seed_events(lib1b, [
         {'id': 'cm1b', 'kind': 'used', 'project': 'harbor-journal:2026-03-14', 'evidence': 'E1'},
     ])
@@ -1390,11 +1403,10 @@ def test_crash_recovery_for_interrupted_apply_and_rollback(tmp_path, monkeypatch
 
     recovered_1b = lib1b.apply_usage_migration(p1b['plan_path'], confirm=True)
     assert recovered_1b['applied'] is True
-    # Only the preexisting series + newly created Harbor Journal series exist (zero orphaned duplicates!).
-    series_ids = {s['id'] for s in lib1b.list_series()}
-    assert existing_s['id'] in series_ids
-    assert len(series_ids) == 2
-    assert len(lib1b.list_projects()) == 1
+    # Only the preexisting project + newly created Harbor Journal project exist (zero orphaned duplicates!).
+    project_ids = {p['id'] for p in lib1b.list_projects()}
+    assert existing_p['id'] in project_ids
+    assert len(project_ids) == 2
 
     # --- Case 2: Crash AFTER both live files committed in apply, BEFORE history.jsonl / manifest='applied'. ---
     lib2 = Library(tmp_path / 'books_crash_after_apply')
@@ -1440,7 +1452,7 @@ def test_crash_recovery_for_interrupted_apply_and_rollback(tmp_path, monkeypatch
 
     # --- Case 3: Partial rollback failure on projects.json NEVER rewrites untouched usage.jsonl. ---
     lib3 = Library(tmp_path / 'books_partial_rb')
-    lib3.create_series(title='Existing Harbor')
+    lib3.create_project(title='Existing Harbor')
     _seed_events(lib3, [
         {'id': 'pr1', 'kind': 'used', 'project': 'harbor-journal:2026-03-14', 'evidence': 'E1'},
     ])
@@ -2055,7 +2067,7 @@ def test_failed_revert_error_recovery_prior_active_stack_and_snapshot_counts(tmp
 
     # 1A. failed_revert_error in (pre_usage, post_projects) with pre-existing projects.json recovers cleanly.
     lib_a = Library(tmp_path / 'failed_revert_pre_usage_post_projects')
-    existing_series = lib_a.create_series(title='Preexisting Series')
+    existing_project = lib_a.create_project(title='Preexisting Project')
     _seed_events(lib_a, [
         {'id': 'fra1', 'kind': 'used', 'project': 'harbor-journal:2026-03-14', 'evidence': 'E1'},
     ])
@@ -2089,9 +2101,8 @@ def test_failed_revert_error_recovery_prior_active_stack_and_snapshot_counts(tmp
     recovered_a = lib_a.apply_usage_migration(p_a['plan_path'], confirm=True)
     assert recovered_a['applied'] is True
     assert json.loads((bak_a_dir / 'manifest.json').read_text(encoding='utf-8'))['status'] == 'failed_reverted'
-    assert {s['id'] for s in lib_a.list_series()} >= {existing_series['id']}
-    assert len(lib_a.list_series()) == 2
-    assert len(lib_a.list_projects()) == 1
+    assert {p['id'] for p in lib_a.list_projects()} >= {existing_project['id']}
+    assert len(lib_a.list_projects()) == 2
     assert lib_a.usage_migration_status()['events']['dangling_project'] == 0
 
     # 1B. failed_revert_error in (post_usage, pre_projects) with dangling project_id recovers cleanly.
@@ -3485,12 +3496,12 @@ def test_replay_verification_ancestry_rebuild_payload_status_ambiguity_unicode_s
     lib_amb = Library(tmp_path / 'ambiguous_titles')
     p_hyphen = lib_amb.create_project(title='Field-Notes')
     p_space = lib_amb.create_project(title='Field Notes')
-    s_hyphen = lib_amb.create_series(title='Alpha-Track')
-    s_space = lib_amb.create_series(title='Alpha Track')
+    p_alpha_hyphen = lib_amb.create_project(title='Alpha-Track — 2026-04-01')
+    p_alpha_dot = lib_amb.create_project(title='Alpha.Track — 2026-04-01')
     _seed_events(lib_amb, [
         {'id': 'amb1', 'kind': 'used', 'project': 'Field Notes', 'evidence': 'Exact space match'},
         {'id': 'amb2', 'kind': 'used', 'project': 'field_notes', 'evidence': 'Ambiguous underscore'},
-        {'id': 'amb3', 'kind': 'used', 'project': 'alpha_track:2026-04-01', 'evidence': 'Ambiguous series'},
+        {'id': 'amb3', 'kind': 'used', 'project': 'alpha_track:2026-04-01', 'evidence': 'Ambiguous dated project'},
     ])
     prop_amb = lib_amb.propose_usage_migration()
     amb_plan = json.loads(Path(prop_amb['plan_path']).read_text(encoding='utf-8'))
@@ -3502,18 +3513,19 @@ def test_replay_verification_ancestry_rebuild_payload_status_ambiguity_unicode_s
     assert p_hyphen['id'] in amb_by_label['field_notes']['review_note']
     assert p_space['id'] in amb_by_label['field_notes']['review_note']
 
-    assert amb_by_label['alpha_track:2026-04-01']['target']['series_id'] is None
+    assert amb_by_label['alpha_track:2026-04-01']['target']['parent_type'] == 'standalone'
+    assert amb_by_label['alpha_track:2026-04-01']['target']['project_id'] is None
     assert amb_by_label['alpha_track:2026-04-01']['confidence'] == 'needs_review'
-    assert s_hyphen['id'] in amb_by_label['alpha_track:2026-04-01']['review_note']
-    assert s_space['id'] in amb_by_label['alpha_track:2026-04-01']['review_note']
+    assert p_alpha_hyphen['id'] in amb_by_label['alpha_track:2026-04-01']['review_note']
+    assert p_alpha_dot['id'] in amb_by_label['alpha_track:2026-04-01']['review_note']
 
     # 8. Unicode letters/digits are retained for matching (CJK and accented Latin), while punctuation stays unusable.
     lib_uni = Library(tmp_path / 'unicode_labels')
     proj_cjk = lib_uni.create_project(title='研究')
-    series_fr = lib_uni.create_series(title='Études bibliques')
+    proj_fr = lib_uni.create_project(title='Études bibliques — 2026-04-05')
     _seed_events(lib_uni, [
         {'id': 'uni1', 'kind': 'used', 'project': '研究', 'evidence': 'CJK label'},
-        {'id': 'uni2', 'kind': 'used', 'project': 'Études bibliques:2026-04-05', 'evidence': 'Accented series'},
+        {'id': 'uni2', 'kind': 'used', 'project': 'Études bibliques:2026-04-05', 'evidence': 'Accented dated label'},
         {'id': 'uni3', 'kind': 'used', 'project': '---!!!---', 'evidence': 'Punctuation only'},
     ])
     prop_uni = lib_uni.propose_usage_migration()
@@ -3522,7 +3534,8 @@ def test_replay_verification_ancestry_rebuild_payload_status_ambiguity_unicode_s
     assert uni_by_label['研究']['action'] == 'map'
     assert uni_by_label['研究']['target']['project_id'] == proj_cjk['id']
     assert uni_by_label['Études bibliques:2026-04-05']['action'] == 'map'
-    assert uni_by_label['Études bibliques:2026-04-05']['target']['series_id'] == series_fr['id']
+    assert uni_by_label['Études bibliques:2026-04-05']['target']['parent_type'] == 'standalone'
+    assert uni_by_label['Études bibliques:2026-04-05']['target']['project_id'] == proj_fr['id']
     assert uni_by_label['Études bibliques:2026-04-05']['target']['project_title'] == 'Études bibliques — 2026-04-05'
     assert uni_by_label['---!!!---']['action'] == 'unassigned'
 
@@ -3826,55 +3839,50 @@ def test_duplicate_active_titles_create_new_record_instead_of_arbitrary_reuse(tm
     migrated_events = jsonl(lib_proj.state / USAGE_FILENAME)
     assert {e['project_id'] for e in migrated_events} == {new_pid}
 
-    # 2. Duplicate active Series both titled "Shared Series".
-    lib_ser = Library(tmp_path / 'dup_series')
-    s1 = lib_ser.create_series(title='Shared Series')
-    s2 = lib_ser.create_series(title='Shared Series')
-    _seed_events(lib_ser, [
-        {'id': 'ds1', 'kind': 'used', 'project': 'shared_series:2026-04-01', 'evidence': 'E1'},
-        {'id': 'ds2', 'kind': 'used', 'project': 'shared_series:2026-04-02', 'evidence': 'E2'},
+    # 2. Duplicate active standalone dated Projects both titled "Shared Track — 2026-04-01".
+    lib_dated = Library(tmp_path / 'dup_dated_projects')
+    d1 = lib_dated.create_project(title='Shared Track — 2026-04-01')
+    d2 = lib_dated.create_project(title='Shared Track — 2026-04-01')
+    _seed_events(lib_dated, [
+        {'id': 'ds1', 'kind': 'used', 'project': 'shared_track:2026-04-01', 'evidence': 'E1'},
+        {'id': 'ds2', 'kind': 'used', 'project': 'shared_track:2026-04-02', 'evidence': 'E2'},
     ])
-    prop_ser = lib_ser.propose_usage_migration()
-    plan_ser = json.loads(Path(prop_ser['plan_path']).read_text(encoding='utf-8'))
-    ser_by_label = {m['legacy_label']: m for m in plan_ser['mappings']}
-    for lbl in ('shared_series:2026-04-01', 'shared_series:2026-04-02'):
-        assert ser_by_label[lbl]['target']['series_id'] is None
-        assert ser_by_label[lbl]['confidence'] == 'needs_review'
-        assert s1['id'] in ser_by_label[lbl]['review_note']
-        assert s2['id'] in ser_by_label[lbl]['review_note']
+    prop_dated = lib_dated.propose_usage_migration()
+    plan_dated = json.loads(Path(prop_dated['plan_path']).read_text(encoding='utf-8'))
+    dated_by_label = {m['legacy_label']: m for m in plan_dated['mappings']}
+    assert dated_by_label['shared_track:2026-04-01']['target']['project_id'] is None
+    assert dated_by_label['shared_track:2026-04-01']['confidence'] == 'needs_review'
+    assert d1['id'] in dated_by_label['shared_track:2026-04-01']['review_note']
+    assert d2['id'] in dated_by_label['shared_track:2026-04-01']['review_note']
 
-    applied_ser = lib_ser.apply_usage_migration(prop_ser['plan_relative_path'], confirm=True)
-    assert applied_ser['applied'] is True
-    ser_receipt = applied_ser['receipt']
-    assert len(ser_receipt['created_series_ids']) == 1
-    assert ser_receipt['reused_series_ids'] == []
-    new_sid = ser_receipt['created_series_ids'][0]
-    assert new_sid not in (s1['id'], s2['id'])
-    assert len(ser_receipt['created_project_ids']) == 2
-    store_after = json.loads((lib_ser.state / PROJECTS_STORE_FILENAME).read_text(encoding='utf-8'))
-    for pid in ser_receipt['created_project_ids']:
-        assert store_after['projects'][pid]['series_id'] == new_sid
+    applied_dated = lib_dated.apply_usage_migration(prop_dated['plan_relative_path'], confirm=True)
+    assert applied_dated['applied'] is True
+    dated_receipt = applied_dated['receipt']
+    assert dated_receipt['reused_project_ids'] == []
+    assert len(dated_receipt['created_project_ids']) == 2
+    assert set(dated_receipt['created_project_ids']).isdisjoint({d1['id'], d2['id']})
+    store_after = json.loads((lib_dated.state / PROJECTS_STORE_FILENAME).read_text(encoding='utf-8'))
+    assert 'series' not in store_after
+    for pid in dated_receipt['created_project_ids']:
+        assert store_after['projects'][pid]['course_id'] is None
+        assert 'series_id' not in store_after['projects'][pid]
 
-    # Validate that explicit series_id=s1 and unset series_id (new series) are distinct parent identities,
-    # while two unset series_id entries with conflicting project casing still fail validation.
-    lib_val = Library(tmp_path / 'dup_series_val')
-    vs1 = lib_val.create_series(title='Shared Series')
-    lib_val.create_series(title='Shared Series')
+    # Conflicting capitalization under the same legacy series parent fails validation,
+    # whereas distinct legacy series parents keep independent target identities.
+    lib_val = Library(tmp_path / 'dup_standalone_val')
     _seed_events(lib_val, [
-        {'id': 'dv1', 'kind': 'used', 'project': 'shared_series:session-a', 'evidence': 'E1'},
-        {'id': 'dv2', 'kind': 'used', 'project': 'shared_series:session-b', 'evidence': 'E2'},
+        {'id': 'dv1', 'kind': 'used', 'project': 'shared_track:session-a', 'evidence': 'E1'},
+        {'id': 'dv2', 'kind': 'used', 'project': 'shared_track:session-b', 'evidence': 'E2'},
     ])
     prop_val = lib_val.propose_usage_migration()
     val_path = Path(prop_val['plan_path'])
     val_doc = json.loads(val_path.read_text(encoding='utf-8'))
-    # Conflicting capitalization under the same newly created series is rejected.
-    val_doc['mappings'][0]['target'] = {'parent_type': 'series', 'series_title': 'Shared Series', 'project_title': 'Session Alpha'}
-    val_doc['mappings'][1]['target'] = {'parent_type': 'series', 'series_title': 'Shared Series', 'project_title': 'session alpha'}
+    val_doc['mappings'][0]['target'] = {'parent_type': 'series', 'series_title': 'Shared Track', 'project_title': 'Session Alpha'}
+    val_doc['mappings'][1]['target'] = {'parent_type': 'series', 'series_title': 'Shared Track', 'project_title': 'session alpha'}
     val_path.write_text(json.dumps(val_doc, indent=2) + '\n', encoding='utf-8')
     with pytest.raises(ValueError, match='Conflicting capitalization for new project title'):
         lib_val.validate_usage_migration(prop_val['plan_relative_path'])
-    # Explicit series_id=vs1 is a separate parent from the new series (series_id=None), so it validates cleanly.
-    val_doc['mappings'][0]['target'] = {'parent_type': 'series', 'series_id': vs1['id'], 'project_title': 'Session Alpha'}
+    val_doc['mappings'][1]['target'] = {'parent_type': 'series', 'series_title': 'Other Track', 'project_title': 'session alpha'}
     val_path.write_text(json.dumps(val_doc, indent=2) + '\n', encoding='utf-8')
     assert lib_val.validate_usage_migration(prop_val['plan_relative_path'])['valid'] is True
 
@@ -3906,14 +3914,12 @@ def test_duplicate_active_titles_create_new_record_instead_of_arbitrary_reuse(tm
     assert new_cpid not in (cp1['id'], cp2['id'])
     assert {e['project_id'] for e in jsonl(lib_course.state / USAGE_FILENAME)} == {new_cpid}
 
-    # 4. Positive control: strictly one active Project and one active Series (even with archived duplicates) still reuse.
+    # 4. Positive control: strictly one active Project (even with archived duplicates) still reuses,
+    #    and a legacy parent_type='series' target maps cleanly to a standalone Project.
     lib_uniq = Library(tmp_path / 'unique_active_reuse')
     p_uniq = lib_uniq.create_project(title='Solo Notes')
     p_arch = lib_uniq.create_project(title='Solo Notes')
     lib_uniq.archive_project(p_arch['id'])
-    s_uniq = lib_uniq.create_series(title='Solo Series')
-    s_arch = lib_uniq.create_series(title='Solo Series')
-    lib_uniq.archive_series(s_arch['id'])
     _seed_events(lib_uniq, [
         {'id': 'uq1', 'kind': 'used', 'project': 'solo-proj-legacy', 'evidence': 'E1'},
         {'id': 'uq2', 'kind': 'used', 'project': 'solo-ser-legacy', 'evidence': 'E2'},
@@ -3934,18 +3940,19 @@ def test_duplicate_active_titles_create_new_record_instead_of_arbitrary_reuse(tm
     applied_uniq = lib_uniq.apply_usage_migration(prop_uniq['plan_relative_path'], confirm=True)
     uniq_receipt = applied_uniq['receipt']
     assert uniq_receipt['reused_project_ids'] == [p_uniq['id']]
-    assert uniq_receipt['reused_series_ids'] == [s_uniq['id']]
-    assert uniq_receipt['created_series_ids'] == []
     assert len(uniq_receipt['created_project_ids']) == 1
+    created_from_legacy = lib_uniq.project(uniq_receipt['created_project_ids'][0])
+    assert created_from_legacy['title'] == 'Opening Talk'
+    assert created_from_legacy['parent_type'] is None
 
 
 def test_long_titles_preserve_distinguishing_suffixes_and_never_merge_distinct_projects(tmp_path):
-    """Long Series prefixes reserve room for date/subtitle suffixes, and any remaining post-truncation collisions are disambiguated and flagged for review."""
+    """Long prefixes reserve room for date/subtitle suffixes, and any remaining post-truncation collisions are disambiguated and flagged for review."""
     from book_library.projects import MAX_TITLE
     from book_library.storage import jsonl
 
-    # 1. 228-character Series title with :2026-04-01 and :2026-04-02 preserves both full dates
-    #    and materializes two distinct Projects under one Series.
+    # 1. 228-character stem with :2026-04-01 and :2026-04-02 preserves both full dates
+    #    and materializes two distinct standalone Projects.
     lib_dates = Library(tmp_path / 'long_series_dates')
     long_stem = 's' * 228
     lbl_d1 = f'{long_stem}:2026-04-01'
@@ -3966,7 +3973,6 @@ def test_long_titles_preserve_distinguishing_suffixes_and_never_merge_distinct_p
 
     applied_dates = lib_dates.apply_usage_migration(prop_dates['plan_relative_path'], confirm=True)
     receipt_dates = applied_dates['receipt']
-    assert len(receipt_dates['created_series_ids']) == 1
     assert len(receipt_dates['created_project_ids']) == 2
     ev_by_id = {e['id']: e for e in jsonl(lib_dates.state / USAGE_FILENAME)}
     assert ev_by_id['ld1']['project_id'] != ev_by_id['ld2']['project_id']
@@ -4022,16 +4028,15 @@ def test_long_titles_preserve_distinguishing_suffixes_and_never_merge_distinct_p
     assert sd_pids['sd1'] != sd_pids['sd2']
 
     # 4. A single truncated Project label colliding with an existing 240-char active Project
-    #    (standalone or under an existing Series) never silently merges into the existing Project.
+    #    never silently merges into the existing Project.
     lib_ex_proj = Library(tmp_path / 'single_truncated_vs_existing_project')
     existing_standalone_title = 'Alpha ' + ('a' * 234)
     assert len(existing_standalone_title) == MAX_TITLE
     ex_standalone = lib_ex_proj.create_project(title=existing_standalone_title)
 
-    ex_parent_series = lib_ex_proj.create_series(title='Study')
     existing_child_title = 'Study — ' + ('c' * 232)
     assert len(existing_child_title) == MAX_TITLE
-    ex_child = lib_ex_proj.create_project(title=existing_child_title, series_id=ex_parent_series['id'])
+    ex_child = lib_ex_proj.create_project(title=existing_child_title)
 
     trunc_standalone_lbl = existing_standalone_title + ' Completely Different Topic'
     trunc_child_lbl = 'Study:' + ('c' * 232) + ' Completely Different Subtitle'
@@ -4058,38 +4063,7 @@ def test_long_titles_preserve_distinguishing_suffixes_and_never_merge_distinct_p
     assert ep_pids['ep1'] != ex_standalone['id']
     assert ep_pids['ep2'] != ex_child['id']
 
-    # 5. A single truncated Series label colliding with an existing 240-char active Series never
-    #    silently binds or merges into it, while an exact non-truncated Series label still reuses it.
-    lib_ex_ser = Library(tmp_path / 'single_truncated_vs_existing_series')
-    existing_series_title = 'Beta ' + ('b' * 235)
-    assert len(existing_series_title) == MAX_TITLE
-    ex_series = lib_ex_ser.create_series(title=existing_series_title)
-    trunc_series_lbl = existing_series_title + ' Different Series:2026-04-01'
-    exact_series_lbl = existing_series_title + ':2026-04-02'
-    _seed_events(lib_ex_ser, [
-        {'id': 'es1', 'kind': 'used', 'project': trunc_series_lbl, 'evidence': 'E1'},
-        {'id': 'es2', 'kind': 'used', 'project': exact_series_lbl, 'evidence': 'E2'},
-    ])
-    prop_es = lib_ex_ser.propose_usage_migration()
-    plan_es = json.loads(Path(prop_es['plan_path']).read_text(encoding='utf-8'))
-    es_by_lbl = {m['legacy_label']: m for m in plan_es['mappings']}
-    assert es_by_lbl[trunc_series_lbl]['target']['series_id'] is None
-    assert es_by_lbl[trunc_series_lbl]['confidence'] == 'needs_review'
-    assert es_by_lbl[trunc_series_lbl]['target']['series_title'].casefold() != existing_series_title.casefold()
-    assert len(es_by_lbl[trunc_series_lbl]['target']['series_title']) <= MAX_TITLE
-    assert es_by_lbl[exact_series_lbl]['target']['series_id'] == ex_series['id']
-
-    applied_es = lib_ex_ser.apply_usage_migration(prop_es['plan_relative_path'], confirm=True)
-    assert applied_es['receipt']['reused_series_ids'] == [ex_series['id']]
-    assert len(applied_es['receipt']['created_series_ids']) == 1
-    new_sid = applied_es['receipt']['created_series_ids'][0]
-    assert new_sid != ex_series['id']
-    store_es = json.loads((lib_ex_ser.state / PROJECTS_STORE_FILENAME).read_text(encoding='utf-8'))
-    es_pids = {e['id']: e['project_id'] for e in jsonl(lib_ex_ser.state / USAGE_FILENAME)}
-    assert store_es['projects'][es_pids['es1']]['series_id'] == new_sid
-    assert store_es['projects'][es_pids['es2']]['series_id'] == ex_series['id']
-
-    # 6. Equivalent long labels resolving to the same full untruncated Project or Series identity
+    # 5. Equivalent long labels resolving to the same full untruncated Project identity
     #    stay unified as ONE entity rather than splitting by raw label string.
     lib_equiv = Library(tmp_path / 'equivalent_long_labels')
     long_sub = 'x' * 235
@@ -4105,18 +4079,15 @@ def test_long_titles_preserve_distinguishing_suffixes_and_never_merge_distinct_p
     assert eq_by_lbl[eq_colon]['target']['project_title'] == eq_by_lbl[eq_path]['target']['project_title']
     assert len(eq_by_lbl[eq_colon]['target']['project_title']) <= MAX_TITLE
     applied_eq = lib_equiv.apply_usage_migration(prop_eq['plan_relative_path'], confirm=True)
-    assert len(applied_eq['receipt']['created_series_ids']) == 1
     assert len(applied_eq['receipt']['created_project_ids']) == 1
     eq_pids = {e['id']: e['project_id'] for e in jsonl(lib_equiv.state / USAGE_FILENAME)}
     assert eq_pids['eq1'] == eq_pids['eq2']
 
-    # 7. Equivalent long labels unify under ONE shared disambiguated title when colliding with a
+    # 6. Equivalent long labels unify under ONE shared disambiguated title when colliding with a
     #    distinct long subtitle OR an existing 240-char Project, while distinct suffixes stay separate.
     lib_mix = Library(tmp_path / 'equivalent_long_with_collision')
-    mix_series = lib_mix.create_series(title='Study')
     existing_240_sub = lib_mix.create_project(
         title='Study — ' + ('X' + 'x' * 231),
-        series_id=mix_series['id'],
     )
     mix_a_colon = f'Study:{long_sub}A'
     mix_a_path = f'/tmp/Study/{long_sub}A'
@@ -4143,13 +4114,9 @@ def test_long_titles_preserve_distinguishing_suffixes_and_never_merge_distinct_p
     assert mix_pids['ma1'] != mix_pids['mb1']
     assert existing_240_sub['id'] not in mix_pids.values()
 
-    # 8. Equivalent long Series prefixes (colon vs path) stay unified as ONE Series, including when
-    #    colliding with an existing 240-char Series.
-    lib_eq_ser = Library(tmp_path / 'equivalent_long_series')
-    existing_gamma = 'Gamma ' + ('g' * 234)
-    assert len(existing_gamma) == MAX_TITLE
-    ex_gamma_ser = lib_eq_ser.create_series(title=existing_gamma)
-    long_gamma = existing_gamma + ' Extended Series'
+    # 7. Equivalent long prefixes (colon vs path) with distinct dates produce two distinct standalone projects.
+    lib_eq_ser = Library(tmp_path / 'equivalent_long_prefixes')
+    long_gamma = 'Gamma ' + ('g' * 234) + ' Extended'
     ser_eq_1 = f'{long_gamma}:2026-04-01'
     ser_eq_2 = f'/tmp/{long_gamma}/2026-04-02'
     _seed_events(lib_eq_ser, [
@@ -4159,17 +4126,14 @@ def test_long_titles_preserve_distinguishing_suffixes_and_never_merge_distinct_p
     prop_gs = lib_eq_ser.propose_usage_migration()
     plan_gs = json.loads(Path(prop_gs['plan_path']).read_text(encoding='utf-8'))
     gs_by_lbl = {m['legacy_label']: m for m in plan_gs['mappings']}
-    assert gs_by_lbl[ser_eq_1]['target']['series_id'] is None
-    assert gs_by_lbl[ser_eq_2]['target']['series_id'] is None
-    assert gs_by_lbl[ser_eq_1]['target']['series_title'] == gs_by_lbl[ser_eq_2]['target']['series_title']
-    assert gs_by_lbl[ser_eq_1]['target']['series_title'].casefold() != existing_gamma.casefold()
-    assert gs_by_lbl[ser_eq_1]['confidence'] == 'needs_review'
-    assert gs_by_lbl[ser_eq_2]['confidence'] == 'needs_review'
+    assert gs_by_lbl[ser_eq_1]['target']['parent_type'] == 'standalone'
+    assert gs_by_lbl[ser_eq_2]['target']['parent_type'] == 'standalone'
+    assert gs_by_lbl[ser_eq_1]['target']['project_title'].endswith(' — 2026-04-01')
+    assert gs_by_lbl[ser_eq_2]['target']['project_title'].endswith(' — 2026-04-02')
     applied_gs = lib_eq_ser.apply_usage_migration(prop_gs['plan_relative_path'], confirm=True)
-    assert applied_gs['receipt']['reused_series_ids'] == []
-    assert len(applied_gs['receipt']['created_series_ids']) == 1
-    assert applied_gs['receipt']['created_series_ids'][0] != ex_gamma_ser['id']
     assert len(applied_gs['receipt']['created_project_ids']) == 2
+    gs_pids = {e['id']: e['project_id'] for e in jsonl(lib_eq_ser.state / USAGE_FILENAME)}
+    assert gs_pids['gs1'] != gs_pids['gs2']
 
 
 def test_durable_generation_floor_prevents_resurrection_after_project_removal_and_restore(tmp_path):
@@ -4318,3 +4282,536 @@ def test_early_apply_crashes_before_live_mutation_recover_without_blocking_later
     app_pm2 = lib_pre_mut.apply_usage_migration(prop_pm2['plan_relative_path'], confirm=True)
     assert app_pm2['applied'] is True
     assert later_ev['id'] in {e['id'] for e in lib_pre_mut.usage(limit=20)}
+
+
+def test_legacy_series_plan_maps_to_standalone_and_writes_zero_series(tmp_path):
+    """A legacy migration plan targeting parent_type='series' maps cleanly to standalone projects and never writes Series records."""
+    lib = Library(tmp_path / 'legacy_series_plan')
+    lib.state.mkdir(parents=True, exist_ok=True)
+    # Seed an older projects.json that still contains a legacy Series and a child project inheriting work_record_enabled=True.
+    legacy_store = {
+        'schema_version': 1,
+        'courses': {},
+        'series': {
+            'series_old': {
+                'id': 'series_old',
+                'title': 'Evening Study',
+                'description': '',
+                'work_record_enabled': True,
+                'archived': False,
+                'created_at': '2026-10-01T12:00:00+00:00',
+                'updated_at': '2026-10-01T12:00:00+00:00',
+            },
+        },
+        'projects': {
+            'project_existing': {
+                'id': 'project_existing',
+                'title': 'Evening Study — Session 1',
+                'description': '',
+                'course_id': None,
+                'series_id': 'series_old',
+                'ai_policy': '',
+                'work_record_enabled': None,
+                'archived': False,
+                'created_at': '2026-10-01T12:05:00+00:00',
+                'updated_at': '2026-10-01T12:05:00+00:00',
+            },
+        },
+    }
+    (lib.state / PROJECTS_STORE_FILENAME).write_text(json.dumps(legacy_store, indent=2) + '\n', encoding='utf-8')
+    _seed_events(lib, [
+        {'id': 'ls1', 'kind': 'used', 'project': 'evening-study:session-1', 'evidence': 'Existing legacy project'},
+        {'id': 'ls2', 'kind': 'used', 'project': 'evening-study:session-2', 'evidence': 'New standalone from legacy series plan'},
+    ])
+
+    prop = lib.propose_usage_migration(out='legacy-series-plan.json')
+    plan_path = Path(prop['plan_path'])
+    plan = json.loads(plan_path.read_text(encoding='utf-8'))
+    by_label = {m['legacy_label']: m for m in plan['mappings']}
+    # Hand-craft legacy parent_type='series' entries (with series_id and series_title).
+    by_label['evening-study:session-1']['target'] = {
+        'parent_type': 'series',
+        'course_id': None,
+        'series_id': 'series_old',
+        'series_title': 'Evening Study',
+        'project_id': 'project_existing',
+        'project_title': 'Evening Study — Session 1',
+        'project_date': None,
+    }
+    by_label['evening-study:session-2']['target'] = {
+        'parent_type': 'series',
+        'course_id': None,
+        'series_id': 'series_old',
+        'series_title': 'Evening Study',
+        'project_id': None,
+        'project_title': 'Evening Study — Session 2',
+        'project_date': None,
+    }
+    plan_path.write_text(json.dumps(plan, indent=2) + '\n', encoding='utf-8')
+
+    validated = lib.validate_usage_migration(plan_path)
+    assert validated['valid'] is True
+    assert validated['mapped_events'] == 2
+
+    applied = lib.apply_usage_migration(plan_path, confirm=True)
+    assert applied['applied'] is True
+    assert applied['receipt']['reused_project_ids'] == ['project_existing']
+    assert len(applied['receipt']['created_project_ids']) == 1
+    assert 'created_series_ids' not in applied['receipt']
+    assert 'reused_series_ids' not in applied['receipt']
+
+    persisted = json.loads((lib.state / PROJECTS_STORE_FILENAME).read_text(encoding='utf-8'))
+    assert 'series' not in persisted
+    assert persisted['projects']['project_existing']['course_id'] is None
+    assert 'series_id' not in persisted['projects']['project_existing']
+    assert persisted['projects']['project_existing']['work_record_enabled'] is True
+    assert 'Formerly in series: Evening Study' in persisted['projects']['project_existing']['description']
+
+    new_pid = applied['receipt']['created_project_ids'][0]
+    assert persisted['projects'][new_pid]['title'] == 'Evening Study — Session 2'
+    assert persisted['projects'][new_pid]['course_id'] is None
+    assert 'series_id' not in persisted['projects'][new_pid]
+    assert 'Formerly in series: Evening Study' in persisted['projects'][new_pid]['description']
+    assert lib.project(new_pid)['parent_type'] is None
+
+    # Authored legacy Series metadata was archived privately at 0o600 before removing `series`.
+    import stat as _stat
+    from book_library.projects import LEGACY_SERIES_ARCHIVE_FILENAME
+    archive_path = lib.state / LEGACY_SERIES_ARCHIVE_FILENAME
+    assert archive_path.is_file()
+    assert _stat.S_IMODE(os.stat(archive_path).st_mode) == 0o600
+    archive_doc = json.loads(archive_path.read_text(encoding='utf-8'))
+    assert archive_doc['snapshots'][0]['series']['series_old']['title'] == 'Evening Study'
+
+
+def test_legacy_series_plan_preserves_distinct_series_targets_and_never_hijacks_standalone(tmp_path):
+    """Two legacy Series mapping to the same project_title stay separate standalone projects and never hijack an unrelated standalone project."""
+    from book_library.storage import jsonl
+
+    lib = Library(tmp_path / 'distinct_legacy_series_targets')
+    unrelated_standalone = lib.create_project(title='Introduction')
+    _seed_events(lib, [
+        {'id': 'da1', 'kind': 'used', 'project': 'alpha-intro-1', 'evidence': 'Alpha 1'},
+        {'id': 'da2', 'kind': 'used', 'project': 'alpha-intro-2', 'evidence': 'Alpha 2'},
+        {'id': 'db1', 'kind': 'used', 'project': 'beta-intro-1', 'evidence': 'Beta 1'},
+    ])
+    prop = lib.propose_usage_migration(out='distinct-legacy-series.json')
+    plan_path = Path(prop['plan_path'])
+    plan = json.loads(plan_path.read_text(encoding='utf-8'))
+    by_label = {m['legacy_label']: m for m in plan['mappings']}
+    for lbl in ('alpha-intro-1', 'alpha-intro-2'):
+        by_label[lbl]['target'] = {
+            'parent_type': 'series',
+            'course_id': None,
+            'series_id': None,
+            'series_title': 'Series Alpha',
+            'project_id': None,
+            'project_title': 'Introduction',
+            'project_date': None,
+        }
+    by_label['beta-intro-1']['target'] = {
+        'parent_type': 'series',
+        'course_id': None,
+        'series_id': None,
+        'series_title': 'Series Beta',
+        'project_id': None,
+        'project_title': 'Introduction',
+        'project_date': None,
+    }
+    plan_path.write_text(json.dumps(plan, indent=2) + '\n', encoding='utf-8')
+
+    assert lib.validate_usage_migration(plan_path)['valid'] is True
+    applied = lib.apply_usage_migration(plan_path, confirm=True)
+    assert applied['applied'] is True
+    assert applied['receipt']['reused_project_ids'] == []
+    assert len(applied['receipt']['created_project_ids']) == 2
+
+    migrated = {ev['id']: ev['project_id'] for ev in jsonl(lib.state / USAGE_FILENAME)}
+    assert migrated['da1'] == migrated['da2']
+    assert migrated['da1'] != migrated['db1']
+    assert unrelated_standalone['id'] not in migrated.values()
+
+    alpha_proj = lib.project(migrated['da1'])
+    beta_proj = lib.project(migrated['db1'])
+    assert alpha_proj['parent_type'] is None
+    assert beta_proj['parent_type'] is None
+    assert 'Formerly in series: Series Alpha' in alpha_proj['description']
+    assert 'Formerly in series: Series Beta' in beta_proj['description']
+    persisted = json.loads((lib.state / PROJECTS_STORE_FILENAME).read_text(encoding='utf-8'))
+    assert 'series' not in persisted
+
+
+def test_legacy_series_plan_reuses_already_migrated_projects_without_duplicates(tmp_path):
+    """Applying a reviewed legacy Series plan after an ordinary write already migrated projects.json reuses the migrated project without creating duplicates."""
+    from book_library.storage import jsonl
+
+    lib = Library(tmp_path / 'post_migration_legacy_plan')
+    lib.state.mkdir(parents=True, exist_ok=True)
+    legacy_store = {
+        'schema_version': 1,
+        'courses': {},
+        'series': {
+            'series_old': {
+                'id': 'series_old',
+                'title': 'Evening Study',
+                'description': 'Legacy study series',
+                'work_record_enabled': True,
+                'archived': False,
+                'created_at': '2026-09-01T10:00:00+00:00',
+                'updated_at': '2026-09-01T10:00:00+00:00',
+            },
+        },
+        'projects': {
+            'project_existing': {
+                'id': 'project_existing',
+                'title': 'Session 1',
+                'description': 'Existing outline.',
+                'course_id': None,
+                'series_id': 'series_old',
+                'ai_policy': '',
+                'work_record_enabled': None,
+                'archived': False,
+                'created_at': '2026-09-01T10:05:00+00:00',
+                'updated_at': '2026-09-01T10:05:00+00:00',
+            },
+        },
+    }
+    (lib.state / PROJECTS_STORE_FILENAME).write_text(json.dumps(legacy_store, indent=2) + '\n', encoding='utf-8')
+    _seed_events(lib, [
+        {'id': 'pm1', 'kind': 'used', 'project': 'evening:id-only', 'evidence': 'Matches by series_id'},
+        {'id': 'pm2', 'kind': 'used', 'project': 'evening:title-only', 'evidence': 'Matches by series_title'},
+        {'id': 'pm3', 'kind': 'used', 'project': 'evening:new-session', 'evidence': 'Creates new standalone project'},
+    ])
+
+    prop = lib.propose_usage_migration(out='reviewed-legacy-series-plan.json')
+    plan_path = Path(prop['plan_path'])
+    plan = json.loads(plan_path.read_text(encoding='utf-8'))
+    by_label = {m['legacy_label']: m for m in plan['mappings']}
+    by_label['evening:id-only']['target'] = {
+        'parent_type': 'series',
+        'course_id': None,
+        'series_id': 'series_old',
+        'series_title': None,
+        'project_id': None,
+        'project_title': 'Session 1',
+        'project_date': None,
+    }
+    by_label['evening:title-only']['target'] = {
+        'parent_type': 'series',
+        'course_id': None,
+        'series_id': None,
+        'series_title': 'Evening Study',
+        'project_id': None,
+        'project_title': 'Session 1',
+        'project_date': None,
+    }
+    by_label['evening:new-session']['target'] = {
+        'parent_type': 'series',
+        'course_id': None,
+        'series_id': 'series_old',
+        'series_title': None,
+        'project_id': None,
+        'project_title': 'Session 2',
+        'project_date': None,
+    }
+    plan_path.write_text(json.dumps(plan, indent=2) + '\n', encoding='utf-8')
+
+    # Trigger an ordinary write that migrates projects.json BEFORE applying the reviewed legacy plan.
+    unrelated = lib.create_project(title='Session 1')
+    persisted_pre = json.loads((lib.state / PROJECTS_STORE_FILENAME).read_text(encoding='utf-8'))
+    assert 'series' not in persisted_pre
+    assert 'series_id' not in persisted_pre['projects']['project_existing']
+
+    validated = lib.validate_usage_migration(plan_path)
+    assert validated['valid'] is True
+
+    applied = lib.apply_usage_migration(plan_path, confirm=True)
+    assert applied['applied'] is True
+    assert applied['receipt']['reused_project_ids'] == ['project_existing']
+    assert len(applied['receipt']['created_project_ids']) == 1
+
+    migrated = {ev['id']: ev['project_id'] for ev in jsonl(lib.state / USAGE_FILENAME)}
+    assert migrated['pm1'] == 'project_existing'
+    assert migrated['pm2'] == 'project_existing'
+    assert migrated['pm3'] == applied['receipt']['created_project_ids'][0]
+    assert unrelated['id'] not in migrated.values()
+
+    new_proj = lib.project(migrated['pm3'])
+    assert new_proj['title'] == 'Session 2'
+    assert 'Formerly in series: Evening Study' in new_proj['description']
+
+    # Fallback without an archive file: migrated standalone project carrying the visible
+    # "Formerly in series: <title>" note is still reused instead of creating a duplicate.
+    lib_no_arch = Library(tmp_path / 'post_migration_no_archive')
+    lib_no_arch.state.mkdir(parents=True, exist_ok=True)
+    migrated_store = {
+        'schema_version': 1,
+        'courses': {},
+        'projects': {
+            'project_migrated': {
+                'id': 'project_migrated',
+                'title': 'Session 1',
+                'description': 'Existing notes.\n\nFormerly in series: Evening Study',
+                'course_id': None,
+                'ai_policy': '',
+                'work_record_enabled': True,
+                'archived': False,
+                'created_at': '2026-09-01T10:05:00+00:00',
+                'updated_at': '2026-09-01T10:05:00+00:00',
+            },
+        },
+    }
+    (lib_no_arch.state / PROJECTS_STORE_FILENAME).write_text(json.dumps(migrated_store, indent=2) + '\n', encoding='utf-8')
+    _seed_events(lib_no_arch, [
+        {'id': 'na1', 'kind': 'used', 'project': 'evening:no-archive', 'evidence': 'Reuse via note fallback'},
+    ])
+    prop_na = lib_no_arch.propose_usage_migration(out='no-archive-plan.json')
+    plan_na_path = Path(prop_na['plan_path'])
+    plan_na = json.loads(plan_na_path.read_text(encoding='utf-8'))
+    plan_na['mappings'][0]['target'] = {
+        'parent_type': 'series',
+        'course_id': None,
+        'series_id': 'series_old',
+        'series_title': 'Evening Study',
+        'project_id': None,
+        'project_title': 'Session 1',
+        'project_date': None,
+    }
+    plan_na_path.write_text(json.dumps(plan_na, indent=2) + '\n', encoding='utf-8')
+    applied_na = lib_no_arch.apply_usage_migration(plan_na_path, confirm=True)
+    assert applied_na['applied'] is True
+    assert applied_na['receipt']['reused_project_ids'] == ['project_migrated']
+    assert applied_na['receipt']['created_project_ids'] == []
+
+
+def test_interrupted_series_move_migration_recovery_uses_destination_owner_in_legacy_plans(tmp_path):
+    """Interrupted Series A -> B and Series A -> standalone moves follow the committed destination after migration and recovery."""
+    from book_library.projects import LEGACY_SERIES_ARCHIVE_FILENAME, migrate_series_store
+    from book_library.storage import jsonl
+
+    lib = Library(tmp_path / 'interrupted_series_move_lookup')
+    lib.state.mkdir(parents=True, exist_ok=True)
+    legacy_store = {
+        'schema_version': 1,
+        'courses': {},
+        'series': {
+            'series_a': {
+                'id': 'series_a',
+                'title': 'Series Alpha',
+                'description': 'Original series',
+                'work_record_enabled': False,
+                'archived': False,
+            },
+            'series_b': {
+                'id': 'series_b',
+                'title': 'Series Beta',
+                'description': 'Destination series',
+                'work_record_enabled': True,
+                'archived': False,
+            },
+        },
+        'projects': {
+            'proj_moved_ab': {
+                'id': 'proj_moved_ab',
+                'title': 'Shared Session',
+                'description': 'Initial notes.',
+                'course_id': None,
+                'series_id': 'series_a',
+                'ai_policy': '',
+                'work_record_enabled': None,
+                'work_record_pending_event': {
+                    'entry_id': 'wre_move_ab',
+                    'entry_type': 'work_record_enabled',
+                    'producer': 'reading_room',
+                    'summary': 'Enabled Project work record.',
+                    'details': {'enabled': True, 'source': 'series_default'},
+                    'target_updates': {
+                        'series_id': 'series_b',
+                        'updated_at': '2026-10-02T12:00:00+00:00',
+                    },
+                },
+                'archived': False,
+                'created_at': '2026-10-01T12:00:00+00:00',
+                'updated_at': '2026-10-01T12:00:00+00:00',
+            },
+            'proj_left_a': {
+                'id': 'proj_left_a',
+                'title': 'Detached Session',
+                'description': 'Leaving series.',
+                'course_id': None,
+                'series_id': 'series_a',
+                'ai_policy': '',
+                'work_record_enabled': True,
+                'work_record_pending_event': {
+                    'entry_id': 'wre_leave_a',
+                    'entry_type': 'work_record_disabled',
+                    'producer': 'reading_room',
+                    'summary': 'Paused Project work record. Existing entries remain intact.',
+                    'details': {'enabled': False, 'retained': True},
+                    'target_updates': {
+                        'series_id': None,
+                        'work_record_enabled': None,
+                        'updated_at': '2026-10-02T12:05:00+00:00',
+                    },
+                },
+                'archived': False,
+                'created_at': '2026-10-01T12:05:00+00:00',
+                'updated_at': '2026-10-01T12:05:00+00:00',
+            },
+        },
+    }
+    (lib.state / PROJECTS_STORE_FILENAME).write_text(json.dumps(legacy_store, indent=2) + '\n', encoding='utf-8')
+    _seed_events(lib, [
+        {'id': 'ev_a_shared', 'kind': 'used', 'project': 'alpha:shared', 'evidence': 'Old Series A target'},
+        {'id': 'ev_b_id', 'kind': 'used', 'project': 'beta:id-target', 'evidence': 'Series B target by ID'},
+        {'id': 'ev_b_title', 'kind': 'used', 'project': 'beta:title-target', 'evidence': 'Series B target by title'},
+        {'id': 'ev_a_detached', 'kind': 'used', 'project': 'alpha:detached', 'evidence': 'Old Series A detached target'},
+    ])
+
+    prop = lib.propose_usage_migration(out='interrupted-move-plan.json')
+    plan_path = Path(prop['plan_path'])
+    plan = json.loads(plan_path.read_text(encoding='utf-8'))
+    by_label = {m['legacy_label']: m for m in plan['mappings']}
+    by_label['alpha:shared']['target'] = {
+        'parent_type': 'series',
+        'course_id': None,
+        'series_id': 'series_a',
+        'series_title': 'Series Alpha',
+        'project_id': None,
+        'project_title': 'Shared Session',
+        'project_date': None,
+    }
+    by_label['beta:id-target']['target'] = {
+        'parent_type': 'series',
+        'course_id': None,
+        'series_id': 'series_b',
+        'series_title': None,
+        'project_id': None,
+        'project_title': 'Shared Session',
+        'project_date': None,
+    }
+    by_label['beta:title-target']['target'] = {
+        'parent_type': 'series',
+        'course_id': None,
+        'series_id': None,
+        'series_title': 'Series Beta',
+        'project_id': None,
+        'project_title': 'Shared Session',
+        'project_date': None,
+    }
+    by_label['alpha:detached']['target'] = {
+        'parent_type': 'series',
+        'course_id': None,
+        'series_id': 'series_a',
+        'series_title': 'Series Alpha',
+        'project_id': None,
+        'project_title': 'Detached Session',
+        'project_date': None,
+    }
+    plan_path.write_text(json.dumps(plan, indent=2) + '\n', encoding='utf-8')
+
+    # 1. Migrate legacy Series BEFORE recovery runs.
+    mig = migrate_series_store(lib)
+    assert mig['migrated'] is True
+    archive_doc = json.loads((lib.state / LEGACY_SERIES_ARCHIVE_FILENAME).read_text(encoding='utf-8'))
+    snap = archive_doc['snapshots'][0]
+    assert snap['project_series'] == {'proj_moved_ab': 'series_a', 'proj_left_a': 'series_a'}
+    assert snap['pending_project_series'] == {'proj_moved_ab': 'series_b', 'proj_left_a': None}
+
+    # 2. Recover both projects (committing B onto proj_moved_ab and standalone onto proj_left_a).
+    recovered_ab = lib.update_project('proj_moved_ab', title='Shared Session')
+    assert 'Formerly in series: Series Beta' in recovered_ab['description']
+    assert 'Formerly in series: Series Alpha' not in recovered_ab['description']
+    assert recovered_ab['work_record_enabled'] is True
+    recovered_left = lib.update_project('proj_left_a', title='Detached Session')
+    assert recovered_left['work_record_enabled'] is False
+
+    # 3. Apply the previously reviewed legacy plan: Series B reuses proj_moved_ab;
+    #    Series A targets do NOT attach to proj_moved_ab or proj_left_a.
+    assert lib.validate_usage_migration(plan_path)['valid'] is True
+    applied = lib.apply_usage_migration(plan_path, confirm=True)
+    assert applied['applied'] is True
+    assert applied['receipt']['reused_project_ids'] == ['proj_moved_ab']
+    assert len(applied['receipt']['created_project_ids']) == 2
+
+    migrated = {ev['id']: ev['project_id'] for ev in jsonl(lib.state / USAGE_FILENAME)}
+    assert migrated['ev_b_id'] == 'proj_moved_ab'
+    assert migrated['ev_b_title'] == 'proj_moved_ab'
+    assert migrated['ev_a_shared'] != 'proj_moved_ab'
+    assert migrated['ev_a_detached'] != 'proj_left_a'
+    assert 'Formerly in series: Series Alpha' in lib.project(migrated['ev_a_shared'])['description']
+    assert 'Formerly in series: Series Alpha' in lib.project(migrated['ev_a_detached'])['description']
+
+    # 4. Back-compat: if an older archive lacks `pending_project_series` (only has stale
+    #    `project_series: {pid: series_a}`), an explicit post-recovery `"Formerly in series: Series Beta"`
+    #    note in description still prevents archived A from hijacking the project moved to B.
+    lib_old_arch = Library(tmp_path / 'older_archive_without_pending_map')
+    lib_old_arch.state.mkdir(parents=True, exist_ok=True)
+    (lib_old_arch.state / PROJECTS_STORE_FILENAME).write_text(
+        json.dumps({
+            'schema_version': 1,
+            'courses': {},
+            'projects': {
+                'proj_moved_ab': {
+                    'id': 'proj_moved_ab',
+                    'title': 'Shared Session',
+                    'description': 'Initial notes.\n\nFormerly in series: Series Beta',
+                    'course_id': None,
+                    'ai_policy': '',
+                    'work_record_enabled': True,
+                    'archived': False,
+                    'created_at': '2026-10-01T12:00:00+00:00',
+                    'updated_at': '2026-10-02T12:00:00+00:00',
+                },
+            },
+        }, indent=2) + '\n',
+        encoding='utf-8',
+    )
+    (lib_old_arch.state / LEGACY_SERIES_ARCHIVE_FILENAME).write_text(
+        json.dumps({
+            'schema_version': 1,
+            'snapshots': [{
+                'archived_at': '2026-10-02T11:00:00+00:00',
+                'series': {
+                    'series_a': {'id': 'series_a', 'title': 'Series Alpha', 'archived': False},
+                    'series_b': {'id': 'series_b', 'title': 'Series Beta', 'archived': False},
+                },
+                'project_series': {'proj_moved_ab': 'series_a'},
+            }],
+        }, indent=2) + '\n',
+        encoding='utf-8',
+    )
+    _seed_events(lib_old_arch, [
+        {'id': 'oa1', 'kind': 'used', 'project': 'old-alpha', 'evidence': 'Series A target'},
+        {'id': 'oa2', 'kind': 'used', 'project': 'old-beta', 'evidence': 'Series B target'},
+    ])
+    prop_oa = lib_old_arch.propose_usage_migration(out='old-archive-plan.json')
+    plan_oa_path = Path(prop_oa['plan_path'])
+    plan_oa = json.loads(plan_oa_path.read_text(encoding='utf-8'))
+    oa_by_label = {m['legacy_label']: m for m in plan_oa['mappings']}
+    oa_by_label['old-alpha']['target'] = {
+        'parent_type': 'series',
+        'course_id': None,
+        'series_id': 'series_a',
+        'series_title': 'Series Alpha',
+        'project_id': None,
+        'project_title': 'Shared Session',
+        'project_date': None,
+    }
+    oa_by_label['old-beta']['target'] = {
+        'parent_type': 'series',
+        'course_id': None,
+        'series_id': 'series_b',
+        'series_title': 'Series Beta',
+        'project_id': None,
+        'project_title': 'Shared Session',
+        'project_date': None,
+    }
+    plan_oa_path.write_text(json.dumps(plan_oa, indent=2) + '\n', encoding='utf-8')
+    applied_oa = lib_old_arch.apply_usage_migration(plan_oa_path, confirm=True)
+    assert applied_oa['applied'] is True
+    assert applied_oa['receipt']['reused_project_ids'] == ['proj_moved_ab']
+    assert len(applied_oa['receipt']['created_project_ids']) == 1
+    oa_migrated = {ev['id']: ev['project_id'] for ev in jsonl(lib_old_arch.state / USAGE_FILENAME)}
+    assert oa_migrated['oa2'] == 'proj_moved_ab'
+    assert oa_migrated['oa1'] != 'proj_moved_ab'

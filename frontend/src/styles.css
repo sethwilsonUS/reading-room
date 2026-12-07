@@ -1596,10 +1596,16 @@
   }
   .editor-form .checkbox-label {
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     gap: 0.7rem;
-    margin: 0.4rem 0 1rem;
+    margin: 0.6rem 0 0.5rem;
     font-weight: 400;
+  }
+  .editor-form .checkbox-label input[type='checkbox'] {
+    flex: 0 0 auto;
+    width: 1.15rem;
+    height: 1.15rem;
+    margin-top: 0.25rem;
   }
   .form-actions {
     display: flex;
@@ -3044,10 +3050,27 @@
   .source-text {
     white-space: pre-wrap;
   }
-  /* Courses, series, and projects */
+  /* Courses and projects */
   .projects-page {
     max-width: 60rem;
     overflow-wrap: anywhere;
+  }
+  .project-card-description {
+    white-space: pre-wrap;
+  }
+  .project-work-record-prompt {
+    margin: 1rem 0 0.5rem;
+    padding: 0.85rem 1rem;
+    border: 1px solid var(--soft-line);
+    border-radius: 6px;
+    background: var(--surface);
+  }
+  .project-work-record-prompt .checkbox-label {
+    margin: 0 0 0.35rem;
+    font-weight: 600;
+  }
+  .project-work-record-prompt .hint {
+    margin: 0;
   }
   .projects-toolbar {
     display: flex;

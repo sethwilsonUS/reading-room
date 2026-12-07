@@ -668,14 +668,6 @@ export function HistoryPage() {
                           </Link>
                         </>
                       )}
-                      {summary?.parent_type === 'series' && Boolean(text(summary.parent_id)) && (
-                        <>
-                          {' · Series: '}
-                          <Link to={`/series/${encodeURIComponent(text(summary.parent_id))}`}>
-                            {text(summary.parent_title)}
-                          </Link>
-                        </>
-                      )}
                     </p>
                   ) : explicitlyUnassigned ? (
                     <p className="history-project">
