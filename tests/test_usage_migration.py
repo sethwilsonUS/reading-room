@@ -4582,3 +4582,236 @@ def test_legacy_series_plan_reuses_already_migrated_projects_without_duplicates(
     assert applied_na['applied'] is True
     assert applied_na['receipt']['reused_project_ids'] == ['project_migrated']
     assert applied_na['receipt']['created_project_ids'] == []
+
+
+def test_interrupted_series_move_migration_recovery_uses_destination_owner_in_legacy_plans(tmp_path):
+    """Interrupted Series A -> B and Series A -> standalone moves follow the committed destination after migration and recovery."""
+    from book_library.projects import LEGACY_SERIES_ARCHIVE_FILENAME, migrate_series_store
+    from book_library.storage import jsonl
+
+    lib = Library(tmp_path / 'interrupted_series_move_lookup')
+    lib.state.mkdir(parents=True, exist_ok=True)
+    legacy_store = {
+        'schema_version': 1,
+        'courses': {},
+        'series': {
+            'series_a': {
+                'id': 'series_a',
+                'title': 'Series Alpha',
+                'description': 'Original series',
+                'work_record_enabled': False,
+                'archived': False,
+            },
+            'series_b': {
+                'id': 'series_b',
+                'title': 'Series Beta',
+                'description': 'Destination series',
+                'work_record_enabled': True,
+                'archived': False,
+            },
+        },
+        'projects': {
+            'proj_moved_ab': {
+                'id': 'proj_moved_ab',
+                'title': 'Shared Session',
+                'description': 'Initial notes.',
+                'course_id': None,
+                'series_id': 'series_a',
+                'ai_policy': '',
+                'work_record_enabled': None,
+                'work_record_pending_event': {
+                    'entry_id': 'wre_move_ab',
+                    'entry_type': 'work_record_enabled',
+                    'producer': 'reading_room',
+                    'summary': 'Enabled Project work record.',
+                    'details': {'enabled': True, 'source': 'series_default'},
+                    'target_updates': {
+                        'series_id': 'series_b',
+                        'updated_at': '2026-10-02T12:00:00+00:00',
+                    },
+                },
+                'archived': False,
+                'created_at': '2026-10-01T12:00:00+00:00',
+                'updated_at': '2026-10-01T12:00:00+00:00',
+            },
+            'proj_left_a': {
+                'id': 'proj_left_a',
+                'title': 'Detached Session',
+                'description': 'Leaving series.',
+                'course_id': None,
+                'series_id': 'series_a',
+                'ai_policy': '',
+                'work_record_enabled': True,
+                'work_record_pending_event': {
+                    'entry_id': 'wre_leave_a',
+                    'entry_type': 'work_record_disabled',
+                    'producer': 'reading_room',
+                    'summary': 'Paused Project work record. Existing entries remain intact.',
+                    'details': {'enabled': False, 'retained': True},
+                    'target_updates': {
+                        'series_id': None,
+                        'work_record_enabled': None,
+                        'updated_at': '2026-10-02T12:05:00+00:00',
+                    },
+                },
+                'archived': False,
+                'created_at': '2026-10-01T12:05:00+00:00',
+                'updated_at': '2026-10-01T12:05:00+00:00',
+            },
+        },
+    }
+    (lib.state / PROJECTS_STORE_FILENAME).write_text(json.dumps(legacy_store, indent=2) + '\n', encoding='utf-8')
+    _seed_events(lib, [
+        {'id': 'ev_a_shared', 'kind': 'used', 'project': 'alpha:shared', 'evidence': 'Old Series A target'},
+        {'id': 'ev_b_id', 'kind': 'used', 'project': 'beta:id-target', 'evidence': 'Series B target by ID'},
+        {'id': 'ev_b_title', 'kind': 'used', 'project': 'beta:title-target', 'evidence': 'Series B target by title'},
+        {'id': 'ev_a_detached', 'kind': 'used', 'project': 'alpha:detached', 'evidence': 'Old Series A detached target'},
+    ])
+
+    prop = lib.propose_usage_migration(out='interrupted-move-plan.json')
+    plan_path = Path(prop['plan_path'])
+    plan = json.loads(plan_path.read_text(encoding='utf-8'))
+    by_label = {m['legacy_label']: m for m in plan['mappings']}
+    by_label['alpha:shared']['target'] = {
+        'parent_type': 'series',
+        'course_id': None,
+        'series_id': 'series_a',
+        'series_title': 'Series Alpha',
+        'project_id': None,
+        'project_title': 'Shared Session',
+        'project_date': None,
+    }
+    by_label['beta:id-target']['target'] = {
+        'parent_type': 'series',
+        'course_id': None,
+        'series_id': 'series_b',
+        'series_title': None,
+        'project_id': None,
+        'project_title': 'Shared Session',
+        'project_date': None,
+    }
+    by_label['beta:title-target']['target'] = {
+        'parent_type': 'series',
+        'course_id': None,
+        'series_id': None,
+        'series_title': 'Series Beta',
+        'project_id': None,
+        'project_title': 'Shared Session',
+        'project_date': None,
+    }
+    by_label['alpha:detached']['target'] = {
+        'parent_type': 'series',
+        'course_id': None,
+        'series_id': 'series_a',
+        'series_title': 'Series Alpha',
+        'project_id': None,
+        'project_title': 'Detached Session',
+        'project_date': None,
+    }
+    plan_path.write_text(json.dumps(plan, indent=2) + '\n', encoding='utf-8')
+
+    # 1. Migrate legacy Series BEFORE recovery runs.
+    mig = migrate_series_store(lib)
+    assert mig['migrated'] is True
+    archive_doc = json.loads((lib.state / LEGACY_SERIES_ARCHIVE_FILENAME).read_text(encoding='utf-8'))
+    snap = archive_doc['snapshots'][0]
+    assert snap['project_series'] == {'proj_moved_ab': 'series_a', 'proj_left_a': 'series_a'}
+    assert snap['pending_project_series'] == {'proj_moved_ab': 'series_b', 'proj_left_a': None}
+
+    # 2. Recover both projects (committing B onto proj_moved_ab and standalone onto proj_left_a).
+    recovered_ab = lib.update_project('proj_moved_ab', title='Shared Session')
+    assert 'Formerly in series: Series Beta' in recovered_ab['description']
+    assert 'Formerly in series: Series Alpha' not in recovered_ab['description']
+    assert recovered_ab['work_record_enabled'] is True
+    recovered_left = lib.update_project('proj_left_a', title='Detached Session')
+    assert recovered_left['work_record_enabled'] is False
+
+    # 3. Apply the previously reviewed legacy plan: Series B reuses proj_moved_ab;
+    #    Series A targets do NOT attach to proj_moved_ab or proj_left_a.
+    assert lib.validate_usage_migration(plan_path)['valid'] is True
+    applied = lib.apply_usage_migration(plan_path, confirm=True)
+    assert applied['applied'] is True
+    assert applied['receipt']['reused_project_ids'] == ['proj_moved_ab']
+    assert len(applied['receipt']['created_project_ids']) == 2
+
+    migrated = {ev['id']: ev['project_id'] for ev in jsonl(lib.state / USAGE_FILENAME)}
+    assert migrated['ev_b_id'] == 'proj_moved_ab'
+    assert migrated['ev_b_title'] == 'proj_moved_ab'
+    assert migrated['ev_a_shared'] != 'proj_moved_ab'
+    assert migrated['ev_a_detached'] != 'proj_left_a'
+    assert 'Formerly in series: Series Alpha' in lib.project(migrated['ev_a_shared'])['description']
+    assert 'Formerly in series: Series Alpha' in lib.project(migrated['ev_a_detached'])['description']
+
+    # 4. Back-compat: if an older archive lacks `pending_project_series` (only has stale
+    #    `project_series: {pid: series_a}`), an explicit post-recovery `"Formerly in series: Series Beta"`
+    #    note in description still prevents archived A from hijacking the project moved to B.
+    lib_old_arch = Library(tmp_path / 'older_archive_without_pending_map')
+    lib_old_arch.state.mkdir(parents=True, exist_ok=True)
+    (lib_old_arch.state / PROJECTS_STORE_FILENAME).write_text(
+        json.dumps({
+            'schema_version': 1,
+            'courses': {},
+            'projects': {
+                'proj_moved_ab': {
+                    'id': 'proj_moved_ab',
+                    'title': 'Shared Session',
+                    'description': 'Initial notes.\n\nFormerly in series: Series Beta',
+                    'course_id': None,
+                    'ai_policy': '',
+                    'work_record_enabled': True,
+                    'archived': False,
+                    'created_at': '2026-10-01T12:00:00+00:00',
+                    'updated_at': '2026-10-02T12:00:00+00:00',
+                },
+            },
+        }, indent=2) + '\n',
+        encoding='utf-8',
+    )
+    (lib_old_arch.state / LEGACY_SERIES_ARCHIVE_FILENAME).write_text(
+        json.dumps({
+            'schema_version': 1,
+            'snapshots': [{
+                'archived_at': '2026-10-02T11:00:00+00:00',
+                'series': {
+                    'series_a': {'id': 'series_a', 'title': 'Series Alpha', 'archived': False},
+                    'series_b': {'id': 'series_b', 'title': 'Series Beta', 'archived': False},
+                },
+                'project_series': {'proj_moved_ab': 'series_a'},
+            }],
+        }, indent=2) + '\n',
+        encoding='utf-8',
+    )
+    _seed_events(lib_old_arch, [
+        {'id': 'oa1', 'kind': 'used', 'project': 'old-alpha', 'evidence': 'Series A target'},
+        {'id': 'oa2', 'kind': 'used', 'project': 'old-beta', 'evidence': 'Series B target'},
+    ])
+    prop_oa = lib_old_arch.propose_usage_migration(out='old-archive-plan.json')
+    plan_oa_path = Path(prop_oa['plan_path'])
+    plan_oa = json.loads(plan_oa_path.read_text(encoding='utf-8'))
+    oa_by_label = {m['legacy_label']: m for m in plan_oa['mappings']}
+    oa_by_label['old-alpha']['target'] = {
+        'parent_type': 'series',
+        'course_id': None,
+        'series_id': 'series_a',
+        'series_title': 'Series Alpha',
+        'project_id': None,
+        'project_title': 'Shared Session',
+        'project_date': None,
+    }
+    oa_by_label['old-beta']['target'] = {
+        'parent_type': 'series',
+        'course_id': None,
+        'series_id': 'series_b',
+        'series_title': 'Series Beta',
+        'project_id': None,
+        'project_title': 'Shared Session',
+        'project_date': None,
+    }
+    plan_oa_path.write_text(json.dumps(plan_oa, indent=2) + '\n', encoding='utf-8')
+    applied_oa = lib_old_arch.apply_usage_migration(plan_oa_path, confirm=True)
+    assert applied_oa['applied'] is True
+    assert applied_oa['receipt']['reused_project_ids'] == ['proj_moved_ab']
+    assert len(applied_oa['receipt']['created_project_ids']) == 1
+    oa_migrated = {ev['id']: ev['project_id'] for ev in jsonl(lib_old_arch.state / USAGE_FILENAME)}
+    assert oa_migrated['oa2'] == 'proj_moved_ab'
+    assert oa_migrated['oa1'] != 'proj_moved_ab'

@@ -1486,7 +1486,7 @@ def _toggle_and_update_project_locked(
         effective_before = bool(before_decorated['work_record_enabled'])
 
         # 2. Validate all requested updates on a copy before mutating the store.
-        pre_detached_project_series = _extract_legacy_project_series(store)
+        pre_detached_project_series, pre_detached_pending_series = _extract_legacy_project_series(store)
         candidate_project = copy.deepcopy(project)
         after_decorated = _apply_project_update_locked(
             store,
@@ -1506,7 +1506,12 @@ def _toggle_and_update_project_locked(
         # recording state stay non-governing and emit no work-record events.
         if enabled is _UNSET and effective_before == effective_after:
             store['projects'][cleaned_id] = candidate_project
-            _save_store(lib, store, pre_detached_project_series=pre_detached_project_series)
+            _save_store(
+                lib,
+                store,
+                pre_detached_project_series=pre_detached_project_series,
+                pre_detached_pending_project_series=pre_detached_pending_series,
+            )
             decorated = _decorate_project(store, candidate_project)
             if not include_work_record:
                 return decorated
@@ -1581,6 +1586,7 @@ def _toggle_and_update_project_locked(
                     store.get('series'),
                     stamp=migrate_stamp,
                     project_series=pre_detached_project_series,
+                    pending_project_series=pre_detached_pending_series,
                 )
                 _migrate_series_store_in_memory(store, stamp=migrate_stamp)
 
@@ -1595,7 +1601,12 @@ def _toggle_and_update_project_locked(
         else:
             candidate_project['work_record_pending_event'] = None
             store['projects'][cleaned_id] = candidate_project
-            _save_store(lib, store, pre_detached_project_series=pre_detached_project_series)
+            _save_store(
+                lib,
+                store,
+                pre_detached_project_series=pre_detached_project_series,
+                pre_detached_pending_project_series=pre_detached_pending_series,
+            )
             committed = candidate_project
 
         decorated = _decorate_project(store, committed)

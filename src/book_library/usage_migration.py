@@ -3616,7 +3616,7 @@ def validate_usage_migration(lib, plan: str | Path) -> dict[str, Any]:
             'receipt': active_receipt,
         }
 
-    archived_series, _ = _load_legacy_series_archive(lib)
+    archived_series, _, _ = _load_legacy_series_archive(lib)
     validated = _validate_plan_document(
         parsed,
         store=store,
@@ -3702,7 +3702,7 @@ def apply_usage_migration(
                 'receipt': active_receipt,
             }
 
-        archived_series, archived_project_series = _load_legacy_series_archive(lib)
+        archived_series, archived_project_series, archived_pending_project_series = _load_legacy_series_archive(lib)
         validated = _validate_plan_document(
             parsed,
             store=store,
@@ -3728,7 +3728,7 @@ def apply_usage_migration(
         flushed_activities = _flush_all_pending_activities_locked(lib, force=False)
         if flushed_governance or flushed_activities:
             store = _load_projects_store_strict(lib)
-            archived_series, archived_project_series = _load_legacy_series_archive(lib)
+            archived_series, archived_project_series, archived_pending_project_series = _load_legacy_series_archive(lib)
             validated = _validate_plan_document(
                 parsed,
                 store=store,
@@ -3751,7 +3751,7 @@ def apply_usage_migration(
             if isinstance(raw_legacy_series, dict) and raw_legacy_series
             else {}
         )
-        legacy_project_series_snapshot = _extract_legacy_project_series(store)
+        legacy_project_series_snapshot, legacy_pending_project_series_snapshot = _extract_legacy_project_series(store)
         known_series: dict[str, dict[str, Any]] = {}
         known_series.update(archived_series)
         known_series.update(legacy_series_snapshot)
@@ -3794,25 +3794,45 @@ def apply_usage_migration(
                 _index_legacy_series_owner(existing_pid, existing_sid, title_cf)
                 continue
             # For already-migrated standalone projects, recover former-Series ownership from the
-            # private archive (`project_series`) and/or the visible `"Formerly in series: <title>"` note.
+            # private archive (`pending_project_series` once recovery has committed, else `project_series`)
+            # and/or the visible `"Formerly in series: <title>"` note.
             if existing_proj.get('course_id'):
                 continue
-            archived_sid = archived_project_series.get(existing_pid)
-            if isinstance(archived_sid, str) and archived_sid:
-                _index_legacy_series_owner(existing_pid, archived_sid, title_cf)
+            has_pending_ev = bool(existing_proj.get('work_record_pending_event'))
+            if not has_pending_ev and existing_pid in archived_pending_project_series:
+                resolved_pending_sid = archived_pending_project_series[existing_pid]
+                if isinstance(resolved_pending_sid, str) and resolved_pending_sid:
+                    _index_legacy_series_owner(existing_pid, resolved_pending_sid, title_cf)
                 continue
+
             desc = existing_proj.get('description')
+            note_lines: list[str] = []
             if isinstance(desc, str) and FORMER_SERIES_NOTE_PREFIX in desc:
                 for raw_line in desc.splitlines():
                     stripped = raw_line.strip()
-                    if not stripped.startswith(FORMER_SERIES_NOTE_PREFIX):
-                        continue
-                    note_title = stripped[len(FORMER_SERIES_NOTE_PREFIX):].strip()
-                    if note_title:
-                        _add_legacy_bucket((f'title:{note_title.casefold()}', title_cf), existing_pid)
-                    matched_sid = unique_active_series_id_by_note.get(stripped)
-                    if matched_sid:
-                        _add_legacy_bucket((f'id:{matched_sid}', title_cf), existing_pid)
+                    if stripped.startswith(FORMER_SERIES_NOTE_PREFIX):
+                        note_lines.append(stripped)
+
+            archived_sid = archived_project_series.get(existing_pid)
+            if isinstance(archived_sid, str) and archived_sid:
+                # If an older archive lacks `pending_project_series`, do not let archived owner A
+                # override an explicit post-recovery `"Formerly in series: B"` note in description.
+                s_rec = known_series.get(archived_sid)
+                expected_note = _format_former_series_note(
+                    s_rec.get('title') if isinstance(s_rec, dict) else '',
+                    fallback=archived_sid,
+                )
+                if not note_lines or expected_note in note_lines:
+                    _index_legacy_series_owner(existing_pid, archived_sid, title_cf)
+                    continue
+
+            for stripped in note_lines:
+                note_title = stripped[len(FORMER_SERIES_NOTE_PREFIX):].strip()
+                if note_title:
+                    _add_legacy_bucket((f'title:{note_title.casefold()}', title_cf), existing_pid)
+                matched_sid = unique_active_series_id_by_note.get(stripped)
+                if matched_sid:
+                    _add_legacy_bucket((f'id:{matched_sid}', title_cf), existing_pid)
 
         legacy_series_project_map: dict[tuple[str, str], str] = {
             key: pids[0]
@@ -4104,12 +4124,17 @@ def apply_usage_migration(
                     )
             if projects_changed:
                 assert projects_after_bytes is not None
-                if legacy_series_snapshot or legacy_project_series_snapshot:
+                if (
+                    legacy_series_snapshot
+                    or legacy_project_series_snapshot
+                    or legacy_pending_project_series_snapshot
+                ):
                     _archive_legacy_series_records(
                         lib,
                         legacy_series_snapshot,
                         stamp=stamp,
                         project_series=legacy_project_series_snapshot,
+                        pending_project_series=legacy_pending_project_series_snapshot,
                     )
                 _atomic_bytes(projects_path, projects_after_bytes)
                 projects_written = True
