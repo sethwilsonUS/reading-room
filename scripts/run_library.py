@@ -11,6 +11,8 @@ def environment(checkout: Path, arguments: list[str], source=None) -> dict[str, 
     env = dict(os.environ if source is None else source)
     explicit = any(arg == '--root' or arg.startswith('--root=') for arg in arguments)
     binding = checkout / '.reading-room' / 'local.json'
+    env.pop('READING_ROOM_BINDING_PATH', None)
+    env.pop('READING_ROOM_ROOT_SOURCE', None)
     if not explicit and not env.get('LIBRARY_ROOT') and binding.exists():
         try:
             root = json.loads(binding.read_text()).get('library_root')

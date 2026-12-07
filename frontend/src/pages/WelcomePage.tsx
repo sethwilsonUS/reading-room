@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
-import { ApiError, pageKey, usePage } from '../api';
+import { ApiError, pageKey, usePage, type UiPage } from '../api';
 import {
   FONT_OPTIONS,
   SCALE_OPTIONS,
@@ -22,6 +22,7 @@ import {
   apiWelcomeDemoSearch,
   apiWelcomeProgress,
   apiWelcomeSkip,
+  formatBookCount,
   isWelcomeStepId,
   parseWelcomeData,
   type WelcomeData,
@@ -198,7 +199,7 @@ export function WelcomeWorkspace({
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const [welcome, setWelcome] = useState<WelcomeData>(initialWelcome);
-  const reopenedMode = reopenRequested || initialWelcome.first_run_settled;
+  const isSettled = welcome.first_run_settled;
 
   const [activeStep, setActiveStep] = useState<WelcomeStepId>(() => {
     if (requestedStep) return requestedStep;
@@ -295,11 +296,16 @@ export function WelcomeWorkspace({
     });
   }, []);
 
-  const invalidateWelcomeQueries = useCallback(async () => {
-    queryClient.removeQueries({ queryKey: pageKey('/') });
-    queryClient.removeQueries({ queryKey: pageKey('/help') });
-    await queryClient.invalidateQueries({ queryKey: pageKey('/welcome') });
-  }, [queryClient]);
+  const syncWelcomeCache = useCallback(
+    (nextWelcome: WelcomeData) => {
+      queryClient.removeQueries({ queryKey: pageKey('/') });
+      queryClient.removeQueries({ queryKey: pageKey('/help') });
+      queryClient.setQueryData<UiPage | undefined>(pageKey('/welcome'), (old) =>
+        old && old.page === 'welcome' ? { ...old, data: nextWelcome } : old,
+      );
+    },
+    [queryClient],
+  );
 
   // Deterministic focus movement when changing steps (preserving focus if user moved outside welcome).
   useEffect(() => {
@@ -312,8 +318,13 @@ export function WelcomeWorkspace({
       active === document.documentElement ||
       (shellRef.current?.contains(active) ?? false)
     ) {
-      stepHeadingRef.current?.focus({ preventScroll: true });
-      window.scrollTo(0, 0);
+      const heading = stepHeadingRef.current;
+      if (heading) {
+        heading.focus({ preventScroll: true });
+        if (typeof heading.scrollIntoView === 'function') {
+          heading.scrollIntoView({ block: 'start', behavior: 'auto' });
+        }
+      }
     }
   }, [activeStep]);
 
@@ -400,13 +411,12 @@ export function WelcomeWorkspace({
       const updated = await apiWelcomeProgress(nextStep, options.completedStep, controller.signal);
       if (!mountedRef.current || seq !== actionSeqRef.current) return;
       setWelcome(updated.welcome);
+      syncWelcomeCache(updated.welcome);
       pendingStepFocusRef.current = true;
       setActiveStep(nextStep);
       announceStatus(
         options.customAnnouncement ?? `Step ${nextNumber} of ${totalSteps}: ${nextTitle}.`,
       );
-      queryClient.removeQueries({ queryKey: pageKey('/') });
-      queryClient.removeQueries({ queryKey: pageKey('/help') });
     } catch (err) {
       if (!mountedRef.current || seq !== actionSeqRef.current || isAbortError(err)) return;
       pendingStepFocusRef.current = true;
@@ -445,11 +455,11 @@ export function WelcomeWorkspace({
       const result = await apiWelcomeBooksFolder(folderInput, controller.signal);
       if (!mountedRef.current || seq !== actionSeqRef.current) return;
       setWelcome(result.welcome);
+      syncWelcomeCache(result.welcome);
       setFolderInput(result.welcome.books_folder.chosen_path);
       pendingStepFocusRef.current = true;
       setActiveStep('display');
       announceStatus(`${result.message} Step 2 of ${totalSteps}: Pick a theme and text size.`);
-      void invalidateWelcomeQueries();
     } catch (err) {
       if (!mountedRef.current || seq !== actionSeqRef.current || isAbortError(err)) return;
       setErrorBanner(
@@ -464,8 +474,8 @@ export function WelcomeWorkspace({
 
   async function handleSkip() {
     setErrorBanner('');
-    if (welcome.is_demo || reopenedMode) {
-      navigate(reopenedMode ? '/help' : '/', {
+    if (welcome.is_demo || isSettled) {
+      navigate(welcome.is_demo ? '/' : '/help', {
         replace: true,
         state: { readingRoomSkipWelcomeAutoOpen: true },
       });
@@ -480,8 +490,7 @@ export function WelcomeWorkspace({
       const result = await apiWelcomeSkip(controller.signal);
       if (!mountedRef.current || seq !== actionSeqRef.current) return;
       setWelcome(result.welcome);
-      await invalidateWelcomeQueries();
-      if (!mountedRef.current || seq !== actionSeqRef.current) return;
+      syncWelcomeCache(result.welcome);
       navigate('/', {
         replace: true,
         state: { readingRoomSkipWelcomeAutoOpen: true, readingRoomWelcomeSettled: true },
@@ -498,7 +507,10 @@ export function WelcomeWorkspace({
 
   async function handleComplete(destination: '/' | '/settings/ai' | '/help') {
     setErrorBanner('');
-    if (welcome.is_demo || welcome.first_run_settled) {
+    if (destination === '/settings/ai' && welcome.books_folder.pending_switch) {
+      return;
+    }
+    if (welcome.is_demo || isSettled) {
       navigate(destination, {
         replace: destination === '/',
         state: destination === '/' ? { readingRoomSkipWelcomeAutoOpen: true } : undefined,
@@ -514,8 +526,7 @@ export function WelcomeWorkspace({
       const result = await apiWelcomeComplete(controller.signal);
       if (!mountedRef.current || seq !== actionSeqRef.current) return;
       setWelcome(result.welcome);
-      await invalidateWelcomeQueries();
-      if (!mountedRef.current || seq !== actionSeqRef.current) return;
+      syncWelcomeCache(result.welcome);
       navigate(destination, {
         replace: destination === '/',
         state:
@@ -632,10 +643,11 @@ export function WelcomeWorkspace({
           A short, skippable setup for your local research library. Your books and notes stay on
           this Mac, and no step here turns on paid AI features.
         </p>
-        {reopenedMode && !welcome.is_demo && (
+        {isSettled && !welcome.is_demo && (
           <p className="notice welcome-reopen-notice">
-            Reopened from Help. Your welcome tour is already settled, so it will not reappear
-            automatically when you open the app.
+            {reopenRequested
+              ? 'Reopened from Help. Your welcome tour is already settled, so it will not reappear automatically when you open the app.'
+              : 'Your welcome tour is already settled, so it will not reappear automatically when you open the app.'}
           </p>
         )}
         {welcome.is_demo && (
@@ -657,7 +669,11 @@ export function WelcomeWorkspace({
             disabled={isBusy}
             onClick={() => void handleSkip()}
           >
-            {reopenedMode ? 'Close welcome and return to Help' : 'Skip welcome'}
+            {welcome.is_demo
+              ? 'Leave demo welcome'
+              : isSettled
+                ? 'Close welcome and return to Help'
+                : 'Skip welcome'}
           </button>
         </div>
       </header>
@@ -734,25 +750,33 @@ export function WelcomeWorkspace({
               </div>
               <div>
                 <dt>Books indexed here</dt>
-                <dd>
-                  {welcome.books_folder.book_count === 0
-                    ? 'No books added yet'
-                    : `${welcome.books_folder.book_count} ${welcome.books_folder.book_count === 1 ? 'book' : 'books'}`}
-                </dd>
+                <dd>{formatBookCount(welcome.books_folder.book_count)}</dd>
               </div>
               <div>
                 <dt>Paid AI features</dt>
                 <dd>
-                  {welcome.assistant.all_paid_features_off
-                    ? 'Off by default'
-                    : 'Existing settings preserved'}
+                  {welcome.assistant.unavailable
+                    ? 'Could not read current paid AI settings (unchanged by welcome)'
+                    : welcome.assistant.all_paid_features_off
+                      ? 'Off by default'
+                      : 'Existing settings preserved'}
                 </dd>
               </div>
             </dl>
             {welcome.books_folder.pending_switch && (
               <p className="notice">
-                New books folder saved: <code>{welcome.books_folder.chosen_path}</code>. Close and
-                reopen The Reading Room when you finish this tour to switch to it.
+                {welcome.books_folder.binding_available ? (
+                  <>
+                    New books folder saved: <code>{welcome.books_folder.chosen_path}</code>. Close
+                    and reopen The Reading Room when you finish this tour to switch to it.
+                  </>
+                ) : (
+                  <>
+                    Prepared books folder: <code>{welcome.books_folder.chosen_path}</code>. Because
+                    this session was started with an explicit folder setting, restart The Reading
+                    Room with that folder selected to switch to it.
+                  </>
+                )}
               </p>
             )}
             <form className="welcome-form" onSubmit={(event) => void handleConfirmFolder(event)}>
@@ -1272,6 +1296,28 @@ export function WelcomeWorkspace({
                 <dd>None — changes require explicit consent in AI assistant settings</dd>
               </div>
             </dl>
+            {welcome.books_folder.pending_switch && (
+              <p className="notice">
+                {welcome.books_folder.binding_available ? (
+                  <>
+                    You chose a different books folder (
+                    <code>{welcome.books_folder.chosen_path}</code>), which becomes active after you
+                    reopen The Reading Room. Finish welcome and reopen the app in that folder before
+                    setting up the AI assistant so your consent and spending limit are saved in the
+                    right library.
+                  </>
+                ) : (
+                  <>
+                    You prepared a different books folder (
+                    <code>{welcome.books_folder.chosen_path}</code>), which is not active in this
+                    session because the app was started with an explicit folder setting. Finish
+                    welcome and restart The Reading Room with that folder selected before setting up
+                    the AI assistant so your consent and spending limit are saved in the right
+                    library.
+                  </>
+                )}
+              </p>
+            )}
             <div className="welcome-actions">
               <button
                 type="button"
@@ -1281,24 +1327,26 @@ export function WelcomeWorkspace({
               >
                 Back: Demo library
               </button>
+              {!welcome.books_folder.pending_switch && (
+                <button
+                  type="button"
+                  className="secondary"
+                  disabled={isBusy}
+                  onClick={() => void handleComplete('/settings/ai')}
+                >
+                  {busyAction === 'ai-link'
+                    ? 'Opening AI assistant settings…'
+                    : 'Set up the AI assistant'}
+                </button>
+              )}
               <button
                 type="button"
-                className="secondary"
                 disabled={isBusy}
-                onClick={() => void handleComplete('/settings/ai')}
-              >
-                {busyAction === 'ai-link'
-                  ? 'Opening AI assistant settings…'
-                  : 'Set up the AI assistant'}
-              </button>
-              <button
-                type="button"
-                disabled={isBusy}
-                onClick={() => void handleComplete(reopenedMode ? '/help' : '/')}
+                onClick={() => void handleComplete(isSettled && !welcome.is_demo ? '/help' : '/')}
               >
                 {busyAction === 'complete'
                   ? 'Finishing welcome…'
-                  : reopenedMode
+                  : isSettled && !welcome.is_demo
                     ? 'Done with welcome'
                     : 'Finish welcome'}
               </button>

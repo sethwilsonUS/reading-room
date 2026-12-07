@@ -213,7 +213,8 @@ test('skip persists permanently, resume restores saved step across reload, and H
   request,
   baseURL,
 }) => {
-  // 1. Resume test: start first run, advance to Step 3, reload /, confirm resume at Step 3.
+  // 1. Resume test: start first run, advance to Step 3, navigate away via Step 3 link and return via Help
+  //    (verifies /welcome React Query cache updates on step save), and also reload / to confirm persistence.
   expect(
     (
       await request.post('/__testing/welcome', {
@@ -225,6 +226,19 @@ test('skip persists permanently, resume restores saved step across reload, and H
   await page.goto('/');
   await expect(page).toHaveURL(/\/welcome$/);
   await page.getByRole('button', { name: /Step 3 of 5/i }).click();
+  await expect(
+    page.getByRole('heading', { level: 2, name: /Step 3 of 5: Tour the main places/i }),
+  ).toBeVisible();
+
+  await page.getByRole('link', { name: 'Open The shelves' }).click();
+  await expect(page).toHaveURL(/\/books$/);
+  await page
+    .getByRole('navigation', { name: 'Main navigation' })
+    .getByRole('link', { name: 'Help' })
+    .click();
+  await expect(page).toHaveURL(/\/help$/);
+  await page.getByRole('link', { name: 'Resume welcome tour' }).click();
+  await expect(page).toHaveURL(/\/welcome$/);
   await expect(
     page.getByRole('heading', { level: 2, name: /Step 3 of 5: Tour the main places/i }),
   ).toBeVisible();
@@ -349,6 +363,42 @@ test('welcome and Help respect Paper, Dark, and High-contrast themes, 200-300% Z
       await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
       `welcome step ${stepNum} 300% font-scale reflow`,
     ).toBe(true);
+
+    // Keyboard step navigation at 300% viewport width must keep the focused step heading inside the viewport.
+    if (stepNum < 5) {
+      await page.setViewportSize({ width: 427, height: 900 });
+      await page.evaluate(() => {
+        document.documentElement.style.fontSize = '112.5%';
+      });
+      const nextBtn = page.getByRole('button', {
+        name: new RegExp(`Step ${stepNum + 1} of 5`, 'i'),
+      });
+      await nextBtn.focus();
+      await page.keyboard.press('Enter');
+      const nextHeading = page.getByRole('heading', {
+        level: 2,
+        name: new RegExp(`Step ${stepNum + 1} of 5:`, 'i'),
+      });
+      await expect(nextHeading).toBeFocused();
+      const box = await page.evaluate(() => {
+        const el = document.activeElement;
+        if (!el) return null;
+        const rect = el.getBoundingClientRect();
+        return {
+          tag: el.tagName,
+          top: rect.top,
+          bottom: rect.bottom,
+          innerHeight: window.innerHeight,
+        };
+      });
+      expect(box, `step ${stepNum + 1} focused heading box`).not.toBeNull();
+      expect(box?.tag).toBe('H2');
+      expect(box?.top ?? -1, `step ${stepNum + 1} heading top >= 0`).toBeGreaterThanOrEqual(0);
+      expect(
+        box?.bottom ?? Number.POSITIVE_INFINITY,
+        `step ${stepNum + 1} heading bottom <= viewport height`,
+      ).toBeLessThanOrEqual(box?.innerHeight ?? 0);
+    }
   }
 
   await page.goto('/help');

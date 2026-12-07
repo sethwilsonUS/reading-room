@@ -20,17 +20,30 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import stat
 import tempfile
 import threading
 from typing import Any
 
-from .assistant.settings import assistant_config_summary
+from . import exact_index
+from .assistant.budget import ASSISTANT_COSTS_FILENAME
+from .assistant.chat import PRIVATE_CHAT_DB_FILENAME
+from .assistant.project_chat import PROJECT_CHAT_JOURNAL_DIRNAME
+from .assistant.settings import assistant_config_summary, read_assistant_config
 from .demo import DemoLibrary, create_demo
+from .finish_submit import FINISH_SUBMIT_DIRNAME
 from .install_defaults import _split_existing_prefix, paths_overlap
 from .onboarding import checkout_path, initialize as initialize_library
+from .passage_pointers import POINTER_STORE_FILENAME
+from .pre_submission_check import PRE_SUBMISSION_ACKS_FILENAME
+from .projects import LEGACY_SERIES_ARCHIVE_FILENAME, STORE_FILENAME as PROJECTS_FILENAME
 from .public_config import _legacy_paid_authorization, read_settings
+from .quotation_check import ACKNOWLEDGMENTS_FILENAME as QUOTATION_ACKS_FILENAME
 from .storage import atomic_json, now, writer
+from .studio_proofread import PROOFREAD_CHECKPOINTS_DIRNAME
+from .usage_migration import MIGRATIONS_DIRNAME as USAGE_MIGRATIONS_DIRNAME, USAGE_FILENAME
+from .work_records import WORK_RECORDS_DIRNAME
 
 WELCOME_SCHEMA_VERSION = 1
 WELCOME_FILENAME = 'welcome.json'
@@ -325,17 +338,77 @@ def _write_welcome_record(state: Path, record: dict[str, Any]) -> None:
     atomic_json(target, validated)
 
 
-def _read_catalog_book_count(state: Path) -> int:
+_EXISTING_LIBRARY_FILES: tuple[str, ...] = (
+    'current.json',
+    PROJECTS_FILENAME,
+    LEGACY_SERIES_ARCHIVE_FILENAME,
+    'curation.jsonl',
+    USAGE_FILENAME,
+    'costs.jsonl',
+    ASSISTANT_COSTS_FILENAME,
+    'ai-permissions.json',
+    'ai-permissions-history.jsonl',
+    PRIVATE_CHAT_DB_FILENAME,
+    'page-witnesses.jsonl',
+    'selections.jsonl',
+    'passage-history.sqlite3',
+    POINTER_STORE_FILENAME,
+    QUOTATION_ACKS_FILENAME,
+    PRE_SUBMISSION_ACKS_FILENAME,
+    'source-aliases.json',
+    'superseded-acquisitions.json',
+    'semantic.json',
+)
+
+
+def _read_indexed_book_count(lib: Any) -> int | None:
+    """Return the active exact-index work count, or `None` if unavailable."""
+    state = getattr(lib, 'state', None)
+    if not isinstance(state, Path):
+        return 0
+    state_st = _lstat_or_none(state)
+    if state_st is None:
+        return 0
+    if stat.S_ISLNK(state_st.st_mode) or not stat.S_ISDIR(state_st.st_mode):
+        return None
+    current_path = state / 'current.json'
+    st = _lstat_or_none(current_path)
+    if st is None:
+        return 0
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return None
     try:
-        cat = _read_regular_json(state / 'catalog.json', max_bytes=16 * 1024 * 1024, label='Catalog')
+        active = _read_regular_json(current_path, label='Active exact index pointer')
     except ValueError:
-        return 0
-    if not isinstance(cat, dict):
-        return 0
-    works = cat.get('works')
-    if isinstance(works, dict):
-        return len(works)
-    return 0
+        return None
+    if not active:
+        return None
+    gen_root = exact_index.generations_root(lib)
+    gen_st = _lstat_or_none(gen_root)
+    if gen_st is None or stat.S_ISLNK(gen_st.st_mode) or not stat.S_ISDIR(gen_st.st_mode):
+        return None
+    if not exact_index.is_sharded_active(active):
+        db_name = active.get('database')
+        if (
+            not isinstance(db_name, str)
+            or not db_name
+            or '/' in db_name
+            or '\\' in db_name
+            or db_name in {'.', '..'}
+        ):
+            return None
+        db_path = gen_root / db_name
+        db_st = _lstat_or_none(db_path)
+        if db_st is None or stat.S_ISLNK(db_st.st_mode) or not stat.S_ISREG(db_st.st_mode):
+            return None
+    try:
+        with exact_index.open_exact_db(lib) as db:
+            if getattr(db, 'is_sharded', False):
+                return len(db.work_ids)
+            row = db.execute('SELECT COUNT(*) FROM works').fetchone()
+            return int(row[0]) if row is not None else 0
+    except (OSError, ValueError, sqlite3.Error, KeyError, TypeError, AttributeError):
+        return None
 
 
 def _catalog_has_content(state: Path) -> bool:
@@ -378,30 +451,34 @@ def is_existing_configured_library(lib: Any) -> bool:
     if isinstance(defaults_marker, dict) and defaults_marker.get('existing_library') is True:
         return True
 
-    if _catalog_has_content(state):
-        return True
-
-    for artifact in (
-        'current.json',
-        'projects.json',
-        'curation.jsonl',
-        'usage.jsonl',
-        'costs.jsonl',
-        'assistant-costs.jsonl',
-        'ai-permissions.json',
-        'private-chats.sqlite3',
-        'page-witnesses.json',
-    ):
+    # Run O(1) stat/scandir checks before parsing catalog.json or config.json.
+    for artifact in _EXISTING_LIBRARY_FILES:
         if _lstat_or_none(state / artifact) is not None:
             return True
 
-    if _dir_has_entry(state / 'intakes', suffix='.json'):
+    for dirname in (
+        'intakes',
+        'acquisitions',
+        'reviews',
+        'review-jobs',
+        FINISH_SUBMIT_DIRNAME,
+        PROJECT_CHAT_JOURNAL_DIRNAME,
+        PROOFREAD_CHECKPOINTS_DIRNAME,
+        'selections',
+    ):
+        if _dir_has_entry(state / dirname, suffix='.json'):
+            return True
+    if _dir_has_entry(state / WORK_RECORDS_DIRNAME, dirs_only=True) or _dir_has_entry(
+        state / WORK_RECORDS_DIRNAME,
+        suffix='.json',
+    ):
         return True
-    if _dir_has_entry(state / 'work-records', dirs_only=True):
+    if _dir_has_entry(state / USAGE_MIGRATIONS_DIRNAME):
         return True
-    if _dir_has_entry(state / 'selections', suffix='.json'):
+    if _dir_has_entry(state / 'semantic'):
         return True
-    if _dir_has_entry(state / 'finish-submit', suffix='.json'):
+
+    if _catalog_has_content(state):
         return True
 
     try:
@@ -483,6 +560,23 @@ def _paid_features_off_summary(state: Path) -> tuple[bool, bool, bool]:
     semantic = cfg.get('semantic') if isinstance(cfg.get('semantic'), dict) else {}
     review = cfg.get('metadata_review') if isinstance(cfg.get('metadata_review'), dict) else {}
     return bool(semantic.get('enabled') is True), bool(review.get('enabled') is True), False
+
+
+def _paid_ai_status_phrase(state: Path, *, existing_library: bool) -> str:
+    """Return an honest plain-language summary of paid AI state in `state` without changing it."""
+    semantic_on, review_on, cfg_unavail = _paid_features_off_summary(state)
+    if cfg_unavail:
+        return 'Your existing paid AI settings were not changed.'
+    try:
+        assistant_cfg = read_assistant_config(state)
+    except ValueError:
+        return 'Your existing paid AI settings were not changed.'
+    assistant_on = bool(assistant_cfg.get('enabled') is True)
+    if assistant_on or semantic_on or review_on:
+        return 'Your existing paid AI settings and permissions were kept unchanged.'
+    if existing_library:
+        return 'Your existing library settings were kept unchanged, and paid AI features remain off.'
+    return 'Paid AI features stay off by default.'
 
 
 def _build_steps_list(current_step: str, completed_steps: list[str]) -> list[dict[str, Any]]:
@@ -588,6 +682,7 @@ def welcome_state(lib: Any) -> dict[str, Any]:
     assistant_summary = assistant_config_summary(state)
     semantic_enabled, review_enabled, config_unavailable = _paid_features_off_summary(state)
     assistant_enabled = bool(assistant_summary.get('enabled'))
+    assistant_unavailable = bool(assistant_summary.get('unavailable')) or config_unavailable
     budget_info = assistant_summary.get('budget') if isinstance(assistant_summary.get('budget'), dict) else {}
     budget_accepted = bool(budget_info.get('accepted'))
 
@@ -615,7 +710,7 @@ def welcome_state(lib: Any) -> dict[str, Any]:
             'exists': lib.root.is_dir(),
             'writable': _dir_writable(lib.root),
             'confirmed': books_folder_confirmed,
-            'book_count': _read_catalog_book_count(state),
+            'book_count': _read_indexed_book_count(lib),
             'root_source': root_source,
             'binding_available': binding_path is not None,
             'env_override_active': env_override_active,
@@ -624,17 +719,73 @@ def welcome_state(lib: Any) -> dict[str, Any]:
             'enabled': assistant_enabled,
             'provider': str(assistant_summary.get('provider') or 'openai'),
             'budget_accepted': budget_accepted,
-            'unavailable': bool(assistant_summary.get('unavailable')) or config_unavailable,
-            'all_paid_features_off': not assistant_enabled and not semantic_enabled and not review_enabled,
+            'unavailable': assistant_unavailable,
+            'all_paid_features_off': (
+                not assistant_unavailable
+                and not assistant_enabled
+                and not semantic_enabled
+                and not review_enabled
+            ),
             'settings_url': '/settings/ai',
         },
     }
 
 
 def welcome_prompt(lib: Any) -> dict[str, Any]:
-    """Fault-isolated lightweight summary for `GET /` (`SearchData.welcome_prompt`)."""
+    """O(1), fault-isolated lightweight summary for `GET /` (`SearchData.welcome_prompt`).
+
+    Reads `.library/welcome.json` directly without opening `catalog.json`, the
+    active exact index, or `assistant-costs.jsonl`. Only consults
+    `is_existing_configured_library()` when `welcome.json` is absent.
+    """
+    is_demo = _is_demo_library(lib)
+    state = getattr(lib, 'state', None)
+    root = getattr(lib, 'root', None)
+    if is_demo or not isinstance(state, Path) or not isinstance(root, Path):
+        return {
+            'should_auto_open': False,
+            'status': 'pending' if is_demo else 'completed',
+            'current_step': WELCOME_STEPS[0],
+            'step_number': 1,
+            'total_steps': len(WELCOME_STEPS),
+            'first_run_settled': True,
+            'unavailable': False,
+        }
     try:
-        data = welcome_state(lib)
+        record, state_error = _read_welcome_record(state)
+        if state_error is not None:
+            return {
+                'should_auto_open': False,
+                'status': 'unavailable',
+                'current_step': WELCOME_STEPS[0],
+                'step_number': 1,
+                'total_steps': len(WELCOME_STEPS),
+                'first_run_settled': True,
+                'unavailable': True,
+            }
+        if record is not None:
+            status = str(record['status'])
+            current_step = str(record['current_step'])
+            first_run_settled = bool(record['first_run_settled']) or status in ('completed', 'skipped')
+            return {
+                'should_auto_open': not first_run_settled,
+                'status': status,
+                'current_step': current_step,
+                'step_number': int(WELCOME_STEP_INFO[current_step]['number']),
+                'total_steps': len(WELCOME_STEPS),
+                'first_run_settled': first_run_settled,
+                'unavailable': False,
+            }
+        existing_library = is_existing_configured_library(lib)
+        return {
+            'should_auto_open': not existing_library,
+            'status': 'completed' if existing_library else 'pending',
+            'current_step': WELCOME_STEPS[0],
+            'step_number': 1,
+            'total_steps': len(WELCOME_STEPS),
+            'first_run_settled': existing_library,
+            'unavailable': False,
+        }
     except (OSError, ValueError, AttributeError):
         return {
             'should_auto_open': False,
@@ -645,15 +796,6 @@ def welcome_prompt(lib: Any) -> dict[str, Any]:
             'first_run_settled': True,
             'unavailable': True,
         }
-    return {
-        'should_auto_open': bool(data['should_auto_open']),
-        'status': 'unavailable' if data['state_unavailable'] else str(data['status']),
-        'current_step': str(data['current_step']),
-        'step_number': int(data['step_number']),
-        'total_steps': int(data['total_steps']),
-        'first_run_settled': bool(data['first_run_settled']),
-        'unavailable': bool(data['state_unavailable']),
-    }
 
 
 def help_state(lib: Any) -> dict[str, Any]:
@@ -714,6 +856,7 @@ def update_welcome_progress(
     if completed_step is not None and completed_step not in WELCOME_STEP_INFO:
         raise ValueError('Choose a valid completed welcome step.')
 
+    saved_record: dict[str, Any] | None = None
     try:
         with writer(lib.state):
             record = _load_or_init_record_locked(lib)
@@ -732,8 +875,17 @@ def update_welcome_progress(
                 record['status'] = 'in_progress'
                 record['current_step'] = current_step
             _write_welcome_record(lib.state, record)
+            saved_record = dict(record)
     except OSError as exc:
         raise ValueError(f'Could not save welcome progress ({exc.strerror or "filesystem error"}).') from None
+
+    if saved_record is not None and not saved_record['first_run_settled']:
+        _propagate_progress_to_chosen_folder(
+            lib,
+            chosen_folder=saved_record.get('chosen_books_folder'),
+            source_record=saved_record,
+            create_if_missing=False,
+        )
 
     state = welcome_state(lib)
     step_meta = WELCOME_STEP_INFO[current_step]
@@ -812,6 +964,87 @@ def _save_checkout_binding(binding_path: Path, target_root: Path) -> None:
     atomic_json(binding_path, existing)
 
 
+def _rollback_welcome_record(state: Path, prev_record: dict[str, Any] | None, *, prev_exists: bool) -> None:
+    """Best-effort rollback of `welcome.json` if a final binding commit fails."""
+    try:
+        with writer(state):
+            target = state / WELCOME_FILENAME
+            if prev_record is not None:
+                _write_welcome_record(state, prev_record)
+            elif not prev_exists:
+                st = _lstat_or_none(target)
+                if st is not None and stat.S_ISREG(st.st_mode):
+                    target.unlink()
+    except (OSError, ValueError):
+        return
+
+
+def _propagate_progress_to_chosen_folder(
+    lib: Any,
+    *,
+    chosen_folder: str | None,
+    source_record: dict[str, Any],
+    create_if_missing: bool,
+) -> bool:
+    """Mirror unfinished welcome progress into a fresh target books folder.
+
+    Returns True only when a brand-new `welcome.json` was created in the target
+    folder. Never touches an existing configured library or overwrites a
+    pre-existing welcome record from another session.
+    """
+    if not chosen_folder:
+        return False
+    if source_record.get('first_run_settled') or source_record.get('status') in ('completed', 'skipped'):
+        return False
+    try:
+        chosen = Path(chosen_folder)
+        if not chosen.is_absolute():
+            return False
+        if chosen.exists() and lib.root.exists() and os.path.samefile(chosen, lib.root):
+            return False
+        if not chosen.is_dir():
+            return False
+        _assert_safe_dir_ancestors(chosen, label='Chosen books folder')
+    except (OSError, ValueError):
+        return False
+
+    from .service import Library
+
+    target_lib = Library(chosen)
+    if is_existing_configured_library(target_lib):
+        return False
+    try:
+        with writer(target_lib.state):
+            existing, err = _read_welcome_record(target_lib.state)
+            if err is not None:
+                return False
+            created_new = False
+            if existing is None:
+                if not create_if_missing:
+                    return False
+                created_new = True
+                target_record = _default_record(False)
+                if source_record.get('started_at'):
+                    target_record['started_at'] = source_record['started_at']
+            else:
+                if existing['first_run_settled'] or existing['status'] != 'in_progress':
+                    return False
+                if not source_record.get('started_at') or existing.get('started_at') != source_record.get('started_at'):
+                    return False
+                target_record = dict(existing)
+            target_record['status'] = 'in_progress'
+            target_record['first_run_settled'] = False
+            target_record['current_step'] = source_record['current_step']
+            target_record['completed_steps'] = list(source_record['completed_steps'])
+            target_record['books_folder_confirmed'] = True
+            target_record['chosen_books_folder'] = str(chosen)
+            target_record['updated_at'] = source_record.get('updated_at') or now()
+            _write_welcome_record(target_lib.state, target_record)
+            return created_new
+    except (OSError, ValueError):
+        return False
+
+
 def confirm_or_change_books_folder(
     lib: Any,
     *,
@@ -820,7 +1053,9 @@ def confirm_or_change_books_folder(
     """Confirm the current books folder or choose a different one safely.
 
     Never moves, modifies, or uploads original books, never clobbers an existing
-    configured library, and never enables any paid AI feature.
+    configured library, and never enables any paid AI feature. Persists welcome
+    state before committing `.reading-room/local.json` so a failed write leaves
+    the previous binding intact.
     """
     if _is_demo_library(lib):
         raise ValueError('This disposable demo is read-only. Start your own library to choose a books folder.')
@@ -839,14 +1074,20 @@ def confirm_or_change_books_folder(
 
     if binding_path is not None:
         _validate_checkout_binding_target(binding_path)
+        if not _dir_writable(binding_path.parent):
+            raise ValueError('The Reading Room cannot update its saved folder setting in that location.')
 
     if same_as_current:
+        current_existing = is_existing_configured_library(lib)
+        prev_record: dict[str, Any] | None = None
+        prev_err: str | None = None
+        prev_exists = False
         try:
             if not lib.root.exists():
                 lib.root.mkdir(parents=True, exist_ok=True)
-            if binding_path is not None:
-                _save_checkout_binding(binding_path, lib.root)
             with writer(lib.state):
+                prev_exists = _lstat_or_none(lib.state / WELCOME_FILENAME) is not None
+                prev_record, prev_err = _read_welcome_record(lib.state)
                 record = _load_or_init_record_locked(lib)
                 settled = bool(record['first_run_settled']) or record['status'] in ('completed', 'skipped')
                 completed = set(record['completed_steps'])
@@ -862,9 +1103,23 @@ def confirm_or_change_books_folder(
                 _write_welcome_record(lib.state, record)
         except OSError as exc:
             raise ValueError(f'Could not save the books folder setting ({exc.strerror or "filesystem error"}).') from None
+
+        if binding_path is not None:
+            try:
+                _save_checkout_binding(binding_path, lib.root)
+            except (OSError, ValueError) as exc:
+                if prev_err is None:
+                    _rollback_welcome_record(lib.state, prev_record, prev_exists=prev_exists)
+                if isinstance(exc, ValueError):
+                    raise
+                raise ValueError(
+                    f'Could not save the books folder setting ({exc.strerror or "filesystem error"}).'
+                ) from None
+
+        paid_phrase = _paid_ai_status_phrase(lib.state, existing_library=current_existing)
         return {
             'ok': True,
-            'message': f'Books folder confirmed: {lib.root}. Your original books stay untouched here, and paid AI features stay off.',
+            'message': f'Books folder confirmed: {lib.root}. Your original books stay untouched here. {paid_phrase}',
             'welcome': welcome_state(lib),
         }
 
@@ -872,18 +1127,20 @@ def confirm_or_change_books_folder(
     # without clobbering any existing library settings, books, or permissions.
     from .service import Library
 
+    prev_record = None
+    prev_err = None
+    prev_exists = False
+    saved_record: dict[str, Any] | None = None
     try:
         candidate.mkdir(parents=True, exist_ok=True)
         resolved_candidate = candidate.resolve()
         target_lib = Library(resolved_candidate)
+        target_was_existing = is_existing_configured_library(target_lib)
         initialize_library(target_lib)
 
-        binding_saved = False
-        if binding_path is not None:
-            _save_checkout_binding(binding_path, resolved_candidate)
-            binding_saved = True
-
         with writer(lib.state):
+            prev_exists = _lstat_or_none(lib.state / WELCOME_FILENAME) is not None
+            prev_record, prev_err = _read_welcome_record(lib.state)
             record = _load_or_init_record_locked(lib)
             settled = bool(record['first_run_settled']) or record['status'] in ('completed', 'skipped')
             completed = set(record['completed_steps'])
@@ -897,17 +1154,44 @@ def confirm_or_change_books_folder(
                 if record['current_step'] == 'books-folder':
                     record['current_step'] = 'display'
             _write_welcome_record(lib.state, record)
+            saved_record = dict(record)
     except OSError as exc:
         raise ValueError(f'Could not prepare that books folder ({exc.strerror or "filesystem error"}).') from None
 
+    created_target_welcome = False
+    if saved_record is not None and not saved_record['first_run_settled'] and not target_was_existing:
+        created_target_welcome = _propagate_progress_to_chosen_folder(
+            lib,
+            chosen_folder=str(resolved_candidate),
+            source_record=saved_record,
+            create_if_missing=True,
+        )
+
+    binding_saved = False
+    if binding_path is not None:
+        try:
+            _save_checkout_binding(binding_path, resolved_candidate)
+            binding_saved = True
+        except (OSError, ValueError) as exc:
+            if prev_err is None:
+                _rollback_welcome_record(lib.state, prev_record, prev_exists=prev_exists)
+            if created_target_welcome:
+                _rollback_welcome_record(target_lib.state, None, prev_exists=False)
+            if isinstance(exc, ValueError):
+                raise
+            raise ValueError(
+                f'Could not save the books folder setting ({exc.strerror or "filesystem error"}).'
+            ) from None
+
+    paid_phrase = _paid_ai_status_phrase(target_lib.state, existing_library=target_was_existing)
     if binding_saved:
         message = (
             f'Saved {resolved_candidate} as your books folder. Close and reopen The Reading Room when you finish '
-            'this welcome tour to switch to that folder. No existing books were moved or changed, and paid AI features remain off.'
+            f'this welcome tour to switch to that folder. No existing books were moved or changed. {paid_phrase}'
         )
     else:
         message = (
-            f'Prepared {resolved_candidate} as a books folder (paid AI features off, no existing books changed). '
+            f'Prepared {resolved_candidate} as a books folder. No existing books were moved or changed. {paid_phrase} '
             'Because this session was started with an explicit folder setting, restart with that folder selected to switch to it.'
         )
     return {

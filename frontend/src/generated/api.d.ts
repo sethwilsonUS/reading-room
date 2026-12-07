@@ -8494,9 +8494,9 @@ export interface components {
             books_folder_path: string;
             /**
              * Book Count
-             * @default 0
+             * @default null
              */
-            book_count: number;
+            book_count: number | null;
             /**
              * Assistant Enabled
              * @default false
@@ -11955,9 +11955,9 @@ export interface components {
             confirmed: boolean;
             /**
              * Book Count
-             * @default 0
+             * @default null
              */
-            book_count: number;
+            book_count: number | null;
             /**
              * Root Source
              * @default default

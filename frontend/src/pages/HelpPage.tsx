@@ -1,7 +1,7 @@
 import { Link } from 'react-router-dom';
 import { usePage } from '../api';
 import { ErrorMessage } from '../ui';
-import { parseHelpData, type HelpData } from '../welcomeApi';
+import { formatBookCount, parseHelpData, type HelpData } from '../welcomeApi';
 
 function welcomeStatusLabel(data: HelpData): string {
   const w = data.welcome;
@@ -174,30 +174,50 @@ export function HelpWorkspace({ data }: { data: HelpData }) {
           </div>
           <div>
             <dt>Books indexed here</dt>
-            <dd>
-              {data.book_count === 0
-                ? 'No books added yet'
-                : `${data.book_count} ${data.book_count === 1 ? 'book' : 'books'}`}
-            </dd>
+            <dd>{formatBookCount(data.book_count)}</dd>
           </div>
           <div>
             <dt>Optional AI assistant</dt>
             <dd>
-              {data.assistant_enabled
-                ? 'Turned on in AI assistant settings'
-                : 'Off (all core search, reading, citation, and work-record tools work locally)'}
+              {data.welcome.assistant.unavailable
+                ? 'Could not read current AI settings'
+                : data.assistant_enabled
+                  ? 'Turned on in AI assistant settings'
+                  : 'Off (all core search, reading, citation, and work-record tools work locally)'}
             </dd>
           </div>
         </dl>
+        {data.welcome.books_folder.pending_switch && (
+          <p className="notice">
+            {data.welcome.books_folder.binding_available ? (
+              <>
+                You chose a different books folder (
+                <code>{data.welcome.books_folder.chosen_path}</code>). Close and reopen The Reading
+                Room before setting up the AI assistant so your consent and spending limit are saved
+                in that library.
+              </>
+            ) : (
+              <>
+                You prepared a different books folder (
+                <code>{data.welcome.books_folder.chosen_path}</code>). Because this session was
+                started with an explicit folder setting, restart The Reading Room with that folder
+                selected before setting up the AI assistant so your consent and spending limit are
+                saved in that library.
+              </>
+            )}
+          </p>
+        )}
         <p>
           Original book files are never modified, moved, or uploaded. Sources marked{' '}
           <strong>local only</strong> never send their wording to an external AI provider — the
           assistant receives only Passage pointers or Withheld quotations.
         </p>
         <div className="help-actions">
-          <Link className="button secondary" to="/settings/ai">
-            Set up the AI assistant
-          </Link>
+          {!data.welcome.books_folder.pending_switch && (
+            <Link className="button secondary" to="/settings/ai">
+              Set up the AI assistant
+            </Link>
+          )}
           <Link className="button secondary" to="/status">
             Open Library status
           </Link>

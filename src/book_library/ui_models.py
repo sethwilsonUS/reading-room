@@ -1539,7 +1539,7 @@ class WelcomeBooksFolderInfo(Record):
     exists: bool = False
     writable: bool = False
     confirmed: bool = False
-    book_count: int = 0
+    book_count: int | None = None
     root_source: str = "default"
     binding_available: bool = False
     env_override_active: bool = False
@@ -1581,7 +1581,7 @@ class WelcomePage(Page):
 class HelpData(Record):
     welcome: WelcomeData
     books_folder_path: str
-    book_count: int = 0
+    book_count: int | None = None
     assistant_enabled: bool = False
     all_paid_features_off: bool = True
 

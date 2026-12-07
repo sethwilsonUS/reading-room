@@ -82001,9 +82001,16 @@
             "type": "string"
           },
           "book_count": {
-            "default": 0,
-            "title": "Book Count",
-            "type": "integer"
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Book Count"
           },
           "assistant_enabled": {
             "default": false,
@@ -88774,9 +88781,16 @@
             "type": "boolean"
           },
           "book_count": {
-            "default": 0,
-            "title": "Book Count",
-            "type": "integer"
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Book Count"
           },
           "root_source": {
             "default": "default",

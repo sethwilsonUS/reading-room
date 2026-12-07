@@ -23,7 +23,7 @@ export interface WelcomePromptSummary {
   unavailable: boolean;
 }
 
-export interface WelcomeStepItem {
+export type WelcomeStepItem = {
   id: WelcomeStepId;
   number: number;
   title: string;
@@ -31,31 +31,31 @@ export interface WelcomeStepItem {
   summary: string;
   completed: boolean;
   current: boolean;
-}
+};
 
-export interface WelcomeBooksFolderInfo {
+export type WelcomeBooksFolderInfo = {
   current_path: string;
   chosen_path: string;
   pending_switch: boolean;
   exists: boolean;
   writable: boolean;
   confirmed: boolean;
-  book_count: number;
+  book_count: number | null;
   root_source: string;
   binding_available: boolean;
   env_override_active: boolean;
-}
+};
 
-export interface WelcomeAssistantSummary {
+export type WelcomeAssistantSummary = {
   enabled: boolean;
   provider: string;
   budget_accepted: boolean;
   unavailable: boolean;
   all_paid_features_off: boolean;
   settings_url: string;
-}
+};
 
-export interface WelcomeData {
+export type WelcomeData = {
   status: WelcomeStatusKind;
   first_run_settled: boolean;
   should_auto_open: boolean;
@@ -72,14 +72,24 @@ export interface WelcomeData {
   state_error: string;
   books_folder: WelcomeBooksFolderInfo;
   assistant: WelcomeAssistantSummary;
-}
+};
 
 export interface HelpData {
   welcome: WelcomeData;
   books_folder_path: string;
-  book_count: number;
+  book_count: number | null;
   assistant_enabled: boolean;
   all_paid_features_off: boolean;
+}
+
+export function formatBookCount(count: number | null): string {
+  if (count === null) {
+    return 'Could not read the current book count';
+  }
+  if (count === 0) {
+    return 'No books indexed yet';
+  }
+  return `${count} ${count === 1 ? 'book' : 'books'}`;
 }
 
 export interface WelcomeMutationResponse {
@@ -207,6 +217,20 @@ function readNumber(
   return val;
 }
 
+function readNullableCount(
+  obj: Record<string, unknown>,
+  key: string,
+  status: number,
+  label: string,
+): number | null {
+  const val = obj[key];
+  if (val === null) return null;
+  if (typeof val !== 'number' || !Number.isInteger(val) || val < 0) {
+    throw new ApiError(`Unexpected response while reading ${label}.`, status);
+  }
+  return val;
+}
+
 function readStringArray(
   obj: Record<string, unknown>,
   key: string,
@@ -311,7 +335,7 @@ function parseBooksFolderInfo(raw: unknown, status: number): WelcomeBooksFolderI
     exists: readBoolean(obj, 'exists', status, 'books folder existence'),
     writable: readBoolean(obj, 'writable', status, 'books folder writability'),
     confirmed: readBoolean(obj, 'confirmed', status, 'books folder confirmation'),
-    book_count: readNumber(obj, 'book_count', status, 'books count'),
+    book_count: readNullableCount(obj, 'book_count', status, 'books count'),
     root_source: readString(obj, 'root_source', status, 'books folder source'),
     binding_available: readBoolean(obj, 'binding_available', status, 'saved folder binding'),
     env_override_active: readBoolean(obj, 'env_override_active', status, 'folder override'),
@@ -386,7 +410,7 @@ export function parseHelpData(raw: unknown, status = 200): HelpData {
   return {
     welcome: parseWelcomeData(obj.welcome, status),
     books_folder_path: readString(obj, 'books_folder_path', status, 'books folder path'),
-    book_count: readNumber(obj, 'book_count', status, 'books count'),
+    book_count: readNullableCount(obj, 'book_count', status, 'books count'),
     assistant_enabled: readBoolean(obj, 'assistant_enabled', status, 'AI assistant status'),
     all_paid_features_off: readBoolean(
       obj,

@@ -117,7 +117,8 @@ function SearchEntry({ sessionKey }: { sessionKey: string }) {
     !welcomeBannerDismissed &&
     location.pathname === '/' &&
     !location.search &&
-    !restored.current?.result &&
+    !location.hash &&
+    !restored.current &&
     navigationType === 'POP' &&
     !skipAutoRedirect;
 
@@ -135,11 +136,9 @@ function SearchEntry({ sessionKey }: { sessionKey: string }) {
       if (!mounted.current) return;
       setWelcomeBannerDismissed(true);
       setMessage('Welcome tour skipped. You can reopen it anytime from Help.');
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: pageKey('/') }),
-        queryClient.invalidateQueries({ queryKey: pageKey('/welcome') }),
-        queryClient.invalidateQueries({ queryKey: pageKey('/help') }),
-      ]);
+      queryClient.removeQueries({ queryKey: pageKey('/welcome') });
+      queryClient.removeQueries({ queryKey: pageKey('/help') });
+      await queryClient.invalidateQueries({ queryKey: pageKey('/') });
       if (mounted.current) {
         document.getElementById('q')?.focus({ preventScroll: true });
       }

@@ -5,6 +5,7 @@ network calls, and zero macOS Keychain invocations.
 """
 from __future__ import annotations
 
+import errno
 import importlib.util
 import json
 from pathlib import Path
@@ -13,9 +14,11 @@ import subprocess
 from fastapi.testclient import TestClient
 import pytest
 
-from book_library import onboarding
+from book_library import onboarding, welcome as welcome_mod
+from book_library.assistant.chat import PRIVATE_CHAT_DB_FILENAME, create_private_chat
 from book_library.demo import create_demo, create_demo_app
 from book_library.service import Library
+from book_library.storage import open_sqlite
 from book_library.web import create_app
 from book_library.welcome import (
     WELCOME_FILENAME,
@@ -113,9 +116,12 @@ def test_fresh_library_detects_first_run_before_and_after_init(tmp_path: Path, m
         'costs',
         'assistant_costs',
         'ai_permissions',
+        'ai_permissions_history',
         'private_chats',
         'page_witnesses',
-        'selections',
+        'selections_log',
+        'passage_history',
+        'passage_pointers',
         'intakes',
         'work_records',
         'defaults_existing_true',
@@ -152,13 +158,19 @@ def test_existing_configured_libraries_never_auto_open_and_are_not_clobbered(
         (lib.state / 'assistant-costs.jsonl').write_text('{"kind":"reserve"}\n')
     elif indicator == 'ai_permissions':
         (lib.state / 'ai-permissions.json').write_text(json.dumps({'schema_version': 1, 'works': {'w_existing': {'permission': 'local_only'}}}))
+    elif indicator == 'ai_permissions_history':
+        (lib.state / 'ai-permissions-history.jsonl').write_text('{"event_id":"e1"}\n')
     elif indicator == 'private_chats':
-        (lib.state / 'private-chats.sqlite3').write_bytes(b'')
+        create_private_chat(lib, title='Existing study chat')
+        assert (lib.state / PRIVATE_CHAT_DB_FILENAME).is_file()
     elif indicator == 'page_witnesses':
-        (lib.state / 'page-witnesses.json').write_text(json.dumps({'schema_version': 1, 'witnesses': []}))
-    elif indicator == 'selections':
-        (lib.state / 'selections').mkdir(exist_ok=True)
-        (lib.state / 'selections' / 'sel_1.json').write_text(json.dumps({'id': 'sel_1'}))
+        (lib.state / 'page-witnesses.jsonl').write_text('{"id":"pw1","work_id":"w1"}\n')
+    elif indicator == 'selections_log':
+        (lib.state / 'selections.jsonl').write_text('{"id":"sel_1"}\n')
+    elif indicator == 'passage_history':
+        (lib.state / 'passage-history.sqlite3').write_bytes(b'')
+    elif indicator == 'passage_pointers':
+        (lib.state / 'passage-pointers.sqlite3').write_bytes(b'')
     elif indicator == 'intakes':
         (lib.state / 'intakes').mkdir(exist_ok=True)
         (lib.state / 'intakes' / 'job1.json').write_text(json.dumps({'id': 'job1'}))
@@ -590,8 +602,263 @@ def test_run_library_exports_binding_path_only_for_checkout_binding(tmp_path: Pa
     assert env_bound['LIBRARY_ROOT'] == str(books)
     assert env_bound['READING_ROOM_BINDING_PATH'] == str(binding)
 
-    env_explicit_env = launcher.environment(tmp_path, ['app'], {'LIBRARY_ROOT': str(books)})
+    env_explicit_env = launcher.environment(
+        tmp_path,
+        ['app'],
+        {
+            'LIBRARY_ROOT': str(books),
+            'READING_ROOM_BINDING_PATH': str(binding),
+            'READING_ROOM_ROOT_SOURCE': 'checkout binding',
+        },
+    )
     assert 'READING_ROOM_BINDING_PATH' not in env_explicit_env
+    assert 'READING_ROOM_ROOT_SOURCE' not in env_explicit_env
 
-    env_explicit_flag = launcher.environment(tmp_path, ['--root', str(books), 'app'], {})
+    env_explicit_flag = launcher.environment(
+        tmp_path,
+        ['--root', str(books), 'app'],
+        {
+            'READING_ROOM_BINDING_PATH': str(binding),
+            'READING_ROOM_ROOT_SOURCE': 'checkout binding',
+        },
+    )
     assert 'READING_ROOM_BINDING_PATH' not in env_explicit_flag
+    assert 'READING_ROOM_ROOT_SOURCE' not in env_explicit_flag
+
+
+def test_folder_switch_preserves_unfinished_progress_and_never_overwrites_target_record(tmp_path: Path) -> None:
+    fake_checkout = tmp_path / 'checkout'
+    (fake_checkout / '.reading-room').mkdir(parents=True)
+    binding = fake_checkout / '.reading-room' / 'local.json'
+    folder_a = tmp_path / 'books-a'
+    folder_a.mkdir()
+    binding.write_text(json.dumps({'schema_version': 1, 'library_root': str(folder_a)}))
+
+    lib_a = Library(folder_a)
+    lib_a._binding_path = binding
+    lib_a._checkout_path = fake_checkout
+    onboarding.initialize(lib_a, timezone='UTC')
+
+    folder_b = tmp_path / 'books-b'
+    confirm_or_change_books_folder(lib_a, folder_path=str(folder_b))
+    update_welcome_progress(lib_a, current_step='tour', completed_step='display')
+
+    # Reopening in folder B before finishing welcome resumes at Step 3 with Steps 1-2 done.
+    lib_b = Library(folder_b)
+    state_b = welcome_state(lib_b)
+    assert state_b['status'] == 'in_progress'
+    assert state_b['first_run_settled'] is False
+    assert state_b['should_auto_open'] is True
+    assert state_b['current_step'] == 'tour'
+    assert state_b['step_number'] == 3
+    assert state_b['completed_steps'] == ['books-folder', 'display']
+    assert state_b['books_folder']['confirmed'] is True
+    assert state_b['books_folder']['pending_switch'] is False
+
+    # Switching to a folder C that already has its own independent welcome progress never overwrites C.
+    folder_c = tmp_path / 'books-c'
+    folder_c.mkdir()
+    lib_c = Library(folder_c)
+    onboarding.initialize(lib_c, timezone='UTC')
+    (lib_c.state / WELCOME_FILENAME).write_text(
+        json.dumps({
+            'schema_version': 1,
+            'status': 'in_progress',
+            'current_step': 'demo',
+            'completed_steps': ['books-folder', 'display', 'tour'],
+            'first_run_settled': False,
+            'books_folder_confirmed': True,
+            'chosen_books_folder': str(folder_c.resolve()),
+            'started_at': '2026-01-01T00:00:00Z',
+            'updated_at': '2026-01-01T00:00:00Z',
+            'completed_at': None,
+            'skipped_at': None,
+        })
+    )
+    confirm_or_change_books_folder(lib_a, folder_path=str(folder_c))
+    update_welcome_progress(lib_a, current_step='display')
+    state_c = welcome_state(lib_c)
+    assert state_c['current_step'] == 'demo'
+    assert state_c['completed_steps'] == ['books-folder', 'display', 'tour']
+
+
+def test_checkout_binding_commits_last_and_stays_intact_on_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_checkout = tmp_path / 'checkout'
+    (fake_checkout / '.reading-room').mkdir(parents=True)
+    binding = fake_checkout / '.reading-room' / 'local.json'
+    folder_a = tmp_path / 'books-a'
+    folder_a.mkdir()
+    binding.write_text(json.dumps({'schema_version': 1, 'library_root': str(folder_a)}))
+
+    lib_a = Library(folder_a)
+    lib_a._binding_path = binding
+    lib_a._checkout_path = fake_checkout
+    onboarding.initialize(lib_a, timezone='UTC')
+
+    # Case 1: writing A's welcome.json fails -> binding must still point to folder A.
+    decoy = tmp_path / 'decoy-welcome.json'
+    decoy.write_text('{}')
+    (lib_a.state / WELCOME_FILENAME).symlink_to(decoy)
+    folder_b = tmp_path / 'books-b'
+    with pytest.raises(ValueError, match='symbolic link'):
+        confirm_or_change_books_folder(lib_a, folder_path=str(folder_b))
+    assert json.loads(binding.read_text())['library_root'] == str(folder_a)
+    assert not (folder_b / '.library' / WELCOME_FILENAME).exists()
+
+    # Case 2: committing the binding fails at the end -> A and newly mirrored B roll back.
+    (lib_a.state / WELCOME_FILENAME).unlink()
+
+    def fail_binding(path: Path, target_root: Path) -> None:
+        raise OSError(errno.EACCES, 'Permission denied')
+
+    monkeypatch.setattr(welcome_mod, '_save_checkout_binding', fail_binding)
+    folder_c = tmp_path / 'books-c'
+    with pytest.raises(ValueError, match='Permission denied'):
+        confirm_or_change_books_folder(lib_a, folder_path=str(folder_c))
+    assert json.loads(binding.read_text())['library_root'] == str(folder_a)
+    assert not (lib_a.state / WELCOME_FILENAME).exists()
+    assert not (folder_c / '.library' / WELCOME_FILENAME).exists()
+
+
+def test_welcome_prompt_is_o1_on_settled_and_in_progress_libraries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / 'settled-fast'
+    root.mkdir()
+    lib = Library(root)
+    onboarding.initialize(lib, timezone='UTC')
+    complete_welcome(lib)
+
+    def forbid(*args, **kwargs):
+        raise AssertionError('welcome_prompt must not parse catalog, index, or assistant cost ledger')
+
+    monkeypatch.setattr(welcome_mod, 'assistant_config_summary', forbid)
+    monkeypatch.setattr(welcome_mod, '_read_indexed_book_count', forbid)
+    monkeypatch.setattr(welcome_mod, '_catalog_has_content', forbid)
+    monkeypatch.setattr(welcome_mod, 'is_existing_configured_library', forbid)
+
+    prompt = welcome_prompt(lib)
+    assert prompt['should_auto_open'] is False
+    assert prompt['first_run_settled'] is True
+    assert prompt['status'] == 'completed'
+    assert prompt['unavailable'] is False
+
+    # In-progress welcome.json also resolves without reading catalog/index/cost ledger.
+    root_prog = tmp_path / 'progress-fast'
+    root_prog.mkdir()
+    lib_prog = Library(root_prog)
+    onboarding.initialize(lib_prog, timezone='UTC')
+    (lib_prog.state / WELCOME_FILENAME).write_text(
+        json.dumps({
+            'schema_version': 1,
+            'status': 'in_progress',
+            'current_step': 'tour',
+            'completed_steps': ['books-folder', 'display'],
+            'first_run_settled': False,
+            'books_folder_confirmed': True,
+            'chosen_books_folder': str(root_prog.resolve()),
+            'started_at': '2026-12-07T00:00:00Z',
+            'updated_at': '2026-12-07T00:00:00Z',
+            'completed_at': None,
+            'skipped_at': None,
+        })
+    )
+    prompt_prog = welcome_prompt(lib_prog)
+    assert prompt_prog['should_auto_open'] is True
+    assert prompt_prog['current_step'] == 'tour'
+    assert prompt_prog['step_number'] == 3
+
+
+def test_indexed_book_count_reads_active_exact_index_and_marks_unavailable_distinct_from_zero(
+    tmp_path: Path,
+) -> None:
+    # 1. Fresh library (no current.json) -> confirmed 0.
+    fresh = tmp_path / 'fresh-count'
+    fresh.mkdir()
+    lib_fresh = Library(fresh)
+    onboarding.initialize(lib_fresh, timezone='UTC')
+    assert welcome_state(lib_fresh)['books_folder']['book_count'] == 0
+
+    # 2. Unindexed catalog.json records without current.json -> still 0 indexed books.
+    (lib_fresh.state / 'catalog.json').write_text(
+        json.dumps({'schema_version': 1, 'works': {'w1': {'id': 'w1'}}, 'files': {}})
+    )
+    assert welcome_state(lib_fresh)['books_folder']['book_count'] == 0
+
+    # 3. Active sharded exact index (real synced synthetic book) -> 1 indexed book.
+    demo_lib = create_demo(tmp_path / 'synced-sharded')
+    assert welcome_state(demo_lib)['books_folder']['book_count'] == 1
+
+    # 4. Active legacy monolithic SQLite exact index -> exact COUNT(*) from works table.
+    legacy = tmp_path / 'legacy-sqlite'
+    legacy.mkdir()
+    lib_legacy = Library(legacy)
+    onboarding.initialize(lib_legacy, timezone='UTC')
+    gen_dir = lib_legacy.state / 'generations'
+    gen_dir.mkdir(parents=True, exist_ok=True)
+    db_file = gen_dir / 'gen_legacy.sqlite3'
+    with open_sqlite(db_file) as conn:
+        conn.execute('CREATE TABLE works (id TEXT PRIMARY KEY, title TEXT, data TEXT)')
+        conn.execute("INSERT INTO works VALUES ('w1', 'Book One', '{}'), ('w2', 'Book Two', '{}')")
+        conn.commit()
+    (lib_legacy.state / 'current.json').write_text(
+        json.dumps({'generation': 'gen_legacy', 'database': 'gen_legacy.sqlite3'})
+    )
+    assert welcome_state(lib_legacy)['books_folder']['book_count'] == 2
+
+    # 5. Corrupt or unreadable current.json / missing active DB -> None (distinct from 0).
+    (lib_legacy.state / 'current.json').write_text('{corrupt json')
+    assert welcome_state(lib_legacy)['books_folder']['book_count'] is None
+
+    (lib_legacy.state / 'current.json').write_text(
+        json.dumps({'generation': 'gen_missing', 'database': 'missing.sqlite3'})
+    )
+    assert welcome_state(lib_legacy)['books_folder']['book_count'] is None
+
+
+def test_books_folder_messages_describe_paid_ai_accurately(tmp_path: Path) -> None:
+    # Existing library with semantic enabled: confirming current folder must NOT claim paid AI stays off.
+    existing_paid = tmp_path / 'existing-paid'
+    existing_paid.mkdir()
+    lib_paid = Library(existing_paid)
+    onboarding.initialize(lib_paid, timezone='UTC')
+    cfg = json.loads((lib_paid.state / 'config.json').read_text())
+    cfg['semantic'] = {'enabled': True, 'full_build_approved': True}
+    (lib_paid.state / 'config.json').write_text(json.dumps(cfg))
+
+    confirm_res = confirm_or_change_books_folder(lib_paid, folder_path=str(existing_paid))
+    assert 'kept unchanged' in confirm_res['message']
+    assert 'stay off' not in confirm_res['message'].lower()
+    assert 'remain off' not in confirm_res['message'].lower()
+
+    # Switching from a fresh library to an existing library with assistant enabled must NOT claim paid AI is off.
+    fresh = tmp_path / 'fresh-src'
+    fresh.mkdir()
+    lib_fresh = Library(fresh)
+    onboarding.initialize(lib_fresh, timezone='UTC')
+
+    target_paid = tmp_path / 'target-paid'
+    target_paid.mkdir()
+    lib_target = Library(target_paid)
+    onboarding.initialize(lib_target, timezone='UTC')
+    tcfg = json.loads((lib_target.state / 'config.json').read_text())
+    tcfg['assistant']['enabled'] = True
+    tcfg['assistant']['consent_recorded_at'] = '2026-12-01T00:00:00Z'
+    tcfg['assistant']['consent_evidence'] = 'User explicitly consented in AI assistant settings.'
+    (lib_target.state / 'config.json').write_text(json.dumps(tcfg))
+
+    switch_res = confirm_or_change_books_folder(lib_fresh, folder_path=str(target_paid))
+    assert 'kept unchanged' in switch_res['message']
+    assert 'remain off' not in switch_res['message'].lower()
+    assert 'paid ai features off' not in switch_res['message'].lower()
+
+    # Unreadable config.json must never report all_paid_features_off=True or claim paid AI is off.
+    (lib_target.state / 'config.json').write_text('{bad json')
+    bad_state = welcome_state(lib_target)
+    assert bad_state['assistant']['unavailable'] is True
+    assert bad_state['assistant']['all_paid_features_off'] is False
+    bad_confirm = confirm_or_change_books_folder(lib_target, folder_path=str(target_paid))
+    assert 'not changed' in bad_confirm['message']
+    assert 'stay off' not in bad_confirm['message'].lower()
