@@ -20,7 +20,7 @@ sys.path[:0] = [str(ROOT / "src"), str(ROOT / "tests")]
 
 from book_library.service import Library
 from book_library.web import create_app
-from book_library import review_ai
+from book_library import review_ai, studio as studio_module
 from book_library.assistant import (
     FakeAssistantProvider,
     MemoryKeychainBackend,
@@ -169,6 +169,32 @@ assistant_fake_provider = FakeAssistantProvider(
 )
 library._assistant_keychain = assistant_keychain
 library._assistant_adapters = {"openai": assistant_fake_provider}
+
+test_downloads_dir = root / "_test_downloads"
+test_downloads_dir.mkdir(parents=True, exist_ok=True)
+older_draft = test_downloads_dir / "earlier-outline.md"
+older_draft.write_text('Older outline draft without quotations.\n', encoding="utf-8")
+os.utime(older_draft, (1_760_000_000, 1_760_000_000))
+latest_draft = test_downloads_dir / "seminar-draft-latest.md"
+latest_draft.write_text(
+    'Verified quote: "Silver bells mark the morning." (Jane Doe, sec. "Another chapter").\n\n'
+    'Wording drift: "Copper eagles gather beside the river." (Jane Doe, sec. "A gathering").\n',
+    encoding="utf-8",
+)
+os.utime(latest_draft, (1_765_000_000, 1_765_000_000))
+library._downloads_dir = test_downloads_dir
+_deny_downloads_flag = [False]
+_real_scandir = studio_module.os.scandir
+
+
+def _testing_scandir(path):
+    if _deny_downloads_flag[0] and Path(path) == test_downloads_dir:
+        raise PermissionError(13, "Operation not permitted", str(path))
+    return _real_scandir(path)
+
+
+studio_module.os.scandir = _testing_scandir
+
 app = create_app(library, enable_intake_worker=False)
 
 
@@ -196,6 +222,45 @@ async def configure_testing_assistant(request_body: dict):
             cfg["assistant"] = default_assistant_config()
             atomic_json(library.state / "config.json", cfg)
     return {"mode": mode}
+
+
+@app.post("/__testing/studio-downloads-mode")
+async def testing_studio_downloads_mode(payload: dict):
+    _deny_downloads_flag[0] = bool(payload.get("permission_denied", False))
+    return {"permission_denied": _deny_downloads_flag[0]}
+
+
+@app.post("/__testing/studio-seed-pass")
+async def testing_studio_seed_pass(payload: dict):
+    project_id = str(payload.get("project_id") or "")
+    seed_dir = root / "_test_studio_passes"
+    seed_dir.mkdir(parents=True, exist_ok=True)
+    before_draft = seed_dir / "byo-before.md"
+    before_draft.write_text("Teh river carries lantern reflections at dusk.\n", encoding="utf-8")
+    after_draft = seed_dir / "byo-after.md"
+    after_draft.write_text("The river carries lantern reflections at dusk.\n", encoding="utf-8")
+    recorded = library.record_proofread_pass(
+        project_id,
+        agent_name="codex-proofreader",
+        draft_path=before_draft,
+        edits_payload={
+            "edits": [
+                {"edit_id": "edit_001", "category": "spelling", "before": "Teh", "after": "The"},
+            ],
+            "comments": [
+                {"comment_id": "comment_001", "topic": "clarity", "comment": "Tighten opening transition."},
+            ],
+        },
+        producer="agent_cli",
+    )
+    reconciled = library.reconcile_proofread_pass(
+        project_id,
+        draft_path=after_draft,
+        pass_id=recorded["pass_id"],
+        agent_name="codex-proofreader",
+        producer="agent_cli",
+    )
+    return {"pass_id": recorded["pass_id"], "reconciled": reconciled["entry"]["entry_id"]}
 
 
 @app.get("/__testing/state")

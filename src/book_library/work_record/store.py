@@ -4329,6 +4329,60 @@ class WorkRecordStore:
     ) -> dict[str, Any]:
         """Store a dated, byte-identical private draft snapshot (0o600) and return extracted text."""
         raw_bytes, sha256_hex, snap_id, draft_format, display_path, leaf_name = read_draft_source_file(source_path)
+        return self._archive_draft_snapshot_validated(
+            raw_bytes=raw_bytes,
+            sha256_hex=sha256_hex,
+            snap_id=snap_id,
+            draft_format=draft_format,
+            display_path=display_path,
+            leaf_name=leaf_name,
+            timestamp=timestamp,
+        )
+
+    def archive_draft_snapshot_bytes(
+        self,
+        raw_bytes: bytes,
+        *,
+        draft_format: str,
+        filename: str,
+        source_path: str = '',
+        timestamp: str | None = None,
+    ) -> dict[str, Any]:
+        """Store an in-memory byte-identical private draft snapshot (0o600) and return extracted text."""
+        if not isinstance(raw_bytes, (bytes, bytearray)):
+            raise ValueError('Draft snapshot content must be raw bytes.')
+        payload_bytes = bytes(raw_bytes)
+        if len(payload_bytes) > MAX_DRAFT_BYTES:
+            raise ValueError(f'Draft file exceeds maximum supported size ({MAX_DRAFT_BYTES:,} bytes).')
+        if not isinstance(draft_format, str) or draft_format not in DRAFT_ARCHIVE_FILENAMES:
+            raise ValueError(f'Unsupported draft format {draft_format!r}. Expected docx, md, or txt.')
+        clean_filename = validate_line(filename, 'Draft filename', maximum=300, required=True)
+        if '/' in clean_filename or '\\' in clean_filename or clean_filename in ('.', '..'):
+            raise ValueError('Draft filename cannot contain directory separators.')
+        clean_source = validate_line(source_path, 'Draft source path', maximum=1024, required=False)
+        sha256_hex = hashlib.sha256(payload_bytes).hexdigest()
+        snap_id = snapshot_id_from_sha256(sha256_hex)
+        return self._archive_draft_snapshot_validated(
+            raw_bytes=payload_bytes,
+            sha256_hex=sha256_hex,
+            snap_id=snap_id,
+            draft_format=draft_format,
+            display_path=clean_source,
+            leaf_name=clean_filename,
+            timestamp=timestamp,
+        )
+
+    def _archive_draft_snapshot_validated(
+        self,
+        *,
+        raw_bytes: bytes,
+        sha256_hex: str,
+        snap_id: str,
+        draft_format: str,
+        display_path: str,
+        leaf_name: str,
+        timestamp: str | None = None,
+    ) -> dict[str, Any]:
         extracted = extract_draft_text(raw_bytes, draft_format)
         archived_at = validate_timestamp(timestamp, 'Snapshot timestamp') if timestamp is not None else utc_now()
         archive_filename = _CANONICAL_SNAPSHOT_BLOB

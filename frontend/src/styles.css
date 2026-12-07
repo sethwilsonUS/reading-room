@@ -4625,7 +4625,6 @@
       border: 1.5px solid #000000;
     }
   }
-
   /* AI assistant settings screen */
   .ai-settings-page {
     display: flex;
@@ -4837,6 +4836,275 @@
       background: #ffffff;
       color: #000000;
       border: 1.5px solid #000000;
+    }
+  }
+  .studio-page {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .studio-page button {
+    max-width: 100%;
+    overflow-wrap: anywhere;
+  }
+  .studio-intro-badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.45rem;
+    margin: 0.65rem 0;
+  }
+  .studio-policy-notice {
+    margin: 1rem 0;
+  }
+  .studio-intake-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(18rem, 100%), 1fr));
+    gap: 1.1rem;
+    margin-top: 0.75rem;
+  }
+  .studio-dropzone,
+  .studio-downloads-panel,
+  .studio-selected-draft {
+    padding: 1.1rem 1.2rem;
+    border: 1px solid var(--line);
+    background: var(--paper-light);
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .studio-dropzone {
+    border: 2px dashed var(--line);
+    border-radius: 4px;
+  }
+  .studio-dropzone--active {
+    border-style: solid;
+    border-color: var(--teal);
+    background: var(--wash);
+  }
+  .studio-dropzone h3,
+  .studio-downloads-panel h3,
+  .studio-selected-header h3 {
+    margin-top: 0;
+  }
+  .studio-file-picker {
+    display: grid;
+    gap: 0.45rem;
+    margin-top: 0.75rem;
+    min-width: 0;
+  }
+  .studio-file-picker input[type='file'] {
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
+    overflow: hidden;
+  }
+  .studio-drop-cue {
+    margin: 0.75rem 0 0;
+    font-weight: 700;
+    color: var(--teal-dark);
+  }
+  .studio-download-result {
+    margin-top: 0.9rem;
+    padding: 0.9rem 1rem;
+    border: 1px solid var(--line);
+    border-left: 4px solid var(--teal);
+    background: var(--paper);
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .studio-download-result--permission {
+    border-left-color: var(--focus);
+  }
+  .studio-download-status-title {
+    margin-top: 0;
+  }
+  .studio-selected-draft {
+    margin-top: 1.15rem;
+    border-left: 5px solid var(--teal);
+  }
+  .studio-selected-header {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 0.5rem 0.85rem;
+    margin-bottom: 0.5rem;
+  }
+  .studio-selected-header h3 {
+    margin: 0;
+    min-width: 0;
+  }
+  .studio-selected-draft h3:focus-visible,
+  .studio-quotation-section h3:focus-visible,
+  .studio-snapshots-section h2:focus-visible {
+    outline: 3px solid var(--focus);
+    outline-offset: 3px;
+  }
+  .studio-draft-meta {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(10rem, 100%), 1fr));
+    gap: 0.6rem 1rem;
+    margin: 0.5rem 0 0.85rem;
+  }
+  .studio-draft-meta > div {
+    min-width: 0;
+  }
+  .studio-draft-meta dt {
+    font-size: 0.86rem;
+    font-weight: 700;
+    color: var(--muted);
+  }
+  .studio-draft-meta dd {
+    margin: 0.15rem 0 0;
+    overflow-wrap: anywhere;
+  }
+  .studio-draft-actions {
+    display: grid;
+    gap: 1rem;
+    margin-top: 0.75rem;
+    min-width: 0;
+  }
+  .studio-snapshot-form {
+    padding-top: 0.9rem;
+    border-top: 1px solid var(--soft-line);
+    display: grid;
+    gap: 0.5rem;
+    min-width: 0;
+  }
+  .studio-snapshot-form input[type='text'] {
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
+  }
+  .studio-acks-subsection {
+    margin-top: 1.5rem;
+    padding-top: 1.15rem;
+    border-top: 1px solid var(--soft-line);
+    min-width: 0;
+  }
+  .studio-snapshot-list,
+  .studio-passes-list,
+  .studio-reconciliation-list {
+    list-style: none;
+    padding: 0;
+    margin: 0.75rem 0 0;
+    display: grid;
+    gap: 0.9rem;
+    min-width: 0;
+  }
+  .studio-snapshot-card,
+  .studio-pass-card {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .studio-pass-card .project-card-header h3,
+  .studio-snapshot-card .project-card-header h3 {
+    margin: 0;
+    min-width: 0;
+  }
+  .studio-pass-status--ok {
+    border-color: var(--teal);
+  }
+  .studio-pass-status--warning {
+    border-color: var(--focus);
+  }
+  .studio-pass-reconciliations {
+    margin-top: 0.85rem;
+    padding-top: 0.75rem;
+    border-top: 1px solid var(--soft-line);
+  }
+  .studio-pass-reconciliations h4 {
+    margin: 0 0 0.45rem;
+    font-size: 1rem;
+  }
+  .studio-reconciliation-item {
+    padding: 0.65rem 0.8rem;
+    border: 1px solid var(--soft-line);
+    background: var(--paper);
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .studio-reconciliation-item p {
+    margin: 0.2rem 0;
+  }
+  .studio-pass-details {
+    margin-top: 0.85rem;
+    padding: 0.7rem 0.85rem;
+    border: 1px solid var(--soft-line);
+    background: var(--paper);
+    min-width: 0;
+  }
+  .studio-pass-details > summary {
+    cursor: pointer;
+    font-weight: 700;
+  }
+  .studio-pass-details h4 {
+    margin: 0.65rem 0 0.4rem;
+    font-size: 0.98rem;
+  }
+  @media (max-width: 600px) {
+    .studio-intake-grid {
+      grid-template-columns: 1fr;
+    }
+    .studio-dropzone,
+    .studio-downloads-panel,
+    .studio-selected-draft {
+      padding: 0.85rem 0.75rem;
+    }
+  }
+  @media screen {
+    :root[data-theme='high-contrast'] .studio-dropzone,
+    :root[data-theme='high-contrast'] .studio-downloads-panel,
+    :root[data-theme='high-contrast'] .studio-download-result,
+    :root[data-theme='high-contrast'] .studio-selected-draft,
+    :root[data-theme='high-contrast'] .studio-snapshot-card,
+    :root[data-theme='high-contrast'] .studio-pass-card,
+    :root[data-theme='high-contrast'] .studio-reconciliation-item,
+    :root[data-theme='high-contrast'] .studio-pass-details {
+      border: 2px solid var(--control-border);
+      box-shadow: none;
+    }
+    :root[data-theme='high-contrast'] .studio-dropzone--active {
+      border: 3px solid var(--focus);
+    }
+  }
+  @media (forced-colors: active) {
+    .studio-dropzone,
+    .studio-downloads-panel,
+    .studio-download-result,
+    .studio-selected-draft,
+    .studio-snapshot-card,
+    .studio-pass-card,
+    .studio-reconciliation-item,
+    .studio-pass-details {
+      border: 2px solid ButtonText;
+    }
+    .studio-dropzone--active {
+      border: 3px solid Highlight;
+    }
+  }
+  @media print {
+    .studio-intake-grid,
+    .studio-draft-actions,
+    .studio-snapshot-form,
+    .studio-intro-badges {
+      display: none !important;
+    }
+    .studio-draft-meta,
+    .studio-snapshot-list,
+    .studio-passes-list,
+    .studio-reconciliation-list {
+      display: block;
+    }
+    .studio-selected-draft,
+    .studio-snapshot-card,
+    .studio-pass-card,
+    .studio-reconciliation-item,
+    .studio-pass-details {
+      background: #ffffff;
+      color: #000000;
+      border: 1.5px solid #000000;
+      break-inside: avoid;
     }
   }
 }

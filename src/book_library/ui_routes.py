@@ -405,6 +405,10 @@ def install_ui_routes(app: FastAPI, bundle_dir: Path) -> None:
             ("/api/ui/settings/ai/consent", "post"),
             ("/api/ui/settings/ai/model", "post"),
             ("/api/ui/settings/ai/test", "post"),
+            ("/api/ui/projects/{project_id}/studio", "get"),
+            ("/api/projects/{project_id}/studio/latest-download", "get"),
+            ("/api/projects/{project_id}/studio/check-quotations", "post"),
+            ("/api/projects/{project_id}/studio/snapshot", "post"),
             ("/api/intake/provenance", "get"),
             ("/api/intake/provenance/{work_id}", "post"),
         ):
