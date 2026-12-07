@@ -180,6 +180,7 @@ def register_assistant_routes(app: Any, library: Any, page: Any, form: Any) -> N
             if enabled
             else 'Explicitly disabled in Reading Room AI assistant settings'
         )
+        expected_provider = (data.get('expected_provider') or data.get('provider') or '').strip() or None
         if enabled:
             acknowledged = _parse_bool_flag(
                 data.get('consent_acknowledged', ''),
@@ -196,6 +197,7 @@ def register_assistant_routes(app: Any, library: Any, page: Any, form: Any) -> N
                 library,
                 enabled,
                 consent_evidence=evidence,
+                expected_provider=expected_provider if enabled else None,
             )
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from None

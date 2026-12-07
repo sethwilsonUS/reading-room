@@ -1,6 +1,7 @@
 """Shared HTTP, error-classification, and formatting helpers for provider adapters."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 import logging
 import math
 import socket
@@ -21,6 +22,17 @@ from .provider import (
 
 LOG = logging.getLogger(__name__)
 MAX_PROVIDER_RESPONSE_BYTES = 16 * 1024 * 1024
+MAX_PROVIDER_ERROR_BYTES = 512 * 1024
+
+
+@dataclass(frozen=True)
+class BoundedHttpResponse:
+    """HTTP response read through a streaming byte cap before buffering."""
+
+    status_code: int
+    headers: httpx.Headers
+    body: bytes
+    truncated: bool = False
 
 
 def is_confirmed_pre_connect_error(exc: Exception) -> bool:
@@ -84,16 +96,86 @@ def close_client_safely(client: Any, *, label: str) -> None:
             LOG.warning('%s assistant client cleanup failed (%s).', label, type(exc).__name__)
 
 
+def send_bounded_request(
+    client: httpx.Client,
+    method: str,
+    url: str,
+    *,
+    headers: dict[str, str],
+    params: dict[str, Any] | None = None,
+    json_body: dict[str, Any] | None = None,
+    provider_id: str,
+    provider_label: str,
+    model: str,
+    max_success_bytes: int = MAX_PROVIDER_RESPONSE_BYTES,
+    max_error_bytes: int = MAX_PROVIDER_ERROR_BYTES,
+) -> BoundedHttpResponse:
+    """Stream an HTTP response through explicit byte caps before buffering in memory."""
+    with client.stream(
+        method,
+        url,
+        headers=headers,
+        params=params,
+        json=json_body,
+    ) as response:
+        status_code = response.status_code
+        resp_headers = httpx.Headers(response.headers)
+        is_success = status_code == 200
+        limit = max_success_bytes if is_success else max_error_bytes
+
+        # Fast-fail declared oversized uncompressed success bodies before reading any chunks.
+        raw_content_length = resp_headers.get('content-length')
+        if is_success and raw_content_length is not None and 'content-encoding' not in resp_headers:
+            try:
+                declared = int(raw_content_length.strip())
+            except ValueError:
+                declared = -1
+            if declared > limit:
+                raise ProviderResponseError(
+                    f'{provider_label} returned an unexpectedly large response payload.',
+                    provider=provider_id,
+                    model=model,
+                    http_status=status_code,
+                )
+
+        chunks: list[bytes] = []
+        total = 0
+        truncated = False
+        for chunk in response.iter_bytes(chunk_size=65536):
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > limit:
+                if is_success:
+                    raise ProviderResponseError(
+                        f'{provider_label} returned an unexpectedly large response payload.',
+                        provider=provider_id,
+                        model=model,
+                        http_status=status_code,
+                    )
+                truncated = True
+                break
+            chunks.append(chunk)
+
+        return BoundedHttpResponse(
+            status_code=status_code,
+            headers=resp_headers,
+            body=b'' if truncated else b''.join(chunks),
+            truncated=truncated,
+        )
+
+
 def parse_json_response_object(
-    response: httpx.Response,
+    response: BoundedHttpResponse | httpx.Response,
     *,
     provider_id: str,
     provider_label: str,
     model: str,
+    max_bytes: int = MAX_PROVIDER_RESPONSE_BYTES,
 ) -> dict[str, Any]:
     """Decode an HTTP response body with strict JSON, depth, and size guards."""
-    raw_bytes = response.content
-    if len(raw_bytes) > MAX_PROVIDER_RESPONSE_BYTES:
+    raw_bytes = response.body if isinstance(response, BoundedHttpResponse) else response.content
+    if len(raw_bytes) > max_bytes:
         raise ProviderResponseError(
             f'{provider_label} returned an unexpectedly large response payload.',
             provider=provider_id,
@@ -128,10 +210,19 @@ def parse_json_response_object(
     return parsed
 
 
-def try_parse_error_json(response: httpx.Response) -> dict[str, Any] | None:
+def try_parse_error_json(
+    response: BoundedHttpResponse | httpx.Response,
+    *,
+    max_bytes: int = MAX_PROVIDER_ERROR_BYTES,
+) -> dict[str, Any] | None:
     """Best-effort strict JSON parse of a bounded error body (returns None on failure)."""
-    raw_bytes = response.content
-    if not raw_bytes or len(raw_bytes) > 512 * 1024:
+    if isinstance(response, BoundedHttpResponse):
+        if response.truncated:
+            return None
+        raw_bytes = response.body
+    else:
+        raw_bytes = response.content
+    if not raw_bytes or len(raw_bytes) > max_bytes:
         return None
     try:
         parsed = loads_strict_json(raw_bytes.decode('utf-8', errors='replace'))

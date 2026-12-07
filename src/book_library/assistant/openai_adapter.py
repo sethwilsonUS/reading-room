@@ -316,6 +316,14 @@ class OpenAIAdapter:
             )
         if isinstance(exc, openai.APIStatusError):
             safe_status = status if isinstance(status, int) else None
+            if safe_status in (408, 504):
+                return ProviderTimeoutError(
+                    'The request to OpenAI timed out before a complete reply arrived.',
+                    provider=self.provider_id,
+                    model=model,
+                    http_status=safe_status,
+                    uncertain_cost=bool(billable),
+                )
             msg = redact_secret(
                 f'OpenAI returned an unexpected error (HTTP {safe_status}).'
                 if safe_status is not None

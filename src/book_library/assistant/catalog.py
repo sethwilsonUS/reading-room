@@ -110,9 +110,11 @@ def validate_custom_model_id(raw: Any) -> str:
         cleaned.encode('utf-8')
     except UnicodeEncodeError as exc:
         raise ValueError('Custom model identifier contains invalid Unicode.') from exc
-    if not _MODEL_ID_RE.fullmatch(cleaned) or '..' in cleaned:
+    segments = cleaned.split('/')
+    if not _MODEL_ID_RE.fullmatch(cleaned) or any(seg in ('', '.', '..') for seg in segments):
         raise ValueError(
-            'Custom model identifier may contain letters, digits, dots, colons, slashes, underscores, and hyphens (without "..").'
+            'Custom model identifier may contain letters, digits, dots, colons, slashes, underscores, and hyphens '
+            '(without empty or relative path segments like "." or "..").'
         )
     return cleaned
 

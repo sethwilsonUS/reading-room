@@ -272,7 +272,6 @@ def test_conformance_plain_turn_and_usage_accounting(provider_id: str):
         system_prompt='Answer briefly using synthetic harbor records.',
         messages=(ChatMessage(role='user', content='When is North Pier lit?'),),
         max_output_tokens=256,
-        temperature=0.2,
     )
     resp = adapter.complete(req, api_key=secret)
 
@@ -291,6 +290,10 @@ def test_conformance_plain_turn_and_usage_accounting(provider_id: str):
     assert resp.usage.output_tokens == 45
     assert resp.usage.total_tokens == 165
     assert resp.usage.cached_input_tokens == 30
+    if provider_id == 'claude':
+        assert resp.usage.cache_creation_input_tokens == 20
+    else:
+        assert resp.usage.cache_creation_input_tokens == 0
     if provider_id in ('openai', 'gemini'):
         assert resp.usage.reasoning_tokens == 15
     else:
@@ -654,7 +657,24 @@ def test_conformance_typed_errors_and_secret_scrubbing(provider_id: str):
         _make_adapter(provider_id, httpx.MockTransport(raise_read_err)).complete(req, api_key=secret)
     assert re_exc.value.uncertain_cost is True
 
-    # 7. Server 500 error echoing secret must be retryable and MUST scrub the secret
+    # 7. HTTP 504 and 408 gateway/request timeouts on billable completions retain uncertain_cost=True
+    for gw_status in (504, 408):
+        with pytest.raises(ProviderTimeoutError) as gw_exc:
+            _make_adapter(
+                provider_id,
+                httpx.MockTransport(
+                    lambda _r, st=gw_status: httpx.Response(
+                        st,
+                        json={'error': {'message': f'Gateway timeout {secret}', 'status': 'DEADLINE_EXCEEDED'}},
+                    )
+                ),
+            ).complete(req, api_key=secret)
+        assert gw_exc.value.uncertain_cost is True
+        assert gw_exc.value.retryable is True
+        assert gw_exc.value.http_status == gw_status
+        assert secret not in str(gw_exc.value)
+
+    # 8. Server 500 error echoing secret must be retryable and MUST scrub the secret
     echoed_500 = copy.deepcopy(fx['error_server_500'])
     echoed_500['error']['message'] = f'Upstream failure mentioning {secret}'
     with pytest.raises(ProviderError) as s500_exc:
@@ -738,13 +758,22 @@ def test_conformance_non_billable_test_connection_outcomes(provider_id: str):
     assert res_rl.ok is False
     assert res_rl.outcome == 'rate_limited'
 
-    # 6. Timeout and Network unavailable
+    # 6. Timeout (transport + HTTP 504 gateway timeout) and Network unavailable
     res_to = _make_adapter(
         provider_id,
         httpx.MockTransport(lambda r: (_ for _ in ()).throw(httpx.ReadTimeout('slow', request=r))),
     ).test_connection(api_key=secret, model=fx['everyday_model'], level='everyday')
     assert res_to.ok is False
     assert res_to.outcome == 'timeout'
+    assert res_to.billable is False
+
+    res_gw_to = _make_adapter(
+        provider_id,
+        httpx.MockTransport(lambda _r: httpx.Response(504, json={'error': {'message': 'gateway timeout'}})),
+    ).test_connection(api_key=secret, model=fx['everyday_model'], level='everyday')
+    assert res_gw_to.ok is False
+    assert res_gw_to.outcome == 'timeout'
+    assert res_gw_to.billable is False
 
     res_net = _make_adapter(
         provider_id,
@@ -785,16 +814,72 @@ def test_claude_and_gemini_refuse_http_redirects_and_invalid_inputs():
             api_key=secret_g,
         )
 
-    # Claude rejects temperature > 1.0 and HTTP 413 maps to ProviderContextTooLongError
-    with pytest.raises(ValueError, match='between 0 and 1'):
-        ClaudeAdapter().complete(
+    # Claude rejects temperature on 2026-10-21 / Claude 5.5 models locally without sending HTTP
+    sent_requests: list[httpx.Request] = []
+    claude_no_temp = ClaudeAdapter(
+        transport=httpx.MockTransport(lambda req: (sent_requests.append(req), httpx.Response(200, json={}))[1])
+    )
+    with pytest.raises(ValueError, match='does not support the temperature parameter'):
+        claude_no_temp.complete(
             CompletionRequest(
                 model='claude-sonnet-5-5',
+                messages=(ChatMessage(role='user', content='hi'),),
+                temperature=0.2,
+            ),
+            api_key=secret_c,
+        )
+    assert sent_requests == []
+    with pytest.raises(ValueError, match='does not support the temperature parameter'):
+        ClaudeAdapter(api_version='2023-06-01').complete(
+            CompletionRequest(
+                model='claude-opus-5-5',
+                messages=(ChatMessage(role='user', content='hi'),),
+                temperature=0.2,
+            ),
+            api_key=secret_c,
+        )
+    # Legacy Claude model on 2023-06-01 enforces temperature <= 1.0 and forwards valid values
+    with pytest.raises(ValueError, match='between 0 and 1'):
+        ClaudeAdapter(api_version='2023-06-01').complete(
+            CompletionRequest(
+                model='claude-sonnet-4-6',
                 messages=(ChatMessage(role='user', content='hi'),),
                 temperature=1.5,
             ),
             api_key=secret_c,
         )
+    legacy_captured: list[dict[str, Any]] = []
+    legacy_claude = ClaudeAdapter(
+        api_version='2023-06-01',
+        transport=httpx.MockTransport(
+            lambda req: (
+                legacy_captured.append(json.loads(req.content.decode('utf-8'))),
+                httpx.Response(
+                    200,
+                    json={
+                        'id': 'msg_legacy_temp',
+                        'type': 'message',
+                        'role': 'assistant',
+                        'model': 'claude-sonnet-4-6',
+                        'stop_reason': 'end_turn',
+                        'content': [{'type': 'text', 'text': 'Legacy ok.'}],
+                        'usage': {'input_tokens': 10, 'output_tokens': 5},
+                    },
+                ),
+            )[1]
+        ),
+    )
+    legacy_resp = legacy_claude.complete(
+        CompletionRequest(
+            model='claude-sonnet-4-6',
+            messages=(ChatMessage(role='user', content='hi'),),
+            temperature=0.2,
+        ),
+        api_key=secret_c,
+    )
+    assert legacy_resp.text == 'Legacy ok.'
+    assert legacy_captured[0]['temperature'] == 0.2
+
     claude_413 = ClaudeAdapter(
         transport=httpx.MockTransport(
             lambda _r: httpx.Response(
@@ -863,10 +948,495 @@ def test_claude_and_gemini_refuse_http_redirects_and_invalid_inputs():
     assert res_embed.outcome == 'model_unavailable'
 
     # Path-traversal model IDs are rejected both at catalog validation and Gemini slug normalization
-    with pytest.raises(ValueError):
-        CompletionRequest(model='a/../secrets', messages=(ChatMessage(role='user', content='hi'),))
-    with pytest.raises(ValueError, match='Invalid Gemini model'):
-        GeminiAdapter().test_connection(api_key=secret_g, model='a/b', level='custom')
+    for bad_model in ('a/../secrets', '../secrets', 'a/./b', 'a//b', 'a/'):
+        with pytest.raises(ValueError):
+            CompletionRequest(model=bad_model, messages=(ChatMessage(role='user', content='hi'),))
+    for bad_gemini in ('a/b', 'models/..', 'models/a/b'):
+        with pytest.raises(ValueError, match='Invalid Gemini model'):
+            GeminiAdapter().test_connection(api_key=secret_g, model=bad_gemini, level='custom')
+
+
+def test_claude_context_window_truncation_and_cache_write_accounting():
+    secret_c = SYNTH_KEYS['claude']
+
+    # 1. stop_reason == 'model_context_window_exceeded' treated as truncation:
+    #    finish_reason='length', drops partial tool calls/continuations, skips structured JSON parse.
+    trunc_adapter = ClaudeAdapter(
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(
+                200,
+                json={
+                    'id': 'msg_ctx_trunc',
+                    'type': 'message',
+                    'role': 'assistant',
+                    'model': 'claude-sonnet-5-5',
+                    'stop_reason': 'model_context_window_exceeded',
+                    'content': [
+                        {'type': 'thinking', 'thinking': 'partial', 'signature': 'sig_drop'},
+                        {'type': 'text', 'text': '{"partial":'},
+                        {
+                            'type': 'tool_use',
+                            'id': 'toolu_drop_1',
+                            'name': 'lookup_harbor_note',
+                            'input': {'pier': 'north'},
+                        },
+                    ],
+                    'usage': {'input_tokens': 80, 'output_tokens': 12},
+                },
+            )
+        )
+    )
+    trunc_resp = trunc_adapter.complete(
+        CompletionRequest(
+            model='claude-sonnet-5-5',
+            messages=(ChatMessage(role='user', content='Summarize.'),),
+            structured_output=StructuredOutputSchema(
+                name='summary',
+                schema={'type': 'object', 'properties': {'partial': {'type': 'string'}}},
+            ),
+        ),
+        api_key=secret_c,
+    )
+    assert trunc_resp.finish_reason == 'length'
+    assert trunc_resp.tool_calls == ()
+    assert trunc_resp.continuation_items == ()
+    assert trunc_resp.structured_data is None
+    assert trunc_resp.usage.complete is True
+    assert trunc_resp.usage.input_tokens == 80
+    assert trunc_resp.usage.output_tokens == 12
+
+    # 2. Standard 5m cache writes preserve cache_creation_input_tokens with complete=True;
+    #    non-zero 1h cache writes or mismatched breakdowns mark complete=False so budget holds stay conservative.
+    for raw_usage, expected_complete, expected_write in (
+        (
+            {
+                'input_tokens': 70,
+                'cache_creation_input_tokens': 20,
+                'cache_read_input_tokens': 30,
+                'output_tokens': 15,
+                'cache_creation': {'ephemeral_5m_input_tokens': 20, 'ephemeral_1h_input_tokens': 0},
+            },
+            True,
+            20,
+        ),
+        (
+            {
+                'input_tokens': 70,
+                'cache_creation_input_tokens': 20,
+                'cache_read_input_tokens': 30,
+                'output_tokens': 15,
+                'cache_creation': {'ephemeral_5m_input_tokens': 10, 'ephemeral_1h_input_tokens': 10},
+            },
+            False,
+            20,
+        ),
+        (
+            {
+                'input_tokens': 70,
+                'cache_creation_input_tokens': 20,
+                'cache_read_input_tokens': 30,
+                'output_tokens': 15,
+                'cache_creation': {'ephemeral_5m_input_tokens': 5, 'ephemeral_1h_input_tokens': 0},
+            },
+            False,
+            20,
+        ),
+    ):
+        adapter = ClaudeAdapter(
+            transport=httpx.MockTransport(
+                lambda _r, u=raw_usage: httpx.Response(
+                    200,
+                    json={
+                        'id': 'msg_cache',
+                        'type': 'message',
+                        'role': 'assistant',
+                        'model': 'claude-sonnet-5-5',
+                        'stop_reason': 'end_turn',
+                        'content': [{'type': 'text', 'text': 'Cached turn.'}],
+                        'usage': u,
+                    },
+                )
+            )
+        )
+        resp = adapter.complete(
+            CompletionRequest(model='claude-sonnet-5-5', messages=(ChatMessage(role='user', content='hi'),)),
+            api_key=secret_c,
+        )
+        assert resp.usage.input_tokens == 120
+        assert resp.usage.cached_input_tokens == 30
+        assert resp.usage.cache_creation_input_tokens == expected_write
+        assert resp.usage.complete is expected_complete
+
+
+def test_gemini_preserves_interleaved_ordered_signed_parts_without_merging():
+    secret_g = SYNTH_KEYS['gemini']
+    interleaved_parts = [
+        {'thought': True, 'text': 'Inspecting both piers in sequence.'},
+        {'text': 'Checking North Pier first.', 'thoughtSignature': 'sig_text_before'},
+        {
+            'functionCall': {
+                'id': 'gem_interleaved_1',
+                'name': 'lookup_harbor_note',
+                'args': {'pier': 'north'},
+            },
+            'thoughtSignature': 'sig_fc_1',
+        },
+        {'text': 'Noted after call.', 'thoughtSignature': 'sig_text_after'},
+        {'text': '', 'thoughtSignature': 'sig_empty_trailing'},
+    ]
+    turn_1 = {
+        'modelVersion': 'gemini-4-hydrogen',
+        'candidates': [
+            {
+                'content': {'role': 'model', 'parts': interleaved_parts},
+                'finishReason': 'STOP',
+            }
+        ],
+        'usageMetadata': {
+            'promptTokenCount': 50,
+            'candidatesTokenCount': 20,
+            'thoughtsTokenCount': 10,
+            'totalTokenCount': 80,
+        },
+    }
+    turn_2 = {
+        'modelVersion': 'gemini-4-hydrogen',
+        'candidates': [
+            {
+                'content': {'role': 'model', 'parts': [{'text': 'Done.'}]},
+                'finishReason': 'STOP',
+            }
+        ],
+        'usageMetadata': {'promptTokenCount': 90, 'candidatesTokenCount': 5, 'totalTokenCount': 95},
+    }
+    sent_payloads: list[dict[str, Any]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        sent_payloads.append(json.loads(req.content.decode('utf-8')))
+        return httpx.Response(200, json=turn_1 if len(sent_payloads) == 1 else turn_2)
+
+    adapter = GeminiAdapter(transport=httpx.MockTransport(handler))
+    tools = (
+        ToolDefinition(
+            name='lookup_harbor_note',
+            description='Look up synthetic harbor note.',
+            parameters={'type': 'object', 'properties': {'pier': {'type': 'string'}}},
+        ),
+    )
+    r1 = adapter.complete(
+        CompletionRequest(
+            model='gemini-4-hydrogen',
+            messages=(ChatMessage(role='user', content='Check north pier.'),),
+            tools=tools,
+        ),
+        api_key=secret_g,
+    )
+    assert r1.text == 'Checking North Pier first.\nNoted after call.'
+    assert len(r1.tool_calls) == 1
+    assert r1.tool_calls[0].id == 'gem_interleaved_1'
+
+    r2 = adapter.complete(
+        CompletionRequest(
+            model='gemini-4-hydrogen',
+            messages=(
+                ChatMessage(role='user', content='Check north pier.'),
+                r1.to_assistant_message(),
+                ChatMessage(
+                    role='tool',
+                    tool_call_id='gem_interleaved_1',
+                    content='{"lantern": "brass"}',
+                ),
+            ),
+            tools=tools,
+        ),
+        api_key=secret_g,
+    )
+    assert r2.text == 'Done.'
+    replayed_model_parts = sent_payloads[1]['contents'][1]['parts']
+    assert replayed_model_parts == interleaved_parts
+    assert sent_payloads[1]['contents'][2]['parts'][0]['functionResponse']['name'] == 'lookup_harbor_note'
+
+
+def test_gemini_usage_metadata_reconciles_totals_and_fails_closed_when_inconsistent():
+    secret_g = SYNTH_KEYS['gemini']
+
+    def run_with_usage(usage_meta: dict[str, Any]):
+        adapter = GeminiAdapter(
+            transport=httpx.MockTransport(
+                lambda _r: httpx.Response(
+                    200,
+                    json={
+                        'modelVersion': 'gemini-4-hydrogen',
+                        'candidates': [
+                            {'content': {'role': 'model', 'parts': [{'text': 'Reply.'}]}, 'finishReason': 'STOP'}
+                        ],
+                        'usageMetadata': usage_meta,
+                    },
+                )
+            )
+        )
+        return adapter.complete(
+            CompletionRequest(model='gemini-4-hydrogen', messages=(ChatMessage(role='user', content='hi'),)),
+            api_key=secret_g,
+        )
+
+    # Missing candidatesTokenCount with thoughtsTokenCount > 0 and unexplained billable tokens -> complete=False
+    r_missing_unexplained = run_with_usage({
+        'promptTokenCount': 100,
+        'thoughtsTokenCount': 20,
+        'totalTokenCount': 150,
+    })
+    assert r_missing_unexplained.usage.complete is False
+
+    # Missing candidatesTokenCount AND missing totalTokenCount -> complete=False
+    r_missing_total = run_with_usage({
+        'promptTokenCount': 100,
+        'thoughtsTokenCount': 20,
+    })
+    assert r_missing_total.usage.complete is False
+
+    # Missing candidatesTokenCount with exact total reconciliation (thinking-only turn) -> complete=True
+    r_reconciled = run_with_usage({
+        'promptTokenCount': 100,
+        'thoughtsTokenCount': 20,
+        'totalTokenCount': 120,
+    })
+    assert r_reconciled.usage.complete is True
+    assert r_reconciled.usage.input_tokens == 100
+    assert r_reconciled.usage.output_tokens == 20
+    assert r_reconciled.usage.reasoning_tokens == 20
+    assert r_reconciled.usage.total_tokens == 120
+
+    # cachedContentTokenCount > promptTokenCount + toolUsePromptTokenCount -> complete=False
+    r_bad_cache = run_with_usage({
+        'promptTokenCount': 100,
+        'cachedContentTokenCount': 120,
+        'candidatesTokenCount': 10,
+        'totalTokenCount': 110,
+    })
+    assert r_bad_cache.usage.complete is False
+
+    # totalTokenCount exceeds sum of accounted buckets -> complete=False
+    r_unaccounted = run_with_usage({
+        'promptTokenCount': 100,
+        'toolUsePromptTokenCount': 10,
+        'candidatesTokenCount': 20,
+        'thoughtsTokenCount': 5,
+        'totalTokenCount': 150,
+    })
+    assert r_unaccounted.usage.complete is False
+
+    # Gemini RPC DEADLINE_EXCEEDED even on HTTP 500 retains uncertain_cost=True
+    deadline_adapter = GeminiAdapter(
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(
+                500,
+                json={'error': {'code': 500, 'status': 'DEADLINE_EXCEEDED', 'message': 'Deadline exceeded'}},
+            )
+        )
+    )
+    with pytest.raises(ProviderTimeoutError) as dl_exc:
+        deadline_adapter.complete(
+            CompletionRequest(model='gemini-4-hydrogen', messages=(ChatMessage(role='user', content='hi'),)),
+            api_key=secret_g,
+        )
+    assert dl_exc.value.uncertain_cost is True
+
+
+@pytest.mark.parametrize('provider_id', ('claude', 'gemini'))
+def test_claude_and_gemini_enforce_streaming_response_size_caps(provider_id: str):
+    fx = _load_fixture(provider_id)
+    secret = SYNTH_KEYS[provider_id]
+
+    class _CountingStream(httpx.SyncByteStream):
+        def __init__(self, chunk_size: int, max_chunks: int) -> None:
+            self.chunk_size = chunk_size
+            self.max_chunks = max_chunks
+            self.chunks_yielded = 0
+
+        def __iter__(self):
+            payload = b'x' * self.chunk_size
+            for _ in range(self.max_chunks):
+                self.chunks_yielded += 1
+                yield payload
+
+    # 1. Oversized HTTP 200 (> 16 MiB) aborts mid-stream before reading the full 40 MiB stream.
+    ok_stream = _CountingStream(chunk_size=1024 * 1024, max_chunks=40)
+    adapter_ok = _make_adapter(
+        provider_id,
+        httpx.MockTransport(lambda _r: httpx.Response(200, stream=ok_stream)),
+    )
+    req = CompletionRequest(model=fx['everyday_model'], messages=(ChatMessage(role='user', content='hi'),))
+    with pytest.raises(ProviderResponseError, match='unexpectedly large') as size_exc:
+        adapter_ok.complete(req, api_key=secret)
+    assert size_exc.value.uncertain_cost is True
+    assert ok_stream.chunks_yielded == 17  # Stopped immediately on crossing 16 MiB
+
+    # Also stops early on test_connection without crashing
+    conn_stream = _CountingStream(chunk_size=1024 * 1024, max_chunks=40)
+    res_conn = _make_adapter(
+        provider_id,
+        httpx.MockTransport(lambda _r: httpx.Response(200, stream=conn_stream)),
+    ).test_connection(api_key=secret, model=fx['everyday_model'], level='everyday')
+    assert res_conn.ok is False
+    assert res_conn.outcome == 'provider_error'
+    assert conn_stream.chunks_yielded == 17
+
+    # 2. Oversized error body (> 512 KiB) stops streaming early and still classifies status code cleanly.
+    err_stream = _CountingStream(chunk_size=128 * 1024, max_chunks=20)
+    adapter_err = _make_adapter(
+        provider_id,
+        httpx.MockTransport(lambda _r: httpx.Response(500, stream=err_stream)),
+    )
+    with pytest.raises(ProviderError) as err_exc:
+        adapter_err.complete(req, api_key=secret)
+    assert err_exc.value.http_status == 500
+    assert err_exc.value.retryable is True
+    assert err_stream.chunks_yielded == 5  # Stopped immediately on crossing 512 KiB
+
+
+def test_custom_model_id_keeps_non_traversal_dots_recoverable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    _clear_all_provider_env(monkeypatch)
+    lib = Library(tmp_path / 'books')
+    onboarding.initialize(lib, 'UTC')
+    kc = MemoryKeychainBackend()
+
+    # Simulate an existing store that already saved a non-traversal dotted custom model ID.
+    cfg_path = lib.state / 'config.json'
+    cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
+    cfg['assistant'] = {
+        'version': 1,
+        'enabled': False,
+        'consent_recorded_at': None,
+        'consent_evidence': None,
+        'disabled_at': None,
+        'provider': 'gemini',
+        'default_level': 'everyday',
+        'custom_model': {
+            'model_id': 'team..model',
+            'pricing_mode': 'conservative_hold',
+            'input_usd_per_million': None,
+            'output_usd_per_million': None,
+            'conservative_hold_accepted': True,
+            'conservative_hold_usd': '0.50',
+        },
+        'updated_at': None,
+    }
+    atomic_json(cfg_path, cfg)
+
+    view = assistant_settings_view(lib, keychain=kc)
+    assert view['active_model']['model_id'] == 'team..model'
+    cleared = configure_assistant_model(lib, provider='gemini', default_level='everyday', use_custom_model=False, keychain=kc)
+    assert cleared['active_model']['is_custom'] is False
+    assert cleared['active_model']['model_id'] == 'gemini-4-hydrogen'
+
+
+def test_consent_binds_to_reviewed_provider_and_require_allowed_fails_closed_on_switch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from book_library.assistant.settings import require_assistant_allowed
+
+    _clear_all_provider_env(monkeypatch)
+    lib = Library(tmp_path / 'books')
+    onboarding.initialize(lib, 'UTC')
+    kc = MemoryKeychainBackend()
+    kc.set_key('openai', SYNTH_KEYS['openai'])
+    kc.set_key('gemini', SYNTH_KEYS['gemini'])
+    kc.set_key('claude', SYNTH_KEYS['claude'])
+    lib._assistant_keychain = kc
+
+    app = create_app(lib, enable_intake_worker=False)
+    client = TestClient(app, base_url='http://localhost')
+    headers = _csrf_headers(client)
+
+    # Tab B switches active provider to Gemini (which already has a saved key).
+    assert client.post(
+        '/api/ui/settings/ai/model',
+        headers=headers,
+        json={'fields': {'provider': 'gemini', 'default_level': 'everyday', 'use_custom_model': 'false'}},
+    ).status_code == 200
+
+    # Stale Tab A (which only reviewed OpenAI's terms) submits enable with expected_provider='openai'.
+    stale_enable = client.post(
+        '/api/ui/settings/ai/consent',
+        headers=headers,
+        json={
+            'fields': {
+                'enabled': 'true',
+                'consent_acknowledged': 'true',
+                'expected_provider': 'openai',
+            }
+        },
+    )
+    assert stale_enable.status_code == 400
+    assert 'changed from OpenAI to Gemini' in stale_enable.text
+    assert assistant_settings_view(lib, keychain=kc)['assistant']['enabled'] is False
+
+    # Matching expected_provider='gemini' succeeds after reviewing Gemini's terms.
+    ok_enable = client.post(
+        '/api/ui/settings/ai/consent',
+        headers=headers,
+        json={
+            'fields': {
+                'enabled': 'true',
+                'consent_acknowledged': 'true',
+                'expected_provider': 'gemini',
+            }
+        },
+    )
+    assert ok_enable.status_code == 200
+    assert ok_enable.json()['data']['assistant']['enabled'] is True
+
+    # Disabling (opt-out) always succeeds even if a stale expected_provider is sent (fail-safe).
+    ok_disable = client.post(
+        '/api/ui/settings/ai/consent',
+        headers=headers,
+        json={'fields': {'enabled': 'false', 'expected_provider': 'openai'}},
+    )
+    assert ok_disable.status_code == 200
+    assert ok_disable.json()['data']['assistant']['enabled'] is False
+
+    # TOCTOU: provider switches mid-Keychain-lookup during set_assistant_enabled -> fails closed!
+    class _SwitchingOnEnableKeychain(MemoryKeychainBackend):
+        def get_key(self, provider_id: str) -> str | None:
+            val = super().get_key(provider_id)
+            if provider_id == 'gemini':
+                cfg = json.loads((lib.state / 'config.json').read_text(encoding='utf-8'))
+                cfg['assistant']['provider'] = 'claude'
+                atomic_json(lib.state / 'config.json', cfg)
+            return val
+
+    switch_enable_kc = _SwitchingOnEnableKeychain()
+    switch_enable_kc.set_key('gemini', SYNTH_KEYS['gemini'])
+    switch_enable_kc.set_key('claude', SYNTH_KEYS['claude'])
+    with pytest.raises(ValueError, match='changed from Gemini to Claude'):
+        set_assistant_enabled(lib, True, keychain=switch_enable_kc)
+    assert assistant_settings_view(lib, keychain=kc)['assistant']['enabled'] is False
+
+    # TOCTOU: provider switches mid-Keychain-lookup during require_assistant_allowed -> fails closed
+    # without looking up a second provider's key!
+    set_assistant_enabled(lib, True, expected_provider='claude', keychain=kc)
+    lookups: list[str] = []
+
+    class _SwitchingOnRequestKeychain(MemoryKeychainBackend):
+        def get_key(self, provider_id: str) -> str | None:
+            lookups.append(provider_id)
+            val = super().get_key(provider_id)
+            if provider_id == 'claude':
+                cfg = json.loads((lib.state / 'config.json').read_text(encoding='utf-8'))
+                cfg['assistant']['provider'] = 'gemini'
+                cfg['assistant']['enabled'] = True
+                atomic_json(lib.state / 'config.json', cfg)
+            return val
+
+    switch_req_kc = _SwitchingOnRequestKeychain()
+    switch_req_kc.set_key('claude', SYNTH_KEYS['claude'])
+    switch_req_kc.set_key('gemini', SYNTH_KEYS['gemini'])
+    with paid_requests_allowed(True):
+        with pytest.raises(AssistantDisabledError, match='provider changed'):
+            require_assistant_allowed(lib, keychain=switch_req_kc)
+    assert lookups == ['claude']
 
 
 # ---------------------------------------------------------------------------

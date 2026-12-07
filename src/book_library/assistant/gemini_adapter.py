@@ -24,12 +24,14 @@ import httpx
 
 from ..storage import now
 from ._http import (
+    BoundedHttpResponse,
     close_client_safely,
     infer_curated_level,
     is_confirmed_pre_connect_error,
     map_connection_error_result,
     parse_json_response_object,
     parse_retry_after_header,
+    send_bounded_request,
     try_parse_error_json,
 )
 from .catalog import get_provider_info
@@ -80,12 +82,12 @@ def _normalize_model_slug(model: str) -> str:
     slug = model.strip()
     if slug.startswith('models/'):
         slug = slug[len('models/'):]
-    if not slug or '/' in slug or '..' in slug:
+    if not slug or '/' in slug or slug in ('.', '..'):
         raise ValueError(f'Invalid Gemini model identifier: {model!r}.')
     return slug
 
 
-def _extract_error_fields(response: httpx.Response) -> tuple[str, str, set[str]]:
+def _extract_error_fields(response: BoundedHttpResponse | httpx.Response) -> tuple[str, str, set[str]]:
     parsed = try_parse_error_json(response)
     if not isinstance(parsed, dict):
         return '', '', set()
@@ -222,11 +224,19 @@ def _extract_usage(raw_usage: Any, *, allow_zero_candidates: bool = False) -> To
         return TokenUsage(complete=False)
     if type(raw_tool_prompt) is not int or raw_tool_prompt < 0:
         return TokenUsage(complete=False)
+    if raw_total is not None and (type(raw_total) is not int or raw_total < 0):
+        return TokenUsage(complete=False)
 
     total_input = prompt_tokens + raw_tool_prompt
+    if raw_cached > total_input:
+        return TokenUsage(complete=False)
 
     if raw_candidates is None:
-        if allow_zero_candidates or raw_thoughts > 0 or (type(raw_total) is int and raw_total == total_input):
+        if raw_total is not None:
+            if raw_total != total_input + raw_thoughts:
+                return TokenUsage(complete=False)
+            candidates_tokens = 0
+        elif allow_zero_candidates:
             candidates_tokens = 0
         else:
             return TokenUsage(complete=False)
@@ -239,17 +249,15 @@ def _extract_usage(raw_usage: Any, *, allow_zero_candidates: bool = False) -> To
     # Normalize output_tokens to total billable output tokens (candidates + thoughts), matching
     # OpenAI's Responses API where reasoning_tokens is a subset of output_tokens.
     output_tokens = candidates_tokens + raw_thoughts
-    cached_tokens = raw_cached if raw_cached <= total_input else 0
-    if type(raw_total) is int and raw_total >= total_input + output_tokens:
-        total_tokens = raw_total
-    else:
-        total_tokens = total_input + output_tokens
+    accounted_total = total_input + output_tokens
+    if raw_total is not None and raw_total != accounted_total:
+        return TokenUsage(complete=False)
 
     return TokenUsage(
         input_tokens=total_input,
         output_tokens=output_tokens,
-        total_tokens=total_tokens,
-        cached_input_tokens=cached_tokens,
+        total_tokens=accounted_total,
+        cached_input_tokens=raw_cached,
         reasoning_tokens=raw_thoughts,
         complete=True,
     )
@@ -342,11 +350,12 @@ class GeminiAdapter:
 
     def _map_http_error(
         self,
-        response: httpx.Response,
+        response: BoundedHttpResponse | httpx.Response,
         *,
         model: str,
         level: str = 'everyday',
         secret: str | None = None,
+        billable: bool = True,
     ) -> ProviderError:
         status = response.status_code
         rpc_status, err_msg, reasons = _extract_error_fields(response)
@@ -365,6 +374,14 @@ class GeminiAdapter:
                 model=model,
                 http_status=status,
                 retry_after_seconds=parse_retry_after_header(response.headers),
+            )
+        if status in (408, 504) or rpc_status == 'DEADLINE_EXCEEDED':
+            return ProviderTimeoutError(
+                'The request to Gemini timed out before a complete reply arrived.',
+                provider=self.provider_id,
+                model=model,
+                http_status=status,
+                uncertain_cost=bool(billable),
             )
         if _is_model_unavailable(status, rpc_status, err_msg):
             alt_level, alt_model_id, alt_label = suggest_alternative_model(self.provider_id, level, model)
@@ -432,7 +449,16 @@ class GeminiAdapter:
         headers = self._headers(api_key)
         try:
             try:
-                list_resp = client.get('/models', params={'pageSize': 100}, headers=headers)
+                list_resp = send_bounded_request(
+                    client,
+                    'GET',
+                    '/models',
+                    params={'pageSize': 100},
+                    headers=headers,
+                    provider_id=self.provider_id,
+                    provider_label='Gemini',
+                    model=model,
+                )
             except Exception as exc:
                 mapped = self._map_transport_exception(
                     exc, model=model, secret=api_key, billable=False
@@ -447,7 +473,13 @@ class GeminiAdapter:
                 )
 
             if list_resp.status_code != 200:
-                mapped = self._map_http_error(list_resp, model=model, level=level, secret=api_key)
+                mapped = self._map_http_error(
+                    list_resp,
+                    model=model,
+                    level=level,
+                    secret=api_key,
+                    billable=False,
+                )
                 return map_connection_error_result(
                     mapped,
                     provider_id=self.provider_id,
@@ -492,7 +524,15 @@ class GeminiAdapter:
 
             encoded_slug = quote(target_slug, safe='')
             try:
-                detail_resp = client.get(f'/models/{encoded_slug}', headers=headers)
+                detail_resp = send_bounded_request(
+                    client,
+                    'GET',
+                    f'/models/{encoded_slug}',
+                    headers=headers,
+                    provider_id=self.provider_id,
+                    provider_label='Gemini',
+                    model=model,
+                )
             except Exception as exc:
                 mapped = self._map_transport_exception(
                     exc, model=model, secret=api_key, billable=False
@@ -546,7 +586,13 @@ class GeminiAdapter:
                         checked_at=checked_at,
                     )
             else:
-                mapped = self._map_http_error(detail_resp, model=model, level=level, secret=api_key)
+                mapped = self._map_http_error(
+                    detail_resp,
+                    model=model,
+                    level=level,
+                    secret=api_key,
+                    billable=False,
+                )
                 # /models already succeeded with this key, so 403 on /models/{id}
                 # indicates per-model access denial rather than a bad key.
                 if isinstance(mapped, ProviderAuthError) and mapped.http_status == 403:
@@ -607,61 +653,85 @@ class GeminiAdapter:
             elif msg.role == 'user':
                 _append_coalesced(contents, 'user', [{'text': msg.content}])
             elif msg.role == 'assistant':
+                for tc in msg.tool_calls:
+                    tool_call_names[tc.id] = tc.name
+
                 own_continuations = [
                     cont for cont in msg.continuation_items if cont.provider == self.provider_id
                 ]
-                leading_parts: list[dict[str, Any]] = []
-                text_thought_sig: str | None = None
-                fc_thought_sigs: dict[str, str] = {}
-                after_parts: dict[str, list[dict[str, Any]]] = {}
-
+                ordered_model_parts: list[dict[str, Any]] | None = None
                 for cont in own_continuations:
-                    kind = cont.payload.get('kind')
-                    if kind == 'part' and isinstance(cont.payload.get('part'), dict):
-                        if cont.after_tool_call_id is None:
-                            leading_parts.append(copy.deepcopy(cont.payload['part']))
-                        else:
-                            after_parts.setdefault(cont.after_tool_call_id, []).append(
-                                copy.deepcopy(cont.payload['part'])
-                            )
-                    elif kind == 'text_thought_signature' and isinstance(
-                        cont.payload.get('thoughtSignature'), str
-                    ):
-                        text_thought_sig = cont.payload['thoughtSignature']
-                    elif (
-                        kind == 'function_call_thought_signature'
-                        and cont.after_tool_call_id is not None
-                        and isinstance(cont.payload.get('thoughtSignature'), str)
-                    ):
-                        fc_thought_sigs[cont.after_tool_call_id] = cont.payload['thoughtSignature']
+                    if cont.payload.get('kind') == 'model_parts':
+                        raw_saved_parts = cont.payload.get('parts')
+                        if (
+                            isinstance(raw_saved_parts, list)
+                            and raw_saved_parts
+                            and all(isinstance(item, dict) for item in raw_saved_parts)
+                        ):
+                            ordered_model_parts = copy.deepcopy(raw_saved_parts)
+                            break
 
-                parts: list[dict[str, Any]] = list(leading_parts)
-                if msg.content:
-                    text_part: dict[str, Any] = {'text': msg.content}
-                    if text_thought_sig:
-                        text_part['thoughtSignature'] = text_thought_sig
-                    parts.append(text_part)
+                if ordered_model_parts is not None:
+                    for raw_part in ordered_model_parts:
+                        fc_obj = raw_part.get('functionCall')
+                        if isinstance(fc_obj, dict):
+                            fc_id = fc_obj.get('id')
+                            fc_name = fc_obj.get('name')
+                            if isinstance(fc_id, str) and fc_id.strip() and isinstance(fc_name, str) and fc_name.strip():
+                                tool_call_names.setdefault(fc_id.strip(), fc_name.strip())
+                    parts = ordered_model_parts
+                else:
+                    leading_parts: list[dict[str, Any]] = []
+                    text_thought_sig: str | None = None
+                    fc_thought_sigs: dict[str, str] = {}
+                    after_parts: dict[str, list[dict[str, Any]]] = {}
 
-                emitted_after_ids: set[str] = set()
-                for tc in msg.tool_calls:
-                    tool_call_names[tc.id] = tc.name
-                    fc_part: dict[str, Any] = {
-                        'functionCall': {
-                            'id': tc.id,
-                            'name': tc.name,
-                            'args': copy.deepcopy(tc.arguments),
+                    for cont in own_continuations:
+                        kind = cont.payload.get('kind')
+                        if kind == 'part' and isinstance(cont.payload.get('part'), dict):
+                            if cont.after_tool_call_id is None:
+                                leading_parts.append(copy.deepcopy(cont.payload['part']))
+                            else:
+                                after_parts.setdefault(cont.after_tool_call_id, []).append(
+                                    copy.deepcopy(cont.payload['part'])
+                                )
+                        elif kind == 'text_thought_signature' and isinstance(
+                            cont.payload.get('thoughtSignature'), str
+                        ):
+                            text_thought_sig = cont.payload['thoughtSignature']
+                        elif (
+                            kind == 'function_call_thought_signature'
+                            and cont.after_tool_call_id is not None
+                            and isinstance(cont.payload.get('thoughtSignature'), str)
+                        ):
+                            fc_thought_sigs[cont.after_tool_call_id] = cont.payload['thoughtSignature']
+
+                    parts = list(leading_parts)
+                    if msg.content:
+                        text_part: dict[str, Any] = {'text': msg.content}
+                        if text_thought_sig:
+                            text_part['thoughtSignature'] = text_thought_sig
+                        parts.append(text_part)
+
+                    emitted_after_ids: set[str] = set()
+                    for tc in msg.tool_calls:
+                        fc_part: dict[str, Any] = {
+                            'functionCall': {
+                                'id': tc.id,
+                                'name': tc.name,
+                                'args': copy.deepcopy(tc.arguments),
+                            }
                         }
-                    }
-                    if tc.id in fc_thought_sigs:
-                        fc_part['thoughtSignature'] = fc_thought_sigs[tc.id]
-                    parts.append(fc_part)
-                    if tc.id in after_parts:
-                        emitted_after_ids.add(tc.id)
-                        parts.extend(after_parts[tc.id])
+                        if tc.id in fc_thought_sigs:
+                            fc_part['thoughtSignature'] = fc_thought_sigs[tc.id]
+                        parts.append(fc_part)
+                        if tc.id in after_parts:
+                            emitted_after_ids.add(tc.id)
+                            parts.extend(after_parts[tc.id])
 
-                for call_id, extra_parts in after_parts.items():
-                    if call_id not in emitted_after_ids:
-                        parts.extend(extra_parts)
+                    for call_id, extra_parts in after_parts.items():
+                        if call_id not in emitted_after_ids:
+                            parts.extend(extra_parts)
 
                 if not parts:
                     raise ValueError(
@@ -733,10 +803,15 @@ class GeminiAdapter:
         client = self._open_client(request.timeout_seconds)
         try:
             try:
-                response = client.post(
+                response = send_bounded_request(
+                    client,
+                    'POST',
                     f'/models/{encoded_slug}:generateContent',
                     headers=self._headers(api_key),
-                    json=payload,
+                    json_body=payload,
+                    provider_id=self.provider_id,
+                    provider_label='Gemini',
+                    model=request.model,
                 )
             except Exception as exc:
                 raise self._map_transport_exception(
@@ -754,6 +829,7 @@ class GeminiAdapter:
                 model=request.model,
                 level=inferred_level,
                 secret=api_key,
+                billable=True,
             )
 
         data = parse_json_response_object(
@@ -835,8 +911,8 @@ class GeminiAdapter:
 
         text_parts: list[str] = []
         tool_calls: list[ToolCall] = []
-        continuation_items: list[ProviderContinuationItem] = []
-        last_tool_call_id: str | None = None
+        raw_replay_parts: list[dict[str, Any]] = []
+        needs_raw_replay = False
 
         for part in parts_list:
             if not isinstance(part, dict):
@@ -846,13 +922,6 @@ class GeminiAdapter:
                     continue
                 try:
                     check_json_depth(part)
-                    continuation_items.append(
-                        ProviderContinuationItem(
-                            provider=self.provider_id,
-                            payload={'kind': 'part', 'part': part},
-                            after_tool_call_id=last_tool_call_id,
-                        )
-                    )
                 except ValueError as exc:
                     raise ProviderResponseError(
                         'Gemini returned an overly nested or malformed thought part.',
@@ -860,6 +929,8 @@ class GeminiAdapter:
                         model=request.model,
                         usage=usage,
                     ) from exc
+                raw_replay_parts.append(copy.deepcopy(part))
+                needs_raw_replay = True
                 continue
 
             if 'functionCall' in part:
@@ -900,7 +971,7 @@ class GeminiAdapter:
                     else f'gemini_call_{len(tool_calls) + 1}'
                 )
                 try:
-                    check_json_depth(args)
+                    check_json_depth(part)
                     raw_args_str = json.dumps(args, ensure_ascii=False)
                     tool_calls.append(
                         ToolCall(
@@ -910,7 +981,6 @@ class GeminiAdapter:
                             raw_arguments=raw_args_str,
                         )
                     )
-                    last_tool_call_id = call_id
                 except ValueError as exc:
                     raise ProviderResponseError(
                         f'Gemini returned an invalid tool call ({exc}).',
@@ -918,39 +988,51 @@ class GeminiAdapter:
                         model=request.model,
                         usage=usage,
                     ) from exc
+                raw_replay_parts.append(copy.deepcopy(part))
                 thought_sig = part.get('thoughtSignature')
                 if isinstance(thought_sig, str) and thought_sig.strip():
-                    continuation_items.append(
-                        ProviderContinuationItem(
-                            provider=self.provider_id,
-                            payload={
-                                'kind': 'function_call_thought_signature',
-                                'thoughtSignature': thought_sig,
-                            },
-                            after_tool_call_id=call_id,
-                        )
-                    )
+                    needs_raw_replay = True
                 continue
 
             if 'text' in part and isinstance(part.get('text'), str):
-                text_parts.append(part['text'])
-                thought_sig = part.get('thoughtSignature')
-                if (
-                    isinstance(thought_sig, str)
-                    and thought_sig.strip()
-                    and not is_truncated
-                    and not is_filtered
-                ):
-                    continuation_items.append(
-                        ProviderContinuationItem(
+                if part['text']:
+                    text_parts.append(part['text'])
+                if not is_truncated and not is_filtered:
+                    try:
+                        check_json_depth(part)
+                    except ValueError as exc:
+                        raise ProviderResponseError(
+                            'Gemini returned an overly nested or malformed text part.',
                             provider=self.provider_id,
-                            payload={
-                                'kind': 'text_thought_signature',
-                                'thoughtSignature': thought_sig,
-                            },
-                            after_tool_call_id=last_tool_call_id,
-                        )
+                            model=request.model,
+                            usage=usage,
+                        ) from exc
+                    raw_replay_parts.append(copy.deepcopy(part))
+                    thought_sig = part.get('thoughtSignature')
+                    if isinstance(thought_sig, str) and thought_sig.strip():
+                        needs_raw_replay = True
+
+        continuation_items: list[ProviderContinuationItem] = []
+        if (
+            not is_truncated
+            and not is_filtered
+            and raw_replay_parts
+            and (needs_raw_replay or (text_parts and tool_calls))
+        ):
+            try:
+                continuation_items.append(
+                    ProviderContinuationItem(
+                        provider=self.provider_id,
+                        payload={'kind': 'model_parts', 'parts': raw_replay_parts},
                     )
+                )
+            except ValueError as exc:
+                raise ProviderResponseError(
+                    'Gemini returned an overly nested or malformed continuation payload.',
+                    provider=self.provider_id,
+                    model=request.model,
+                    usage=usage,
+                ) from exc
 
         text = '\n'.join(text_parts)
         refusal_text: str | None = None

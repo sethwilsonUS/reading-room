@@ -318,6 +318,8 @@ describe('AiSettingsPage', () => {
         );
       }
       if (url === '/api/ui/settings/ai/consent' && init?.method === 'POST') {
+        const fields = parseFieldsBody(init.body);
+        expect(fields.expected_provider).toBe('openai');
         return jsonResponse(
           makeAiSettingsPage({
             assistant: {
@@ -826,5 +828,172 @@ describe('AiSettingsPage', () => {
     );
     expect(screen.getByRole('radio', { name: /Everyday.*claude-sonnet-5-5/i })).toBeInTheDocument();
     expect(screen.getByRole('radio', { name: /Careful.*claude-opus-5-5/i })).toBeInTheDocument();
+  });
+
+  it('locks key editing while switching providers, scopes drafts and consent to the active provider, and handles provider-mismatch consent rejection', async () => {
+    const user = userEvent.setup();
+    let resolveProviderSwitch: ((response: Response) => void) | null = null;
+    const consentPayloads: Record<string, string>[] = [];
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/ui/bootstrap') return jsonResponse({ csrf: 'f'.repeat(64) });
+      if (url === '/api/ui/settings/ai') {
+        return jsonResponse(
+          makeAiSettingsPage({
+            assistant: { state: 'ready_off', state_label: 'Key ready · Assistant is off' },
+            credential: {
+              present: true,
+              active_source: 'keychain',
+              active_source_label: 'macOS Keychain',
+              last_four: '7890',
+              keychain_present: true,
+              keychain_last_four: '7890',
+            },
+          }),
+        );
+      }
+      if (url === '/api/ui/settings/ai/model' && init?.method === 'POST') {
+        return new Promise<Response>((resolve) => {
+          resolveProviderSwitch = resolve;
+        });
+      }
+      if (url === '/api/ui/settings/ai/consent' && init?.method === 'POST') {
+        consentPayloads.push(parseFieldsBody(init.body));
+        return jsonResponse(
+          {
+            error:
+              'The selected AI provider changed from OpenAI to Gemini. Reload the page and review Gemini’s billing and data-use terms before turning the AI assistant on.',
+          },
+          400,
+        );
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    const { queryClient } = renderPage();
+    await screen.findByRole('heading', { level: 1, name: /AI assistant settings/i });
+
+    // 1. Submitting consent binds expected_provider='openai'; a 400 mismatch clears the checkbox
+    const consentBox = screen.getByLabelText(/I want to turn on the optional in-app AI assistant/i);
+    await user.click(consentBox);
+    expect(consentBox).toBeChecked();
+    await user.click(screen.getByRole('button', { name: 'Turn assistant on' }));
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(/changed from OpenAI to Gemini/i);
+    });
+    expect(consentPayloads).toHaveLength(1);
+    expect(consentPayloads[0]?.expected_provider).toBe('openai');
+    expect(consentBox).not.toBeChecked();
+
+    // 2. While switching providers, key input / show-key / consent checkbox are disabled,
+    //    and once resolved, drafts never carry over to the new provider.
+    const keyInput = screen.getByLabelText(/Replace OpenAI API key/i);
+    const showKeyCheckbox = screen.getByLabelText('Show key while typing');
+    await user.type(keyInput, 'synthetic-openai-draft-1234');
+    await user.click(showKeyCheckbox);
+    expect(keyInput).toHaveValue('synthetic-openai-draft-1234');
+    expect(showKeyCheckbox).toBeChecked();
+
+    await user.click(screen.getByRole('button', { name: /Gemini/i }));
+    await waitFor(() => {
+      expect(resolveProviderSwitch).not.toBeNull();
+    });
+    expect(keyInput).toBeDisabled();
+    expect(showKeyCheckbox).toBeDisabled();
+    expect(consentBox).toBeDisabled();
+
+    act(() => {
+      resolveProviderSwitch?.(
+        jsonResponse(
+          makeAiSettingsPage({
+            assistant: {
+              provider: 'gemini',
+              default_level: 'everyday',
+              enabled: false,
+              state: 'not_configured',
+              state_label: 'Off · No API key configured',
+            },
+            active_model: {
+              provider: 'gemini',
+              level: 'everyday',
+              level_label: 'Everyday',
+              model_id: 'gemini-4-hydrogen',
+              display_name: 'Gemini 4 Hydrogen',
+              is_custom: false,
+              pricing_mode: 'curated',
+              input_usd_per_million: '1.50',
+              output_usd_per_million: '7.50',
+              conservative_hold_usd: null,
+              price_check_date: '2026-12-07',
+              tool_support_confirmed: true,
+            },
+            credential: {
+              provider: 'gemini',
+              present: false,
+              active_source: 'none',
+              active_source_label: 'Not configured',
+              last_four: null,
+              keychain_available: true,
+              keychain_present: false,
+            },
+            message: 'Switched provider to Gemini (Everyday — Gemini 4 Hydrogen).',
+          }),
+        ),
+      );
+    });
+    await waitFor(() => {
+      expect(screen.getByLabelText('Gemini API key')).toBeEnabled();
+    });
+    expect(screen.getByLabelText('Gemini API key')).toHaveValue('');
+    expect(screen.getByLabelText('Show key while typing')).not.toBeChecked();
+
+    // 3. Even a background refetch switching providers clears unsaved key drafts & consent immediately,
+    //    and switching back does NOT resurrect an abandoned draft.
+    await user.type(screen.getByLabelText('Gemini API key'), 'synthetic-gemini-draft-9876');
+    await user.click(screen.getByLabelText(/I want to turn on the optional in-app AI assistant/i));
+    act(() => {
+      queryClient.setQueryData(
+        pageKey('/settings/ai'),
+        makeAiSettingsPage({
+          assistant: { provider: 'claude', default_level: 'everyday', enabled: false },
+          active_model: {
+            provider: 'claude',
+            level: 'everyday',
+            level_label: 'Everyday',
+            model_id: 'claude-sonnet-5-5',
+            display_name: 'Claude Sonnet 5.5',
+            is_custom: false,
+            pricing_mode: 'curated',
+            input_usd_per_million: '2.00',
+            output_usd_per_million: '10.00',
+            conservative_hold_usd: null,
+            price_check_date: '2026-12-07',
+            tool_support_confirmed: true,
+          },
+          credential: { provider: 'claude', present: false, keychain_available: true },
+        }),
+      );
+    });
+    await waitFor(() => {
+      expect(screen.getByLabelText('Claude API key')).toHaveValue('');
+    });
+    expect(
+      screen.getByLabelText(/I want to turn on the optional in-app AI assistant/i),
+    ).not.toBeChecked();
+
+    // Switching back to Gemini must NOT resurrect the abandoned Gemini draft
+    act(() => {
+      queryClient.setQueryData(
+        pageKey('/settings/ai'),
+        makeAiSettingsPage({
+          assistant: { provider: 'gemini', default_level: 'everyday', enabled: false },
+          credential: { provider: 'gemini', present: false, keychain_available: true },
+        }),
+      );
+    });
+    await waitFor(() => {
+      expect(screen.getByLabelText('Gemini API key')).toHaveValue('');
+    });
   });
 });

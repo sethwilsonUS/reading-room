@@ -1,31 +1,43 @@
-"""Optional live smoke test for OpenAI, Claude, and Gemini adapters.
+"""Optional non-billable live smoke test for OpenAI, Claude, and Gemini adapters.
 
 NEVER runs by default and NEVER runs in CI. A developer must explicitly set
 ``READING_ROOM_LIVE_PROVIDER_SMOKE=1`` in their shell (and have the relevant
 provider API key environment variable set).
 
-By default, live smoke runs ONLY the non-billable ``test_connection()`` model
-check. To also run a tiny billable completion turn (plain + structured JSON),
-explicitly set ``READING_ROOM_LIVE_PROVIDER_SMOKE_BILLABLE=1``.
+This pytest module runs ONLY the non-billable ``test_connection()`` model check
+so ordinary ``pytest`` runs never issue unreserved billable completions. For an
+explicitly confirmed, spend-capped billable live check, invoke
+``scripts/live_provider_smoke.py`` directly.
 """
 from __future__ import annotations
 
+from decimal import Decimal
+import importlib.util
 import os
+from pathlib import Path
+from typing import Any
 
 import pytest
 
 from book_library.assistant import (
-    ChatMessage,
-    CompletionRequest,
-    StructuredOutputSchema,
+    FakeAssistantProvider,
     get_curated_model,
     get_provider_adapter,
     get_provider_info,
+    use_provider_adapter,
 )
 
 LIVE_SMOKE_ENV_VAR = 'READING_ROOM_LIVE_PROVIDER_SMOKE'
-LIVE_SMOKE_BILLABLE_ENV_VAR = 'READING_ROOM_LIVE_PROVIDER_SMOKE_BILLABLE'
 PROVIDERS = ('openai', 'claude', 'gemini')
+SCRIPT_PATH = Path(__file__).resolve().parent.parent / 'scripts' / 'live_provider_smoke.py'
+
+
+def _load_smoke_script() -> Any:
+    spec = importlib.util.spec_from_file_location('live_provider_smoke_script', SCRIPT_PATH)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def _live_smoke_enabled() -> bool:
@@ -36,27 +48,68 @@ def _live_smoke_enabled() -> bool:
     }
 
 
-def _live_billable_enabled() -> bool:
-    return _live_smoke_enabled() and os.environ.get(LIVE_SMOKE_BILLABLE_ENV_VAR) == '1'
-
-
 def test_live_provider_smoke_is_disabled_by_default(monkeypatch: pytest.MonkeyPatch):
     """Guarantee live provider smoke tests stay off by default and always stay off in CI."""
     monkeypatch.delenv(LIVE_SMOKE_ENV_VAR, raising=False)
-    monkeypatch.delenv(LIVE_SMOKE_BILLABLE_ENV_VAR, raising=False)
     assert _live_smoke_enabled() is False
-    assert _live_billable_enabled() is False
 
     # Even if a developer sets the opt-in var, CI=true must still block live network smoke runs.
     monkeypatch.setenv(LIVE_SMOKE_ENV_VAR, '1')
     monkeypatch.setenv('CI', 'true')
     assert _live_smoke_enabled() is False
-    assert _live_billable_enabled() is False
+
+
+def test_standalone_billable_smoke_script_enforces_ci_confirmation_and_spend_cap():
+    """Verify scripts/live_provider_smoke.py guardrails completely offline with fake adapters."""
+    mod = _load_smoke_script()
+
+    with pytest.raises(RuntimeError, match='disabled in CI'):
+        mod.run_smoke(['--provider', 'claude'], env={'CI': 'true'})
+
+    with pytest.raises(ValueError, match='--i-accept-live-charges'):
+        mod.run_smoke(
+            ['--provider', 'claude', '--billable'],
+            env={'ANTHROPIC_API_KEY': 'synthetic-key-for-guardrail-1234'},
+        )
+
+    with pytest.raises(ValueError, match='safety ceiling'):
+        mod.run_smoke(
+            ['--provider', 'claude', '--billable', '--i-accept-live-charges', '--max-estimated-usd', '1.00'],
+            env={'ANTHROPIC_API_KEY': 'synthetic-key-for-guardrail-1234'},
+        )
+
+    # Spend cap lower than conservative estimate refuses before touching any adapter.
+    est = mod.estimate_billable_smoke_usd('claude')
+    assert est > Decimal('0')
+    with pytest.raises(ValueError, match='exceeds --max-estimated-usd'):
+        mod.run_smoke(
+            [
+                '--provider',
+                'claude',
+                '--billable',
+                '--i-accept-live-charges',
+                '--max-estimated-usd',
+                '0.000001',
+            ],
+            env={'ANTHROPIC_API_KEY': 'synthetic-key-for-guardrail-1234'},
+        )
+
+    # Offline end-to-end verification using FakeAssistantProvider (zero network calls, key never echoed).
+    fake = FakeAssistantProvider(provider_id='claude')
+    secret = 'synthetic-offline-smoke-secret-9999'
+    with use_provider_adapter('claude', fake):
+        report = mod.run_smoke(
+            ['--provider', 'claude'],
+            env={'ANTHROPIC_API_KEY': secret},
+        )
+    assert report['billable'] is False
+    assert report['results']['claude']['connection_ok'] is True
+    assert secret not in str(report)
 
 
 @pytest.mark.skipif(
     not _live_smoke_enabled(),
-    reason=f'Set {LIVE_SMOKE_ENV_VAR}=1 locally (outside CI) to run live provider smoke checks.',
+    reason=f'Set {LIVE_SMOKE_ENV_VAR}=1 locally (outside CI) to run non-billable live connection smoke checks.',
 )
 @pytest.mark.parametrize('provider_id', PROVIDERS)
 def test_live_provider_connection_smoke(provider_id: str):
@@ -75,44 +128,3 @@ def test_live_provider_connection_smoke(provider_id: str):
     )
     assert result.billable is False
     assert result.ok is True, result.message
-
-    if not _live_billable_enabled():
-        return
-
-    plain = adapter.complete(
-        CompletionRequest(
-            model=everyday.model_id,
-            system_prompt='Reply in five words or fewer.',
-            messages=(ChatMessage(role='user', content='Say: smoke check ok.'),),
-            max_output_tokens=32,
-            timeout_seconds=30.0,
-        ),
-        api_key=api_key,
-    )
-    assert plain.finish_reason == 'stop'
-    assert plain.text.strip()
-    assert plain.usage.complete is True
-    assert plain.usage.input_tokens > 0
-    assert plain.usage.output_tokens > 0
-
-    structured = adapter.complete(
-        CompletionRequest(
-            model=everyday.model_id,
-            messages=(ChatMessage(role='user', content='Return {"ok": true} as JSON.'),),
-            structured_output=StructuredOutputSchema(
-                name='smoke_status',
-                schema={
-                    'type': 'object',
-                    'properties': {'ok': {'type': 'boolean'}},
-                    'required': ['ok'],
-                    'additionalProperties': False,
-                },
-            ),
-            max_output_tokens=64,
-            timeout_seconds=30.0,
-        ),
-        api_key=api_key,
-    )
-    assert structured.finish_reason == 'stop'
-    assert isinstance(structured.structured_data, dict)
-    assert structured.structured_data.get('ok') is True

@@ -120,18 +120,22 @@ export function AiSettingsPage() {
     ? query.data.data
     : null;
 
-  // Key form state
-  const [apiKeyInput, setApiKeyInput] = useState('');
-  const [showKey, setShowKey] = useState(false);
+  // Key form state (scoped to the active provider so unsaved keys can never leak across providers)
+  const [keyDraft, setKeyDraft] = useState<{ provider: string; value: string }>({
+    provider: '',
+    value: '',
+  });
+  const [showKeyForProvider, setShowKeyForProvider] = useState<string | null>(null);
   const keyEditSeqRef = useRef(0);
 
-  // Consent checkbox state (explicit opt-in required each time turning on)
-  const [consentChecked, setConsentChecked] = useState(false);
+  // Consent checkbox state (explicit opt-in required per provider each time turning on)
+  const [consentCheckedForProvider, setConsentCheckedForProvider] = useState<string | null>(null);
 
   // Model form state (tracks unsaved edits so clean controls refresh on background refetches)
   const [modelFormDirty, setModelFormDirty] = useState(false);
   const modelEditSeqRef = useRef(0);
   const lastSyncedModelRef = useRef<string | null>(null);
+  const lastSyncedProviderRef = useRef<string | null>(null);
   const [selectedLevel, setSelectedLevel] = useState<'everyday' | 'careful'>('everyday');
   const [useCustomModel, setUseCustomModel] = useState(false);
   const [customOpen, setCustomOpen] = useState(false);
@@ -198,17 +202,31 @@ export function AiSettingsPage() {
       setAcceptConservativeHold(false);
     }
     lastSyncedModelRef.current = modelConfigSignature(data);
+    lastSyncedProviderRef.current = data.assistant.provider || 'openai';
     setModelFormDirty(false);
   }, []);
 
   const serverModelSignature = pageData ? modelConfigSignature(pageData) : null;
+  const activeServerProvider = pageData ? pageData.assistant.provider || 'openai' : null;
 
   useEffect(() => {
-    if (!pageData || serverModelSignature === null) return;
-    if (modelFormDirty) return;
+    if (!pageData || serverModelSignature === null || activeServerProvider === null) return;
+    const providerChanged =
+      lastSyncedProviderRef.current !== null &&
+      lastSyncedProviderRef.current !== activeServerProvider;
+    if (modelFormDirty && !providerChanged) return;
     if (lastSyncedModelRef.current === serverModelSignature) return;
     syncModelFormFromData(pageData);
-  }, [pageData, modelFormDirty, serverModelSignature, syncModelFormFromData]);
+  }, [pageData, modelFormDirty, serverModelSignature, activeServerProvider, syncModelFormFromData]);
+
+  useEffect(() => {
+    if (activeServerProvider === null) return;
+    setKeyDraft((prev) =>
+      prev.provider && prev.provider !== activeServerProvider ? { provider: '', value: '' } : prev,
+    );
+    setShowKeyForProvider((prev) => (prev && prev !== activeServerProvider ? null : prev));
+    setConsentCheckedForProvider((prev) => (prev && prev !== activeServerProvider ? null : prev));
+  }, [activeServerProvider]);
 
   useEffect(() => {
     if (!pendingFocus) return;
@@ -253,6 +271,7 @@ export function AiSettingsPage() {
     fields: Fields,
     options?: {
       onSuccess?: (data: AiSettingsDataPayload) => void;
+      onError?: () => void;
       focusAfter?: PendingFocus;
     },
   ) {
@@ -296,6 +315,7 @@ export function AiSettingsPage() {
       if (error instanceof ApiError && isAiSettingsPage(error.page)) {
         queryClient.setQueryData(pageKey(address), error.page);
       }
+      options?.onError?.();
       announceError(error instanceof Error ? error.message : String(error));
     } finally {
       if (requestIdRef.current === myRequestId) {
@@ -325,6 +345,10 @@ export function AiSettingsPage() {
   const pricingUrl = safeHttpsUrl(providerInfo?.pricing_url);
   const defaultHoldUsd = catalog.custom_model_default_hold_usd || '0.50';
   const isBusy = busyAction !== null;
+  const isSwitchingProvider = busyAction === 'provider';
+  const apiKeyInput = keyDraft.provider === providerId ? keyDraft.value : '';
+  const showKey = showKeyForProvider === providerId;
+  const consentChecked = consentCheckedForProvider === providerId;
 
   function markModelFormDirty() {
     modelEditSeqRef.current += 1;
@@ -333,8 +357,6 @@ export function AiSettingsPage() {
 
   function handleSwitchProvider(nextProviderId: string) {
     if (nextProviderId === providerId) return;
-    const submittedKeySeq = keyEditSeqRef.current;
-    const submittedModelSeq = modelEditSeqRef.current;
     void submitAction(
       'provider',
       '/settings/ai/model',
@@ -345,16 +367,10 @@ export function AiSettingsPage() {
       },
       {
         onSuccess: (nextData) => {
-          if (keyEditSeqRef.current === submittedKeySeq) {
-            setApiKeyInput('');
-            setShowKey(false);
-          }
-          setConsentChecked(false);
-          if (modelEditSeqRef.current === submittedModelSeq) {
-            syncModelFormFromData(nextData);
-          } else {
-            lastSyncedModelRef.current = modelConfigSignature(nextData);
-          }
+          setKeyDraft({ provider: '', value: '' });
+          setShowKeyForProvider(null);
+          setConsentCheckedForProvider(null);
+          syncModelFormFromData(nextData);
         },
       },
     );
@@ -362,19 +378,21 @@ export function AiSettingsPage() {
 
   function handleSaveKey(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    const submittedProvider = providerId;
     const submittedKeySeq = keyEditSeqRef.current;
     void submitAction(
       'save_key',
       '/settings/ai/key',
       {
-        provider: providerId,
+        provider: submittedProvider,
         api_key: apiKeyInput,
       },
       {
-        onSuccess: () => {
-          if (keyEditSeqRef.current === submittedKeySeq) {
-            setApiKeyInput('');
-            setShowKey(false);
+        onSuccess: (nextData) => {
+          const nextProvider = nextData.assistant.provider || 'openai';
+          if (keyEditSeqRef.current === submittedKeySeq || nextProvider !== submittedProvider) {
+            setKeyDraft({ provider: '', value: '' });
+            setShowKeyForProvider(null);
           }
         },
       },
@@ -395,23 +413,27 @@ export function AiSettingsPage() {
       announceError('Check the confirmation box before turning the AI assistant on.');
       return;
     }
-    void submitAction(
-      'consent',
-      '/settings/ai/consent',
-      {
-        enabled: nextEnabled ? 'true' : 'false',
-        consent_acknowledged: nextEnabled && consentChecked ? 'true' : 'false',
-        consent_evidence: nextEnabled
-          ? 'Explicitly enabled in Reading Room AI assistant settings'
-          : 'Explicitly disabled in Reading Room AI assistant settings',
+    const fields: Fields = {
+      enabled: nextEnabled ? 'true' : 'false',
+      consent_acknowledged: nextEnabled && consentChecked ? 'true' : 'false',
+      consent_evidence: nextEnabled
+        ? 'Explicitly enabled in Reading Room AI assistant settings'
+        : 'Explicitly disabled in Reading Room AI assistant settings',
+    };
+    if (nextEnabled) {
+      fields.expected_provider = providerId;
+    }
+    void submitAction('consent', '/settings/ai/consent', fields, {
+      onSuccess: () => {
+        setConsentCheckedForProvider(null);
       },
-      {
-        onSuccess: () => {
-          setConsentChecked(false);
-        },
-        focusAfter: 'consent_button',
+      onError: () => {
+        if (nextEnabled) {
+          setConsentCheckedForProvider(null);
+        }
       },
-    );
+      focusAfter: 'consent_button',
+    });
   }
 
   function handleSaveModel(event: FormEvent<HTMLFormElement>) {
@@ -658,10 +680,10 @@ export function AiSettingsPage() {
               value={apiKeyInput}
               onChange={(event) => {
                 keyEditSeqRef.current += 1;
-                setApiKeyInput(event.target.value);
+                setKeyDraft({ provider: providerId, value: event.target.value });
               }}
               aria-describedby="ai-api-key-help"
-              disabled={!credential.keychain_available}
+              disabled={!credential.keychain_available || isSwitchingProvider}
             />
             <p id="ai-api-key-help" className="hint">
               Stored in your macOS Keychain (one entry for {providerName}). After saving, Reading
@@ -677,9 +699,9 @@ export function AiSettingsPage() {
               checked={showKey}
               onChange={(event) => {
                 keyEditSeqRef.current += 1;
-                setShowKey(event.target.checked);
+                setShowKeyForProvider(event.target.checked ? providerId : null);
               }}
-              disabled={!credential.keychain_available}
+              disabled={!credential.keychain_available || isSwitchingProvider}
             />
             <label htmlFor="ai-show-key">Show key while typing</label>
           </div>
@@ -763,7 +785,10 @@ export function AiSettingsPage() {
                 id="ai-consent-ack"
                 type="checkbox"
                 checked={consentChecked}
-                onChange={(event) => setConsentChecked(event.target.checked)}
+                onChange={(event) =>
+                  setConsentCheckedForProvider(event.target.checked ? providerId : null)
+                }
+                disabled={isSwitchingProvider}
               />
               <label htmlFor="ai-consent-ack">
                 I want to turn on the optional in-app AI assistant using my own {providerName} API

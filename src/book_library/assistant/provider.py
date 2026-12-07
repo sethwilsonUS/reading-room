@@ -200,6 +200,7 @@ class ProviderTimeoutError(ProviderError):
         *,
         provider: str = '',
         model: str = '',
+        http_status: int | None = None,
         uncertain_cost: bool = True,
     ) -> None:
         super().__init__(
@@ -207,7 +208,7 @@ class ProviderTimeoutError(ProviderError):
             provider=provider,
             model=model,
             retryable=True,
-            http_status=None,
+            http_status=http_status,
             uncertain_cost=uncertain_cost,
         )
 
@@ -409,11 +410,19 @@ class TokenUsage:
     output_tokens: int = 0
     total_tokens: int = 0
     cached_input_tokens: int = 0
+    cache_creation_input_tokens: int = 0
     reasoning_tokens: int = 0
     complete: bool = True
 
     def __post_init__(self) -> None:
-        for attr in ('input_tokens', 'output_tokens', 'total_tokens', 'cached_input_tokens', 'reasoning_tokens'):
+        for attr in (
+            'input_tokens',
+            'output_tokens',
+            'total_tokens',
+            'cached_input_tokens',
+            'cache_creation_input_tokens',
+            'reasoning_tokens',
+        ):
             val = getattr(self, attr)
             if type(val) is not int or val < 0:
                 raise ValueError(f'TokenUsage.{attr} must be a nonnegative integer.')
@@ -426,6 +435,7 @@ class TokenUsage:
             'output_tokens': self.output_tokens,
             'total_tokens': self.total_tokens,
             'cached_input_tokens': self.cached_input_tokens,
+            'cache_creation_input_tokens': self.cache_creation_input_tokens,
             'reasoning_tokens': self.reasoning_tokens,
             'complete': self.complete,
         }

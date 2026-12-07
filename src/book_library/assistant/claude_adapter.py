@@ -14,6 +14,7 @@ Security and parity invariants:
 from __future__ import annotations
 
 import copy
+from datetime import date
 import json
 from typing import Any
 from urllib.parse import quote
@@ -22,12 +23,14 @@ import httpx
 
 from ..storage import now
 from ._http import (
+    BoundedHttpResponse,
     close_client_safely,
     infer_curated_level,
     is_confirmed_pre_connect_error,
     map_connection_error_result,
     parse_json_response_object,
     parse_retry_after_header,
+    send_bounded_request,
     try_parse_error_json,
 )
 from .catalog import get_provider_info
@@ -54,9 +57,25 @@ from .provider import (
 )
 
 ANTHROPIC_API_VERSION = '2026-10-21'
+_TEMPERATURE_REMOVED_API_VERSION = date(2026, 10, 21)
 
 
-def _extract_error_fields(response: httpx.Response) -> tuple[str, str]:
+def _rejects_temperature(api_version: str, model: str) -> bool:
+    """Return True when the Anthropic API version or Claude model rejects ``temperature``."""
+    cleaned_version = api_version.strip()
+    try:
+        if date.fromisoformat(cleaned_version) >= _TEMPERATURE_REMOVED_API_VERSION:
+            return True
+    except ValueError:
+        if cleaned_version == ANTHROPIC_API_VERSION:
+            return True
+    lower_model = model.strip().lower()
+    if lower_model.startswith(('claude-sonnet-5-5', 'claude-opus-5-5')):
+        return True
+    return False
+
+
+def _extract_error_fields(response: BoundedHttpResponse | httpx.Response) -> tuple[str, str]:
     parsed = try_parse_error_json(response)
     if isinstance(parsed, dict):
         err = parsed.get('error') if isinstance(parsed.get('error'), dict) else parsed
@@ -141,17 +160,42 @@ def _extract_usage(raw_usage: Any) -> TokenUsage:
         return TokenUsage(complete=False)
     if type(raw_cache_create) is not int or raw_cache_create < 0:
         return TokenUsage(complete=False)
+    complete = True
+    cache_creation_detail = raw_usage.get('cache_creation')
+    if cache_creation_detail is not None:
+        if not isinstance(cache_creation_detail, dict):
+            return TokenUsage(complete=False)
+        ephemeral_5m = cache_creation_detail.get('ephemeral_5m_input_tokens', 0)
+        ephemeral_1h = cache_creation_detail.get('ephemeral_1h_input_tokens', 0)
+        if ephemeral_5m is None:
+            ephemeral_5m = 0
+        if ephemeral_1h is None:
+            ephemeral_1h = 0
+        if (
+            type(ephemeral_5m) is not int
+            or ephemeral_5m < 0
+            or type(ephemeral_1h) is not int
+            or ephemeral_1h < 0
+        ):
+            return TokenUsage(complete=False)
+        # 1-hour cache writes carry a distinct pricing multiplier not represented by
+        # standard 5-minute cache writes; mark incomplete so budget settlement retains
+        # its conservative hold rather than under-billing.
+        if ephemeral_1h > 0 or (ephemeral_5m + ephemeral_1h) != raw_cache_create:
+            complete = False
     # Anthropic reports uncached input_tokens separately from cache read/write tokens.
-    # Normalize input_tokens to total billable input tokens (with cached_input_tokens as
-    # the cache-read subset) to match OpenAI and Gemini accounting semantics.
+    # Normalize input_tokens to total billable input tokens while preserving both
+    # cached_input_tokens (cache reads) and cache_creation_input_tokens (cache writes)
+    # so budget settlement can price each tier distinctly.
     total_input = inp + raw_cache_create + raw_cache_read
     return TokenUsage(
         input_tokens=total_input,
         output_tokens=out,
         total_tokens=total_input + out,
         cached_input_tokens=raw_cache_read,
+        cache_creation_input_tokens=raw_cache_create,
         reasoning_tokens=0,
-        complete=True,
+        complete=complete,
     )
 
 
@@ -231,11 +275,12 @@ class ClaudeAdapter:
 
     def _map_http_error(
         self,
-        response: httpx.Response,
+        response: BoundedHttpResponse | httpx.Response,
         *,
         model: str,
         level: str = 'everyday',
         secret: str | None = None,
+        billable: bool = True,
     ) -> ProviderError:
         status = response.status_code
         err_type, err_msg = _extract_error_fields(response)
@@ -254,6 +299,14 @@ class ClaudeAdapter:
                 model=model,
                 http_status=status,
                 retry_after_seconds=parse_retry_after_header(response.headers),
+            )
+        if status in (408, 504) or err_type == 'timeout_error':
+            return ProviderTimeoutError(
+                'The request to Claude timed out before a complete reply arrived.',
+                provider=self.provider_id,
+                model=model,
+                http_status=status,
+                uncertain_cost=bool(billable),
             )
         if _is_model_unavailable(status, err_type, err_msg):
             alt_level, alt_model_id, alt_label = suggest_alternative_model(self.provider_id, level, model)
@@ -319,7 +372,16 @@ class ClaudeAdapter:
         headers = self._headers(api_key)
         try:
             try:
-                list_resp = client.get('/models', params={'limit': 100}, headers=headers)
+                list_resp = send_bounded_request(
+                    client,
+                    'GET',
+                    '/models',
+                    params={'limit': 100},
+                    headers=headers,
+                    provider_id=self.provider_id,
+                    provider_label='Claude',
+                    model=model,
+                )
             except Exception as exc:
                 mapped = self._map_transport_exception(
                     exc, model=model, secret=api_key, billable=False
@@ -334,7 +396,13 @@ class ClaudeAdapter:
                 )
 
             if list_resp.status_code != 200:
-                mapped = self._map_http_error(list_resp, model=model, level=level, secret=api_key)
+                mapped = self._map_http_error(
+                    list_resp,
+                    model=model,
+                    level=level,
+                    secret=api_key,
+                    billable=False,
+                )
                 return map_connection_error_result(
                     mapped,
                     provider_id=self.provider_id,
@@ -362,7 +430,13 @@ class ClaudeAdapter:
                 )
 
             if list_data.get('type') == 'error':
-                mapped = self._map_http_error(list_resp, model=model, level=level, secret=api_key)
+                mapped = self._map_http_error(
+                    list_resp,
+                    model=model,
+                    level=level,
+                    secret=api_key,
+                    billable=False,
+                )
                 return map_connection_error_result(
                     mapped,
                     provider_id=self.provider_id,
@@ -391,7 +465,15 @@ class ClaudeAdapter:
             # Check direct GET /v1/models/{model_id} in case aliases or older pages were omitted.
             encoded_model = quote(model, safe='')
             try:
-                detail_resp = client.get(f'/models/{encoded_model}', headers=headers)
+                detail_resp = send_bounded_request(
+                    client,
+                    'GET',
+                    f'/models/{encoded_model}',
+                    headers=headers,
+                    provider_id=self.provider_id,
+                    provider_label='Claude',
+                    model=model,
+                )
             except Exception as exc:
                 mapped = self._map_transport_exception(
                     exc, model=model, secret=api_key, billable=False
@@ -425,7 +507,13 @@ class ClaudeAdapter:
                         checking_model_detail=True,
                     )
                 if detail_data.get('type') == 'error':
-                    mapped = self._map_http_error(detail_resp, model=model, level=level, secret=api_key)
+                    mapped = self._map_http_error(
+                        detail_resp,
+                        model=model,
+                        level=level,
+                        secret=api_key,
+                        billable=False,
+                    )
                     if not isinstance(mapped, ProviderModelUnavailableError):
                         return map_connection_error_result(
                             mapped,
@@ -453,7 +541,13 @@ class ClaudeAdapter:
                             checked_at=checked_at,
                         )
             else:
-                mapped = self._map_http_error(detail_resp, model=model, level=level, secret=api_key)
+                mapped = self._map_http_error(
+                    detail_resp,
+                    model=model,
+                    level=level,
+                    secret=api_key,
+                    billable=False,
+                )
                 # /models already succeeded with this key, so 403 on /models/{id}
                 # indicates per-model access denial rather than a bad key.
                 if isinstance(mapped, ProviderAuthError) and mapped.http_status == 403:
@@ -573,6 +667,11 @@ class ClaudeAdapter:
         if system_parts:
             payload['system'] = '\n\n'.join(system_parts)
         if request.temperature is not None:
+            if _rejects_temperature(self.api_version, request.model):
+                raise ValueError(
+                    f'Claude ({request.model} with anthropic-version {self.api_version}) '
+                    'does not support the temperature parameter. Omit temperature for this model.'
+                )
             temp = float(request.temperature)
             if temp > 1.0:
                 raise ValueError('Claude supports temperature values between 0 and 1.')
@@ -609,7 +708,16 @@ class ClaudeAdapter:
         client = self._open_client(request.timeout_seconds)
         try:
             try:
-                response = client.post('/messages', headers=self._headers(api_key), json=payload)
+                response = send_bounded_request(
+                    client,
+                    'POST',
+                    '/messages',
+                    headers=self._headers(api_key),
+                    json_body=payload,
+                    provider_id=self.provider_id,
+                    provider_label='Claude',
+                    model=request.model,
+                )
             except Exception as exc:
                 raise self._map_transport_exception(
                     exc,
@@ -626,6 +734,7 @@ class ClaudeAdapter:
                 model=request.model,
                 level=inferred_level,
                 secret=api_key,
+                billable=True,
             )
 
         data = parse_json_response_object(
@@ -640,6 +749,7 @@ class ClaudeAdapter:
                 model=request.model,
                 level=inferred_level,
                 secret=api_key,
+                billable=True,
             )
 
         reported_model = (
@@ -650,7 +760,7 @@ class ClaudeAdapter:
         usage = _extract_usage(data.get('usage'))
 
         stop_reason = data.get('stop_reason')
-        is_truncated = stop_reason == 'max_tokens'
+        is_truncated = stop_reason in ('max_tokens', 'model_context_window_exceeded')
         is_refusal = stop_reason == 'refusal'
 
         raw_content = data.get('content')
