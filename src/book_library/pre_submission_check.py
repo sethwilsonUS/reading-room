@@ -1152,8 +1152,8 @@ def run_pre_submission_check(
     else:
         raise ValueError('Provide --draft (or draft file/text) for ready-to-submit check.')
 
-    # 4. Run quotation and locator check on the exact same draft bytes/text.
-    quotation_report = check_quotations(
+    # 4. Run quotation check and footnote bibliographic-fact check on the exact same draft bytes/text.
+    raw_quotation_report = check_quotations(
         lib,
         raw_bytes=check_bytes,
         text=check_text,
@@ -1161,8 +1161,22 @@ def run_pre_submission_check(
         filename=draft_filename,
         project_id=project['id'],
     )
-    if checkpoint is not None:
-        quotation_report = checkpoint.apply_quotation_check_bounds(quotation_report)
+    from .footnote_check import check_footnotes
+
+    footnote_report = check_footnotes(
+        lib,
+        raw_bytes=check_bytes,
+        text=check_text,
+        fmt=draft_format,
+        filename=draft_filename,
+        project_id=project['id'],
+        quotation_report=raw_quotation_report,
+    )
+    quotation_report = (
+        checkpoint.apply_quotation_check_bounds(raw_quotation_report)
+        if checkpoint is not None
+        else raw_quotation_report
+    )
 
     # 5. Update optional per-project assistive-tech preference if explicitly requested by author
     #    (must happen outside _work_records_writer because set_project_assistive_technology_disclosure
@@ -1237,6 +1251,7 @@ def run_pre_submission_check(
                 'byte_size': len(loaded_bytes),
             },
             quotation_report=quotation_report,
+            footnote_report=footnote_report,
             proofread_summaries=proofread_summaries,
             pending_work_notes=notes_state['pending'],
             tallies=tallies,
@@ -1263,6 +1278,10 @@ def run_pre_submission_check(
                 'total_findings': int(counts['total_findings']),
                 'quotation_count': int(counts['total_quotations']),
                 'quotation_open_discrepancies': int(counts['quotation_open_discrepancies']),
+                'footnote_count': int(counts['total_footnotes']),
+                'footnote_open_mismatches': int(counts['footnote_open_mismatches']),
+                'footnote_uncertain_count': int(counts['footnote_uncertain_count']),
+                'footnote_not_in_library_count': int(counts['footnote_not_in_library_count']),
                 'proofread_pass_count': int(counts['proofread_pass_count']),
                 'pending_work_note_count': int(counts['pending_work_note_count']),
                 'agent_cli_action_count': int(counts['agent_cli_action_count']),

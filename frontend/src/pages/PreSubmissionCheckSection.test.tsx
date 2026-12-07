@@ -586,4 +586,177 @@ describe('PreSubmissionCheckSection', () => {
     await waitFor(() => expect(screen.getByText('Ready (soft gate)')).toBeInTheDocument());
     expect(screen.getByRole('button', { name: 'Copy AI disclosure' })).toBeEnabled();
   });
+
+  it('displays footnote findings with verified metadata, acknowledges mismatches to Ready, and reopens advisory findings as non-blocking', async () => {
+    const fnMismatchFinding: JsonObject = {
+      finding_id: 'fn_1',
+      section: 'footnotes',
+      kind: 'footnote_fact_mismatch',
+      severity: 'high',
+      severity_rank: 20,
+      blocking: true,
+      blocks_when_open: true,
+      acknowledged: false,
+      acknowledgment: null,
+      expired_acknowledgment: null,
+      title: 'Footnote bibliographic mismatch — Footnote 7',
+      summary: 'Note 7 says 1997; the copy you quoted is the 2nd edition, 2004 (verified).',
+      remediation: ['Update the footnote or acknowledge with a reason.'],
+      remediation_kind: 'acknowledge_only',
+      metadata_verification: 'verified',
+      metadata_verification_label: 'Verified library metadata',
+      target: {
+        note_text: 'Elena Vance, River Chronicles (Harbor Press, 1997), 42.',
+        finding_kind: 'footnote_fact_mismatch',
+        target_key: 'footnote:footnote:7',
+        target_sha256: '1'.repeat(64),
+        metadata_verification: 'verified',
+        metadata_verification_label: 'Verified library metadata',
+        field_comparisons: [
+          {
+            field: 'year',
+            status: 'mismatch',
+            library_metadata_status: 'verified',
+            library_metadata_label: 'Verified',
+            message: 'Note 7 says 1997; the copy you quoted is the 2nd edition, 2004 (verified).',
+          },
+        ],
+        candidates: [],
+      },
+    };
+    const fnUncertainFinding: JsonObject = {
+      finding_id: 'fn_2',
+      section: 'footnotes',
+      kind: 'footnote_match_uncertain',
+      severity: 'warning',
+      severity_rank: 45,
+      blocking: false,
+      blocks_when_open: false,
+      acknowledged: true,
+      acknowledgment: {
+        acknowledgment_id: 'psa_unc_1',
+        reason: 'Reviewed edition manually.',
+      },
+      expired_acknowledgment: null,
+      title: 'Footnote source match uncertain — Footnote 8',
+      summary: 'Uncertain match (not reported as an error): multiple editions match.',
+      remediation: ['Check which library copy this note cites.'],
+      remediation_kind: 'acknowledge_only',
+      metadata_verification: 'not_applicable',
+      metadata_verification_label: '',
+      target: {
+        note_text: 'Elena Vance, River Chronicles, 45.',
+        finding_kind: 'footnote_match_uncertain',
+        target_key: 'footnote:footnote:8',
+        target_sha256: '2'.repeat(64),
+        candidates: [
+          { work_id: 'w1', title: 'River Chronicles', edition: '2nd edition', year: '2004' },
+        ],
+      },
+    };
+
+    const reportWithFootnotes = buildSampleReport({
+      counts: {
+        total_findings: 2,
+        blocking_count: 1,
+        acknowledged_count: 1,
+        expired_acknowledgment_count: 0,
+        total_quotations: 1,
+        quotation_open_discrepancies: 0,
+        quotation_acknowledged: 0,
+        total_footnotes: 3,
+        footnote_open_mismatches: 1,
+        footnote_uncertain_count: 0,
+        footnote_not_in_library_count: 1,
+        footnote_matched_verified_count: 0,
+        footnote_matched_unverified_count: 0,
+        footnote_acknowledged: 1,
+        proofread_pass_count: 0,
+        pending_work_note_count: 0,
+        agent_cli_action_count: 0,
+        manual_ai_count: 0,
+        linked_conversation_count: 0,
+        external_chat_attachment_count: 0,
+        process_evidence_attachment_count: 0,
+        read_aloud_count: 0,
+      },
+      findings: [fnMismatchFinding, fnUncertainFinding],
+      sections: {
+        quotations: {},
+        footnotes: { total_notes: 3, receipts_unavailable: false },
+        proofreading: { pass_count: 0, passes: [] },
+        work_notes: { pending_count: 0 },
+        record_completeness: {
+          agent_cli_action_count: 0,
+          proofread_pass_count: 0,
+          manual_ai_count: 0,
+          linked_conversation_count: 0,
+          external_chat_attachment_count: 0,
+          read_aloud_count: 0,
+          has_ai_assistance: false,
+        },
+      },
+    });
+
+    vi.spyOn(api, 'apiQuotationAck').mockImplementation(async (path: string) => {
+      if (path.endsWith('/acknowledge')) {
+        return {
+          ok: true,
+          message: 'Acknowledged footnote mismatch.',
+          acknowledgment: {
+            acknowledgment_id: 'psa_mis_1',
+            reason: 'Using 1997 pagination intentionally.',
+          },
+          acknowledgments: [],
+          work_record_entry: null,
+        };
+      }
+      return {
+        ok: true,
+        message: 'Reopened uncertain footnote finding.',
+        acknowledgment: { acknowledgment_id: 'psa_unc_1' },
+        acknowledgments: [],
+        work_record_entry: null,
+      };
+    });
+
+    render(
+      <PreSubmissionCheckSection
+        project={{
+          id: 'project_1',
+          title: 'Harbor Essay',
+          archived: false,
+          include_assistive_technology_disclosure: false,
+        }}
+        workRecord={{}}
+        initialReport={reportWithFootnotes}
+        busy={false}
+        runAction={vi.fn().mockResolvedValue(undefined)}
+        announceStatus={vi.fn()}
+        announceError={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText('Verified library metadata')).toBeInTheDocument();
+    expect(screen.getByText(/Footnotes checked/i)).toBeInTheDocument();
+    expect(screen.getByText(/1 not checked \(not in your library\)/i)).toBeInTheDocument();
+
+    // Acknowledge the blocking footnote mismatch -> report becomes Ready (soft gate)
+    fireEvent.click(screen.getByRole('button', { name: 'Acknowledge with reason' }));
+    fireEvent.change(screen.getByLabelText('Reason for acknowledging'), {
+      target: { value: 'Using 1997 pagination intentionally.' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Save acknowledgment' }));
+    await waitFor(() => {
+      expect(screen.getByText('Ready (soft gate)')).toBeInTheDocument();
+    });
+
+    // Reopen the acknowledged uncertain match -> MUST stay Ready (Advisory, non-blocking)!
+    const reopenButtons = screen.getAllByRole('button', { name: 'Reopen finding' });
+    fireEvent.click(reopenButtons[1]);
+    await waitFor(() => {
+      expect(screen.getByText('Advisory')).toBeInTheDocument();
+    });
+    expect(screen.getByText('Ready (soft gate)')).toBeInTheDocument();
+  });
 });

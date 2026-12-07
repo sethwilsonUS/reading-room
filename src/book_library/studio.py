@@ -18,6 +18,7 @@ import stat
 from typing import Any, Literal
 
 from .ai_policy import PolicyConfigurationError
+from .footnote_check import FOOTNOTE_FINDING_KINDS
 from .projects import ProjectNotFoundError, _require_project, load_store
 from .quotation_check import (
     MAX_DOCX_BYTES,
@@ -569,6 +570,19 @@ def studio_page_data(lib: Any, project_id: str) -> dict[str, Any]:
         acks_unavailable = True
         acks_error = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
 
+    fn_acks: list[dict[str, Any]] = []
+    fn_acks_unavailable = False
+    fn_acks_error = ''
+    try:
+        raw_pre_acks = lib.pre_submission_acknowledgments(project_item['id'], include_revoked=True)
+        fn_acks = [
+            item for item in (raw_pre_acks if isinstance(raw_pre_acks, list) else [])
+            if isinstance(item, dict) and item.get('finding_kind') in FOOTNOTE_FINDING_KINDS
+        ]
+    except (OSError, ValueError, PolicyConfigurationError) as exc:
+        fn_acks_unavailable = True
+        fn_acks_error = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
+
     return {
         'project': project_item,
         'work_record_enabled': bool(project_item.get('work_record_enabled', False)),
@@ -579,6 +593,9 @@ def studio_page_data(lib: Any, project_id: str) -> dict[str, Any]:
         'acknowledgments': acks,
         'acknowledgments_unavailable': acks_unavailable,
         'acknowledgments_error': acks_error,
+        'footnote_acknowledgments': fn_acks,
+        'footnote_acknowledgments_unavailable': fn_acks_unavailable,
+        'footnote_acknowledgments_error': fn_acks_error,
         'draft_snapshots': wr_state['draft_snapshots'],
         'proofreading_passes': wr_state['proofreading_passes'],
         'upload_limits': {
@@ -586,6 +603,7 @@ def studio_page_data(lib: Any, project_id: str) -> dict[str, Any]:
             'text_bytes': MAX_TEXT_DRAFT_BYTES,
         },
         'report': None,
+        'footnote_report': None,
         'message': '',
         'error': '',
     }
@@ -635,6 +653,14 @@ def run_studio_quotation_check(
         filename=clean_name,
         project_id=clean_pid,
     )
+    footnote_report = lib.check_footnotes(
+        raw_bytes=payload_bytes,
+        text=None,
+        fmt=qc_fmt,
+        filename=clean_name,
+        project_id=clean_pid,
+        quotation_report=report,
+    )
 
     acks: list[dict[str, Any]] = []
     acks_unavailable = False
@@ -646,23 +672,52 @@ def run_studio_quotation_check(
         acks_unavailable = True
         acks_error = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
 
+    fn_acks: list[dict[str, Any]] = []
+    fn_acks_unavailable = False
+    fn_acks_error = ''
+    try:
+        raw_pre_acks = lib.pre_submission_acknowledgments(clean_pid, include_revoked=True)
+        fn_acks = [
+            item for item in (raw_pre_acks if isinstance(raw_pre_acks, list) else [])
+            if isinstance(item, dict) and item.get('finding_kind') in FOOTNOTE_FINDING_KINDS
+        ]
+    except (OSError, ValueError, PolicyConfigurationError) as exc:
+        fn_acks_unavailable = True
+        fn_acks_error = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
+
     total = int(report.get('total_quotations', 0))
     open_disc = int(report.get('open_discrepancies_count', 0))
+    fn_total = int(footnote_report.get('total_notes', 0))
+    fn_mismatches = int(footnote_report.get('open_mismatches_count', 0))
+    fn_uncertain = int(footnote_report.get('uncertain_count', 0))
+    fn_outside = int(footnote_report.get('not_in_library_count', 0))
     summary_msg = (
-        f'Checked {total} {"quotation" if total == 1 else "quotations"} in “{clean_name}”: '
-        f'{open_disc} open {"discrepancy" if open_disc == 1 else "discrepancies"}.'
+        f'Checked {total} {"quotation" if total == 1 else "quotations"} '
+        f'({open_disc} open {"discrepancy" if open_disc == 1 else "discrepancies"}) '
+        f'and {fn_total} {"footnote" if fn_total == 1 else "footnotes"} '
+        f'({fn_mismatches} bibliographic {"mismatch" if fn_mismatches == 1 else "mismatches"}'
+        + (f', {fn_uncertain} uncertain' if fn_uncertain > 0 else '')
+        + (f', {fn_outside} not in library' if fn_outside > 0 else '')
+        + f') in “{clean_name}”.'
     )
     if report.get('truncated'):
         total_found = int(report.get('total_quotations_found', total))
-        summary_msg += f' Partial coverage: {total_found} quotations found; checked only the first {total}.'
+        summary_msg += f' Partial quotation coverage: {total_found} quotations found; checked only the first {total}.'
+    if footnote_report.get('truncated'):
+        fn_found = int(footnote_report.get('total_notes_found', fn_total))
+        summary_msg += f' Partial footnote coverage: {fn_found} notes found; checked only the first {fn_total}.'
 
     return {
         'ok': True,
         'message': summary_msg,
         'report': report,
+        'footnote_report': footnote_report,
         'acknowledgments': acks,
         'acknowledgments_unavailable': acks_unavailable,
         'acknowledgments_error': acks_error,
+        'footnote_acknowledgments': fn_acks,
+        'footnote_acknowledgments_unavailable': fn_acks_unavailable,
+        'footnote_acknowledgments_error': fn_acks_error,
     }
 
 

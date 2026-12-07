@@ -2987,6 +2987,29 @@ class Library:
             request_id=request_id,
         )
 
+    def check_footnotes(
+        self,
+        *,
+        file_path=None,
+        raw_bytes=None,
+        text=None,
+        fmt=None,
+        filename='',
+        project_id=None,
+        quotation_report=None,
+    ):
+        from .footnote_check import check_footnotes
+        return check_footnotes(
+            self,
+            file_path=file_path,
+            raw_bytes=raw_bytes,
+            text=text,
+            fmt=fmt,
+            filename=filename,
+            project_id=project_id,
+            quotation_report=quotation_report,
+        )
+
     def studio_page_data(self, project_id):
         from .studio import studio_page_data
         return studio_page_data(self, project_id)

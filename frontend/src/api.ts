@@ -1002,9 +1002,13 @@ export interface StudioQuotationCheckResult {
   ok: boolean;
   message: string;
   report: JsonObject;
+  footnote_report: JsonObject;
   acknowledgments: JsonObject[];
   acknowledgments_unavailable: boolean;
   acknowledgments_error: string;
+  footnote_acknowledgments: JsonObject[];
+  footnote_acknowledgments_unavailable: boolean;
+  footnote_acknowledgments_error: string;
 }
 
 export interface StudioSnapshotResult {
@@ -1134,13 +1138,18 @@ export function parseStudioQuotationCheckResponse(
     throw new ApiError('Unexpected quotation-check response from the library.', status);
   }
   const acks = parsePlainRecordList(raw.acknowledgments);
+  const fnAcks = parsePlainRecordList(raw.footnote_acknowledgments);
   if (
     typeof raw.ok !== 'boolean' ||
     typeof raw.message !== 'string' ||
     !isPlainRecord(raw.report) ||
+    !isPlainRecord(raw.footnote_report) ||
     !acks ||
     typeof raw.acknowledgments_unavailable !== 'boolean' ||
-    typeof raw.acknowledgments_error !== 'string'
+    typeof raw.acknowledgments_error !== 'string' ||
+    !fnAcks ||
+    typeof raw.footnote_acknowledgments_unavailable !== 'boolean' ||
+    typeof raw.footnote_acknowledgments_error !== 'string'
   ) {
     throw new ApiError('Incomplete quotation-check response from the library.', status);
   }
@@ -1148,9 +1157,13 @@ export function parseStudioQuotationCheckResponse(
     ok: raw.ok,
     message: raw.message,
     report: raw.report,
+    footnote_report: raw.footnote_report,
     acknowledgments: acks,
     acknowledgments_unavailable: raw.acknowledgments_unavailable,
     acknowledgments_error: raw.acknowledgments_error,
+    footnote_acknowledgments: fnAcks,
+    footnote_acknowledgments_unavailable: raw.footnote_acknowledgments_unavailable,
+    footnote_acknowledgments_error: raw.footnote_acknowledgments_error,
   };
 }
 

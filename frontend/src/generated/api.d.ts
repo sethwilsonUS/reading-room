@@ -7112,6 +7112,20 @@ export interface components {
              * @default
              */
             acknowledgments_error: string;
+            /** Footnote Acknowledgments */
+            footnote_acknowledgments?: {
+                [key: string]: components["schemas"]["JsonValue"];
+            }[];
+            /**
+             * Footnote Acknowledgments Unavailable
+             * @default false
+             */
+            footnote_acknowledgments_unavailable: boolean;
+            /**
+             * Footnote Acknowledgments Error
+             * @default
+             */
+            footnote_acknowledgments_error: string;
             /** Draft Snapshots */
             draft_snapshots?: {
                 [key: string]: components["schemas"]["JsonValue"];
@@ -7129,6 +7143,13 @@ export interface components {
              * @default null
              */
             report: {
+                [key: string]: components["schemas"]["JsonValue"];
+            } | null;
+            /**
+             * Footnote Report
+             * @default null
+             */
+            footnote_report: {
                 [key: string]: components["schemas"]["JsonValue"];
             } | null;
             /**
@@ -7206,6 +7227,10 @@ export interface components {
             report: {
                 [key: string]: components["schemas"]["JsonValue"];
             };
+            /** Footnote Report */
+            footnote_report: {
+                [key: string]: components["schemas"]["JsonValue"];
+            };
             /** Acknowledgments */
             acknowledgments?: {
                 [key: string]: components["schemas"]["JsonValue"];
@@ -7220,6 +7245,20 @@ export interface components {
              * @default
              */
             acknowledgments_error: string;
+            /** Footnote Acknowledgments */
+            footnote_acknowledgments?: {
+                [key: string]: components["schemas"]["JsonValue"];
+            }[];
+            /**
+             * Footnote Acknowledgments Unavailable
+             * @default false
+             */
+            footnote_acknowledgments_unavailable: boolean;
+            /**
+             * Footnote Acknowledgments Error
+             * @default
+             */
+            footnote_acknowledgments_error: string;
         };
         /** StudioSnapshotResponse */
         StudioSnapshotResponse: {

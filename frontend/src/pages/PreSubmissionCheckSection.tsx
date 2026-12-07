@@ -8,7 +8,20 @@ import {
   type FormEvent,
 } from 'react';
 import { apiQuotationAck, type Fields, type JsonObject, type UiPage } from '../api';
+import {
+  FOOTNOTE_FIELD_LABELS,
+  FOOTNOTE_FIELD_STATUS_LABELS,
+  FOOTNOTE_METADATA_BADGE_LABELS,
+} from '../components/FootnoteCheckView';
 import { encodeBase64, number, object, records, text } from './AdminShared';
+
+const NON_BLOCKING_PRE_SUB_KINDS = new Set([
+  'footnote_match_uncertain',
+  'footnote_not_in_library',
+  'footnote_coverage_truncated',
+  'quotation_coverage_truncated',
+  'proofread_provisional_observation',
+]);
 
 const MAX_DOCX_BYTES = 20 * 1024 * 1024;
 const MAX_TEXT_BYTES = 5 * 1024 * 1024;
@@ -120,16 +133,30 @@ function recomputeReportReadiness(
   let ackCount = 0;
   let openQuotationDisc = 0;
   let qAckCount = 0;
+  let openFootnoteMismatches = 0;
+  let openFootnoteUncertain = 0;
+  let fnAckCount = 0;
   for (const item of nextFindings) {
+    const sec = text(item.section);
+    const kind = text(item.kind);
     if (item.acknowledged === true) {
       ackCount += 1;
-      if (text(item.section) === 'quotations') {
+      if (sec === 'quotations') {
         qAckCount += 1;
+      } else if (sec === 'footnotes') {
+        fnAckCount += 1;
       }
-    } else if (item.blocking === true) {
-      blockingCount += 1;
-      if (text(item.section) === 'quotations') {
-        openQuotationDisc += 1;
+    } else {
+      if (item.blocking === true) {
+        blockingCount += 1;
+        if (sec === 'quotations') {
+          openQuotationDisc += 1;
+        }
+      }
+      if (kind === 'footnote_fact_mismatch') {
+        openFootnoteMismatches += 1;
+      } else if (kind === 'footnote_match_uncertain') {
+        openFootnoteUncertain += 1;
       }
     }
   }
@@ -208,11 +235,19 @@ function recomputeReportReadiness(
 
   const draftName = text(object(report.draft).filename, 'Draft');
   const totalQuotations = number(prevCounts.total_quotations);
+  const totalFootnotes = number(prevCounts.total_footnotes);
+  const fnNotInLibrary = number(prevCounts.footnote_not_in_library_count);
   const discWord = openQuotationDisc === 1 ? 'discrepancy' : 'discrepancies';
+  const fnMismatchWord = openFootnoteMismatches === 1 ? 'mismatch' : 'mismatches';
   const spokenParts: string[] = [
     `Ready-to-submit check for ${draftName}: ${ready ? 'Ready' : 'Review recommended'} (soft gate; never blocks submission).`,
     `Quotations: ${totalQuotations} checked, ${openQuotationDisc} open ${discWord}.`,
   ];
+  if (totalFootnotes > 0) {
+    spokenParts.push(
+      `Footnotes: ${totalFootnotes} checked, ${openFootnoteMismatches} open bibliographic ${fnMismatchWord}, ${openFootnoteUncertain} uncertain, ${fnNotInLibrary} not in library.`,
+    );
+  }
   if (nextPasses.length > 0) {
     const prAdopted = nextPasses.reduce((sum, p) => sum + number(p.adopted_count), 0);
     const prRejected = nextPasses.reduce((sum, p) => sum + number(p.rejected_count), 0);
@@ -244,6 +279,9 @@ function recomputeReportReadiness(
       acknowledged_count: ackCount,
       quotation_open_discrepancies: openQuotationDisc,
       quotation_acknowledged: qAckCount,
+      footnote_open_mismatches: openFootnoteMismatches,
+      footnote_uncertain_count: openFootnoteUncertain,
+      footnote_acknowledged: fnAckCount,
       pending_work_note_count: pendingNotes,
     },
   };
@@ -293,6 +331,16 @@ function FindingCard({
   const remediationSteps = Array.isArray(finding.remediation)
     ? finding.remediation.filter((entry): entry is string => typeof entry === 'string')
     : [];
+  const fnMetaVerification = text(
+    finding.metadata_verification,
+    text(target.metadata_verification, 'not_applicable'),
+  );
+  const fnMetaLabel =
+    FOOTNOTE_METADATA_BADGE_LABELS[fnMetaVerification] ??
+    text(finding.metadata_verification_label, text(target.metadata_verification_label));
+  const fnComparisons = section === 'footnotes' ? records(target.field_comparisons) : [];
+  const fnCandidates = section === 'footnotes' ? records(target.candidates) : [];
+  const fnNoteText = section === 'footnotes' ? text(target.note_text) : '';
 
   const [ackOpen, setAckOpen] = useState(false);
   const [ackReason, setAckReason] = useState('');
@@ -335,6 +383,11 @@ function FindingCard({
           </h4>
           <div className="quotation-check-badges">
             <span className={`status-badge pre-submission-severity--${severity}`}>{sevLabel}</span>
+            {section === 'footnotes' && fnMetaVerification !== 'not_applicable' && fnMetaLabel ? (
+              <span className={`status-badge footnote-meta-badge--${fnMetaVerification}`}>
+                {fnMetaLabel}
+              </span>
+            ) : null}
             {acknowledged ? (
               <span className="status-badge">Acknowledged</span>
             ) : blocking ? (
@@ -347,10 +400,59 @@ function FindingCard({
 
         <p>{text(finding.summary)}</p>
 
+        {fnNoteText ? (
+          <blockquote className="quotation-draft-quote">{fnNoteText}</blockquote>
+        ) : null}
+
+        {fnComparisons.length > 0 ? (
+          <ul className="footnote-field-list footnote-field-list--compact">
+            {fnComparisons
+              .filter(
+                (fc) =>
+                  text(fc.status) === 'mismatch' || text(fc.status) === 'format_only_difference',
+              )
+              .map((fc, fcIdx) => {
+                const fKey = text(fc.field, String(fcIdx));
+                const fStatus = text(fc.status);
+                const fMeta = text(fc.library_metadata_status, 'unknown');
+                const fMetaLabel = text(fc.library_metadata_label);
+                return (
+                  <li key={fKey} className={`footnote-field-row footnote-field-row--${fStatus}`}>
+                    <div className="footnote-field-row-header">
+                      <strong>{FOOTNOTE_FIELD_LABELS[fKey] ?? fKey}</strong>
+                      <span className={`status-badge footnote-field-badge--${fStatus}`}>
+                        {FOOTNOTE_FIELD_STATUS_LABELS[fStatus] ?? fStatus}
+                      </span>
+                      {fMeta !== 'unknown' && fMetaLabel ? (
+                        <span className={`status-badge footnote-meta-badge--${fMeta}`}>
+                          {fMetaLabel}
+                        </span>
+                      ) : null}
+                    </div>
+                    <p className="footnote-field-message">{text(fc.message)}</p>
+                  </li>
+                );
+              })}
+          </ul>
+        ) : null}
+
+        {fnCandidates.length > 0 ? (
+          <p className="hint">
+            <strong>Candidate library copies:</strong>{' '}
+            {fnCandidates
+              .map((cand) => {
+                const details = [text(cand.edition), text(cand.year)].filter(Boolean).join(', ');
+                return details ? `${text(cand.title)} (${details})` : text(cand.title);
+              })
+              .join('; ')}
+          </p>
+        ) : null}
+
         {text(expiredAck.acknowledgment_id) ? (
           <p className="notice quotation-expired-notice">
-            Prior acknowledgment expired because the underlying draft quote or record changed.
-            Re-verify or acknowledge again with a current reason.
+            {section === 'footnotes'
+              ? 'Prior acknowledgment expired because the note text, check status, or recorded library metadata changed. Re-verify or acknowledge again with a current reason.'
+              : 'Prior acknowledgment expired because the underlying draft quote or record changed. Re-verify or acknowledge again with a current reason.'}
           </p>
         ) : null}
 
@@ -859,14 +961,18 @@ export function PreSubmissionCheckSection({
         if (!cur) return cur;
         const nextFindings = records(cur.findings).map((item) => {
           const itemAckId = text(object(item.acknowledgment).acknowledgment_id);
-          return text(item.finding_id) === findingId || (ackId !== '' && itemAckId === ackId)
-            ? {
-                ...item,
-                acknowledged: false,
-                blocking: true,
-                acknowledgment: null,
-              }
-            : item;
+          if (text(item.finding_id) === findingId || (ackId !== '' && itemAckId === ackId)) {
+            const restoresBlocking =
+              item.blocks_when_open === true ||
+              (item.blocks_when_open !== false && !NON_BLOCKING_PRE_SUB_KINDS.has(text(item.kind)));
+            return {
+              ...item,
+              acknowledged: false,
+              blocking: restoresBlocking,
+              acknowledgment: null,
+            };
+          }
+          return item;
         });
         return recomputeReportReadiness(cur, nextFindings);
       });
@@ -919,6 +1025,7 @@ export function PreSubmissionCheckSection({
       if (!mountedRef.current) return false;
       const targetKey = text(target.target_key);
       const targetSha = text(target.target_sha256);
+      const findingKind = text(target.finding_kind, text(finding.kind));
       setReport((cur) => {
         if (!cur) return cur;
         const nextFindings = records(cur.findings).map((item) => {
@@ -926,6 +1033,7 @@ export function PreSubmissionCheckSection({
           const sameTarget =
             text(item.finding_id) === findingId ||
             (targetKey !== '' &&
+              text(itemTarget.finding_kind, text(item.kind)) === findingKind &&
               text(itemTarget.target_key) === targetKey &&
               text(itemTarget.target_sha256) === targetSha);
           return sameTarget
@@ -984,14 +1092,18 @@ export function PreSubmissionCheckSection({
         if (!cur) return cur;
         const nextFindings = records(cur.findings).map((item) => {
           const itemAckId = text(object(item.acknowledgment).acknowledgment_id);
-          return text(item.finding_id) === findingId || (ackId !== '' && itemAckId === ackId)
-            ? {
-                ...item,
-                acknowledged: false,
-                blocking: true,
-                acknowledgment: null,
-              }
-            : item;
+          if (text(item.finding_id) === findingId || (ackId !== '' && itemAckId === ackId)) {
+            const restoresBlocking =
+              item.blocks_when_open === true ||
+              (item.blocks_when_open !== false && !NON_BLOCKING_PRE_SUB_KINDS.has(text(item.kind)));
+            return {
+              ...item,
+              acknowledged: false,
+              blocking: restoresBlocking,
+              acknowledgment: null,
+            };
+          }
+          return item;
         });
         return recomputeReportReadiness(cur, nextFindings);
       });
@@ -1186,6 +1298,7 @@ export function PreSubmissionCheckSection({
   const counts = reportObj ? object(reportObj.counts) : {};
   const findings = reportObj ? records(reportObj.findings) : [];
   const sections = reportObj ? object(reportObj.sections) : {};
+  const footnoteSection = object(sections.footnotes);
   const proofreadSection = object(sections.proofreading);
   const proofreadPasses = records(proofreadSection.passes);
   const completenessSection = object(sections.record_completeness);
@@ -1210,10 +1323,11 @@ export function PreSubmissionCheckSection({
       </h2>
       <p>
         Review your final exported <code>.docx</code>, <code>.md</code>, or <code>.txt</code> draft
-        before submitting: checks body and footnote quotations, reconciles proofreading passes,
-        flags unconfirmed agent-dictated Work notes, checks chat/evidence completeness, and drafts a
-        2–4 sentence AI disclosure. <strong>Ready</strong> is a soft gate and never blocks exporting
-        or submitting.
+        before submitting: checks body and footnote quotations, checks footnote bibliographic facts
+        (author, title, year, edition) against your library’s verified and recorded metadata,
+        reconciles proofreading passes, flags unconfirmed agent-dictated Work notes, checks
+        chat/evidence completeness, and drafts a 2–4 sentence AI disclosure. <strong>Ready</strong>{' '}
+        is a soft gate and never blocks exporting or submitting.
       </p>
 
       {localStatus ? <p className="notice">{localStatus}</p> : null}
@@ -1348,6 +1462,13 @@ export function PreSubmissionCheckSection({
               </dd>
             </div>
             <div>
+              <dt>Footnotes checked</dt>
+              <dd>
+                {number(counts.total_footnotes)} ({number(counts.footnote_open_mismatches)}{' '}
+                {number(counts.footnote_open_mismatches) === 1 ? 'mismatch' : 'mismatches'})
+              </dd>
+            </div>
+            <div>
               <dt>Proofreading passes</dt>
               <dd>{number(counts.proofread_pass_count)}</dd>
             </div>
@@ -1400,9 +1521,35 @@ export function PreSubmissionCheckSection({
               </ol>
             ) : (
               <p className="empty-state">
-                No quotation issues, ambiguous proofreading outcomes, pending Work notes, or
-                record-completeness gaps flagged.
+                No quotation issues, footnote bibliographic findings, ambiguous proofreading
+                outcomes, pending Work notes, or record-completeness gaps flagged.
               </p>
+            )}
+          </div>
+
+          <div className="pre-submission-subsection">
+            <h3>Footnote bibliographic-fact check</h3>
+            {number(counts.total_footnotes) > 0 ? (
+              <p>
+                Checked {number(counts.total_footnotes)}{' '}
+                {number(counts.total_footnotes) === 1 ? 'citation note' : 'citation notes'}:{' '}
+                {number(counts.footnote_matched_verified_count)} matching verified library metadata,{' '}
+                {number(counts.footnote_matched_unverified_count)} agreeing with recorded
+                (unverified) metadata, {number(counts.footnote_open_mismatches)} open bibliographic{' '}
+                {number(counts.footnote_open_mismatches) === 1 ? 'mismatch' : 'mismatches'},{' '}
+                {number(counts.footnote_uncertain_count)} uncertain{' '}
+                {number(counts.footnote_uncertain_count) === 1 ? 'match' : 'matches'},{' '}
+                {number(counts.footnote_not_in_library_count)} not checked (not in your library)
+                {number(counts.footnote_acknowledged) > 0
+                  ? `, and ${number(counts.footnote_acknowledged)} acknowledged (not verified)`
+                  : ''}
+                .
+                {footnoteSection.receipts_unavailable === true
+                  ? ' Saved quotation records were unavailable during this run.'
+                  : ''}
+              </p>
+            ) : (
+              <p className="hint">No citation footnotes or endnotes were found in this draft.</p>
             )}
           </div>
 

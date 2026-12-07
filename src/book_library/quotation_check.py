@@ -13,7 +13,7 @@ safe ZIP/XML parsing, and symlink/FIFO refusal.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import datetime as dt
 import difflib
 import errno
@@ -448,6 +448,7 @@ class _DraftNote:
     note_id: str
     text: str
     zotero_spans: list[tuple[int, int, dict[str, Any] | None]]
+    italic_spans: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -467,6 +468,7 @@ class DraftQuotation:
     quote_sha256: str
     locator_sha256: str
     had_outer_smart_quotes: bool = False
+    note_type: str | None = None
 
 
 def _parse_zotero_csl_instr(instr_text: str) -> dict[str, Any] | None:
@@ -660,6 +662,95 @@ def _extract_docx_paragraph_runs(
     return ''.join(parts), note_refs, zotero_spans
 
 
+def _extract_docx_italic_spans(paragraph: LET._Element) -> list[str]:
+    """Collect contiguous italic text spans from runs in a DOCX paragraph (e.g. book titles)."""
+    spans: list[str] = []
+    cur: list[str] = []
+    field_state: str | None = None
+
+    def flush() -> None:
+        nonlocal cur
+        if cur:
+            joined = re.sub(r'\s+', ' ', ''.join(cur)).strip()
+            if joined:
+                spans.append(joined)
+            cur = []
+
+    def run_is_italic(run_el: LET._Element) -> bool:
+        rpr = run_el.find(_W + 'rPr')
+        if rpr is None:
+            return False
+        ital = rpr.find(_W + 'i')
+        if ital is None:
+            return False
+        raw_val = (ital.get(_W + 'val') or '').strip().lower()
+        return raw_val not in ('0', 'false', 'off')
+
+    def visit(el: LET._Element, inherited_italic: bool = False) -> None:
+        nonlocal field_state
+        tag = el.tag
+        if tag in (_W + 'del', _W + 'moveFrom'):
+            return
+        if tag == _W + 'fldChar':
+            ftype = el.get(_W + 'fldCharType', '')
+            if ftype == 'begin':
+                field_state = 'instr'
+            elif ftype == 'separate':
+                field_state = 'display'
+            elif ftype == 'end':
+                field_state = None
+            return
+        if tag == _W + 'instrText':
+            return
+        if tag == _W + 'r':
+            is_it = run_is_italic(el)
+            if not is_it:
+                flush()
+            for child in el:
+                visit(child, is_it)
+            return
+        if tag in (_W + 't', _MATH_T):
+            if field_state != 'instr' and el.text:
+                if inherited_italic:
+                    cur.append(el.text)
+                else:
+                    flush()
+            return
+        if tag == _W + 'tab':
+            if field_state != 'instr':
+                if inherited_italic:
+                    cur.append(' ')
+                else:
+                    flush()
+            return
+        if tag in (_W + 'br', _W + 'cr'):
+            flush()
+            return
+        for child in el:
+            visit(child, inherited_italic)
+
+    visit(paragraph, False)
+    flush()
+    return spans
+
+
+def _extract_markdown_italic_spans(raw_text: str) -> list[str]:
+    """Extract *italic* and _italic_ spans from Markdown note text before stripping inline syntax."""
+    spans: list[str] = []
+    # Match single *...* (not **...**) and word-bounded _..._ (not __...__)
+    for m in re.finditer(
+        r'(?<![\\*])\*([^*\n]+?)\*(?!\*)|(?<![\\A-Za-z0-9_])_([^_\n]+?)_(?![A-Za-z0-9_])',
+        raw_text,
+    ):
+        raw_val = m.group(1) if m.group(1) is not None else m.group(2)
+        if raw_val:
+            cleaned = re.sub(r'\\([\\`*_{}\[\]()#+\-.!>])', r'\1', raw_val)
+            cleaned = re.sub(r'\s+', ' ', cleaned).strip()
+            if cleaned and cleaned not in spans:
+                spans.append(cleaned)
+    return spans
+
+
 def _parse_docx_bytes(data: bytes) -> tuple[list[_DraftParagraph], dict[tuple[str, str], _DraftNote]]:
     with _SafeDocxPackage(data) as pkg:
         _require('word/document.xml' in pkg.names, 'Missing word/document.xml in DOCX draft.')
@@ -734,12 +825,16 @@ def _parse_docx_bytes(data: bytes) -> tuple[list[_DraftParagraph], dict[tuple[st
                     continue
                 chunks: list[str] = []
                 zot_spans: list[tuple[int, int, dict[str, Any] | None]] = []
+                ital_spans: list[str] = []
                 offset = 0
                 for p in note_el.findall('.//' + _W + 'p'):
                     ptxt, _nrefs, p_zot = _extract_docx_paragraph_runs(p, note_rels)
                     cleaned = ptxt.strip()
                     if not cleaned:
                         continue
+                    for span in _extract_docx_italic_spans(p):
+                        if span not in ital_spans:
+                            ital_spans.append(span)
                     if chunks:
                         chunks.append('\n')
                         offset += 1
@@ -757,6 +852,7 @@ def _parse_docx_bytes(data: bytes) -> tuple[list[_DraftParagraph], dict[tuple[st
                         note_id=nid,
                         text=note_text,
                         zotero_spans=zot_spans,
+                        italic_spans=ital_spans,
                     )
         return body_items, notes
 
@@ -836,13 +932,16 @@ def _parse_markdown_text(raw_text: str) -> tuple[list[_DraftParagraph], dict[tup
 
     notes: dict[tuple[str, str], _DraftNote] = {}
     for nid, nlines in notes_raw.items():
-        cleaned = _strip_markdown_inline('\n'.join(part for part in nlines if part).strip())
+        raw_joined = '\n'.join(part for part in nlines if part).strip()
+        ital_spans = _extract_markdown_italic_spans(raw_joined) if raw_joined else []
+        cleaned = _strip_markdown_inline(raw_joined)
         if cleaned:
             notes[('footnote', nid)] = _DraftNote(
                 note_type='footnote',
                 note_id=nid,
                 text=cleaned,
                 zotero_spans=[],
+                italic_spans=ital_spans,
             )
     defined_ids = {nid for _, nid in notes}
 
@@ -1375,6 +1474,7 @@ def _extract_quotations_from_parsed(
                         quote_sha256=compute_quote_sha256(raw_bq),
                         locator_sha256=compute_locator_sha256(cited_locator),
                         had_outer_smart_quotes=outer_smart,
+                        note_type=nrefs[-1][1] if nrefs else None,
                     )
                 )
             continue
@@ -1407,11 +1507,13 @@ def _extract_quotations_from_parsed(
             mentions_qi = False
             zot_flag = False
             note_id: str | None = None
+            note_type: str | None = None
             loc_suffix = ''
 
             if attached_ref is not None and (paren_cit is None or attached_ref[0] <= paren_cit[1]):
                 _off, ntype, nid = attached_ref
                 note_id = nid
+                note_type = ntype
                 loc_suffix = f' ({ntype} {nid})'
                 citation_text, cited_author, cited_title, cited_locator, mentions_qi, zot_flag = note_citation_info(ntype, nid)
             elif paren_cit is not None:
@@ -1427,7 +1529,7 @@ def _extract_quotations_from_parsed(
 
             outer_smart = text[qstart] == '“' or text[qend - 1] == '”'
             add_item(
-                lambda d_idx, para=para, loc_suffix=loc_suffix, note_id=note_id, qtext=qtext, citation_text=citation_text, cited_author=cited_author, cited_title=cited_title, cited_locator=cited_locator, mentions_qi=mentions_qi, zot_flag=zot_flag, outer_smart=outer_smart: DraftQuotation(
+                lambda d_idx, para=para, loc_suffix=loc_suffix, note_id=note_id, note_type=note_type, qtext=qtext, citation_text=citation_text, cited_author=cited_author, cited_title=cited_title, cited_locator=cited_locator, mentions_qi=mentions_qi, zot_flag=zot_flag, outer_smart=outer_smart: DraftQuotation(
                     index=d_idx,
                     area='body',
                     paragraph_index=para.index,
@@ -1443,6 +1545,7 @@ def _extract_quotations_from_parsed(
                     quote_sha256=compute_quote_sha256(qtext),
                     locator_sha256=compute_locator_sha256(cited_locator),
                     had_outer_smart_quotes=outer_smart,
+                    note_type=note_type,
                 )
             )
 
@@ -1488,21 +1591,22 @@ def _extract_quotations_from_parsed(
                     quote_sha256=compute_quote_sha256(qtext),
                     locator_sha256=compute_locator_sha256(loc),
                     had_outer_smart_quotes=outer_smart,
+                    note_type=ntype,
                 )
             )
 
     return items, total_found
 
 
-def _parse_draft_with_counts(
+def _parse_draft_document(
     *,
     file_path: Path | None = None,
     raw_bytes: bytes | None = None,
     text: str | None = None,
     fmt: str | None = None,
     filename: str = '',
-) -> tuple[list[DraftQuotation], int]:
-    """Parse a .docx, Markdown, or plain-text draft into `(items[:MAX_DRAFT_ITEMS], total_found)`."""
+) -> tuple[list[_DraftParagraph], dict[tuple[str, str], _DraftNote], str]:
+    """Parse a .docx, Markdown, or plain-text draft into `(body_items, notes, detected_fmt)`."""
     detected_fmt = (fmt or '').strip().lower()
     if detected_fmt in ('', 'auto'):
         suffix = (file_path.suffix if file_path is not None else Path(filename).suffix).lower()
@@ -1533,7 +1637,7 @@ def _parse_draft_with_counts(
         elif len(raw_bytes) > MAX_DOCX_BYTES:
             raise QuotationCheckError(f'DOCX draft exceeds the {MAX_DOCX_BYTES:,}-byte safety limit.')
         body_items, notes = _parse_docx_bytes(raw_bytes)
-        return _extract_quotations_from_parsed(body_items, notes)
+        return body_items, notes, detected_fmt
 
     if text is None:
         if raw_bytes is not None:
@@ -1558,6 +1662,25 @@ def _parse_draft_with_counts(
         body_items, notes = _parse_markdown_text(text)
     else:
         body_items, notes = _parse_plain_text(text)
+    return body_items, notes, detected_fmt
+
+
+def _parse_draft_with_counts(
+    *,
+    file_path: Path | None = None,
+    raw_bytes: bytes | None = None,
+    text: str | None = None,
+    fmt: str | None = None,
+    filename: str = '',
+) -> tuple[list[DraftQuotation], int]:
+    """Parse a .docx, Markdown, or plain-text draft into `(items[:MAX_DRAFT_ITEMS], total_found)`."""
+    body_items, notes, _detected_fmt = _parse_draft_document(
+        file_path=file_path,
+        raw_bytes=raw_bytes,
+        text=text,
+        fmt=fmt,
+        filename=filename,
+    )
     return _extract_quotations_from_parsed(body_items, notes)
 
 
@@ -4260,6 +4383,7 @@ def check_quotations(
                     'draft_location': dq.draft_location,
                     'draft_area': dq.area,
                     'paragraph_index': dq.paragraph_index,
+                    'note_type': dq.note_type,
                     'note_id': dq.note_id,
                     'quote_text': dq.quote_text,
                     'citation_text': dq.citation_text,

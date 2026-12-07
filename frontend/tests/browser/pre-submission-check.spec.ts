@@ -92,11 +92,14 @@ function makeSyntheticDocx(paragraphText: string): Buffer {
 
 test('pre-submission check flow, remediation to ready, assistive-tech persistence, docx upload, reflow, print, and accessibility', async ({
   page,
-}) => {
+}, testInfo) => {
+  const suffix = testInfo.repeatEachIndex > 0 ? ` ${testInfo.repeatEachIndex + 1}` : '';
+  const courseTitle = `Pre-Submission Seminar${suffix}`;
+  const projectTitle = `Pre-Sub Essay${suffix}`;
   await page.goto('/projects');
   await page.getByRole('button', { name: 'Create a course', exact: true }).click();
   await page.getByLabel('Term', { exact: true }).fill('Spring 2027');
-  await page.getByLabel('Course title', { exact: true }).fill('Pre-Submission Seminar');
+  await page.getByLabel('Course title', { exact: true }).fill(courseTitle);
   await page
     .getByLabel(/Syllabus AI statement/i)
     .fill(
@@ -104,18 +107,18 @@ test('pre-submission check flow, remediation to ready, assistive-tech persistenc
     );
   await page.getByRole('button', { name: 'Create course', exact: true }).click();
   await expect(page.getByRole('status').first()).toContainText(
-    'Created course “Pre-Submission Seminar” (Spring 2027).',
+    `Created course “${courseTitle}” (Spring 2027).`,
   );
 
-  await page.getByRole('link', { name: 'Pre-Submission Seminar', exact: true }).click();
-  await page.getByLabel('Project title', { exact: true }).fill('Pre-Sub Essay');
+  await page.getByRole('link', { name: courseTitle, exact: true }).click();
+  await page.getByLabel('Project title', { exact: true }).fill(projectTitle);
   await page.getByRole('button', { name: 'Create project', exact: true }).click();
   await expect(page.getByRole('status').first()).toContainText(
-    'Created project “Pre-Sub Essay” in this course.',
+    `Created project “${projectTitle}” in this course.`,
   );
 
-  await page.getByRole('link', { name: 'Pre-Sub Essay', exact: true }).click();
-  await expect(page.getByRole('heading', { name: 'Pre-Sub Essay', level: 1 })).toBeVisible();
+  await page.getByRole('link', { name: projectTitle, exact: true }).click();
+  await expect(page.getByRole('heading', { name: projectTitle, level: 1 })).toBeVisible();
 
   const preSubSection = page.locator('.pre-submission-section');
   await expect(
@@ -128,13 +131,17 @@ test('pre-submission check flow, remediation to ready, assistive-tech persistenc
   );
   await expect(assistiveToggle).not.toBeChecked();
 
-  // Run check on pasted Markdown draft with one wording mismatch and one verified quote.
+  // Run check on pasted Markdown draft with one wording mismatch, one verified quote, and two footnotes
+  // (one verified bibliographic year/edition mismatch + one outside source not in library).
   await preSubSection
     .getByLabel(/Or paste Markdown \/ plain-text draft/i)
     .fill(
       [
         'Verified: "Silver bells mark the morning." (Jane Doe, sec. "Another chapter").',
         'Drift: "Copper eagles gather beside the river." (Jane Doe, sec. "A gathering").',
+        'Ferry record.[^1] Outside reference.[^2]',
+        '[^1]: Morgan Reed, *Cedar Bridge* (Harbor Press, 1997), 12.',
+        '[^2]: External Author, *Unowned Monograph* (Outside Press, 2018), 44.',
       ].join('\n\n'),
     );
   await preSubSection
@@ -145,6 +152,11 @@ test('pre-submission check flow, remediation to ready, assistive-tech persistenc
     preSubSection.getByText('Review recommended (soft gate)', { exact: true }),
   ).toBeVisible();
   await expect(preSubSection.getByText(/AI Assessment Scale Level 2/)).toHaveCount(2);
+  await expect(
+    preSubSection.getByRole('heading', { name: 'Footnote bibliographic-fact check', level: 3 }),
+  ).toBeVisible();
+  await expect(preSubSection).toContainText('Verified library metadata');
+  await expect(preSubSection).toContainText('Not checked: not in your library');
 
   // Focus lands on the report heading for keyboard/screen-reader continuity.
   await expect(

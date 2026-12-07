@@ -46,15 +46,25 @@ _SEVERITY_LEVEL: dict[str, str] = {
     'not_in_library': 'critical',
     'embedded_quotation': 'high',
     'locator_mismatch': 'high',
+    'footnote_fact_mismatch': 'high',
     'proofread_incomplete_batch': 'high',
     'proofread_missing_snapshot': 'high',
     'wording_drift': 'medium',
     'proofread_ambiguous_edit': 'medium',
     'pending_work_note': 'medium',
+    'footnote_match_uncertain': 'warning',
     'missing_ai_chat_evidence': 'warning',
     'quotation_coverage_truncated': 'warning',
+    'footnote_coverage_truncated': 'warning',
+    'footnote_not_in_library': 'info',
     'proofread_provisional_observation': 'info',
 }
+
+_FOOTNOTE_PRE_SUB_KINDS: frozenset[str] = frozenset({
+    'footnote_fact_mismatch',
+    'footnote_match_uncertain',
+    'footnote_not_in_library',
+})
 
 _SEVERITY_LABELS: dict[str, str] = {
     'critical': 'Critical',
@@ -438,9 +448,15 @@ def _attach_pre_sub_ack(
         (
             a for a in acks
             if a.get('active')
-            and a.get('finding_kind') == kind
             and a.get('target_key') == target_key
-            and a.get('target_sha256') != target_sha256
+            and (
+                (a.get('finding_kind') == kind and a.get('target_sha256') != target_sha256)
+                or (
+                    kind in _FOOTNOTE_PRE_SUB_KINDS
+                    and a.get('finding_kind') in _FOOTNOTE_PRE_SUB_KINDS
+                    and a.get('finding_kind') != kind
+                )
+            )
         ),
         None,
     )
@@ -460,6 +476,7 @@ def build_pre_submission_report(
     project: dict[str, Any],
     draft_info: dict[str, Any],
     quotation_report: dict[str, Any],
+    footnote_report: dict[str, Any] | None = None,
     proofread_summaries: Sequence[dict[str, Any]],
     pending_work_notes: Sequence[dict[str, Any]],
     tallies: dict[str, Any],
@@ -558,6 +575,144 @@ def build_pre_submission_report(
             'title': 'Partial quotation coverage',
             'summary': (
                 f'Draft contains {found_total} quotations; only the first {checked_total} were checked.'
+            ),
+            'remediation': ['Split or check the remaining draft sections separately.'],
+            'remediation_kind': 'info',
+            'blocks_when_open': False,
+            'target': {},
+        })
+
+    # 1b. Footnote & endnote bibliographic-fact check findings
+    normalized_fn_report: dict[str, Any] = (
+        dict(footnote_report)
+        if isinstance(footnote_report, dict)
+        else {
+            'project_id': str(project['id']),
+            'draft_name': str(draft_info.get('filename') or 'Draft'),
+            'total_notes': 0,
+            'total_notes_found': 0,
+            'skipped_non_citation_count': 0,
+            'truncated': False,
+            'max_footnote_items': 500,
+            'receipts_unavailable': False,
+            'by_status': {
+                'mismatch': 0,
+                'uncertain_match': 0,
+                'not_in_library': 0,
+                'matched_unverified': 0,
+                'matched_verified': 0,
+            },
+            'open_mismatches_count': 0,
+            'uncertain_count': 0,
+            'not_in_library_count': 0,
+            'matched_verified_count': 0,
+            'matched_unverified_count': 0,
+            'acknowledged_count': 0,
+            'expired_acknowledgment_count': 0,
+            'items': [],
+        }
+    )
+    fn_items = list(normalized_fn_report.get('items') or [])
+    for fn_item in fn_items:
+        fn_status = str(fn_item.get('status') or '')
+        if fn_status in ('matched_verified', 'matched_unverified'):
+            continue
+        fn_kind = str(fn_item.get('finding_kind') or '')
+        if fn_kind not in _FOOTNOTE_PRE_SUB_KINDS:
+            continue
+        fn_item_id = str(fn_item.get('item_id') or '')
+        note_label = str(fn_item.get('note_label') or 'Footnote')
+        target_key = str(fn_item.get('target_key') or f'footnote:{fn_item_id}')
+        target_sha = str(fn_item.get('target_sha256') or '')
+        summary_msg = str(fn_item.get('summary') or '')
+        meta_ver = str(fn_item.get('metadata_verification') or 'not_applicable')
+        meta_ver_label = str(fn_item.get('metadata_verification_label') or '')
+        blocks_when_open = fn_kind == 'footnote_fact_mismatch'
+
+        if fn_kind == 'footnote_fact_mismatch':
+            title = f'Footnote bibliographic mismatch — {note_label}'
+            remediation = [
+                'Update the footnote author, title, year, or edition in your draft (or verify/update the library record) and re-run.',
+                'Or acknowledge this finding with a recorded reason (expires automatically if the note or recorded library metadata changes).',
+            ]
+        elif fn_kind == 'footnote_match_uncertain':
+            title = f'Footnote source match uncertain — {note_label}'
+            remediation = [
+                'Check which library copy this note cites (uncertain matches are reported as uncertain, not as errors).',
+                'Or acknowledge with a recorded reason.',
+            ]
+        else:
+            title = f'Footnote not checked (not in your library) — {note_label}'
+            remediation = [
+                'Verify this outside source directly; notes citing sources outside your library are reported as not checked, never as passing.',
+                'Optionally acknowledge with a recorded reason once checked.',
+            ]
+
+        fn_src = fn_item.get('source_match') if isinstance(fn_item.get('source_match'), dict) else {}
+        fn_finding: dict[str, Any] = {
+            'finding_id': f'fn_{fn_item_id}',
+            'section': 'footnotes',
+            'kind': fn_kind,
+            'severity': _SEVERITY_LEVEL.get(fn_kind, 'info'),
+            'severity_rank': _finding_severity_rank(fn_kind),
+            'blocking': blocks_when_open,
+            'blocks_when_open': blocks_when_open,
+            'acknowledged': False,
+            'acknowledgment': None,
+            'expired_acknowledgment': None,
+            'title': title,
+            'summary': summary_msg,
+            'remediation': remediation,
+            'remediation_kind': 'acknowledge_only',
+            'metadata_verification': meta_ver,
+            'metadata_verification_label': meta_ver_label,
+            'target': {
+                'item_id': fn_item_id,
+                'note_type': str(fn_item.get('note_type') or 'footnote'),
+                'note_id': str(fn_item.get('note_id') or ''),
+                'note_label': note_label,
+                'note_text': str(fn_item.get('note_text') or ''),
+                'status': fn_status,
+                'status_label': str(fn_item.get('status_label') or ''),
+                'match_method': str(fn_item.get('match_method') or ''),
+                'match_method_label': str(fn_item.get('match_method_label') or ''),
+                'metadata_verification': meta_ver,
+                'metadata_verification_label': meta_ver_label,
+                'mismatched_fields': list(fn_item.get('mismatched_fields') or []),
+                'field_comparisons': list(fn_item.get('field_comparisons') or []),
+                'candidates': list(fn_item.get('candidates') or []),
+                'source_work_id': str(fn_src.get('work_id') or ''),
+                'source_work_title': str(fn_src.get('work_title') or ''),
+                'finding_kind': fn_kind,
+                'target_key': target_key,
+                'target_sha256': target_sha,
+            },
+        }
+        _attach_pre_sub_ack(
+            fn_finding,
+            target_key=target_key,
+            target_sha256=target_sha,
+            acks=pre_submission_acks,
+        )
+        findings.append(fn_finding)
+
+    if normalized_fn_report.get('truncated'):
+        fn_found_total = int(normalized_fn_report.get('total_notes_found', 0))
+        fn_checked_total = int(normalized_fn_report.get('total_notes', 0))
+        findings.append({
+            'finding_id': 'fn_coverage_truncated',
+            'section': 'footnotes',
+            'kind': 'footnote_coverage_truncated',
+            'severity': 'warning',
+            'severity_rank': _finding_severity_rank('footnote_coverage_truncated'),
+            'blocking': False,
+            'blocks_when_open': False,
+            'acknowledged': False,
+            'acknowledgment': None,
+            'expired_acknowledgment': None,
+            'title': 'Partial footnote coverage',
+            'summary': (
+                f'Draft contains {fn_found_total} citation footnotes/endnotes; only the first {fn_checked_total} were checked.'
             ),
             'remediation': ['Split or check the remaining draft sections separately.'],
             'remediation_kind': 'info',
@@ -827,6 +982,22 @@ def build_pre_submission_report(
 
     open_quotation_discrepancies = int(quotation_report.get('open_discrepancies_count', 0))
     total_quotations = int(quotation_report.get('total_quotations', 0))
+    total_footnotes = int(normalized_fn_report.get('total_notes', 0))
+    fn_open_mismatches = sum(
+        1 for item in findings
+        if item.get('kind') == 'footnote_fact_mismatch' and not item.get('acknowledged')
+    )
+    fn_uncertain_open = sum(
+        1 for item in findings
+        if item.get('kind') == 'footnote_match_uncertain' and not item.get('acknowledged')
+    )
+    fn_not_in_library_count = int(normalized_fn_report.get('not_in_library_count', 0))
+    fn_matched_verified = int(normalized_fn_report.get('matched_verified_count', 0))
+    fn_matched_unverified = int(normalized_fn_report.get('matched_unverified_count', 0))
+    fn_acknowledged = sum(
+        1 for item in findings
+        if item.get('section') == 'footnotes' and item.get('acknowledged')
+    )
 
     if ready:
         soft_gate_notice = (
@@ -840,10 +1011,16 @@ def build_pre_submission_report(
         )
 
     disc_word = 'discrepancy' if open_quotation_discrepancies == 1 else 'discrepancies'
+    fn_mismatch_word = 'mismatch' if fn_open_mismatches == 1 else 'mismatches'
     spoken_parts: list[str] = [
         f'Ready-to-submit check for {draft_info["filename"]}: {"Ready" if ready else "Review recommended"} (soft gate; never blocks submission).',
         f'Quotations: {total_quotations} checked, {open_quotation_discrepancies} open {disc_word}.',
     ]
+    if total_footnotes > 0:
+        spoken_parts.append(
+            f'Footnotes: {total_footnotes} checked, {fn_open_mismatches} open bibliographic {fn_mismatch_word}, '
+            f'{fn_uncertain_open} uncertain, {fn_not_in_library_count} not in library.'
+        )
     if proofread_summaries:
         pr_adopted = sum(int(p.get('adopted_count', 0)) for p in proofread_summaries)
         pr_rejected = sum(int(p.get('rejected_count', 0)) for p in proofread_summaries)
@@ -892,6 +1069,13 @@ def build_pre_submission_report(
             'total_quotations': total_quotations,
             'quotation_open_discrepancies': open_quotation_discrepancies,
             'quotation_acknowledged': int(quotation_report.get('acknowledged_count', 0)),
+            'total_footnotes': total_footnotes,
+            'footnote_open_mismatches': fn_open_mismatches,
+            'footnote_uncertain_count': fn_uncertain_open,
+            'footnote_not_in_library_count': fn_not_in_library_count,
+            'footnote_matched_verified_count': fn_matched_verified,
+            'footnote_matched_unverified_count': fn_matched_unverified,
+            'footnote_acknowledged': fn_acknowledged,
             'proofread_pass_count': len(proofread_summaries),
             'pending_work_note_count': pending_work_note_count,
             'agent_cli_action_count': agent_cli_count,
@@ -904,6 +1088,7 @@ def build_pre_submission_report(
         'findings': findings,
         'sections': {
             'quotations': quotation_report,
+            'footnotes': normalized_fn_report,
             'proofreading': {
                 'pass_count': len(proofread_summaries),
                 'passes': list(proofread_summaries),
@@ -966,6 +1151,9 @@ def format_pre_submission_text(report: dict[str, Any]) -> str:
             f"Summary: {counts.get('blocking_count', 0)} blocking, "
             f"{counts.get('acknowledged_count', 0)} acknowledged, "
             f"{counts.get('total_quotations', 0)} quotation(s) checked, "
+            f"{counts.get('total_footnotes', 0)} footnote(s) checked "
+            f"({counts.get('footnote_open_mismatches', 0)} mismatch(es), "
+            f"{counts.get('footnote_not_in_library_count', 0)} not in library), "
             f"{counts.get('proofread_pass_count', 0)} proofreading pass(es), "
             f"{counts.get('pending_work_note_count', 0)} pending Work note(s), "
             f"{counts.get('agent_cli_action_count', 0)} Agent CLI action(s)."

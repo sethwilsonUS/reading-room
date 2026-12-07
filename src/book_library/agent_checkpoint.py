@@ -1519,6 +1519,7 @@ class AgentCheckpoint:
             'read_path',
             'cite_url',
             'cite_path',
+            'book_path',
             'spot_check_url',
             'local_url',
         )
@@ -9994,13 +9995,127 @@ class AgentCheckpoint:
                             is_local_finding = True
                         else:
                             is_local_finding = self.resolve_source_policy(f_wid).pointer_only
+                    if not is_local_finding and isinstance(f_target.get('candidates'), list):
+                        for cand in f_target['candidates']:
+                            if not isinstance(cand, dict):
+                                continue
+                            c_wid = str(cand.get('work_id') or '').strip()
+                            if not c_wid:
+                                continue
+                            if not self._work_exists_in_catalog(c_wid) or self.resolve_source_policy(c_wid).pointer_only:
+                                is_local_finding = True
+                                break
                     if is_local_finding:
-                        for tk in ('quote_text', 'cited_locator', 'citation_text', 'before', 'after', 'text', 'source'):
+                        for tk in (
+                            'quote_text',
+                            'cited_locator',
+                            'citation_text',
+                            'note_text',
+                            'before',
+                            'after',
+                            'text',
+                            'source',
+                        ):
                             if isinstance(f_target.get(tk), str):
                                 f_target[tk] = ''
+                        if isinstance(f_target.get('field_comparisons'), list):
+                            f_body_idx = (
+                                self._work_body_index(f_wid)
+                                if f_wid and self._work_exists_in_catalog(f_wid)
+                                else None
+                            )
+                            for fc in f_target['field_comparisons']:
+                                if isinstance(fc, dict) and fc.get('field') == 'title' and isinstance(fc.get('library_value'), str):
+                                    safe_lv, changed_lv = sanitize_pointer_heading(
+                                        fc['library_value'],
+                                        body_index=f_body_idx,
+                                        require_body_index=True,
+                                    )
+                                    if changed_lv:
+                                        fc['library_value'] = safe_lv
+                                        fc['message'] = 'Title comparison summarized without Local only section heading wording.'
                         if isinstance(finding.get('summary'), str):
                             finding['summary'] = 'Finding references a Local only source (wording withheld).'
                         finding['pointer_only'] = True
+            if isinstance(sections, dict) and isinstance(sections.get('footnotes'), dict):
+                fn_section = sections['footnotes']
+                fn_items = fn_section.get('items')
+                if isinstance(fn_items, list):
+                    fn_any_bounded = False
+                    for fn_item in fn_items:
+                        if not isinstance(fn_item, dict):
+                            continue
+                        src = fn_item.get('source_match') if isinstance(fn_item.get('source_match'), dict) else None
+                        primary_wid = str(src.get('work_id') or '').strip() if src else ''
+                        ref_wids: list[str] = []
+                        if primary_wid:
+                            ref_wids.append(primary_wid)
+                        if isinstance(fn_item.get('candidates'), list):
+                            for cand in fn_item['candidates']:
+                                if isinstance(cand, dict):
+                                    c_wid = str(cand.get('work_id') or '').strip()
+                                    if c_wid:
+                                        ref_wids.append(c_wid)
+                        is_local_fn = False
+                        for rw in ref_wids:
+                            if not self._work_exists_in_catalog(rw) or self.resolve_source_policy(rw).pointer_only:
+                                is_local_fn = True
+                                break
+                        if is_local_fn:
+                            fn_any_bounded = True
+                            if isinstance(fn_item.get('note_text'), str):
+                                fn_item['note_text'] = ''
+                            body_idx = (
+                                self._work_body_index(primary_wid)
+                                if primary_wid and self._work_exists_in_catalog(primary_wid)
+                                else None
+                            )
+                            if src is not None:
+                                self._sanitize_pointer_heading_fields(
+                                    src,
+                                    body_index=body_idx,
+                                    require_body_index=True,
+                                )
+                                self._sanitize_pointer_attribution_fields(
+                                    src,
+                                    body_index=body_idx,
+                                    require_body_index=True,
+                                )
+                                if isinstance(src.get('contribution_title'), str) and src['contribution_title'].strip():
+                                    safe_ct, changed_ct = sanitize_pointer_heading(
+                                        src['contribution_title'],
+                                        body_index=body_idx,
+                                        require_body_index=True,
+                                    )
+                                    if changed_ct:
+                                        src['contribution_title'] = safe_ct
+                                        fn_item['summary'] = (
+                                            'Footnote check summarized without Local only section heading wording.'
+                                        )
+                            if isinstance(fn_item.get('field_comparisons'), list):
+                                work_title_val = str(src.get('work_title') or '') if src else ''
+                                for fc in fn_item['field_comparisons']:
+                                    if (
+                                        isinstance(fc, dict)
+                                        and fc.get('field') == 'title'
+                                        and isinstance(fc.get('library_value'), str)
+                                        and fc['library_value'] != work_title_val
+                                    ):
+                                        safe_lv, changed_lv = sanitize_pointer_heading(
+                                            fc['library_value'],
+                                            body_index=body_idx,
+                                            require_body_index=True,
+                                        )
+                                        if changed_lv:
+                                            fc['library_value'] = safe_lv
+                                            fc['message'] = 'Title comparison summarized without Local only section heading wording.'
+                                            fn_item['summary'] = 'Footnote check summarized without Local only section heading wording.'
+                            fn_item['pointer_only'] = True
+                            fn_item['bounded'] = True
+                    if fn_any_bounded:
+                        fn_section['bounded'] = True
+                fn_section['dispatch_mode'] = DISPATCH_MODE_IN_APP_POINTER
+                fn_section['pointer_only_mode'] = True
             self._strip_in_app_private_paths(result)
             result['dispatch_mode'] = DISPATCH_MODE_IN_APP_POINTER
             result['pointer_only_mode'] = True
@@ -10022,16 +10137,63 @@ class AgentCheckpoint:
                     if isinstance(target, dict):
                         _, t_used = _clip_text_fields_in_budget(
                             target,
-                            ('quote_text', 'cited_locator', 'citation_text', 'before', 'after', 'text', 'source'),
+                            (
+                                'quote_text',
+                                'cited_locator',
+                                'citation_text',
+                                'note_text',
+                                'before',
+                                'after',
+                                'text',
+                                'source',
+                            ),
                             remaining,
                         )
                         remaining = max(0, remaining - t_used)
+                        if isinstance(target.get('field_comparisons'), list):
+                            for fc in target['field_comparisons']:
+                                if isinstance(fc, dict):
+                                    _, fc_used = _clip_text_fields_in_budget(
+                                        fc,
+                                        ('note_value', 'library_value', 'message'),
+                                        remaining,
+                                    )
+                                    remaining = max(0, remaining - fc_used)
 
             if isinstance(result.get('spoken_summary'), str):
                 _, s_used = _clip_text_fields_in_budget(result, ('spoken_summary',), remaining)
                 remaining = max(0, remaining - s_used)
 
             if isinstance(sections, dict):
+                fn_sec = sections.get('footnotes')
+                if isinstance(fn_sec, dict) and isinstance(fn_sec.get('items'), list):
+                    for fn_item in fn_sec['items']:
+                        if not isinstance(fn_item, dict):
+                            continue
+                        _, fn_used = _clip_text_fields_in_budget(
+                            fn_item,
+                            ('note_text', 'summary', 'match_reason'),
+                            remaining,
+                        )
+                        remaining = max(0, remaining - fn_used)
+                        if isinstance(fn_item.get('field_comparisons'), list):
+                            for fc in fn_item['field_comparisons']:
+                                if isinstance(fc, dict):
+                                    _, fc_used = _clip_text_fields_in_budget(
+                                        fc,
+                                        ('note_value', 'library_value', 'message'),
+                                        remaining,
+                                    )
+                                    remaining = max(0, remaining - fc_used)
+                        for nested_key in ('acknowledgment', 'expired_acknowledgment'):
+                            nested_ack = fn_item.get(nested_key)
+                            if isinstance(nested_ack, dict):
+                                _, na_used = _clip_text_fields_in_budget(
+                                    nested_ack,
+                                    ('reason', 'finding_label'),
+                                    remaining,
+                                )
+                                remaining = max(0, remaining - na_used)
                 pr_sec = sections.get('proofreading')
                 if isinstance(pr_sec, dict) and isinstance(pr_sec.get('passes'), list):
                     for p in pr_sec['passes']:
