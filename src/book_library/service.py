@@ -10,6 +10,7 @@ FACETS = {'subjects','disciplines','themes','motifs','questions','forms','people
 STOP = set('a an the of for to in on with and or is are was were how what which who why when does do can about from by into as that this me find show passages passage book books discuss discussion'.split())
 EXTRACT_VERSION = '3'
 INDEX_VERSION = '8'  # Per-book incremental exact shards.
+_COURSE_UNSET = object()
 
 
 def norm(text):
@@ -3192,14 +3193,31 @@ class Library:
         from .projects import course_reading_holdings
         return course_reading_holdings(self, course_id)
 
-    def create_course(self, *, term, title, ai_policy='', ai_policy_restrictions=None, reading_list=None, retain_until=None):
-        from .projects import create_course
+    def create_course(
+        self,
+        *,
+        term,
+        title,
+        ai_policy=_COURSE_UNSET,
+        syllabus_ai_statement=_COURSE_UNSET,
+        ai_policy_restrictions=None,
+        ai_activity_rules=None,
+        ai_activity_rule_updates=None,
+        citation_style=None,
+        reading_list=None,
+        retain_until=None,
+    ):
+        from .projects import _UNSET, create_course
         return create_course(
             self,
             term=term,
             title=title,
-            ai_policy=ai_policy,
+            ai_policy=_UNSET if ai_policy is _COURSE_UNSET else ai_policy,
+            syllabus_ai_statement=_UNSET if syllabus_ai_statement is _COURSE_UNSET else syllabus_ai_statement,
             ai_policy_restrictions=ai_policy_restrictions,
+            ai_activity_rules=ai_activity_rules,
+            ai_activity_rule_updates=ai_activity_rule_updates,
+            citation_style=citation_style,
             reading_list=reading_list,
             retain_until=retain_until,
         )
@@ -3252,6 +3270,9 @@ class Library:
         description='',
         ai_policy='',
         ai_policy_restrictions=None,
+        ai_activity_rules=None,
+        ai_activity_rule_updates=None,
+        citation_style=None,
         work_record_enabled=None,
         retain_until=None,
         producer='reading_room',
@@ -3264,6 +3285,9 @@ class Library:
             description=description,
             ai_policy=ai_policy,
             ai_policy_restrictions=ai_policy_restrictions,
+            ai_activity_rules=ai_activity_rules,
+            ai_activity_rule_updates=ai_activity_rule_updates,
+            citation_style=citation_style,
             work_record_enabled=work_record_enabled,
             retain_until=retain_until,
             producer=producer,
@@ -3329,12 +3353,28 @@ class Library:
             'project_title': project['title'],
             'ai_policy_text': _combined_ai_policy(project),
             'course_ai_policy_text': project.get('course_ai_policy', ''),
+            'syllabus_ai_statement': project.get('syllabus_ai_statement', ''),
             'project_ai_policy_text': project.get('ai_policy', ''),
             'course_restrictions': project['course_ai_policy_restrictions'],
             'project_restrictions': project['ai_policy_restrictions'],
             'inherited_restrictions': project['inherited_ai_policy_restrictions'],
             'effective_restrictions': project['effective_ai_policy_restrictions'],
             'restriction_sources': project['ai_policy_restriction_sources'],
+            'course_activity_rules': project['course_ai_activity_rules'],
+            'project_activity_rules': project['ai_activity_rules'],
+            'inherited_activity_rules': project['inherited_ai_activity_rules'],
+            'effective_activity_rules': project['effective_ai_activity_rules'],
+            'activity_rule_sources': project['ai_activity_rule_sources'],
+            'activity_rule_details': project['ai_activity_rule_details'],
+            'activity_rules_blocked_by_forbid_all_ai': project['activity_rules_blocked_by_forbid_all_ai'],
+            'activity_rule_enforcement_label': project['activity_rule_enforcement_label'],
+            'activity_rule_enforcement_note': project['activity_rule_enforcement_note'],
+            'citation_style': project['citation_style'],
+            'course_citation_style': project['course_citation_style'],
+            'effective_citation_style': project['effective_citation_style'],
+            'effective_citation_style_label': project['effective_citation_style_label'],
+            'citation_style_source': project['citation_style_source'],
+            'citation_style_note': project['citation_style_note'],
             'active_overrides': project['active_ai_policy_overrides'],
             'all_overrides': project['ai_policy_overrides'],
             'local_only_excerpt_bounds': {

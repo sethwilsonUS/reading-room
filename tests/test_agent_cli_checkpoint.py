@@ -5128,3 +5128,158 @@ def test_agent_selection_resolve_canonical_policy_lookup_and_all_bounded_evidenc
     assert tight_resolved['bounded'] is True
     assert tight_resolved['citation_locator']['evidence'] == tight_resolved['locator']['evidence']
     assert tight_resolved['quotation_receipt']['locator']['evidence'] == tight_resolved['locator']['evidence']
+
+
+def test_agent_context_instructions_section_and_hard_rule_non_weakening(synth_library, monkeypatch, capsys, tmp_path):
+    root = synth_library['root']
+    lib = synth_library['lib']
+
+    course = lib.create_course(
+        term='Spring 2027',
+        title='Historical Theology',
+        syllabus_ai_statement='No AI outlining or drafting. Brainstorming is permitted with disclosure.',
+        citation_style='chicago_18',
+        ai_policy_restrictions={'forbid_proofreading': True},
+    )
+    course_proj = lib.create_project(
+        title='Seminar Research Paper',
+        course_id=course['id'],
+        ai_policy='Keep quotations grounded in verified selections.',
+        ai_activity_rule_updates={'draft_feedback': False},
+    )
+    standalone = lib.create_project(
+        title='Standalone Lecture Prep',
+        citation_style='chicago_18',
+    )
+
+    # 1. `agent context --json` keeps all existing top-level & nested fields intact and adds `instructions`.
+    ctx = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['agent', 'context', '--project', course_proj['id'], '--agent-name', 'codex'],
+    )
+    assert set(ctx.keys()) == {'project', 'actor', 'ai_policy', 'work_record', 'agent_defaults', 'instructions'}
+    assert set(ctx['ai_policy'].keys()) == {
+        'ai_policy_text',
+        'course_ai_policy_text',
+        'project_ai_policy_text',
+        'course_restrictions',
+        'project_restrictions',
+        'inherited_restrictions',
+        'effective_restrictions',
+        'restriction_sources',
+        'active_overrides',
+        'local_only_excerpt_bounds',
+        'source_permission_precedence',
+    }
+    instr = ctx['instructions']
+    assert instr['enforcement'] == 'instructions_only'
+    assert instr['enforcement_label'] == 'Instruction the assistant follows'
+    assert 'instructions' in instr['enforcement_note'].lower()
+    assert instr['activity_rules'] == {
+        'brainstorming_and_qa': True,
+        'outlining': False,
+        'draft_feedback': False,
+        'writing_paper_text': False,
+    }
+    assert instr['activity_rule_sources'] == {
+        'brainstorming_and_qa': 'course',
+        'outlining': 'course',
+        'draft_feedback': 'project',
+        'writing_paper_text': 'course',
+    }
+    assert len(instr['activity_rule_details']) == 4
+    assert all(
+        item['enforcement_label'] == 'Instruction the assistant follows'
+        for item in instr['activity_rule_details']
+    )
+    assert instr['citation_style']['id'] == 'chicago_18'
+    assert instr['citation_style']['label'] == 'Chicago 18 notes-bibliography'
+    assert instr['citation_style']['source'] == 'course'
+    assert 'planned' in instr['citation_style']['planned_note'].lower()
+    assert instr['syllabus_ai_statement'] == 'No AI outlining or drafting. Brainstorming is permitted with disclosure.'
+    assert instr['project_ai_policy_note'] == 'Keep quotations grounded in verified selections.'
+    assert instr['blocked_by_forbid_all_ai'] is False
+    assert instr['proofreading_enforced_in_code']['forbid_proofreading'] is True
+    assert instr['proofreading_enforced_in_code']['forbid_all_ai'] is False
+
+    # 2. Standalone project defaults all 4 activity rules allowed and citation_style source == 'project'.
+    standalone_ctx = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['agent', 'context', '--project', standalone['id'], '--agent-name', 'antigravity'],
+    )
+    assert standalone_ctx['instructions']['activity_rules'] == {
+        'brainstorming_and_qa': True,
+        'outlining': True,
+        'draft_feedback': True,
+        'writing_paper_text': True,
+    }
+    assert standalone_ctx['instructions']['activity_rule_sources'] == {
+        'brainstorming_and_qa': 'project',
+        'outlining': 'project',
+        'draft_feedback': 'project',
+        'writing_paper_text': 'project',
+    }
+    assert standalone_ctx['instructions']['citation_style']['source'] == 'project'
+    assert standalone_ctx['instructions']['syllabus_ai_statement'] == ''
+
+    # 3. Allowing draft_feedback NEVER weakens code-enforced `forbid_proofreading`.
+    lib.update_project(course_proj['id'], ai_activity_rule_updates={'draft_feedback': True})
+    draft_path = tmp_path / 'sample-draft.md'
+    draft_path.write_text('# Draft\n\nA synthetic draft paragraph.\n', encoding='utf-8')
+    proofread_refusal = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        [
+            'work-record', 'record-proofread', course_proj['id'],
+            '--agent-name', 'codex',
+            '--draft', str(draft_path),
+            '--edits', json.dumps({'edits': [], 'comments': []}),
+        ],
+        expect_code=1,
+    )
+    assert proofread_refusal['code'] == 'policy_refused'
+    assert proofread_refusal['policy_refusal']['rule'] == 'forbid_proofreading'
+
+    # 4. Author override on outlining appears cleanly in `agent context` `instructions` as source='overridden',
+    #    and enabling `forbid_all_ai` still blocks ALL activity rules AND all agent commands in code.
+    lib.record_project_ai_override(
+        course_proj['id'],
+        rule='outlining',
+        reason='Instructor approved outline review.',
+        producer='reading_room_test',
+    )
+    ctx_ovr = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['agent', 'context', '--project', course_proj['id'], '--agent-name', 'codex'],
+    )
+    assert ctx_ovr['instructions']['activity_rules']['outlining'] is True
+    assert ctx_ovr['instructions']['activity_rule_sources']['outlining'] == 'overridden'
+
+    lib.update_course(course['id'], ai_policy_restrictions={'forbid_all_ai': True, 'forbid_proofreading': True})
+    ctx_all_ban = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['agent', 'context', '--project', course_proj['id'], '--agent-name', 'codex'],
+    )
+    assert ctx_all_ban['instructions']['blocked_by_forbid_all_ai'] is True
+    assert all(val is False for val in ctx_all_ban['instructions']['activity_rules'].values())
+    assert ctx_all_ban['instructions']['proofreading_enforced_in_code']['forbid_all_ai'] is True
+
+    search_refusal = _run_json(
+        monkeypatch,
+        capsys,
+        root,
+        ['search', 'lantern', '--exact'],
+        env={'LIBRARY_PROJECT': course_proj['id'], 'LIBRARY_AGENT_NAME': 'codex'},
+        expect_code=1,
+    )
+    assert search_refusal['code'] == 'policy_refused'
+    assert search_refusal['policy_refusal']['rule'] == 'forbid_all_ai'

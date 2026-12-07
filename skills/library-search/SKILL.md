@@ -42,9 +42,17 @@ local agent host:
    `agent context` is a stateless, strictly read-only snapshot (it does **not**
    persist session identity across separate commands and creates no work-record
    directories or entries) returning active project metadata, inherited and
-   effective Course/Project AI policy restrictions, active author overrides,
-   `local_only_excerpt_bounds`, work-record status and verification state, and
-   `agent_defaults`.
+   effective code-enforced Course/Project AI policy restrictions, active author
+   overrides, `local_only_excerpt_bounds`, work-record status and verification
+   state, `agent_defaults`, and a clearly labeled `instructions` section
+   carrying the effective chat-activity rules (Brainstorming and Q&A, Outlining,
+   Feedback on your draft, Writing text for your paper), required citation style
+   (`chicago_18`; more styles planned), and pasted syllabus AI statement. Follow
+   those `instructions` in conversation and quote the syllabus statement when
+   declining a disallowed activity; remember that external hosts receive them as
+   instructions only (they will take effect in native chat when the planned
+   in-app assistant ships) and they never weaken code-enforced `forbid_all_ai`
+   or `forbid_proofreading`.
 2. **Keep `--project` / `LIBRARY_PROJECT` and `--agent-name` / `LIBRARY_AGENT_NAME`
    active on every library command:** export `LIBRARY_PROJECT` and
    `LIBRARY_AGENT_NAME` in the session environment or pass `--project PROJECT_ID`

@@ -3569,6 +3569,110 @@
     white-space: pre-wrap;
     overflow-wrap: anywhere;
   }
+  .policy-citation-fieldset,
+  .policy-activity-fieldset {
+    margin: 1.25rem 0;
+    padding: 0.9rem 1rem;
+    border: 1px solid var(--line);
+    background: var(--paper-light);
+    min-width: 0;
+    max-width: 100%;
+  }
+  .policy-citation-fieldset > legend,
+  .policy-activity-fieldset > legend {
+    padding: 0 0.35rem;
+    font-size: 1.05rem;
+    font-weight: 700;
+    margin-bottom: 0.35rem;
+  }
+  .policy-citation-fieldset select {
+    min-width: 0;
+    max-width: 100%;
+    width: 100%;
+  }
+  .policy-citation-value {
+    margin: 0.25rem 0 0.5rem;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.45rem 0.65rem;
+    overflow-wrap: anywhere;
+  }
+  .policy-activity-intro {
+    margin-top: 0.15rem;
+  }
+  .policy-hard-block-note {
+    margin: 0.75rem 0;
+    overflow-wrap: anywhere;
+  }
+  .policy-proofread-note {
+    margin: 0.5rem 0 0.75rem;
+    overflow-wrap: anywhere;
+  }
+  .policy-rules-grid {
+    display: grid;
+    gap: 0.85rem;
+    margin-top: 0.75rem;
+    min-width: 0;
+  }
+  .policy-rule-card {
+    border: 1px solid var(--soft-line);
+    background: var(--paper);
+    padding: 0.75rem 0.9rem;
+    min-width: 0;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+  }
+  .policy-rule-legend {
+    font-weight: 700;
+    padding: 0 0.25rem;
+    margin-bottom: 0.35rem;
+    overflow-wrap: anywhere;
+  }
+  .policy-rule-badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem 0.55rem;
+    margin-bottom: 0.4rem;
+  }
+  .policy-badge {
+    display: inline-block;
+    padding: 0.14rem 0.5rem;
+    border: 1.5px solid var(--line);
+    border-radius: 3px;
+    background: var(--wash);
+    color: var(--ink);
+    font-size: 0.84rem;
+    font-weight: 700;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+  }
+  .policy-badge-allowed {
+    border-color: var(--teal);
+  }
+  .policy-badge-disallowed {
+    border-color: var(--terracotta);
+  }
+  .policy-badge-enforcement {
+    border-style: dashed;
+    border-color: var(--control-border);
+    font-weight: 600;
+  }
+  .policy-rule-desc,
+  .policy-course-lock-note {
+    margin: 0.25rem 0 0.55rem;
+    overflow-wrap: anywhere;
+  }
+  .policy-radio-group {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.55rem 0.85rem;
+    min-width: 0;
+  }
+  .policy-radio-label {
+    max-width: 100%;
+    overflow-wrap: anywhere;
+  }
   .history-project {
     margin-bottom: 0.75rem;
   }
@@ -3801,6 +3905,10 @@
     :root[data-theme='high-contrast'] .proofread-comment-item,
     :root[data-theme='high-contrast'] .proofread-reconciliation-box,
     :root[data-theme='high-contrast'] .project-policy-restrictions,
+    :root[data-theme='high-contrast'] .policy-citation-fieldset,
+    :root[data-theme='high-contrast'] .policy-activity-fieldset,
+    :root[data-theme='high-contrast'] .policy-rule-card,
+    :root[data-theme='high-contrast'] .policy-badge,
     :root[data-theme='high-contrast'] .project-activity-bar,
     :root[data-theme='high-contrast'] .work-record-redaction-card,
     :root[data-theme='high-contrast'] .work-record-preview-box,
@@ -3818,6 +3926,9 @@
   }
   @media (max-width: 600px) {
     .project-activity-bar,
+    .policy-citation-fieldset,
+    .policy-activity-fieldset,
+    .policy-rule-card,
     .eval-query-card,
     .eval-candidate-item {
       padding: 0.75rem 0.65rem;
@@ -3835,6 +3946,10 @@
     .proofread-comment-item,
     .proofread-reconciliation-box,
     .project-policy-restrictions,
+    .policy-citation-fieldset,
+    .policy-activity-fieldset,
+    .policy-rule-card,
+    .policy-badge,
     .project-activity-bar,
     .work-record-redaction-card,
     .work-record-preview-box,
@@ -3890,8 +4005,21 @@
       display: none !important;
     }
     .work-record-summary,
-    .work-record-entry-meta {
+    .work-record-entry-meta,
+    .policy-rules-grid {
       display: block;
+    }
+    .policy-rule-card + .policy-rule-card {
+      margin-top: 0.65rem;
+    }
+    .policy-citation-fieldset,
+    .policy-activity-fieldset,
+    .policy-rule-card,
+    .policy-badge {
+      background: white;
+      color: black;
+      border: 1px solid #999;
+      break-inside: avoid;
     }
     .work-record-summary > div + div,
     .work-record-entry-meta > div + div {

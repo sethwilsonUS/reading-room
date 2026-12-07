@@ -40,6 +40,7 @@ MAX_LOCAL_ONLY_MAX_BLOCKS = 10
 MAX_OVERRIDE_REASON = 2_000
 MAX_OVERRIDES_PER_PROJECT = 100
 MAX_JSON_DEPTH = 128
+MAX_SYLLABUS_AI_STATEMENT = 16_000
 
 BOOLEAN_RESTRICTION_KEYS: tuple[str, ...] = (
     'forbid_all_ai',
@@ -59,6 +60,73 @@ NUMERIC_RESTRICTION_KEYS: tuple[str, ...] = (
 )
 
 ALL_RESTRICTION_KEYS: tuple[str, ...] = BOOLEAN_RESTRICTION_KEYS + NUMERIC_RESTRICTION_KEYS
+
+ACTIVITY_RULE_KEYS: tuple[str, ...] = (
+    'brainstorming_and_qa',
+    'outlining',
+    'draft_feedback',
+    'writing_paper_text',
+)
+
+ALL_OVERRIDABLE_POLICY_RULES: tuple[str, ...] = ALL_RESTRICTION_KEYS + ACTIVITY_RULE_KEYS
+
+ACTIVITY_RULE_ENFORCEMENT_LABEL = 'Instruction the assistant follows'
+ACTIVITY_RULE_ENFORCEMENT_NOTE = (
+    'Activity rules are instructions the assistant follows, unlike tool rules enforced in code. '
+    'They will take effect when the in-app assistant ships; external agent hosts receive them '
+    'through `agent context` as instructions only.'
+)
+TOOL_RULE_ENFORCEMENT_LABEL = 'Enforced in code'
+
+ACTIVITY_RULE_METADATA: dict[str, dict[str, str]] = {
+    'brainstorming_and_qa': {
+        'key': 'brainstorming_and_qa',
+        'label': 'Brainstorming and Q&A',
+        'description': 'Talking through ideas, questions, and concepts without drafting paper prose.',
+        'enforcement': 'instruction',
+        'enforcement_label': ACTIVITY_RULE_ENFORCEMENT_LABEL,
+    },
+    'outlining': {
+        'key': 'outlining',
+        'label': 'Outlining',
+        'description': 'Creating or structuring an outline or section plan for your paper.',
+        'enforcement': 'instruction',
+        'enforcement_label': ACTIVITY_RULE_ENFORCEMENT_LABEL,
+    },
+    'draft_feedback': {
+        'key': 'draft_feedback',
+        'label': 'Feedback on your draft',
+        'description': (
+            'Giving feedback on text you wrote; does not weaken forbid_proofreading, '
+            'which remains enforced in code.'
+        ),
+        'enforcement': 'instruction',
+        'enforcement_label': ACTIVITY_RULE_ENFORCEMENT_LABEL,
+    },
+    'writing_paper_text': {
+        'key': 'writing_paper_text',
+        'label': 'Writing text for your paper',
+        'description': 'Drafting, rewriting, or generating prose intended to go into your paper.',
+        'enforcement': 'instruction',
+        'enforcement_label': ACTIVITY_RULE_ENFORCEMENT_LABEL,
+    },
+}
+
+DEFAULT_CITATION_STYLE = 'chicago_18'
+SUPPORTED_CITATION_STYLES: tuple[str, ...] = ('chicago_18',)
+CITATION_STYLE_OPTIONS: tuple[dict[str, str], ...] = (
+    {
+        'id': 'chicago_18',
+        'label': 'Chicago 18 notes-bibliography',
+        'description': 'Chicago Manual of Style (18th ed.), notes and bibliography.',
+    },
+)
+CITATION_STYLE_LABELS: dict[str, str] = {
+    opt['id']: opt['label'] for opt in CITATION_STYLE_OPTIONS
+}
+CITATION_STYLE_PLANNED_NOTE = (
+    'Only Chicago 18 notes-bibliography is available in this release; more citation styles are planned.'
+)
 
 SOURCE_PERMISSION_RULES: frozenset[str] = frozenset({
     'local_only',
@@ -454,6 +522,153 @@ def validate_restrictions(raw: Any, *, allow_none: bool = False) -> dict[str, An
     return normalized
 
 
+def default_course_activity_rules() -> dict[str, bool]:
+    """Return default chat-activity rules for a Course (outlining and writing text disallowed)."""
+    return {
+        'brainstorming_and_qa': True,
+        'outlining': False,
+        'draft_feedback': True,
+        'writing_paper_text': False,
+    }
+
+
+def default_project_activity_rules() -> dict[str, bool]:
+    """Return default project-level chat-activity rules (all four allowed; no extra narrowing)."""
+    return {key: True for key in ACTIVITY_RULE_KEYS}
+
+
+def validate_activity_rules(
+    raw: Any,
+    *,
+    scope: str = 'project',
+    allow_none: bool = False,
+    base: dict[str, bool] | None = None,
+) -> dict[str, bool]:
+    """Strictly validate and normalize chat-activity rules (unknown keys and non-booleans rejected)."""
+    if scope not in ('course', 'project'):
+        raise ValueError(f'Unsupported activity-rule scope {scope!r}.')
+    if base is not None:
+        normalized = dict(base)
+    else:
+        normalized = (
+            default_course_activity_rules()
+            if scope == 'course'
+            else default_project_activity_rules()
+        )
+    if raw is None:
+        if allow_none:
+            return normalized
+        raise ValueError('AI activity rules must be a JSON object.')
+    if not isinstance(raw, dict):
+        raise ValueError('AI activity rules must be a JSON object.')
+    _reject_lone_surrogates(raw, 'AI activity rules')
+    for key in raw:
+        if not isinstance(key, str):
+            raise ValueError('AI activity rule keys must be strings.')
+    unknown = sorted(set(raw.keys()) - set(ACTIVITY_RULE_KEYS))
+    if unknown:
+        raise ValueError(
+            f"Unsupported AI activity rule key(s): {', '.join(unknown)}. "
+            f"Supported keys: {', '.join(ACTIVITY_RULE_KEYS)}."
+        )
+    for key in ACTIVITY_RULE_KEYS:
+        if key in raw:
+            val = raw[key]
+            if type(val) is not bool:
+                raise ValueError(f'AI activity rule {key!r} must be true or false.')
+            normalized[key] = val
+    return normalized
+
+
+def validate_citation_style(raw: Any, *, allow_none: bool = False) -> str | None:
+    """Strictly validate a citation style identifier (ships with `chicago_18`; more planned)."""
+    if raw is None:
+        if allow_none:
+            return None
+        raise ValueError(
+            'Citation style is required. Supported styles: '
+            f"{', '.join(SUPPORTED_CITATION_STYLES)} (more styles are planned)."
+        )
+    if not isinstance(raw, str):
+        raise ValueError('Citation style must be text.')
+    _ensure_valid_utf8(raw, 'Citation style')
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise ValueError('Citation style cannot contain control characters or line breaks.')
+    cleaned = raw.strip()
+    if not cleaned:
+        raise ValueError(
+            'Citation style is required. Supported styles: '
+            f"{', '.join(SUPPORTED_CITATION_STYLES)} (more styles are planned)."
+        )
+    if cleaned not in SUPPORTED_CITATION_STYLES:
+        raise ValueError(
+            f'Unsupported citation style {cleaned!r}. '
+            f"Supported styles: {', '.join(SUPPORTED_CITATION_STYLES)} (more styles are planned)."
+        )
+    return cleaned
+
+
+def citation_style_label(style_id: str) -> str:
+    """Return the human-readable label for a supported citation style."""
+    return CITATION_STYLE_LABELS.get(style_id, style_id)
+
+
+def build_course_activity_rule_details(rules: dict[str, bool]) -> list[dict[str, Any]]:
+    """Build plain-language activity rule detail rows for a Course."""
+    validated = validate_activity_rules(rules, scope='course', allow_none=False)
+    details: list[dict[str, Any]] = []
+    for key in ACTIVITY_RULE_KEYS:
+        meta = ACTIVITY_RULE_METADATA[key]
+        details.append({
+            'key': key,
+            'label': meta['label'],
+            'description': meta['description'],
+            'allowed': validated[key],
+            'source': 'course',
+            'enforcement': 'instruction',
+            'enforcement_label': ACTIVITY_RULE_ENFORCEMENT_LABEL,
+        })
+    return details
+
+
+def merge_activity_rules(
+    course_rules: dict[str, bool] | None,
+    project_rules: dict[str, bool],
+    *,
+    has_course: bool,
+) -> tuple[dict[str, bool], dict[str, str]]:
+    """Merge Course -> Project chat-activity rules with strictly narrowing inheritance.
+
+    - A Course project starts from the Course's rules; a Project can narrow an
+      allowed rule to not allowed (`False`), never broaden a Course's `False`.
+    - A standalone project uses its own rules (default all four allowed).
+    """
+    project = validate_activity_rules(project_rules, scope='project', allow_none=False)
+    merged: dict[str, bool] = {}
+    sources: dict[str, str] = {}
+
+    if not has_course:
+        for key in ACTIVITY_RULE_KEYS:
+            merged[key] = bool(project[key])
+            sources[key] = 'project'
+        return merged, sources
+
+    course = validate_activity_rules(course_rules, scope='course', allow_none=True)
+    for key in ACTIVITY_RULE_KEYS:
+        c_allowed = bool(course[key])
+        p_allowed = bool(project[key])
+        merged[key] = c_allowed and p_allowed
+        if not c_allowed and not p_allowed:
+            sources[key] = 'course_and_project'
+        elif not c_allowed:
+            sources[key] = 'course'
+        elif not p_allowed:
+            sources[key] = 'project'
+        else:
+            sources[key] = 'course'
+    return merged, sources
+
+
 def validate_override_rule(rule: Any) -> str:
     """Validate that an override targets a project-policy rule and NEVER a source permission."""
     if not isinstance(rule, str) or not rule.strip():
@@ -465,10 +680,10 @@ def validate_override_rule(rule: Any) -> str:
             'Source AI processing permissions (local_only) cannot be overridden by a Project AI policy override. '
             'Project policy can narrow access but can never broaden a local-only source.'
         )
-    if cleaned not in ALL_RESTRICTION_KEYS:
+    if cleaned not in ALL_OVERRIDABLE_POLICY_RULES:
         raise ValueError(
             f'Unsupported Project AI policy rule {cleaned!r}. '
-            f"Supported rules: {', '.join(ALL_RESTRICTION_KEYS)}."
+            f"Supported rules: {', '.join(ALL_OVERRIDABLE_POLICY_RULES)}."
         )
     return cleaned
 
@@ -647,6 +862,39 @@ def resolve_effective_project_policy(
 
     inherited, sources = merge_restrictions(course_restrictions, project_restrictions)
 
+    has_course = isinstance(course, dict)
+    if has_course and 'ai_activity_rules' in course:
+        try:
+            course_activity_rules: dict[str, bool] | None = validate_activity_rules(
+                course['ai_activity_rules'],
+                scope='course',
+                allow_none=False,
+            )
+        except ValueError as exc:
+            raise PolicyConfigurationError(str(exc)) from None
+    elif has_course:
+        course_activity_rules = default_course_activity_rules()
+    else:
+        course_activity_rules = None
+
+    if 'ai_activity_rules' in project:
+        try:
+            project_activity_rules = validate_activity_rules(
+                project['ai_activity_rules'],
+                scope='project',
+                allow_none=False,
+            )
+        except ValueError as exc:
+            raise PolicyConfigurationError(str(exc)) from None
+    else:
+        project_activity_rules = default_project_activity_rules()
+
+    inherited_activity_rules, activity_sources = merge_activity_rules(
+        course_activity_rules,
+        project_activity_rules,
+        has_course=has_course,
+    )
+
     if 'ai_policy_overrides' in project:
         raw_overrides = project['ai_policy_overrides']
         if not isinstance(raw_overrides, list):
@@ -669,6 +917,63 @@ def resolve_effective_project_policy(
                 effective[rule] = None
                 effective_sources[rule] = 'overridden'
 
+    effective_activity = dict(inherited_activity_rules)
+    effective_activity_sources = dict(activity_sources)
+    for rule in overridden_rules:
+        if rule in ACTIVITY_RULE_KEYS and not inherited_activity_rules[rule]:
+            effective_activity[rule] = True
+            effective_activity_sources[rule] = 'overridden'
+
+    # `forbid_all_ai` is enforced in code and disables all AI assistance;
+    # activity rules and activity-rule overrides never weaken it.
+    blocked_by_forbid_all_ai = bool(effective['forbid_all_ai'])
+    if blocked_by_forbid_all_ai:
+        forbid_source = effective_sources['forbid_all_ai']
+        for key in ACTIVITY_RULE_KEYS:
+            effective_activity[key] = False
+            effective_activity_sources[key] = forbid_source
+
+    activity_rule_details: list[dict[str, Any]] = []
+    for key in ACTIVITY_RULE_KEYS:
+        meta = ACTIVITY_RULE_METADATA[key]
+        activity_rule_details.append({
+            'key': key,
+            'label': meta['label'],
+            'description': meta['description'],
+            'allowed': effective_activity[key],
+            'course_allowed': course_activity_rules[key] if course_activity_rules is not None else None,
+            'project_allowed': project_activity_rules[key],
+            'inherited_allowed': inherited_activity_rules[key],
+            'source': effective_activity_sources[key],
+            'enforcement': 'instruction',
+            'enforcement_label': ACTIVITY_RULE_ENFORCEMENT_LABEL,
+            'blocked_by_forbid_all_ai': blocked_by_forbid_all_ai,
+        })
+
+    if has_course:
+        raw_course_style = course.get('citation_style') if 'citation_style' in course else DEFAULT_CITATION_STYLE
+        try:
+            course_citation_style = validate_citation_style(raw_course_style, allow_none=False)
+        except ValueError as exc:
+            raise PolicyConfigurationError(str(exc)) from None
+        assert course_citation_style is not None
+    else:
+        course_citation_style = None
+
+    raw_project_style = project.get('citation_style')
+    try:
+        project_citation_style = validate_citation_style(raw_project_style, allow_none=True)
+    except ValueError as exc:
+        raise PolicyConfigurationError(str(exc)) from None
+
+    if has_course:
+        assert course_citation_style is not None
+        effective_citation_style = course_citation_style
+        citation_style_source = 'course'
+    else:
+        effective_citation_style = project_citation_style or DEFAULT_CITATION_STYLE
+        citation_style_source = 'project'
+
     course_text = str(course.get('ai_policy') or '').strip() if isinstance(course, dict) else ''
     project_text = str(project.get('ai_policy') or '').strip()
     if course_text and project_text:
@@ -679,12 +984,28 @@ def resolve_effective_project_policy(
     return {
         'ai_policy_text': combined_text,
         'course_ai_policy_text': course_text,
+        'syllabus_ai_statement': course_text,
         'project_ai_policy_text': project_text,
         'course_restrictions': course_restrictions,
         'project_restrictions': project_restrictions,
         'inherited_restrictions': inherited,
         'effective_restrictions': effective,
         'restriction_sources': effective_sources,
+        'course_activity_rules': course_activity_rules,
+        'project_activity_rules': project_activity_rules,
+        'inherited_activity_rules': inherited_activity_rules,
+        'effective_activity_rules': effective_activity,
+        'activity_rule_sources': effective_activity_sources,
+        'activity_rule_details': activity_rule_details,
+        'activity_rules_blocked_by_forbid_all_ai': blocked_by_forbid_all_ai,
+        'activity_rule_enforcement_label': ACTIVITY_RULE_ENFORCEMENT_LABEL,
+        'activity_rule_enforcement_note': ACTIVITY_RULE_ENFORCEMENT_NOTE,
+        'course_citation_style': course_citation_style,
+        'project_citation_style': project_citation_style,
+        'effective_citation_style': effective_citation_style,
+        'effective_citation_style_label': citation_style_label(effective_citation_style),
+        'citation_style_source': citation_style_source,
+        'citation_style_note': CITATION_STYLE_PLANNED_NOTE,
         'all_overrides': all_overrides,
         'active_overrides': active_overrides,
         'source_permission_precedence': SOURCE_PERMISSION_PRECEDENCE_NOTE,

@@ -98,7 +98,7 @@ test('pre-submission check flow, remediation to ready, assistive-tech persistenc
   await page.getByLabel('Term', { exact: true }).fill('Spring 2027');
   await page.getByLabel('Course title', { exact: true }).fill('Pre-Submission Seminar');
   await page
-    .getByLabel(/Syllabus Project AI policy/i)
+    .getByLabel(/Syllabus AI statement/i)
     .fill(
       'Course follows AI Assessment Scale Level 2: brainstorming and local proofreading permitted.',
     );

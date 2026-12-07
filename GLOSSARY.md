@@ -94,8 +94,9 @@ to an external AI provider, as determined by that source's license or terms. It
 follows the source into every project.
 
 **Project AI policy**: The rules governing AI assistance within a project, such as
-a course syllabus statement or an approved accommodation. It can narrow, but never
-broaden, what a source's AI processing permission allows.
+a course syllabus AI statement, chat-activity rules (instructions the assistant
+follows), code-enforced tool restrictions, or an approved author override. It can
+narrow, but never broaden, what a source's AI processing permission allows.
 
 **Passage pointer**: What an AI assistant receives instead of text from a source
 whose AI processing permission keeps it on this computer: the source, structural

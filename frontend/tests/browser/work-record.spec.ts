@@ -14,7 +14,7 @@ test('project work record defaults, manual AI entry, verification, exports, and 
   await page.getByLabel('Term', { exact: true }).fill('Spring 2027');
   await page.getByLabel('Course title', { exact: true }).fill('History of Ethics');
   await page
-    .getByLabel('Syllabus Project AI policy (optional)', { exact: false })
+    .getByLabel('Syllabus AI statement (optional)', { exact: false })
     .fill('Keep timestamped work records for every essay.');
   await page.getByRole('button', { name: 'Create course', exact: true }).click();
   await expect(page.getByRole('status').first()).toContainText('Created course');
