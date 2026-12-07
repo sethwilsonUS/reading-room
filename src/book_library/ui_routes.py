@@ -18,6 +18,7 @@ from fastapi.routing import APIRoute
 from fastapi.staticfiles import StaticFiles
 from pydantic import TypeAdapter, ValidationError
 
+from .assistant_web import ASSISTANT_KEY_ROUTES, ASSISTANT_POST_ROUTES
 from .ui_models import (
     BookPage,
     EvaluationPage,
@@ -288,6 +289,16 @@ def install_ui_routes(app: FastAPI, bundle_dir: Path) -> None:
                 responses.pop(409, None)
             elif name == "ui_evaluation_page":
                 responses.pop(409, None)
+            elif name == "ui_ai_settings_page":
+                responses.pop(404, None)
+                responses.pop(409, None)
+            elif name in ASSISTANT_POST_ROUTES:
+                responses.pop(404, None)
+                responses.pop(409, None)
+                responses[413] = {"model": UiError, "description": "Request body too large"}
+                responses[415] = {"model": UiError, "description": "Unsupported request content type"}
+                if name in ASSISTANT_KEY_ROUTES:
+                    responses[503] = {"model": UiError, "description": "macOS Keychain unavailable or locked"}
             schema_router.add_api_route(
                 path, endpoint, methods=methods,
                 response_model=response_model,
@@ -383,6 +394,17 @@ def install_ui_routes(app: FastAPI, bundle_dir: Path) -> None:
             ("/api/ui/projects/{project_id}/quotation-check", "post"),
             ("/api/projects/{project_id}/quotation-check/acknowledge", "post"),
             ("/api/projects/{project_id}/quotation-check/revoke", "post"),
+            ("/settings/ai/key", "post"),
+            ("/settings/ai/key/delete", "post"),
+            ("/settings/ai/consent", "post"),
+            ("/settings/ai/model", "post"),
+            ("/settings/ai/test", "post"),
+            ("/api/ui/settings/ai", "get"),
+            ("/api/ui/settings/ai/key", "post"),
+            ("/api/ui/settings/ai/key/delete", "post"),
+            ("/api/ui/settings/ai/consent", "post"),
+            ("/api/ui/settings/ai/model", "post"),
+            ("/api/ui/settings/ai/test", "post"),
             ("/api/intake/provenance", "get"),
             ("/api/intake/provenance/{work_id}", "post"),
         ):

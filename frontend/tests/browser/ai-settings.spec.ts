@@ -1,0 +1,185 @@
+import { expect, test } from '@playwright/test';
+import AxeBuilder from '@axe-core/playwright';
+
+const SYNTHETIC_BROWSER_KEY = 'synthetic-browser-test-key-7890';
+
+test('AI assistant settings: Keychain save/delete, separate consent, model levels, non-billable connection checks, themes, and zoom reflow', async ({
+  page,
+  request,
+  baseURL,
+}) => {
+  const LOCAL_ORIGIN_HEADERS = { Origin: new URL(baseURL ?? 'http://127.0.0.1:18767').origin };
+  const cspOrConsoleErrors: string[] = [];
+  page.on('console', (message) => {
+    if (/Content Security|Refused to|Uncaught/.test(message.text())) {
+      cspOrConsoleErrors.push(message.text());
+    }
+  });
+  page.on('pageerror', (err) => cspOrConsoleErrors.push(err.message));
+
+  const initResp = await request.post('/__testing/assistant', {
+    headers: LOCAL_ORIGIN_HEADERS,
+    data: { mode: 'ok', reset: true },
+  });
+  expect(initResp.ok()).toBe(true);
+
+  await page.goto('/');
+  await page.getByRole('link', { name: 'AI assistant', exact: true }).click();
+  await expect(page).toHaveURL(/\/settings\/ai$/);
+  await expect(
+    page.getByRole('heading', { level: 1, name: /AI assistant settings/i }),
+  ).toBeVisible();
+
+  // Plain billing & free-tier training warning + OpenAI terms link are visible
+  await expect(page.getByText(/separate from a consumer ChatGPT subscription/i)).toBeVisible();
+  await expect(page.getByText(/free or promotional API tiers/i)).toBeVisible();
+  const termsLink = page.getByRole('link', { name: /Read OpenAI’s data-use terms/i });
+  await expect(termsLink).toHaveAttribute(
+    'href',
+    'https://developers.openai.com/api/docs/guides/your-data',
+  );
+  await expect(termsLink).toHaveAttribute('target', '_blank');
+  await expect(termsLink).toHaveAttribute('rel', 'noopener noreferrer');
+
+  // WCAG 2.1 AA across Paper, Dark, and High-contrast themes on initial view
+  for (const theme of ['paper', 'dark', 'high-contrast']) {
+    await page.getByLabel('Appearance').selectOption(theme);
+    const axe = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa', 'wcag21aa'])
+      .analyze();
+    expect(
+      axe.violations.map((v) => `${v.id}: ${v.description}`),
+      theme,
+    ).toEqual([]);
+  }
+  await page.getByLabel('Appearance').selectOption('system');
+
+  // 1. Save API key to Keychain: only last 4 chars shown, raw key never echoed, assistant remains OFF
+  await page.getByLabel('OpenAI API key', { exact: true }).fill(SYNTHETIC_BROWSER_KEY);
+  await page.getByRole('button', { name: 'Save key to Keychain' }).click();
+  await expect(page.getByRole('status')).toContainText(/ending in 7890/i);
+  await expect(page.getByText(/Key ready · Assistant is off/i)).toBeVisible();
+  await expect(page.locator('body')).not.toContainText(SYNTHETIC_BROWSER_KEY);
+
+  // 2. Separate recorded consent: turning on requires explicit acknowledgment
+  await page.getByLabel(/I want to turn on the optional in-app AI assistant/i).check();
+  await page.getByRole('button', { name: 'Turn assistant on' }).click();
+  await expect(page.getByRole('status')).toContainText(/AI assistant enabled/i);
+  await expect(page.getByRole('button', { name: 'Turn assistant off' })).toBeVisible();
+
+  // 3. Test connection outcomes via deterministic fake provider (zero network)
+  // 3a. Key rejected
+  expect(
+    (
+      await request.post('/__testing/assistant', {
+        headers: LOCAL_ORIGIN_HEADERS,
+        data: { mode: 'key_rejected' },
+      })
+    ).ok(),
+  ).toBe(true);
+  await page.getByRole('button', { name: 'Test connection' }).click();
+  await expect(page.getByRole('alert')).toContainText(/rejected this API key/i);
+  await expect(page.getByRole('heading', { level: 3, name: 'API key rejected' })).toBeVisible();
+
+  // 3b. Model unavailable: reports plainly, never substitutes automatically, offers Careful level
+  expect(
+    (
+      await request.post('/__testing/assistant', {
+        headers: LOCAL_ORIGIN_HEADERS,
+        data: { mode: 'model_unavailable' },
+      })
+    ).ok(),
+  ).toBe(true);
+  await page.getByRole('button', { name: 'Test connection' }).click();
+  await expect(page.getByRole('alert')).toContainText(/did not switch models automatically/i);
+  await expect(
+    page.getByRole('heading', { level: 3, name: 'Selected model unavailable' }),
+  ).toBeVisible();
+  const switchBtn = page.getByRole('button', { name: /Switch to Careful \(GPT-6\.2 Astra\)/i });
+  await expect(switchBtn).toBeVisible();
+  await switchBtn.click();
+  await expect(page.getByRole('status')).toContainText(
+    /Saved default level: Careful \(GPT-6\.2 Astra\)/i,
+  );
+
+  // 3c. Network unavailable
+  expect(
+    (
+      await request.post('/__testing/assistant', {
+        headers: LOCAL_ORIGIN_HEADERS,
+        data: { mode: 'network_unavailable' },
+      })
+    ).ok(),
+  ).toBe(true);
+  await page.getByRole('button', { name: 'Test connection' }).click();
+  await expect(page.getByRole('alert')).toContainText(/Could not reach OpenAI over the network/i);
+  await expect(page.getByRole('heading', { level: 3, name: 'Network unavailable' })).toBeVisible();
+
+  // 3d. Connection verified (non-billable)
+  expect(
+    (
+      await request.post('/__testing/assistant', {
+        headers: LOCAL_ORIGIN_HEADERS,
+        data: { mode: 'ok' },
+      })
+    ).ok(),
+  ).toBe(true);
+  await page.getByRole('button', { name: 'Test connection' }).click();
+  await expect(page.getByRole('status')).toContainText(/Connection verified/i);
+  await expect(
+    page.getByRole('heading', { level: 3, name: 'Connection verified (non-billable)' }),
+  ).toBeVisible();
+
+  // 4. Hidden-by-default Advanced custom model disclosure
+  const customSummary = page.getByText('Advanced: custom model identifier');
+  await expect(page.getByLabel('Custom model identifier', { exact: true })).toBeHidden();
+  await customSummary.click();
+  await page.getByLabel(/Use a custom model identifier instead/i).check();
+  await page.getByLabel('Custom model identifier', { exact: true }).fill('gpt-6-luna');
+  await page.getByLabel(/Use a conservative \$0\.50 per-request budget hold/i).check();
+  // Submitting without checking explicit hold confirmation fails cleanly
+  await page.getByRole('button', { name: 'Save model choice' }).click();
+  await expect(page.getByRole('alert')).toContainText(/Confirm that you accept/i);
+  // Checking explicit confirmation succeeds
+  await page.getByLabel(/I accept a conservative \$0\.50 per-request hold/i).check();
+  await page.getByRole('button', { name: 'Save model choice' }).click();
+  await expect(page.getByRole('status')).toContainText(/Saved custom model gpt-6-luna/i);
+
+  // Axe pass on populated/expanded state in all themes
+  for (const theme of ['paper', 'dark', 'high-contrast']) {
+    await page.getByLabel('Appearance').selectOption(theme);
+    const axe = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa', 'wcag21aa'])
+      .analyze();
+    expect(
+      axe.violations.map((v) => `${v.id}: ${v.description}`),
+      `${theme} expanded`,
+    ).toEqual([]);
+  }
+  await page.getByLabel('Appearance').selectOption('system');
+
+  // 5. Zoom reflow at 200%–300%+ (426px and 320px viewports): zero horizontal overflow
+  for (const width of [426, 320]) {
+    await page.setViewportSize({ width, height: 800 });
+    const overflow = await page.evaluate(
+      () => document.documentElement.scrollWidth > document.documentElement.clientWidth,
+    );
+    expect(overflow, `horizontal overflow at ${width}px`).toBe(false);
+  }
+  await page.setViewportSize({ width: 1280, height: 900 });
+
+  // 6. Print media hides interactive forms cleanly
+  await page.emulateMedia({ media: 'print' });
+  await expect(page.getByRole('button', { name: 'Test connection' })).toBeHidden();
+  await page.emulateMedia({ media: 'screen' });
+
+  // 7. Delete saved Keychain key and turn assistant off cleanly (restore fixture state)
+  await page.getByRole('button', { name: 'Delete saved Keychain key' }).click();
+  await expect(page.getByRole('status')).toContainText(/Removed the OpenAI API key/i);
+  await expect(page.getByLabel('OpenAI API key', { exact: true })).toBeFocused();
+
+  await page.getByRole('button', { name: 'Turn assistant off' }).click();
+  await expect(page.getByRole('status')).toContainText(/AI assistant turned off/i);
+
+  expect(cspOrConsoleErrors).toEqual([]);
+});

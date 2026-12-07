@@ -26,6 +26,7 @@ const navigation = [
   ['/focus', 'Research focuses'],
   ['/history', 'History'],
   ['/status', 'Library status'],
+  ['/settings/ai', 'AI assistant'],
 ] as const;
 
 export function Appearance() {
@@ -279,6 +280,10 @@ export const router = createBrowserRouter([
       },
       { path: '/history', lazy: admin('HistoryPage') },
       { path: '/status', lazy: admin('StatusPage') },
+      {
+        path: '/settings/ai',
+        lazy: async () => ({ Component: (await import('./pages/AiSettingsPage')).AiSettingsPage }),
+      },
       {
         path: '/evaluation',
         lazy: async () => ({ Component: (await import('./pages/EvaluationPage')).EvaluationPage }),

@@ -1,0 +1,218 @@
+"""Local-only web routes for the optional in-app AI assistant setup screen.
+
+Security invariants:
+- GET /settings/ai is strictly read-only: it never runs Test connection, never
+  sends network requests, and never mutates Keychain or config.json.
+- Every state-changing or network-capable route is POST and goes through the
+  shared localhost Host, Origin/Referer, body-size, and CSRF checks.
+- API keys are never returned in responses, error messages, or logs. Responses
+  return only key presence, active source, and last four characters.
+"""
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import HTTPException, Request
+from starlette.concurrency import run_in_threadpool
+
+from .assistant.keychain import KeychainError
+from .assistant.settings import (
+    assistant_settings_view,
+    configure_assistant_model,
+    delete_provider_key,
+    save_provider_key,
+    set_assistant_enabled,
+    test_assistant_connection,
+)
+
+ASSISTANT_KEY_ROUTES = frozenset({'ui_ai_save_key', 'ui_ai_delete_key'})
+ASSISTANT_POST_ROUTES = frozenset({
+    'ui_ai_save_key',
+    'ui_ai_delete_key',
+    'ui_ai_update_consent',
+    'ui_ai_update_model',
+    'ui_ai_test_connection',
+})
+
+
+def _parse_bool_flag(raw: str, *, field_label: str) -> bool:
+    cleaned = raw.strip().lower()
+    if cleaned in {'true', '1', 'on', 'yes'}:
+        return True
+    if cleaned in {'false', '0', 'off', 'no', ''}:
+        return False
+    raise HTTPException(400, f'Choose true or false for {field_label}.')
+
+
+_HTML_POST_RESPONSES: dict[int | str, dict[str, Any]] = {
+    400: {'content': {'text/html': {'schema': {'type': 'string'}}}, 'description': 'Invalid assistant settings input'},
+    403: {'content': {'text/html': {'schema': {'type': 'string'}}}, 'description': 'CSRF or origin check failed'},
+    413: {'content': {'text/html': {'schema': {'type': 'string'}}}, 'description': 'Request body too large'},
+    415: {'content': {'text/html': {'schema': {'type': 'string'}}}, 'description': 'Unsupported request content type'},
+}
+_HTML_KEY_POST_RESPONSES: dict[int | str, dict[str, Any]] = {
+    **_HTML_POST_RESPONSES,
+    503: {'content': {'text/html': {'schema': {'type': 'string'}}}, 'description': 'macOS Keychain unavailable or locked'},
+}
+
+
+def register_assistant_routes(app: Any, library: Any, page: Any, form: Any) -> None:
+    """Register AI assistant settings GET/POST routes before install_ui_routes."""
+
+    def render_page(
+        request: Request,
+        view: dict[str, Any],
+        *,
+        message: str = '',
+        error: str = '',
+        status_code: int = 200,
+    ) -> Any:
+        return page(
+            request,
+            'ai_settings.html',
+            status_code=status_code,
+            title='AI assistant settings',
+            nav='ai-settings',
+            **view,
+            message=message,
+            error=error,
+        )
+
+    @app.get('/settings/ai', name='ai_settings_page')
+    async def ai_settings_page(request: Request) -> Any:
+        try:
+            view = await run_in_threadpool(assistant_settings_view, library)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        return render_page(request, view)
+
+    @app.post('/settings/ai/key', name='ai_save_key', responses=_HTML_KEY_POST_RESPONSES)
+    async def ai_save_key(request: Request) -> Any:
+        data = await form(request)
+        provider = data.get('provider', 'openai').strip() or 'openai'
+        raw_key = data.get('api_key', '')
+        try:
+            view = await run_in_threadpool(save_provider_key, library, provider, raw_key)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        except KeychainError as exc:
+            raise HTTPException(503, str(exc)) from None
+        finally:
+            # Drop local references promptly; never log or echo raw_key.
+            raw_key = ''
+            data.pop('api_key', None)
+        cred = view['credential']
+        suffix = f' (ending in {cred["last_four"]})' if cred.get('last_four') else ''
+        if view['assistant']['enabled']:
+            notice = f'Saved your OpenAI API key to macOS Keychain{suffix}.'
+        else:
+            notice = (
+                f'Saved your OpenAI API key to macOS Keychain{suffix}. '
+                'The assistant is ready, and remains off until you turn it on below.'
+            )
+        return render_page(request, view, message=notice)
+
+    @app.post('/settings/ai/key/delete', name='ai_delete_key', responses=_HTML_KEY_POST_RESPONSES)
+    async def ai_delete_key(request: Request) -> Any:
+        data = await form(request)
+        provider = data.get('provider', 'openai').strip() or 'openai'
+        try:
+            view, removed = await run_in_threadpool(delete_provider_key, library, provider)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        except KeychainError as exc:
+            raise HTTPException(503, str(exc)) from None
+        cred = view['credential']
+        if not removed:
+            notice = 'No saved OpenAI API key was found in macOS Keychain.'
+        elif cred['present']:
+            notice = (
+                'Removed the OpenAI API key from macOS Keychain. '
+                f'Fallback credentials from {cred["active_source_label"]} are now active.'
+            )
+        else:
+            notice = 'Removed the OpenAI API key from macOS Keychain. No API key is currently active.'
+        return render_page(request, view, message=notice)
+
+    @app.post('/settings/ai/consent', name='ai_update_consent', responses=_HTML_POST_RESPONSES)
+    async def ai_update_consent(request: Request) -> Any:
+        data = await form(request)
+        raw_enabled = data.get('enabled', '').strip().lower()
+        if raw_enabled not in {'true', 'false'}:
+            raise HTTPException(400, 'Choose whether to turn the AI assistant on or off.')
+        enabled = raw_enabled == 'true'
+        evidence = data.get('consent_evidence', '').strip() or (
+            'Explicitly enabled in Reading Room AI assistant settings'
+            if enabled
+            else 'Explicitly disabled in Reading Room AI assistant settings'
+        )
+        if enabled:
+            acknowledged = _parse_bool_flag(
+                data.get('consent_acknowledged', ''),
+                field_label='assistant opt-in confirmation',
+            )
+            if not acknowledged:
+                raise HTTPException(
+                    400,
+                    'Check the confirmation box before turning the AI assistant on.',
+                )
+        try:
+            view = await run_in_threadpool(
+                set_assistant_enabled,
+                library,
+                enabled,
+                consent_evidence=evidence,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        notice = (
+            'AI assistant enabled. Your consent has been recorded.'
+            if enabled
+            else 'AI assistant turned off. No assistant requests can run while it is off.'
+        )
+        return render_page(request, view, message=notice)
+
+    @app.post('/settings/ai/model', name='ai_update_model', responses=_HTML_POST_RESPONSES)
+    async def ai_update_model(request: Request) -> Any:
+        data = await form(request)
+        provider = data.get('provider', '').strip() or None
+        default_level = data.get('default_level', '').strip() or None
+        use_custom = _parse_bool_flag(
+            data.get('use_custom_model', ''),
+            field_label='custom model option',
+        )
+        accept_hold = _parse_bool_flag(
+            data.get('accept_conservative_hold', ''),
+            field_label='conservative per-request hold confirmation',
+        )
+        try:
+            view = await run_in_threadpool(
+                configure_assistant_model,
+                library,
+                provider=provider,
+                default_level=default_level,
+                use_custom_model=use_custom,
+                custom_model_id=data.get('custom_model_id', ''),
+                custom_pricing_mode=data.get('custom_pricing_mode', ''),
+                custom_input_usd_per_million=data.get('custom_input_usd_per_million', ''),
+                custom_output_usd_per_million=data.get('custom_output_usd_per_million', ''),
+                accept_conservative_hold=accept_hold,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        active = view['active_model']
+        if active['is_custom']:
+            notice = f'Saved custom model {active["model_id"]}.'
+        else:
+            notice = f'Saved default level: {active["level_label"]} ({active["display_name"]}).'
+        return render_page(request, view, message=notice)
+
+    @app.post('/settings/ai/test', name='ai_test_connection', responses=_HTML_POST_RESPONSES)
+    async def ai_test_connection(request: Request) -> Any:
+        await form(request)
+        try:
+            view, result = await run_in_threadpool(test_assistant_connection, library)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        notice = result.message if result.ok else ''
+        return render_page(request, view, message=notice)

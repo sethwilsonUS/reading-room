@@ -13,9 +13,33 @@ Original EPUB/DOCX packages remain local. That does **not** mean all book conten
 
 External agent hosts (Antigravity, Codex, and Claude Code) are separate tools with their own data handling. In Agent CLI mode (`--agent-name` or `LIBRARY_AGENT_NAME`), Reading Room defaults to wholly local exact-text search, enforces Project AI policy (including `forbid_proofreading` and `forbid_all_ai` before reading local drafts), and caps excerpts from **Local only** sources (default 600 characters / 3 blocks, with continuation disabled). Local diff proofreading (`work-record record-proofread`, `reconcile-proofread`, `confirm-proofread`) stores byte-identical draft snapshots strictly in private `.library/work-records/_snapshots/` with zero external LLM, cloud, or MCP calls from Reading Room. Any permitted or bounded excerpt returned to a cloud-hosted agent—or draft text supplied directly to an external agent host outside Reading Room—still enters that agent host's context; the library cannot control what an external host does after receiving CLI output or local files.
 
-The application is a local service, not a cloud library account. Review the provider's current [API data controls](https://platform.openai.com/docs/guides/your-data) and the rights that apply to your own materials before enabling external processing.
+The application is a local service, not a cloud library account. Review OpenAI’s current [API data controls](https://developers.openai.com/api/docs/guides/your-data) and the rights that apply to your own materials before enabling external processing.
 
-**Planned in-app assistant (not yet available).** A future release adds an assistant inside the Reading Room that uses your own Claude, Gemini, or OpenAI API key, with its own explicitly accepted monthly budget ([ADR 0017](adr/0017-in-app-ai-assistant-byo-provider-keys.md)). The two AI lanes will then handle **Local only** sources differently ([ADR 0018](adr/0018-local-only-text-never-sent-by-reading-room.md)):
+## Optional in-app AI assistant setup
+
+The **AI assistant** settings page (`/settings/ai`, also linked from **Library status**) lets you prepare the optional in-app AI assistant using your own **OpenAI** API key ([ADR 0017](adr/0017-in-app-ai-assistant-byo-provider-keys.md)). In-app chat, the separate assistant monthly budget meter, and Anthropic Claude / Google Gemini adapters are planned follow-ups and are **not yet available**; finishing setup here verifies your key and records your preferences without spending money.
+
+- **Keychain storage and fallback:** On macOS, saving an API key stores one item per provider in your login Keychain (`com.reading-room.ai-provider`) without passing the key in process arguments. Afterward, the interface and APIs show only whether a key is present, which source is active, and the last four characters. Deleting a saved key removes the Keychain item. The existing `OPENAI_API_KEY`, `LIBRARY_OPENAI_ENV`, and `openai_env_file` paths remain supported as a power-user fallback only when no Keychain entry is stored (or on platforms without macOS Keychain); if macOS Keychain is locked or unreadable, Reading Room reports the error and does not automatically switch to a fallback credential. The settings page always states which source is active.
+- **Separate consent:** Saving or having an API key makes the assistant *ready*, not *allowed*. Turning the assistant on is a separate recorded choice, and turning it off immediately stops all assistant requests while keeping your saved key.
+- **API billing and data use:** API billing is pay-as-you-go and separate from a consumer ChatGPT subscription. Some AI providers use requests on free or promotional API tiers to train their models; OpenAI states that standard API traffic is not used to train models by default unless you opt in to share data, though abuse-monitoring logs may be retained. Review [OpenAI’s API data-use terms](https://developers.openai.com/api/docs/guides/your-data) before enabling the assistant.
+- **Curated levels and no silent substitution:** Reading Room ships a versioned curated model list (checked against [official OpenAI pricing](https://developers.openai.com/api/docs/pricing) on 2026-12-06) with confirmed tool-call and structured-output support:
+  - **Everyday** (`gpt-6.2-sol`, GPT-6.2 Sol): $2.00 / 1M input tokens, $10.00 / 1M output tokens.
+  - **Careful** (`gpt-6.2-astra`, GPT-6.2 Astra): $8.00 / 1M input tokens, $40.00 / 1M output tokens (about 4× the cost per message compared to Everyday).
+  - An optional **Advanced: custom model identifier** disclosure lets power users enter another model ID only after supplying input and output prices or explicitly accepting a conservative $0.50 per-request hold (enforced once the assistant budget ledger is added).
+  - If a configured model is unavailable or retired on your account, Reading Room reports that plainly and offers the other curated level—it never switches models automatically.
+- **Non-billable connection check:** Pressing **Test connection** (an explicit `POST` action protected by localhost Host, Origin, and CSRF checks) lists available models (`GET /v1/models`) without sending library text or incurring charges, and reports clear outcomes (verified, key rejected, model unavailable, or network unavailable).
+
+You can also inspect or manage non-secret assistant settings from the command line (API keys are never accepted as CLI arguments):
+
+```sh
+./bin/library assistant status --json
+./bin/library assistant model --level careful --json
+./bin/library assistant enable --json
+./bin/library assistant test --json
+./bin/library assistant disable --json
+```
+
+**Planned in-app chat and Local only handling (not yet available).** When in-app chat and proofreading arrive, the two AI lanes will handle **Local only** sources differently ([ADR 0018](adr/0018-local-only-text-never-sent-by-reading-room.md)):
 
 - **In-app assistant (planned):** the Reading Room itself will never send passage body wording retrieved from a **Local only** source—the assistant will receive only passage pointers (source, structural heading, and citation locator). Before an author-supplied message or draft leaves your computer, the local outgoing-text check will compare it against indexed **Local only** sources for quotations (withholding and restoring matched restricted quotations in drafts); this check covers indexed quotations only and cannot automatically detect unindexed copies or paraphrase.
 - **Agent CLI with an external agent host (current and continuing):** the bounded excerpts described above continue to be returned to your agent host, which may send them to its provider.
@@ -39,7 +63,7 @@ Changing a source from **Local only** to **External AI allowed** is less restric
 
 Use your own OpenAI API key. Reading Room checks `OPENAI_API_KEY`, then the file named by `LIBRARY_OPENAI_ENV`, then `openai_env_file` in the library's private configuration. See the [configuration reference](configuration.md#credentials) for safe file setup and precedence.
 
-The server needs access to that credential source. A macOS login service does not inherit your interactive shell exports; use the private credential-file reference for automatic startup. Never paste a key into an issue, screenshot, committed configuration, or browser UI.
+The server needs access to that credential source. A macOS login service does not inherit your interactive shell exports; use the private credential-file reference for automatic startup. For the optional in-app AI assistant, you can enter your OpenAI key directly on the local **AI assistant settings** screen (`/settings/ai`), which stores it in your macOS Keychain (never in `config.json`, logs, or process arguments) and displays only the last four characters afterward. Never paste a key into an issue, screenshot, committed configuration, or shared chat.
 
 ## Accept spending limits
 

@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "catalog_version": "2026-12-06.1",
+  "price_check_date": "2026-12-06",
+  "custom_model_default_hold_usd": "0.50",
+  "providers": {
+    "openai": {
+      "id": "openai",
+      "display_name": "OpenAI",
+      "api_base_url": "https://api.openai.com/v1",
+      "data_use_terms_url": "https://developers.openai.com/api/docs/guides/your-data",
+      "pricing_url": "https://developers.openai.com/api/docs/pricing",
+      "free_tier_training_warning": "Some AI providers use requests on free or promotional API tiers to train their models. OpenAI states that standard API requests are not used to train models by default unless you opt in to share data, though abuse-monitoring logs may be retained. Review OpenAI’s current data-use terms before sending notes or drafts.",
+      "billing_note": "API billing is pay-as-you-go and separate from a consumer ChatGPT subscription.",
+      "env_var": "OPENAI_API_KEY",
+      "env_file_var": "LIBRARY_OPENAI_ENV",
+      "config_env_file_key": "openai_env_file",
+      "levels": {
+        "everyday": {
+          "level": "everyday",
+          "label": "Everyday",
+          "description": "Fast, lower-cost model for daily research questions and library tool lookups.",
+          "model_id": "gpt-6.2-sol",
+          "display_name": "GPT-6.2 Sol",
+          "input_usd_per_million": "2.00",
+          "output_usd_per_million": "10.00",
+          "cached_input_usd_per_million": "0.10",
+          "long_context_threshold_tokens": 272000,
+          "long_context_input_multiplier": "2",
+          "long_context_output_multiplier": "1.5",
+          "context_window_tokens": 1050000,
+          "default_max_output_tokens": 4096,
+          "max_output_tokens": 128000,
+          "tool_support_confirmed": true,
+          "structured_output_confirmed": true,
+          "price_check_date": "2026-12-06"
+        },
+        "careful": {
+          "level": "careful",
+          "label": "Careful",
+          "description": "Strongest reasoning model for complex multi-source analysis and careful proofreading.",
+          "model_id": "gpt-6.2-astra",
+          "display_name": "GPT-6.2 Astra",
+          "input_usd_per_million": "8.00",
+          "output_usd_per_million": "40.00",
+          "cached_input_usd_per_million": "0.40",
+          "long_context_threshold_tokens": 272000,
+          "long_context_input_multiplier": "2",
+          "long_context_output_multiplier": "1.5",
+          "context_window_tokens": 1050000,
+          "default_max_output_tokens": 8192,
+          "max_output_tokens": 128000,
+          "tool_support_confirmed": true,
+          "structured_output_confirmed": true,
+          "price_check_date": "2026-12-06"
+        }
+      }
+    }
+  }
+}
