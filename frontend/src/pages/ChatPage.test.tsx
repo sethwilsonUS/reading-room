@@ -744,4 +744,303 @@ describe('ChatPage', () => {
       expect(deleteCalls).toEqual([{ confirmed: true }]);
     });
   });
+
+  it('guards first send synchronously, prevents navigate reload race, reuses request_id on ambiguous failure, invalidates outgoing prompt on edit, and shows additional_sources', async () => {
+    const emptyWs = makeWorkspace({ chats: [], active_chat: null });
+    const createdChat = makeChatDetail({
+      id: CHAT_ID_1,
+      title: 'New private chat',
+      turn_count: 0,
+      turns: [],
+    });
+    const completedChat = makeChatDetail({
+      id: CHAT_ID_1,
+      title: 'Retried cleanly',
+      turn_count: 2,
+      turns: [
+        makeTurn({
+          id: 'turn_retry_1',
+          turn_index: 1,
+          role: 'user',
+          content: 'Verify retry idempotency.',
+        }),
+        makeTurn({
+          id: 'turn_retry_2',
+          turn_index: 2,
+          role: 'assistant',
+          content: 'Recovered reply on same request_id.',
+          finish_reason: 'stop',
+        }),
+      ],
+    });
+
+    let resolveCreate: ((res: Response) => void) | null = null;
+    let createCalls = 0;
+    let detailGetCalls = 0;
+    const sentBodies: Record<string, unknown>[] = [];
+    let sendAttempt = 0;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url === '/api/ui/bootstrap') return jsonResponse({ csrf: 'a'.repeat(64) });
+      if (url === '/api/chat' && method === 'GET') return jsonResponse(emptyWs);
+      if (url === '/api/chat' && method === 'POST') {
+        createCalls += 1;
+        return new Promise<Response>((resolve) => {
+          resolveCreate = resolve;
+        });
+      }
+      if (url === `/api/chat/${CHAT_ID_1}` && method === 'GET') {
+        detailGetCalls += 1;
+        return jsonResponse(createdChat);
+      }
+      if (url === `/api/chat/${CHAT_ID_1}/messages` && method === 'POST') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        sentBodies.push(body);
+        sendAttempt += 1;
+        if (sendAttempt === 1) {
+          // Return outgoing prompt with additional_sources to verify #12 & #11 & no navigate reload wipe!
+          return jsonResponse({
+            status: 'outgoing_check_required',
+            allow_send_anyway: false,
+            request_id: body.request_id,
+            outgoing_check: {
+              check_id: 'ogc_multi',
+              match_count: 1,
+              matches: [
+                {
+                  match_id: 'm_1',
+                  number: 1,
+                  placeholder: '[Quotation 1, kept on this computer]',
+                  match_kind: 'exact',
+                  matched_word_count: 10,
+                  similarity: 1.0,
+                  alterations_tolerated: [],
+                  source: {
+                    work_id: 'w_1',
+                    work_title: 'Primary Canal Study',
+                    author: 'Nora Vance',
+                    editors: '',
+                    contributor_role: 'author',
+                    section_id: 'sec_1',
+                    section_title: 'Ch 1',
+                    passage_id: 'p_1',
+                    ai_permission: 'local_only',
+                    permission_origin: 'institutional_license',
+                    permission_reason: 'Licensed',
+                  },
+                  locator: {
+                    rung: 'page',
+                    display: 'p. 14',
+                    value: '14',
+                    origin: 'witness',
+                    origin_label: 'page witness',
+                    uses_page_witness: true,
+                    verified: true,
+                  },
+                  additional_sources: [
+                    {
+                      source: {
+                        work_id: 'w_2',
+                        work_title: 'Second Canal Anthology',
+                        author: 'Clara Reed',
+                        editors: '',
+                        contributor_role: 'author',
+                        section_id: 'sec_2',
+                        section_title: 'Essay 2',
+                        passage_id: 'p_2',
+                        ai_permission: 'local_only',
+                        permission_origin: 'institutional_license',
+                        permission_reason: 'Licensed',
+                      },
+                      locator: {
+                        rung: 'page',
+                        display: 'p. 88',
+                        value: '88',
+                        origin: 'witness',
+                        origin_label: 'page witness',
+                        uses_page_witness: true,
+                        verified: true,
+                      },
+                      span_start: 0,
+                      span_end: 20,
+                    },
+                  ],
+                  span: {
+                    start: 0,
+                    end: 20,
+                    length: 20,
+                    area: 'text',
+                    paragraph_index: 0,
+                    note_id: null,
+                    draft_location: 'Message',
+                    segment_start: 0,
+                    segment_end: 20,
+                    matched_text: 'Velvet lanterns drift',
+                    matched_text_sha256: 'b'.repeat(64),
+                  },
+                },
+              ],
+              allowed_decisions: ['withhold', 'remove'],
+              allow_send_anyway: false,
+              scope_note: 'Covers indexed Local only sources only.',
+              coverage: {
+                local_only_work_count: 2,
+                indexed_local_only_work_count: 2,
+                unindexed_local_only_work_count: 0,
+                index_available: true,
+                scope_note: 'Covers indexed Local only sources only.',
+              },
+            },
+            chat: null,
+            user_turn: null,
+            assistant_turn: null,
+            budget: null,
+            settlement: null,
+            message: 'Review matched Local only text before sending.',
+          });
+        }
+        if (sendAttempt === 2) {
+          throw new TypeError('Simulated network drop after server commit');
+        }
+        return jsonResponse({
+          status: 'completed',
+          allow_send_anyway: false,
+          outgoing_check: null,
+          request_id: body.request_id,
+          chat: completedChat,
+          user_turn: completedChat.turns[0],
+          assistant_turn: completedChat.turns[1],
+          budget: makeBudget(),
+          settlement: null,
+          message: 'Assistant replied.',
+        });
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const user = userEvent.setup();
+    renderChat('/chat');
+    await screen.findByText(/No saved private chats yet/i);
+
+    const textarea = screen.getByLabelText('Message');
+    await user.type(textarea, 'Velvet lanterns drift');
+
+    // Trigger rapid double submission before apiCreatePrivateChat resolves!
+    const sendBtn = screen.getByRole('button', { name: 'Send' });
+    fireEvent.click(sendBtn);
+    fireEvent.click(sendBtn);
+    await waitFor(() => expect(createCalls).toBe(1));
+    expect(createCalls).toBe(1);
+
+    resolveCreate!(jsonResponse(createdChat));
+
+    // Outgoing prompt MUST survive navigate('/chat/...') without a redundant GET reload wiping it,
+    // and MUST render BOTH primary and additional_sources!
+    await screen.findByText(/Primary Canal Study/i);
+    expect(
+      screen.getByText(/Also matched: Second Canal Anthology — Clara Reed · p\. 88/i),
+    ).toBeInTheDocument();
+    expect(detailGetCalls).toBe(0);
+
+    // Editing the draft while outgoing prompt is open MUST invalidate the stale prompt (#11).
+    await user.clear(textarea);
+    await user.type(textarea, 'Verify retry idempotency.');
+    expect(screen.queryByText(/Primary Canal Study/i)).not.toBeInTheDocument();
+
+    // Ambiguous network failure retains request_id so retrying the unchanged draft sends the exact same request_id (#5).
+    await user.click(screen.getByRole('button', { name: 'Send' }));
+    await screen.findByText(/Simulated network drop/i);
+    const failedReqId = sentBodies[1].request_id;
+    expect(typeof failedReqId).toBe('string');
+
+    await user.click(screen.getByRole('button', { name: 'Send' }));
+    await screen.findByText('Recovered reply on same request_id.');
+    expect(sentBodies[2].request_id).toBe(failedReqId);
+  });
+
+  it('disables composer while switching chats and ignores stale refreshes from previous chat', async () => {
+    const chatA = makeChatDetail({
+      id: CHAT_ID_1,
+      title: 'Chat Alpha',
+      turns: [
+        makeTurn({ id: 'turn_a1', turn_index: 1, role: 'user', content: 'Alpha question' }),
+        makeTurn({ id: 'turn_a2', turn_index: 2, role: 'assistant', content: 'Alpha answer' }),
+      ],
+    });
+    const chatB = makeChatDetail({
+      id: CHAT_ID_2,
+      title: 'Chat Beta',
+      turns: [
+        makeTurn({ id: 'turn_b1', turn_index: 1, role: 'user', content: 'Beta question' }),
+        makeTurn({ id: 'turn_b2', turn_index: 2, role: 'assistant', content: 'Beta answer' }),
+      ],
+    });
+    const ws = makeWorkspace({
+      chats: [
+        {
+          id: CHAT_ID_1,
+          home_kind: 'private',
+          title: 'Chat Alpha',
+          title_custom: true,
+          level: 'everyday',
+          level_label: 'Everyday',
+          turn_count: 2,
+          belongs_to_work_record: false,
+          deletable: true,
+          created_at: '2026-12-07T15:14:00+00:00',
+          updated_at: '2026-12-07T15:15:00+00:00',
+        },
+        {
+          id: CHAT_ID_2,
+          home_kind: 'private',
+          title: 'Chat Beta',
+          title_custom: true,
+          level: 'everyday',
+          level_label: 'Everyday',
+          turn_count: 2,
+          belongs_to_work_record: false,
+          deletable: true,
+          created_at: '2026-12-07T15:10:00+00:00',
+          updated_at: '2026-12-07T15:12:00+00:00',
+        },
+      ],
+      active_chat: chatA,
+    });
+
+    let resolveChatB: ((res: Response) => void) | null = null;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/api/ui/bootstrap') return jsonResponse({ csrf: 'a'.repeat(64) });
+      if (url === '/api/chat') return jsonResponse(ws);
+      if (url === `/api/chat/${CHAT_ID_1}`) return jsonResponse(chatA);
+      if (url === `/api/chat/${CHAT_ID_2}`) {
+        return new Promise<Response>((resolve) => {
+          resolveChatB = resolve;
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const user = userEvent.setup();
+    renderChat(`/chat/${CHAT_ID_1}`);
+    await screen.findByText('Alpha answer');
+    await user.type(screen.getByLabelText('Message'), 'Draft text');
+    expect(screen.getByRole('button', { name: 'Send' })).toBeEnabled();
+
+    // Switch to Chat Beta while its GET is still pending -> composer & Send MUST disable immediately!
+    await user.click(screen.getByRole('link', { name: /Chat Beta/i }));
+    await waitFor(() => {
+      expect(screen.getByLabelText('Message')).toBeDisabled();
+      expect(screen.getByRole('button', { name: 'Send' })).toBeDisabled();
+    });
+
+    resolveChatB!(jsonResponse(chatB));
+    await screen.findByText('Beta answer');
+    expect(screen.getByLabelText('Message')).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Send' })).toBeEnabled();
+  });
 });

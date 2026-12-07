@@ -11,9 +11,15 @@ import threading
 from typing import Any
 
 from fastapi.testclient import TestClient
+import httpx
 import pytest
 
 from book_library import ai_permissions, storage_maintenance
+from book_library.assistant import chat as chat_module
+from book_library.assistant.claude_adapter import ClaudeAdapter
+from book_library.assistant.gemini_adapter import GeminiAdapter
+from book_library.assistant.openai_adapter import OpenAIAdapter
+from book_library.budget import paid_requests_allowed
 from book_library.assistant import (
     ASSISTANT_COSTS_FILENAME,
     BASE_INSTRUCTIONS_DOC_PATH,
@@ -25,6 +31,7 @@ from book_library.assistant import (
     AssistantBudgetExceededError,
     AssistantBudgetRequiredError,
     AssistantDisabledError,
+    ChatMessage,
     ChatRequestCancelledError,
     CompletionRequest,
     CompletionResponse,
@@ -847,3 +854,423 @@ def test_private_chat_works_across_openai_claude_and_gemini_providers(tmp_path: 
         ('gemini', 'gemini-4-hydrogen', 'everyday'),
     ]
     assert AssistantBudget(lib.state).meter()['requests'] == 3
+
+
+def test_history_rechecked_when_source_becomes_local_only_and_placeholders_stay_unique(
+    tmp_path: Path,
+) -> None:
+    lib, provider, _ = _build_synthetic_library(tmp_path)
+    _enable_assistant(lib, monthly_usd='25')
+    chat = create_private_chat(lib)
+
+    # Turn 1 quotes an External AI allowed source cleanly (no outgoing prompt).
+    turn1_msg = f'Compare this imagery: "{EXTERNAL_QUOTE}"'
+    res1 = send_private_chat_message(lib, chat['id'], turn1_msg)
+    assert res1['status'] == 'completed'
+    assert EXTERNAL_QUOTE in res1['user_turn']['content']
+
+    # Now reclassify that source to Local only before Turn 2!
+    ext_work = next(b for b in lib.books() if b['title'] == 'Stone Terrace Sketches')
+    lib.set_ai_permission(
+        ext_work['id'],
+        permission='local_only',
+        origin='user_choice',
+        reason='Switched to Local only after turn 1',
+    )
+
+    # Turn 2 sends an unrelated message -> history re-check MUST catch Turn 1 and prompt!
+    calls_before = len(provider.calls)
+    res2_prompt = send_private_chat_message(lib, chat['id'], 'Summarize our discussion.')
+    assert res2_prompt['status'] == 'outgoing_check_required'
+    assert res2_prompt['allow_send_anyway'] is False
+    assert res2_prompt['outgoing_check']['match_count'] == 1
+    assert res2_prompt['outgoing_check']['matches'][0]['match_id'].startswith('hist_0_')
+    assert len(provider.calls) == calls_before
+
+    # Confirm withhold -> outbound history uses [Quotation 1, ...], local Turn 1 stays intact.
+    res2_sent = send_private_chat_message(
+        lib,
+        chat['id'],
+        'Summarize our discussion.',
+        outgoing_decision='withhold',
+    )
+    assert res2_sent['status'] == 'completed'
+    sent_turn2_msgs = [m.content for m in provider.received_requests[-1].messages]
+    assert all(EXTERNAL_QUOTE not in txt for txt in sent_turn2_msgs)
+    assert any('[Quotation 1, kept on this computer]' in txt for txt in sent_turn2_msgs)
+
+    # Turn 3 withholds a DIFFERENT Local only quote -> gets conversation-unique [Quotation 2, ...],
+    # preserves local user wording on Withhold, and restores BOTH [Quotation 1] and [Quotation 2] accurately!
+    provider.queue_response(
+        CompletionResponse(
+            provider='openai',
+            model='gpt-6.2-sol',
+            requested_model='gpt-6.2-sol',
+            text='Link [Quotation 1, kept on this computer] with [Quotation 2, kept on this computer].',
+            finish_reason='stop',
+            usage=TokenUsage(input_tokens=110, output_tokens=30, total_tokens=140),
+        )
+    )
+    turn3_msg = f'Now consider "{LOCAL_ONLY_QUOTE}" alongside the earlier quote.'
+    res3 = send_private_chat_message(lib, chat['id'], turn3_msg, outgoing_decision='withhold')
+    assert res3['status'] == 'completed'
+    sent_turn3_msgs = [m.content for m in provider.received_requests[-1].messages]
+    assert all(LOCAL_ONLY_QUOTE not in txt for txt in sent_turn3_msgs)
+    assert all(EXTERNAL_QUOTE not in txt for txt in sent_turn3_msgs)
+    assert any('[Quotation 2, kept on this computer]' in txt for txt in sent_turn3_msgs)
+    # Local user turn preserves withheld wording verbatim (whereas Remove omits it).
+    assert LOCAL_ONLY_QUOTE in res3['user_turn']['content']
+    # Assistant local display restores BOTH placeholders to their distinct original quotes!
+    assert EXTERNAL_QUOTE in res3['assistant_turn']['content']
+    assert LOCAL_ONLY_QUOTE in res3['assistant_turn']['content']
+    assert res3['assistant_turn']['has_restored_withheld'] is True
+
+    # Turn 1 local transcript remained intact despite provider_content sanitization.
+    loaded = get_private_chat(lib, chat['id'])
+    assert EXTERNAL_QUOTE in loaded['turns'][0]['content']
+
+    # Turn 4 choosing Remove omits matched text from local user turn as well as provider text.
+    turn4_msg = f'Focus on the ending without "{LOCAL_ONLY_QUOTE}" please.'
+    res4 = send_private_chat_message(lib, chat['id'], turn4_msg, outgoing_decision='remove')
+    assert res4['status'] == 'completed'
+    assert LOCAL_ONLY_QUOTE not in res4['user_turn']['content']
+    assert 'Focus on the ending' in res4['user_turn']['content']
+
+
+def test_stop_during_preflight_cancels_before_reservation_and_provider(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lib, provider, _ = _build_synthetic_library(tmp_path)
+    _enable_assistant(lib)
+    chat = create_private_chat(lib)
+    req_id = 'chat_req_stop_preflight'
+
+    entered_check = threading.Event()
+    release_check = threading.Event()
+    from book_library import outgoing_check as og_mod
+
+    orig_check = og_mod.check_outgoing_text
+
+    def _slow_check(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        entered_check.set()
+        release_check.wait(timeout=5.0)
+        return orig_check(*args, **kwargs)
+
+    monkeypatch.setattr(og_mod, 'check_outgoing_text', _slow_check)
+    result_box: dict[str, Any] = {}
+
+    def _run() -> None:
+        result_box['outcome'] = send_private_chat_message(
+            lib,
+            chat['id'],
+            'Stop me during preflight.',
+            request_id=req_id,
+        )
+
+    worker = threading.Thread(target=_run)
+    worker.start()
+    assert entered_check.wait(timeout=5.0)
+    # Active request MUST already be registered during preflight!
+    cancel_res = cancel_chat_request(chat['id'], req_id)
+    assert cancel_res['found'] is True
+    assert cancel_res['cancelled'] is True
+    release_check.set()
+    worker.join(timeout=5.0)
+    assert not worker.is_alive()
+
+    outcome = result_box['outcome']
+    assert outcome['status'] == 'stopped'
+    assert outcome['assistant_turn'] is None
+    assert provider.calls == []
+    assert AssistantBudget(lib.state).spent_or_reserved() == Decimal('0')
+    assert chat['id'] not in chat_module._ACTIVE_BY_CHAT
+
+
+def test_streaming_endpoint_preserves_paid_requests_disabled_contextvar(tmp_path: Path) -> None:
+    lib, provider, _ = _build_synthetic_library(tmp_path)
+    _enable_assistant(lib)
+    app = create_app(lib, enable_intake_worker=False)
+    client, headers = _csrf_client(app)
+    chat_id = client.post('/api/chat', headers=headers, json={}).json()['id']
+
+    with paid_requests_allowed(False):
+        resp = client.post(
+            f'/api/chat/{chat_id}/messages/stream',
+            headers=headers,
+            json={'message': 'Must be blocked under no-paid context'},
+        )
+    assert resp.status_code == 200
+    events = [json.loads(line) for line in resp.text.splitlines() if line.strip()]
+    error_events = [ev for ev in events if ev.get('type') == 'error']
+    assert len(error_events) == 1
+    assert error_events[0]['code'] == 'paid_requests_disabled'
+    assert error_events[0]['status_code'] == 409
+    assert provider.calls == []
+    assert AssistantBudget(lib.state).spent_or_reserved() == Decimal('0')
+
+
+def test_busy_ownership_held_until_persist_commits_and_level_not_overwritten(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lib, provider, _ = _build_synthetic_library(tmp_path)
+    _enable_assistant(lib)
+    chat = create_private_chat(lib, level='everyday')
+
+    entered_persist = threading.Event()
+    release_persist = threading.Event()
+    orig_persist = chat_module._persist_exchange
+
+    def _holding_persist(*args: Any, **kwargs: Any) -> Any:
+        entered_persist.set()
+        release_persist.wait(timeout=5.0)
+        return orig_persist(*args, **kwargs)
+
+    monkeypatch.setattr(chat_module, '_persist_exchange', _holding_persist)
+    result_box: dict[str, Any] = {}
+
+    def _run() -> None:
+        result_box['outcome'] = send_private_chat_message(
+            lib,
+            chat['id'],
+            'Hold inside persist after budget settlement.',
+        )
+
+    worker = threading.Thread(target=_run)
+    worker.start()
+    assert entered_persist.wait(timeout=5.0)
+
+    # Budget is already settled, yet chat MUST still be busy until _persist_exchange commits!
+    with pytest.raises(PrivateChatConflictError):
+        delete_private_chat(lib, chat['id'], confirmed=True)
+    with pytest.raises(PrivateChatConflictError):
+        send_private_chat_message(lib, chat['id'], 'Concurrent turn should conflict')
+
+    # Switching chat level concurrently MUST NOT be overwritten when earlier Everyday turn commits!
+    set_private_chat_level(lib, chat['id'], 'careful')
+
+    release_persist.set()
+    worker.join(timeout=5.0)
+    assert not worker.is_alive()
+
+    outcome = result_box['outcome']
+    assert outcome['status'] == 'completed'
+    assert outcome['assistant_turn']['level'] == 'everyday'
+    reloaded = get_private_chat(lib, chat['id'])
+    assert reloaded['level'] == 'careful'
+
+
+def test_idempotent_replay_preserves_stopped_status(tmp_path: Path) -> None:
+    lib, _, _ = _build_synthetic_library(tmp_path)
+    _enable_assistant(lib)
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    class _SlowAdapter(_RecordingFakeProvider):
+        def complete(self, request: CompletionRequest, *, api_key: str) -> CompletionResponse:
+            entered.set()
+            release.wait(timeout=5.0)
+            return super().complete(request, api_key=api_key)
+
+    slow = _SlowAdapter(available_models={'gpt-6.2-sol'})
+    lib._assistant_adapters = {'openai': slow}
+    chat = create_private_chat(lib)
+    req_id = 'chat_req_stopped_replay'
+    box: dict[str, Any] = {}
+
+    def _run() -> None:
+        box['first'] = send_private_chat_message(lib, chat['id'], 'Stop then replay', request_id=req_id)
+
+    t = threading.Thread(target=_run)
+    t.start()
+    assert entered.wait(timeout=5.0)
+    cancel_chat_request(chat['id'], req_id)
+    t.join(timeout=5.0)
+    release.set()
+    assert box['first']['status'] == 'stopped'
+
+    # Replaying the exact same request_id MUST preserve stopped status (never flip to completed/done)!
+    replayed_events = list(
+        stream_private_chat_message(lib, chat['id'], 'Stop then replay', request_id=req_id, stream=True)
+    )
+    assert len(replayed_events) == 1
+    assert replayed_events[0]['type'] == 'stopped'
+    assert replayed_events[0]['replayed'] is True
+    assert replayed_events[0]['assistant_turn']['status'] == 'stopped'
+
+    replayed_sync = send_private_chat_message(lib, chat['id'], 'Stop then replay', request_id=req_id)
+    assert replayed_sync['status'] == 'stopped'
+    assert replayed_sync['assistant_turn']['status'] == 'stopped'
+
+
+def test_overlapping_local_only_additional_sources_preserved(tmp_path: Path) -> None:
+    lib, _, _ = _build_synthetic_library(tmp_path)
+    _enable_assistant(lib)
+    # Add a second Local only book containing the exact same quotation.
+    second_doc = docx(
+        lib.root / 'Second Canal' / 'Anthology.docx',
+        [
+            ('Heading1', 'Publication'),
+            'Second Canal Anthology',
+            'Clara Reed',
+            'Harbor Press, 2026',
+            ('Heading1', 'Second Essay'),
+            f'Reprint note: {LOCAL_ONLY_QUOTE}',
+        ],
+    )
+    catalog_path = lib.root / '.catalog' / 'library.json'
+    catalog_data = json.loads(catalog_path.read_text(encoding='utf-8'))
+    catalog_data['books'].append(
+        {
+            'title': 'Second Canal Anthology',
+            'author': 'Clara Reed',
+            'folder': str(second_doc.parent),
+            'files': [{'path': str(second_doc), 'name': second_doc.name, 'format': 'docx'}],
+        }
+    )
+    catalog_path.write_text(json.dumps(catalog_data), encoding='utf-8')
+    lib.sync(semantic=False)
+    second_work = next(b for b in lib.books() if b['title'] == 'Second Canal Anthology')
+    lib.set_ai_permission(
+        second_work['id'],
+        permission='local_only',
+        origin='institutional_license',
+        reason='Second licensed anthology',
+    )
+
+    chat = create_private_chat(lib)
+    msg = f'Examine this shared quote: "{LOCAL_ONLY_QUOTE}"'
+    prompted = send_private_chat_message(lib, chat['id'], msg)
+    assert prompted['status'] == 'outgoing_check_required'
+    match0 = prompted['outgoing_check']['matches'][0]
+    all_prompt_titles = {match0['source']['work_title']} | {
+        extra['source']['work_title'] for extra in match0.get('additional_sources', [])
+    }
+    assert all_prompt_titles == {'Northern Canal Chronicles', 'Second Canal Anthology'}
+
+    sent = send_private_chat_message(lib, chat['id'], msg, outgoing_decision='withhold')
+    assert sent['status'] == 'completed'
+    audit_titles = {s['work_title'] for s in sent['user_turn']['outgoing_check']['sources']}
+    assert audit_titles == {'Northern Canal Chronicles', 'Second Canal Anthology'}
+
+
+def test_real_sse_stream_complete_across_openai_claude_and_gemini_and_cancellation(
+    tmp_path: Path,
+) -> None:
+    lib, _, _ = _build_synthetic_library(tmp_path)
+    _enable_assistant(lib, monthly_usd='25')
+
+    # 1. OpenAI Responses API SSE fixture
+    openai_sse = (
+        'event: response.created\n'
+        'data: {"type":"response.created","response":{"model":"gpt-6.2-sol-2026-12"}}\n\n'
+        'event: response.output_text.delta\n'
+        'data: {"type":"response.output_text.delta","delta":"OpenAI live "}\n\n'
+        'event: response.output_text.delta\n'
+        'data: {"type":"response.output_text.delta","delta":"SSE reply."}\n\n'
+        'event: response.completed\n'
+        'data: {"type":"response.completed","response":{"model":"gpt-6.2-sol-2026-12","status":"completed",'
+        '"usage":{"input_tokens":50,"output_tokens":20,"total_tokens":70,"input_tokens_details":{"cached_tokens":0},'
+        '"output_tokens_details":{"reasoning_tokens":0}}}}\n\n'
+    ).encode('utf-8')
+    openai_adapter = OpenAIAdapter(
+        transport=httpx.MockTransport(
+            lambda req: httpx.Response(200, headers={'content-type': 'text/event-stream'}, content=openai_sse)
+        )
+    )
+    oai_deltas: list[str] = []
+    oai_resp = openai_adapter.stream_complete(
+        CompletionRequest(model='gpt-6.2-sol', messages=(ChatMessage(role='user', content='Hi'),)),
+        api_key='synthetic-oai-key',
+        on_delta=oai_deltas.append,
+    )
+    assert oai_deltas == ['OpenAI live ', 'SSE reply.']
+    assert oai_resp.text == 'OpenAI live SSE reply.'
+    assert oai_resp.usage.complete is True
+    assert oai_resp.usage.input_tokens == 50 and oai_resp.usage.output_tokens == 20
+
+    # 2. Claude Messages API SSE fixture (including message_start + message_delta usage merge)
+    claude_sse = (
+        'event: message_start\n'
+        'data: {"type":"message_start","message":{"model":"claude-sonnet-5-5-20261001",'
+        '"usage":{"input_tokens":60,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}\n\n'
+        'event: content_block_delta\n'
+        'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Claude live "}}\n\n'
+        'event: content_block_delta\n'
+        'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"SSE reply."}}\n\n'
+        'event: message_delta\n'
+        'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":25}}\n\n'
+        'event: message_stop\n'
+        'data: {"type":"message_stop"}\n\n'
+    ).encode('utf-8')
+    claude_adapter = ClaudeAdapter(
+        transport=httpx.MockTransport(
+            lambda req: httpx.Response(200, headers={'content-type': 'text/event-stream'}, content=claude_sse)
+        )
+    )
+    claude_deltas: list[str] = []
+    claude_resp = claude_adapter.stream_complete(
+        CompletionRequest(model='claude-sonnet-5-5', messages=(ChatMessage(role='user', content='Hi'),)),
+        api_key='synthetic-claude-key',
+        on_delta=claude_deltas.append,
+    )
+    assert claude_deltas == ['Claude live ', 'SSE reply.']
+    assert claude_resp.text == 'Claude live SSE reply.'
+    assert claude_resp.usage.complete is True
+    assert claude_resp.usage.input_tokens == 60 and claude_resp.usage.output_tokens == 25
+
+    # 3. Gemini streamGenerateContent?alt=sse fixture
+    gemini_sse = (
+        'data: {"modelVersion":"gemini-4-hydrogen-001","candidates":[{"content":{"parts":[{"text":"Gemini live "}]}}]}\n\n'
+        'data: {"modelVersion":"gemini-4-hydrogen-001","candidates":[{"content":{"parts":[{"text":"SSE reply."}]},"finishReason":"STOP"}],'
+        '"usageMetadata":{"promptTokenCount":40,"candidatesTokenCount":15,"totalTokenCount":55}}\n\n'
+    ).encode('utf-8')
+    gemini_adapter = GeminiAdapter(
+        transport=httpx.MockTransport(
+            lambda req: httpx.Response(200, headers={'content-type': 'text/event-stream'}, content=gemini_sse)
+        )
+    )
+    gemini_deltas: list[str] = []
+    gemini_resp = gemini_adapter.stream_complete(
+        CompletionRequest(model='gemini-4-hydrogen', messages=(ChatMessage(role='user', content='Hi'),)),
+        api_key='synthetic-gemini-key',
+        on_delta=gemini_deltas.append,
+    )
+    assert gemini_deltas == ['Gemini live ', 'SSE reply.']
+    assert gemini_resp.text == 'Gemini live SSE reply.'
+    assert gemini_resp.usage.complete is True
+    assert gemini_resp.usage.input_tokens == 40 and gemini_resp.usage.output_tokens == 15
+
+    # 4. Mid-stream cancel_event on OpenAI SSE raises ChatRequestCancelledError with partial text
+    #    and settles honestly as conservative hold through stream_private_chat_message!
+    cancel_evt = threading.Event()
+    hook_called = [False]
+
+    def _cancelling_delta(chunk: str) -> None:
+        if chunk == 'OpenAI live ':
+            cancel_evt.set()
+
+    with pytest.raises(ChatRequestCancelledError) as exc_info:
+        openai_adapter.stream_complete(
+            CompletionRequest(model='gpt-6.2-sol', messages=(ChatMessage(role='user', content='Hi'),)),
+            api_key='synthetic-oai-key',
+            on_delta=_cancelling_delta,
+            cancel_event=cancel_evt,
+            register_close_hook=lambda fn: hook_called.__setitem__(0, callable(fn)),
+        )
+    assert hook_called[0] is True
+    assert exc_info.value.dispatched is True
+    assert exc_info.value.partial_text == 'OpenAI live '
+    assert exc_info.value.usage is None
+
+    # End-to-end streaming via real OpenAIAdapter + MockTransport settles actual usage!
+    lib._assistant_adapters = {'openai': openai_adapter}
+    chat = create_private_chat(lib)
+    events = list(stream_private_chat_message(lib, chat['id'], 'Stream over real SSE adapter', stream=True))
+    deltas = [ev['text'] for ev in events if ev.get('type') == 'delta']
+    assert deltas == ['OpenAI live ', 'SSE reply.']
+    done_ev = next(ev for ev in events if ev.get('type') == 'done')
+    assert done_ev['assistant_turn']['content'] == 'OpenAI live SSE reply.'
+    assert done_ev['assistant_turn']['cost_basis'] == 'actual'

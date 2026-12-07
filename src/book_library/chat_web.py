@@ -11,6 +11,7 @@ Security invariants:
 from __future__ import annotations
 
 import asyncio
+import contextvars
 from copy import deepcopy
 import hmac
 import json
@@ -400,6 +401,17 @@ def register_chat_routes(app: Any, library: Any, page: Any) -> None:
             clean_id = validate_chat_id(chat_id)
         except PrivateChatError as exc:
             raise HTTPException(400, str(exc)) from None
+        cancel_evt = threading.Event()
+        done_flag = False
+
+        async def _watch_disconnect() -> None:
+            while not done_flag:
+                if await request.is_disconnected():
+                    cancel_evt.set()
+                    return
+                await asyncio.sleep(0.05)
+
+        watcher = asyncio.create_task(_watch_disconnect())
         try:
             return await run_in_threadpool(
                 send_private_chat_message,
@@ -410,6 +422,7 @@ def register_chat_routes(app: Any, library: Any, page: Any) -> None:
                 outgoing_decision=payload.outgoing_decision,
                 match_decisions=payload.match_decisions,
                 request_id=payload.request_id,
+                cancel_event=cancel_evt,
             )
         except (
             AssistantBudgetExceededError,
@@ -428,6 +441,13 @@ def register_chat_routes(app: Any, library: Any, page: Any) -> None:
             ValueError,
         ) as exc:
             return _json_error_from_exc(exc, library)
+        finally:
+            done_flag = True
+            watcher.cancel()
+            try:
+                await watcher
+            except asyncio.CancelledError:
+                pass
 
     @app.post(
         '/api/chat/{chat_id}/messages/stream',
@@ -484,7 +504,8 @@ def register_chat_routes(app: Any, library: Any, page: Any) -> None:
             finally:
                 _enqueue('end', None)
 
-        worker = threading.Thread(target=_producer, daemon=True)
+        producer_ctx = contextvars.copy_context()
+        worker = threading.Thread(target=producer_ctx.run, args=(_producer,), daemon=True)
         worker.start()
 
         async def _ndjson_stream():

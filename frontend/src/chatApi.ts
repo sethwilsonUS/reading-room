@@ -398,6 +398,88 @@ export function parsePrivateChatDetail(raw: unknown, status = 500): PrivateChatD
   };
 }
 
+type OutgoingMatchSource = components['schemas']['OutgoingMatchSource'];
+type OutgoingMatchLocator = components['schemas']['OutgoingMatchLocator'];
+type OutgoingAdditionalSource = components['schemas']['OutgoingAdditionalSource'];
+
+function parseOutgoingMatchSource(raw: unknown, status: number): OutgoingMatchSource {
+  if (!isRecord(raw)) {
+    throw new ChatApiError('Invalid outgoing-check source payload.', status);
+  }
+  if (
+    typeof raw.work_id !== 'string' ||
+    typeof raw.work_title !== 'string' ||
+    typeof raw.author !== 'string' ||
+    typeof raw.section_id !== 'string' ||
+    typeof raw.section_title !== 'string' ||
+    typeof raw.passage_id !== 'string' ||
+    typeof raw.permission_origin !== 'string' ||
+    typeof raw.permission_reason !== 'string'
+  ) {
+    throw new ChatApiError('Incomplete outgoing-check source metadata.', status);
+  }
+  const role =
+    raw.contributor_role === 'author' ||
+    raw.contributor_role === 'editor' ||
+    raw.contributor_role === 'unknown'
+      ? raw.contributor_role
+      : 'author';
+  return {
+    work_id: raw.work_id,
+    work_title: raw.work_title,
+    author: raw.author,
+    editors: typeof raw.editors === 'string' ? raw.editors : '',
+    contributor_role: role,
+    section_id: raw.section_id,
+    section_title: raw.section_title,
+    passage_id: raw.passage_id,
+    ai_permission: 'local_only',
+    permission_origin: raw.permission_origin,
+    permission_reason: raw.permission_reason,
+  };
+}
+
+function parseOutgoingMatchLocator(raw: unknown, status: number): OutgoingMatchLocator {
+  if (!isRecord(raw)) {
+    throw new ChatApiError('Invalid outgoing-check locator payload.', status);
+  }
+  if (
+    typeof raw.rung !== 'string' ||
+    typeof raw.display !== 'string' ||
+    typeof raw.value !== 'string' ||
+    typeof raw.origin !== 'string' ||
+    typeof raw.origin_label !== 'string' ||
+    typeof raw.uses_page_witness !== 'boolean'
+  ) {
+    throw new ChatApiError('Incomplete outgoing-check locator metadata.', status);
+  }
+  return {
+    rung: raw.rung,
+    display: raw.display,
+    value: raw.value,
+    origin: raw.origin,
+    origin_label: raw.origin_label,
+    uses_page_witness: raw.uses_page_witness,
+    verified: typeof raw.verified === 'boolean' ? raw.verified : null,
+  };
+}
+
+function parseOutgoingAdditionalSource(
+  raw: unknown,
+  status: number,
+): OutgoingAdditionalSource | null {
+  if (!isRecord(raw)) return null;
+  if (typeof raw.span_start !== 'number' || typeof raw.span_end !== 'number') {
+    return null;
+  }
+  return {
+    source: parseOutgoingMatchSource(raw.source, status),
+    locator: parseOutgoingMatchLocator(raw.locator, status),
+    span_start: raw.span_start,
+    span_end: raw.span_end,
+  };
+}
+
 function parseOutgoingMatch(raw: unknown, status: number): OutgoingMatch {
   if (!isRecord(raw)) {
     throw new ChatApiError('Invalid outgoing-check match payload.', status);
@@ -415,24 +497,8 @@ function parseOutgoingMatch(raw: unknown, status: number): OutgoingMatch {
   ) {
     throw new ChatApiError('Incomplete outgoing-check match payload.', status);
   }
-  const src = raw.source;
-  const loc = raw.locator;
   const span = raw.span;
   if (
-    typeof src.work_id !== 'string' ||
-    typeof src.work_title !== 'string' ||
-    typeof src.author !== 'string' ||
-    typeof src.section_id !== 'string' ||
-    typeof src.section_title !== 'string' ||
-    typeof src.passage_id !== 'string' ||
-    typeof src.permission_origin !== 'string' ||
-    typeof src.permission_reason !== 'string' ||
-    typeof loc.rung !== 'string' ||
-    typeof loc.display !== 'string' ||
-    typeof loc.value !== 'string' ||
-    typeof loc.origin !== 'string' ||
-    typeof loc.origin_label !== 'string' ||
-    typeof loc.uses_page_witness !== 'boolean' ||
     typeof span.start !== 'number' ||
     typeof span.end !== 'number' ||
     typeof span.length !== 'number' ||
@@ -445,12 +511,13 @@ function parseOutgoingMatch(raw: unknown, status: number): OutgoingMatch {
   ) {
     throw new ChatApiError('Incomplete outgoing-check match metadata.', status);
   }
-  const role =
-    src.contributor_role === 'author' ||
-    src.contributor_role === 'editor' ||
-    src.contributor_role === 'unknown'
-      ? src.contributor_role
-      : 'author';
+  const additionalSources: OutgoingAdditionalSource[] = [];
+  if (Array.isArray(raw.additional_sources)) {
+    for (const extra of raw.additional_sources) {
+      const parsedExtra = parseOutgoingAdditionalSource(extra, status);
+      if (parsedExtra) additionalSources.push(parsedExtra);
+    }
+  }
   return {
     match_id: raw.match_id,
     number: raw.number,
@@ -461,29 +528,9 @@ function parseOutgoingMatch(raw: unknown, status: number): OutgoingMatch {
     alterations_tolerated: Array.isArray(raw.alterations_tolerated)
       ? raw.alterations_tolerated.filter((item): item is string => typeof item === 'string')
       : [],
-    source: {
-      work_id: src.work_id,
-      work_title: src.work_title,
-      author: src.author,
-      editors: typeof src.editors === 'string' ? src.editors : '',
-      contributor_role: role,
-      section_id: src.section_id,
-      section_title: src.section_title,
-      passage_id: src.passage_id,
-      ai_permission: 'local_only',
-      permission_origin: src.permission_origin,
-      permission_reason: src.permission_reason,
-    },
-    locator: {
-      rung: loc.rung,
-      display: loc.display,
-      value: loc.value,
-      origin: loc.origin,
-      origin_label: loc.origin_label,
-      uses_page_witness: loc.uses_page_witness,
-      verified: typeof loc.verified === 'boolean' ? loc.verified : null,
-    },
-    additional_sources: [],
+    source: parseOutgoingMatchSource(raw.source, status),
+    locator: parseOutgoingMatchLocator(raw.locator, status),
+    additional_sources: additionalSources,
     span: {
       start: span.start,
       end: span.end,

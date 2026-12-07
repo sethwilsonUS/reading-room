@@ -228,6 +228,12 @@ export function ChatPage() {
   const activeSendRef = useRef<{ chatId: string; requestId: string } | null>(null);
   const loadSeqRef = useRef(0);
   const sendSeqRef = useRef(0);
+  const sendingGuardRef = useRef(false);
+  const routeEpochRef = useRef(0);
+  const currentRouteChatIdRef = useRef<string | undefined>(routeChatId);
+  currentRouteChatIdRef.current = routeChatId;
+  const skipNextRouteLoadChatIdRef = useRef<string | null>(null);
+  const retryRequestRef = useRef<{ signature: string; requestId: string } | null>(null);
   const activeTurnNavIndexRef = useRef<number>(-1);
 
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
@@ -349,10 +355,18 @@ export function ChatPage() {
   }, []);
 
   useEffect(() => {
+    if (routeChatId && skipNextRouteLoadChatIdRef.current === routeChatId) {
+      skipNextRouteLoadChatIdRef.current = null;
+      return;
+    }
+    routeEpochRef.current += 1;
+    retryRequestRef.current = null;
     // Cancel any in-flight generation cleanly if user navigates to another chat.
     if (activeSendRef.current && activeSendRef.current.chatId !== routeChatId) {
       const { chatId, requestId } = activeSendRef.current;
       activeSendRef.current = null;
+      sendingGuardRef.current = false;
+      sendSeqRef.current += 1;
       sendAbortRef.current?.abort();
       setIsSending(false);
       setProgressText('');
@@ -362,6 +376,8 @@ export function ChatPage() {
     void loadWorkspaceAndChat(routeChatId);
   }, [routeChatId, loadWorkspaceAndChat]);
 
+  const isRouteChatReady =
+    !loadingWorkspace && !loadingChat && (!routeChatId || activeChat?.id === routeChatId);
   const currentLevel: ChatLevelOptionKind = activeChat?.level ?? draftLevel;
   const turns = useMemo(() => activeChat?.turns ?? [], [activeChat]);
 
@@ -512,14 +528,16 @@ export function ChatPage() {
   }
 
   async function handleNewPrivateChat() {
-    if (mutatingChat || isSending) return;
+    if (mutatingChat || isSending || sendingGuardRef.current) return;
     setMutatingChat(true);
     setErrorMessage('');
     setOutgoingPrompt(null);
     setModelSuggestion(null);
+    retryRequestRef.current = null;
     try {
       const created = await apiCreatePrivateChat({ level: draftLevel });
       if (!mountedRef.current) return;
+      skipNextRouteLoadChatIdRef.current = created.id;
       setActiveChat(created);
       setWorkspace((prev) =>
         prev ? { ...prev, chats: mergeChatIntoList(prev.chats, created) } : prev,
@@ -536,9 +554,10 @@ export function ChatPage() {
   }
 
   async function handleLevelChange(nextLevel: ChatLevelOptionKind) {
-    if (isSending || mutatingChat) return;
+    if (isSending || sendingGuardRef.current || mutatingChat || !isRouteChatReady) return;
     setErrorMessage('');
     setModelSuggestion(null);
+    retryRequestRef.current = null;
     const carefulNote = workspace?.assistant.careful_cost_note;
     const levelDesc =
       nextLevel === 'careful' && carefulNote
@@ -687,54 +706,90 @@ export function ChatPage() {
     setErrorMessage(err instanceof Error ? err.message : String(err));
   }
 
+  function isAmbiguousTransportError(err: unknown): boolean {
+    if (err instanceof DOMException && err.name === 'AbortError') return true;
+    if (err instanceof ChatApiError) {
+      return err.status === 0 || err.status === 500 || err.status === 502 || err.status === 504;
+    }
+    return true;
+  }
+
   async function dispatchSend(
     messageText: string,
     options: { outgoingDecision?: OutgoingDecision; requestId?: string } = {},
   ) {
-    if (isSending || meterBusy) return;
+    if (sendingGuardRef.current || isSending || meterBusy || !isRouteChatReady) return;
     const trimmed = messageText.trim();
     if (!trimmed) {
       setErrorMessage('Write a message before sending.');
       return;
     }
 
+    // Acquire synchronous guard immediately BEFORE any async work (including chat creation)
+    // so rapid clicks or repeated Cmd+Return cannot create duplicate chats or double-send.
+    sendingGuardRef.current = true;
+    const mySeq = ++sendSeqRef.current;
+    const sendRouteEpoch = routeEpochRef.current;
+
+    setIsSending(true);
     setErrorMessage('');
     setModelSuggestion(null);
     setOutgoingPrompt(null);
+    setStreamingPreview('');
+    setProgressText('Preparing message…');
 
-    // Ensure a private chat exists before sending.
     let targetChat = activeChat;
-    if (!targetChat) {
-      try {
+    try {
+      // Ensure a private chat exists before sending.
+      if (!targetChat) {
         const createdChat = await apiCreatePrivateChat({ level: draftLevel });
-        if (!mountedRef.current) return;
+        if (
+          !mountedRef.current ||
+          sendSeqRef.current !== mySeq ||
+          routeEpochRef.current !== sendRouteEpoch
+        ) {
+          return;
+        }
         targetChat = createdChat;
+        skipNextRouteLoadChatIdRef.current = createdChat.id;
         setActiveChat(createdChat);
         setWorkspace((prev) =>
           prev ? { ...prev, chats: mergeChatIntoList(prev.chats, createdChat) } : prev,
         );
         void navigate(`/chat/${encodeURIComponent(createdChat.id)}`, { replace: true });
-      } catch (err) {
-        if (!mountedRef.current) return;
-        applyChatError(err);
-        return;
       }
-    }
 
-    const chatId = targetChat.id;
-    const levelLabel = targetChat.level_label;
-    const reqId = options.requestId ?? generateChatRequestId();
-    const mySeq = ++sendSeqRef.current;
-    const controller = new AbortController();
-    sendAbortRef.current = controller;
-    activeSendRef.current = { chatId, requestId: reqId };
+      const chatId = targetChat.id;
+      const levelLabel = targetChat.level_label;
+      const retrySignature = JSON.stringify([
+        chatId,
+        trimmed,
+        targetChat.level,
+        options.outgoingDecision ?? '',
+      ]);
+      let reqId: string;
+      if (options.requestId) {
+        reqId = options.requestId;
+      } else if (retryRequestRef.current && retryRequestRef.current.signature === retrySignature) {
+        reqId = retryRequestRef.current.requestId;
+      } else {
+        reqId = generateChatRequestId();
+      }
+      retryRequestRef.current = { signature: retrySignature, requestId: reqId };
 
-    setIsSending(true);
-    setStreamingPreview('');
-    setProgressText(`Waiting for Assistant (${levelLabel})…`);
-    announceStatus('Sending message…');
+      const controller = new AbortController();
+      sendAbortRef.current = controller;
+      activeSendRef.current = { chatId, requestId: reqId };
 
-    try {
+      setProgressText(`Waiting for Assistant (${levelLabel})…`);
+      announceStatus('Sending message…');
+
+      const isCurrentSendTarget = () =>
+        mountedRef.current &&
+        sendSeqRef.current === mySeq &&
+        routeEpochRef.current === sendRouteEpoch &&
+        (!currentRouteChatIdRef.current || currentRouteChatIdRef.current === chatId);
+
       if (replyDelivery === 'stream') {
         let receivedReceivingAnnouncement = false;
         let sawTerminalEvent = false;
@@ -747,7 +802,7 @@ export function ChatPage() {
             request_id: reqId,
           },
           (ev: ChatStreamEvent) => {
-            if (!mountedRef.current || sendSeqRef.current !== mySeq) return;
+            if (!isCurrentSendTarget()) return;
             if (ev.type === 'status') {
               setProgressText(ev.message || `Waiting for Assistant (${levelLabel})…`);
               if (ev.stage === 'receiving' && !receivedReceivingAnnouncement) {
@@ -759,6 +814,7 @@ export function ChatPage() {
               setStreamingPreview((prev) => prev + ev.text);
             } else if (ev.type === 'outgoing_check_required') {
               sawTerminalEvent = true;
+              retryRequestRef.current = null;
               setOutgoingPrompt({
                 message: messageText,
                 requestId: ev.request_id || reqId,
@@ -770,6 +826,7 @@ export function ChatPage() {
               scheduleFocus(() => outgoingHeadingRef.current?.focus());
             } else if (ev.type === 'done') {
               sawTerminalEvent = true;
+              retryRequestRef.current = null;
               setActiveChat(ev.chat);
               setWorkspace((prev) =>
                 prev ? { ...prev, chats: mergeChatIntoList(prev.chats, ev.chat) } : prev,
@@ -782,6 +839,7 @@ export function ChatPage() {
               announceStatus('Assistant replied.');
             } else if (ev.type === 'stopped') {
               sawTerminalEvent = true;
+              retryRequestRef.current = null;
               setActiveChat(ev.chat);
               setWorkspace((prev) =>
                 prev ? { ...prev, chats: mergeChatIntoList(prev.chats, ev.chat) } : prev,
@@ -795,27 +853,34 @@ export function ChatPage() {
             } else if (ev.type === 'error') {
               sawTerminalEvent = true;
               setStreamingPreview('');
-              applyChatError(
-                new ChatApiError(
-                  ev.error,
-                  ev.status_code ?? 500,
-                  ev.code,
-                  ev.budget,
-                  ev.budget_exceeded,
-                  ev.suggested_level,
-                  ev.suggested_model_id,
-                  ev.suggested_model_label,
-                  ev.uncertain_cost,
-                ),
+              const streamErr = new ChatApiError(
+                ev.error,
+                ev.status_code ?? 500,
+                ev.code,
+                ev.budget,
+                ev.budget_exceeded,
+                ev.suggested_level,
+                ev.suggested_model_id,
+                ev.suggested_model_label,
+                ev.uncertain_cost,
               );
+              if (!isAmbiguousTransportError(streamErr)) {
+                retryRequestRef.current = null;
+              }
+              applyChatError(streamErr);
             }
           },
           controller.signal,
         );
-        if (!sawTerminalEvent && mountedRef.current && sendSeqRef.current === mySeq) {
-          // Stream ended early without terminal event; refresh chat + meter honestly.
+        if (!sawTerminalEvent && isCurrentSendTarget()) {
+          // Stream ended early without terminal event; retain request_id for safe retry and refresh only if still on same chat.
           const refreshed = await apiGetPrivateChat(chatId).catch(() => null);
-          if (refreshed && mountedRef.current) setActiveChat(refreshed);
+          if (refreshed && isCurrentSendTarget()) {
+            setActiveChat(refreshed);
+            setWorkspace((prev) =>
+              prev ? { ...prev, chats: mergeChatIntoList(prev.chats, refreshed) } : prev,
+            );
+          }
         }
       } else {
         const result = await apiSendChatMessage(
@@ -828,8 +893,9 @@ export function ChatPage() {
           },
           controller.signal,
         );
-        if (!mountedRef.current || sendSeqRef.current !== mySeq) return;
+        if (!isCurrentSendTarget()) return;
         if (result.status === 'outgoing_check_required' && result.outgoing_check) {
+          retryRequestRef.current = null;
           setOutgoingPrompt({
             message: messageText,
             requestId: result.request_id || reqId,
@@ -840,6 +906,7 @@ export function ChatPage() {
           );
           scheduleFocus(() => outgoingHeadingRef.current?.focus());
         } else if (result.status === 'completed' && result.chat) {
+          retryRequestRef.current = null;
           const completedChat = result.chat;
           setActiveChat(completedChat);
           setWorkspace((prev) =>
@@ -851,6 +918,7 @@ export function ChatPage() {
           // Exactly ONE announcement per completed reply.
           announceStatus('Assistant replied.');
         } else if (result.status === 'stopped' && result.chat) {
+          retryRequestRef.current = null;
           const stoppedChat = result.chat;
           setActiveChat(stoppedChat);
           setWorkspace((prev) =>
@@ -862,20 +930,37 @@ export function ChatPage() {
         }
       }
     } catch (err) {
-      if (!mountedRef.current || sendSeqRef.current !== mySeq) return;
+      const stillCurrent =
+        mountedRef.current &&
+        sendSeqRef.current === mySeq &&
+        routeEpochRef.current === sendRouteEpoch;
+      if (!stillCurrent) return;
       if (err instanceof DOMException && err.name === 'AbortError') {
         const refreshed = await apiGetChatWorkspace().catch(() => null);
-        if (refreshed && mountedRef.current) {
+        if (refreshed && mountedRef.current && routeEpochRef.current === sendRouteEpoch) {
           applyMeterUpdate(refreshed.budget);
-          const chatAfter = await apiGetPrivateChat(chatId).catch(() => null);
-          if (chatAfter && mountedRef.current) setActiveChat(chatAfter);
+          if (targetChat) {
+            const chatAfter = await apiGetPrivateChat(targetChat.id).catch(() => null);
+            if (
+              chatAfter &&
+              mountedRef.current &&
+              routeEpochRef.current === sendRouteEpoch &&
+              (!currentRouteChatIdRef.current || currentRouteChatIdRef.current === targetChat.id)
+            ) {
+              setActiveChat(chatAfter);
+            }
+          }
         }
         announceStatus('Stopped reply.');
       } else {
+        if (!isAmbiguousTransportError(err)) {
+          retryRequestRef.current = null;
+        }
         applyChatError(err);
       }
     } finally {
       if (sendSeqRef.current === mySeq) {
+        sendingGuardRef.current = false;
         activeSendRef.current = null;
         if (mountedRef.current) {
           setIsSending(false);
@@ -895,19 +980,26 @@ export function ChatPage() {
     // Dictation-friendly: plain Return adds a newline; Command+Return or Ctrl+Return sends.
     if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && !event.altKey) {
       event.preventDefault();
-      if (!isSending && workspace?.assistant.can_chat) {
+      if (
+        !sendingGuardRef.current &&
+        !isSending &&
+        !meterBusy &&
+        isRouteChatReady &&
+        workspace?.assistant.can_chat
+      ) {
         void dispatchSend(draftMessage);
       }
     }
   }
 
   const handleOutgoingChoice = (decision: OutgoingDecision) => {
-    if (!outgoingPrompt || isSending) return;
+    if (!outgoingPrompt || sendingGuardRef.current || isSending || meterBusy || !isRouteChatReady) {
+      return;
+    }
     const saved = outgoingPrompt;
     setOutgoingPrompt(null);
     void dispatchSend(saved.message, {
       outgoingDecision: decision,
-      requestId: generateChatRequestId(),
     });
   };
 
@@ -1129,7 +1221,7 @@ export function ChatPage() {
               <select
                 id={levelSelectId}
                 value={currentLevel}
-                disabled={isSending || mutatingChat || !assistant}
+                disabled={isSending || mutatingChat || !assistant || !isRouteChatReady}
                 onChange={(event) => {
                   const val = event.target.value;
                   if (val === 'everyday' || val === 'careful' || val === 'custom') {
@@ -1449,6 +1541,19 @@ export function ChatPage() {
                           {match.locator.display} (
                           {match.match_kind === 'exact' ? 'exact' : 'near-exact'} match)
                         </p>
+                        {(match.additional_sources ?? []).length > 0 && (
+                          <p className="hint">
+                            Also matched:{' '}
+                            {(match.additional_sources ?? [])
+                              .map(
+                                (extra) =>
+                                  `${extra.source.work_title}${
+                                    extra.source.author ? ` — ${extra.source.author}` : ''
+                                  } · ${extra.locator.display}`,
+                              )
+                              .join('; ')}
+                          </p>
+                        )}
                         <p className="hint">
                           Matched span in your message: “{match.span.matched_text}”
                         </p>
@@ -1459,7 +1564,7 @@ export function ChatPage() {
                   <div className="chat-inline-actions">
                     <button
                       type="button"
-                      disabled={isSending || meterBusy}
+                      disabled={isSending || meterBusy || !isRouteChatReady}
                       onClick={() => handleOutgoingChoice('withhold')}
                     >
                       Withhold matched quotations and send
@@ -1467,7 +1572,7 @@ export function ChatPage() {
                     <button
                       type="button"
                       className="secondary"
-                      disabled={isSending || meterBusy}
+                      disabled={isSending || meterBusy || !isRouteChatReady}
                       onClick={() => handleOutgoingChoice('remove')}
                     >
                       Remove matched text and send
@@ -1494,8 +1599,18 @@ export function ChatPage() {
                     name="message"
                     rows={4}
                     value={draftMessage}
-                    disabled={isSending}
-                    onChange={(event) => setDraftMessage(event.target.value)}
+                    disabled={isSending || !isRouteChatReady}
+                    onChange={(event) => {
+                      const nextValue = event.target.value;
+                      setDraftMessage(nextValue);
+                      retryRequestRef.current = null;
+                      if (outgoingPrompt !== null) {
+                        setOutgoingPrompt(null);
+                        announceStatus(
+                          'Draft edited. Send again to re-check your updated message.',
+                        );
+                      }
+                    }}
                     onKeyDown={handleComposerKeyDown}
                     placeholder="Type or dictate your message…"
                   />
@@ -1508,7 +1623,11 @@ export function ChatPage() {
                     <button
                       type="submit"
                       disabled={
-                        isSending || meterBusy || !draftMessage.trim() || !assistant?.can_chat
+                        isSending ||
+                        meterBusy ||
+                        !isRouteChatReady ||
+                        !draftMessage.trim() ||
+                        !assistant?.can_chat
                       }
                     >
                       {isSending ? 'Sending…' : 'Send'}

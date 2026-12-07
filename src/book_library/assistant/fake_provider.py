@@ -11,12 +11,13 @@ from collections import deque
 from dataclasses import dataclass, field
 import json
 import threading
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 from ..storage import now
 from .catalog import get_provider_info
 from .keychain import key_last_four
 from .provider import (
+    ChatRequestCancelledError,
     CompletionRequest,
     CompletionResponse,
     ConnectionTestResult,
@@ -302,6 +303,45 @@ class FakeAssistantProvider:
             finish_reason='stop',
             usage=self.default_usage,
         )
+
+    def stream_complete(
+        self,
+        request: CompletionRequest,
+        *,
+        api_key: str,
+        on_delta: Callable[[str], None],
+        cancel_event: threading.Event | None = None,
+        register_close_hook: Callable[[Callable[[], None]], None] | None = None,
+    ) -> CompletionResponse:
+        del register_close_hook
+        if cancel_event is not None and cancel_event.is_set():
+            raise ChatRequestCancelledError(
+                'Stopped before streaming.',
+                dispatched=True,
+                partial_text='',
+                usage=None,
+                reported_model=request.model,
+            )
+        response = self.complete(request, api_key=api_key)
+        text = response.text or ''
+        if text:
+            midpoint = max(1, len(text) // 2)
+            chunks = [text[:midpoint], text[midpoint:]] if len(text) > 1 else [text]
+            collected: list[str] = []
+            for chunk in chunks:
+                if not chunk:
+                    continue
+                if cancel_event is not None and cancel_event.is_set():
+                    raise ChatRequestCancelledError(
+                        'Stopped mid-stream.',
+                        dispatched=True,
+                        partial_text=''.join(collected),
+                        usage=response.usage if response.usage.complete else None,
+                        reported_model=response.model,
+                    )
+                collected.append(chunk)
+                on_delta(chunk)
+        return response
 
 
 def make_tool_call_response(

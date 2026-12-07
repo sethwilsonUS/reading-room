@@ -22,11 +22,13 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping
 import contextlib
+import contextvars
 from dataclasses import dataclass, field
 from decimal import Decimal
 import errno
 import fcntl
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -75,6 +77,7 @@ from .provider import (
     AssistantBudgetRequiredError,
     AssistantDisabledError,
     ChatMessage,
+    ChatRequestCancelledError,
     CompletionRequest,
     CompletionResponse,
     ProviderAdapter,
@@ -145,6 +148,7 @@ CREATE TABLE IF NOT EXISTS chat_turns(
     cost_usd TEXT,
     cost_basis TEXT,
     outgoing_check_json TEXT,
+    restore_map_json TEXT,
     created_at TEXT NOT NULL,
     UNIQUE(chat_id, turn_index)
 );
@@ -173,27 +177,6 @@ class PrivateChatStorageError(RuntimeError):
     code = 'chat_storage_error'
 
 
-class ChatRequestCancelledError(RuntimeError):
-    """Raised when a user stops an in-flight assistant reply."""
-
-    code = 'chat_cancelled'
-
-    def __init__(
-        self,
-        message: str = 'Stopped by user.',
-        *,
-        dispatched: bool = False,
-        partial_text: str = '',
-        usage: TokenUsage | None = None,
-        reported_model: str = '',
-    ) -> None:
-        super().__init__(message)
-        self.dispatched = bool(dispatched)
-        self.partial_text = partial_text
-        self.usage = usage
-        self.reported_model = reported_model
-
-
 @dataclass
 class _ActiveChatRequest:
     request_id: str
@@ -201,7 +184,8 @@ class _ActiveChatRequest:
     cancel_event: threading.Event = field(default_factory=threading.Event)
     settlement_lock: threading.Lock = field(default_factory=threading.Lock)
     dispatched: bool = False
-    finalized: bool = False
+    reservation_settled: bool = False
+    completed: bool = False
     close_hooks: list[Callable[[], None]] = field(default_factory=list)
 
     def add_close_hook(self, hook: Callable[[], None]) -> None:
@@ -235,7 +219,7 @@ def _register_active_request(chat_id: str, request_id: str) -> _ActiveChatReques
         existing_req_id = _ACTIVE_BY_CHAT.get(chat_id)
         if existing_req_id is not None:
             existing = _ACTIVE_BY_REQUEST.get(existing_req_id)
-            if existing is not None and not existing.finalized:
+            if existing is not None and not existing.completed:
                 raise PrivateChatConflictError(
                     'A reply is already in progress in this chat. Wait for it to finish or press Stop first.'
                 )
@@ -251,6 +235,7 @@ def _register_active_request(chat_id: str, request_id: str) -> _ActiveChatReques
 
 def _unregister_active_request(active: _ActiveChatRequest) -> None:
     with _ACTIVE_LOCK:
+        active.completed = True
         if _ACTIVE_BY_REQUEST.get(active.request_id) is active:
             _ACTIVE_BY_REQUEST.pop(active.request_id, None)
         if _ACTIVE_BY_CHAT.get(active.chat_id) == active.request_id:
@@ -506,6 +491,12 @@ def _open_chat_db_rw(state_dir: Path):
     try:
         conn.row_factory = sqlite3.Row
         conn.executescript(_SCHEMA_SQL)
+        cols = {
+            str(r['name'])
+            for r in conn.execute('PRAGMA table_info(chat_turns)').fetchall()
+        }
+        if 'restore_map_json' not in cols:
+            conn.execute('ALTER TABLE chat_turns ADD COLUMN restore_map_json TEXT')
         conn.execute('PRAGMA foreign_keys=ON')
         return conn
     except (sqlite3.Error, OSError) as exc:
@@ -776,7 +767,7 @@ def delete_private_chat(lib: Any, chat_id: str, *, confirmed: bool = False) -> d
     with _ACTIVE_LOCK:
         active_req_id = _ACTIVE_BY_CHAT.get(clean_id)
         active = _ACTIVE_BY_REQUEST.get(active_req_id) if active_req_id else None
-    if active is not None and not active.finalized:
+    if active is not None and not active.completed:
         raise PrivateChatConflictError(
             'Stop the in-progress reply before deleting this private chat.'
         )
@@ -984,8 +975,106 @@ def chat_workspace_view(
     }
 
 
-def _load_provider_history(lib: Any, chat_id: str) -> tuple[dict[str, Any], list[ChatMessage]]:
-    """Load chat metadata and sanitized provider-facing message history (never restored restricted quotes)."""
+_PLACEHOLDER_NUM_RE = re.compile(r'\[Quotation (\d+), kept on this computer\]')
+_MAX_RESTORED_REPLY_BYTES = 16 * 1024 * 1024
+
+
+def _merge_placeholder_entries(
+    target: dict[str, str | None],
+    entries: Any,
+) -> int:
+    """Merge ``placeholder -> original_text`` pairs into ``target`` (marking collisions None)."""
+    max_num = 0
+    if isinstance(entries, Mapping):
+        raw_list = entries.get('entries')
+        if isinstance(raw_list, list):
+            for entry in raw_list:
+                if not isinstance(entry, Mapping):
+                    continue
+                ph = entry.get('placeholder')
+                orig = entry.get('original_text')
+                num = entry.get('number')
+                if isinstance(num, int) and not isinstance(num, bool) and num > max_num:
+                    max_num = num
+                if isinstance(ph, str) and ph and isinstance(orig, str) and orig:
+                    if ph not in target:
+                        target[ph] = orig
+                    elif target[ph] != orig:
+                        target[ph] = None
+        else:
+            for ph, orig in entries.items():
+                if isinstance(ph, str) and ph and isinstance(orig, str) and orig:
+                    m = _PLACEHOLDER_NUM_RE.fullmatch(ph)
+                    if m:
+                        max_num = max(max_num, int(m.group(1)))
+                    if ph not in target:
+                        target[ph] = orig
+                    elif target[ph] != orig:
+                        target[ph] = None
+    return max_num
+
+
+def _compact_restore_map_payload(restore_map: Mapping[str, Any] | None) -> dict[str, str] | None:
+    """Extract a minimal private placeholder -> original_text map for SQLite storage only."""
+    if not isinstance(restore_map, Mapping):
+        return None
+    raw_entries = restore_map.get('entries')
+    if not isinstance(raw_entries, list):
+        return None
+    compact: dict[str, str] = {}
+    for entry in raw_entries:
+        if not isinstance(entry, Mapping):
+            continue
+        ph = entry.get('placeholder')
+        orig = entry.get('original_text')
+        if isinstance(ph, str) and ph and isinstance(orig, str) and orig:
+            compact[ph] = orig
+    return compact or None
+
+
+def _restore_conversation_placeholders(
+    text: str,
+    placeholder_map: Mapping[str, str | None],
+) -> tuple[str, int]:
+    """Single-pass unambiguous placeholder restoration for local assistant reply display."""
+    if not text or not placeholder_map:
+        return text, 0
+    valid = {
+        ph: orig
+        for ph, orig in placeholder_map.items()
+        if isinstance(ph, str) and ph and isinstance(orig, str) and orig
+    }
+    if not valid:
+        return text, 0
+    pattern = re.compile('|'.join(re.escape(ph) for ph in valid))
+    restored_count = 0
+    out_bytes = 0
+    parts: list[str] = []
+    cursor = 0
+    for match in pattern.finditer(text):
+        prefix = text[cursor:match.start()]
+        repl = valid[match.group(0)]
+        out_bytes += len(prefix.encode('utf-8')) + len(repl.encode('utf-8'))
+        if out_bytes > _MAX_RESTORED_REPLY_BYTES:
+            return text, 0
+        parts.append(prefix)
+        parts.append(repl)
+        restored_count += 1
+        cursor = match.end()
+    if restored_count == 0:
+        return text, 0
+    tail = text[cursor:]
+    if out_bytes + len(tail.encode('utf-8')) > _MAX_RESTORED_REPLY_BYTES:
+        return text, 0
+    parts.append(tail)
+    return ''.join(parts), restored_count
+
+
+def _load_provider_history(
+    lib: Any,
+    chat_id: str,
+) -> tuple[dict[str, Any], list[tuple[str, ChatMessage]], int, dict[str, str | None]]:
+    """Load chat metadata, sanitized provider history with turn IDs, next placeholder number, and restore map."""
     state_dir = Path(lib.state)
     conn = _open_chat_db_ro(state_dir)
     if conn is None:
@@ -999,9 +1088,18 @@ def _load_provider_history(lib: Any, chat_id: str) -> tuple[dict[str, Any], list
             ).fetchone()
             if chat_row is None:
                 raise PrivateChatNotFoundError('That private chat was not found.')
+            cols = {
+                str(r['name'])
+                for r in conn.execute('PRAGMA table_info(chat_turns)').fetchall()
+            }
+            has_restore_col = 'restore_map_json' in cols
+            select_cols = (
+                'id, role, content, provider_content, status, request_id, request_fingerprint, restore_map_json'
+                if has_restore_col
+                else 'id, role, content, provider_content, status, request_id, request_fingerprint'
+            )
             turn_rows = conn.execute(
-                'SELECT id, role, provider_content, status, request_id, request_fingerprint '
-                'FROM chat_turns WHERE chat_id = ? ORDER BY turn_index ASC',
+                f'SELECT {select_cols} FROM chat_turns WHERE chat_id = ? ORDER BY turn_index ASC',
                 (chat_id,),
             ).fetchall()
     except PrivateChatNotFoundError:
@@ -1009,30 +1107,44 @@ def _load_provider_history(lib: Any, chat_id: str) -> tuple[dict[str, Any], list
     except sqlite3.Error as exc:
         raise PrivateChatStorageError(f'Private chat history could not be read: {exc}') from None
 
-    # Build alternating user/assistant history from completed or non-empty stopped turns.
-    pairs: list[tuple[ChatMessage, ChatMessage]] = []
-    pending_user: ChatMessage | None = None
+    max_placeholder_num = 0
+    conversation_restore: dict[str, str | None] = {}
     for row in turn_rows:
+        for txt_field in (row['provider_content'], row['content']):
+            if isinstance(txt_field, str):
+                for m in _PLACEHOLDER_NUM_RE.finditer(txt_field):
+                    max_placeholder_num = max(max_placeholder_num, int(m.group(1)))
+        if has_restore_col and row['restore_map_json']:
+            parsed_rm = _parse_optional_json_dict(row['restore_map_json'], 'Turn restore map')
+            if isinstance(parsed_rm, Mapping):
+                rm_max = _merge_placeholder_entries(conversation_restore, parsed_rm)
+                max_placeholder_num = max(max_placeholder_num, rm_max)
+
+    # Build alternating user/assistant history from completed or non-empty stopped turns.
+    pairs: list[tuple[tuple[str, ChatMessage], tuple[str, ChatMessage]]] = []
+    pending_user: tuple[str, ChatMessage] | None = None
+    for row in turn_rows:
+        turn_id = str(row['id'])
         role = str(row['role'])
         pcontent = str(row['provider_content'])
         if role == 'user':
             if pcontent.strip():
-                pending_user = ChatMessage(role='user', content=pcontent)
+                pending_user = (turn_id, ChatMessage(role='user', content=pcontent))
             else:
                 pending_user = None
         elif role == 'assistant':
             if pending_user is not None and pcontent.strip():
-                pairs.append((pending_user, ChatMessage(role='assistant', content=pcontent)))
+                pairs.append((pending_user, (turn_id, ChatMessage(role='assistant', content=pcontent))))
             pending_user = None
 
     max_pairs = MAX_HISTORY_TURNS_FOR_PROVIDER // 2
-    history: list[ChatMessage] = []
-    for user_msg, asst_msg in pairs[-max_pairs:]:
-        history.append(user_msg)
-        history.append(asst_msg)
+    history: list[tuple[str, ChatMessage]] = []
+    for user_entry, asst_entry in pairs[-max_pairs:]:
+        history.append(user_entry)
+        history.append(asst_entry)
 
     chat_meta = _serialize_chat_row(chat_row, turn_count=len(turn_rows))
-    return chat_meta, history
+    return chat_meta, history, max_placeholder_num + 1, conversation_restore
 
 
 def _lookup_existing_request_turns(
@@ -1093,14 +1205,21 @@ def _persist_exchange(
     assistant_outgoing_meta: dict[str, Any] | None,
     user_created_at: str,
     assistant_created_at: str,
+    user_restore_map: Mapping[str, str] | None = None,
+    history_provider_updates: Mapping[str, str] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
-    """Atomically append the user + assistant turn pair and auto-title if still untitled."""
+    """Atomically append the user + assistant turn pair and auto-title if still untitled.
+
+    Never overwrites ``chats.level`` so a concurrent level switch for subsequent turns
+    is preserved while the saved turns accurately record the dispatched level.
+    """
     state_dir = Path(lib.state)
     user_turn_id = uid('turn')
     asst_turn_id = uid('turn')
     usage_json = json.dumps(usage, ensure_ascii=False) if usage is not None else None
     user_og_json = json.dumps(user_outgoing_meta, ensure_ascii=False) if user_outgoing_meta is not None else None
     asst_og_json = json.dumps(assistant_outgoing_meta, ensure_ascii=False) if assistant_outgoing_meta is not None else None
+    user_rm_json = json.dumps(dict(user_restore_map), ensure_ascii=False) if user_restore_map else None
     cost_usd = format(settlement.dollars, 'f') if settlement is not None else None
     cost_basis = settlement.cost_basis if settlement is not None else None
 
@@ -1112,6 +1231,12 @@ def _persist_exchange(
             ).fetchone()
             if chat_row is None:
                 raise PrivateChatNotFoundError('That private chat was deleted before the reply finished.')
+            if history_provider_updates:
+                for prev_turn_id, sanitized_text in history_provider_updates.items():
+                    conn.execute(
+                        'UPDATE chat_turns SET provider_content = ? WHERE id = ? AND chat_id = ?',
+                        (sanitized_text, prev_turn_id, chat_id),
+                    )
             max_row = conn.execute(
                 'SELECT COALESCE(MAX(turn_index), 0) AS max_idx FROM chat_turns WHERE chat_id = ?',
                 (chat_id,),
@@ -1122,8 +1247,9 @@ def _persist_exchange(
                 'INSERT INTO chat_turns('
                 'id, chat_id, turn_index, role, content, provider_content, provider, model, '
                 'requested_model, level, instruction_version, status, finish_reason, request_id, '
-                'request_fingerprint, usage_json, cost_usd, cost_basis, outgoing_check_json, created_at'
-                ') VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                'request_fingerprint, usage_json, cost_usd, cost_basis, outgoing_check_json, '
+                'restore_map_json, created_at'
+                ') VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                 (
                     user_turn_id,
                     chat_id,
@@ -1144,6 +1270,7 @@ def _persist_exchange(
                     None,
                     None,
                     user_og_json,
+                    user_rm_json,
                     user_created_at,
                 ),
             )
@@ -1151,8 +1278,9 @@ def _persist_exchange(
                 'INSERT INTO chat_turns('
                 'id, chat_id, turn_index, role, content, provider_content, provider, model, '
                 'requested_model, level, instruction_version, status, finish_reason, request_id, '
-                'request_fingerprint, usage_json, cost_usd, cost_basis, outgoing_check_json, created_at'
-                ') VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                'request_fingerprint, usage_json, cost_usd, cost_basis, outgoing_check_json, '
+                'restore_map_json, created_at'
+                ') VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                 (
                     asst_turn_id,
                     chat_id,
@@ -1173,6 +1301,7 @@ def _persist_exchange(
                     cost_usd,
                     cost_basis,
                     asst_og_json,
+                    None,
                     assistant_created_at,
                 ),
             )
@@ -1181,8 +1310,8 @@ def _persist_exchange(
             if base_idx == 0 and not bool(chat_row['title_custom']) and next_title == DEFAULT_PRIVATE_CHAT_TITLE:
                 next_title = _auto_title_from_text(user_provider_content)
             conn.execute(
-                'UPDATE chats SET title = ?, level = ?, updated_at = ? WHERE id = ?',
-                (next_title, level, assistant_created_at, chat_id),
+                'UPDATE chats SET title = ?, updated_at = ? WHERE id = ?',
+                (next_title, assistant_created_at, chat_id),
             )
             saved_user = conn.execute(
                 'SELECT * FROM chat_turns WHERE id = ?',
@@ -1197,71 +1326,79 @@ def _persist_exchange(
     return chat_full, _serialize_turn_row(saved_user), _serialize_turn_row(saved_asst)
 
 
-def _summarize_outgoing_for_turn(prepared: Mapping[str, Any]) -> dict[str, Any] | None:
-    """Build wording-free outgoing-check audit metadata stored on a private chat turn."""
-    check = prepared.get('check')
-    if not isinstance(check, Mapping):
-        return None
-    match_count = int(check.get('match_count', 0))
-    if match_count <= 0:
-        return None
+def _collect_match_source_pointers(matches: Any) -> list[dict[str, str]]:
+    """Collect wording-free primary and overlapping ``additional_sources`` pointers."""
     sources: list[dict[str, str]] = []
-    for item in check.get('matches', []):
+    seen: set[tuple[str, str, str]] = set()
+    if not isinstance(matches, list):
+        return sources
+    for item in matches:
         if not isinstance(item, Mapping):
             continue
+        candidates: list[tuple[Mapping[str, Any], Mapping[str, Any]]] = []
         src = item.get('source') if isinstance(item.get('source'), Mapping) else {}
         loc = item.get('locator') if isinstance(item.get('locator'), Mapping) else {}
-        sources.append({
-            'work_title': str(src.get('work_title') or ''),
-            'author': str(src.get('author') or ''),
-            'locator': str(loc.get('display') or ''),
-        })
+        candidates.append((src, loc))
+        additional = item.get('additional_sources')
+        if isinstance(additional, list):
+            for extra in additional:
+                if not isinstance(extra, Mapping):
+                    continue
+                esrc = extra.get('source') if isinstance(extra.get('source'), Mapping) else {}
+                eloc = extra.get('locator') if isinstance(extra.get('locator'), Mapping) else {}
+                candidates.append((esrc, eloc))
+        for s_obj, l_obj in candidates:
+            entry = {
+                'work_title': str(s_obj.get('work_title') or ''),
+                'author': str(s_obj.get('author') or ''),
+                'locator': str(l_obj.get('display') or ''),
+            }
+            key = (entry['work_title'], entry['author'], entry['locator'])
+            if key not in seen:
+                seen.add(key)
+                sources.append(entry)
+    return sources
+
+
+def _summarize_outgoing_for_turn(
+    *,
+    check_id: str,
+    decision: str,
+    matches: list[dict[str, Any]],
+    withheld_count: int,
+    removed_count: int,
+) -> dict[str, Any] | None:
+    """Build wording-free outgoing-check audit metadata stored on a private chat turn."""
+    if not matches:
+        return None
     return {
-        'check_id': str(check.get('check_id') or ''),
-        'decision': str(prepared.get('decision') or ''),
-        'match_count': match_count,
-        'withheld_count': int(prepared.get('withheld_count', 0)),
-        'removed_count': int(prepared.get('removed_count', 0)),
-        'sources': sources,
+        'check_id': check_id,
+        'decision': decision,
+        'match_count': len(matches),
+        'withheld_count': int(withheld_count),
+        'removed_count': int(removed_count),
+        'sources': _collect_match_source_pointers(matches),
     }
 
 
-def _outgoing_prompt_payload(prepared: Mapping[str, Any]) -> dict[str, Any]:
+def _outgoing_prompt_payload_from_matches(
+    *,
+    check_id: str,
+    matches: list[dict[str, Any]],
+    coverage: Mapping[str, Any],
+) -> dict[str, Any]:
     """Build the outgoing-check prompt payload (zero added Local only source wording, no send anyway)."""
     from ..outgoing_check import OUTGOING_DECISIONS
 
-    check = prepared['check']
     return {
-        'check_id': check['check_id'],
-        'match_count': check['match_count'],
-        'matches': check['matches'],
+        'check_id': check_id,
+        'match_count': len(matches),
+        'matches': matches,
         'allowed_decisions': list(OUTGOING_DECISIONS),
         'allow_send_anyway': False,
-        'scope_note': check['coverage']['scope_note'],
-        'coverage': check['coverage'],
+        'scope_note': str(coverage.get('scope_note') or ''),
+        'coverage': dict(coverage),
     }
-
-
-def _split_text_for_progressive_stream(text: str) -> list[str]:
-    """Split a non-streaming adapter's reply into readable chunks when streaming UI is enabled."""
-    if not text:
-        return []
-    parts = re.findall(r'\S+\s*|\s+', text)
-    if not parts:
-        return [text]
-    chunks: list[str] = []
-    buf: list[str] = []
-    buf_len = 0
-    for token in parts:
-        buf.append(token)
-        buf_len += len(token)
-        if buf_len >= 48 or token.endswith(('\n', '.', '!', '?')):
-            chunks.append(''.join(buf))
-            buf = []
-            buf_len = 0
-    if buf:
-        chunks.append(''.join(buf))
-    return chunks
 
 
 def error_payload_from_exception(
@@ -1443,16 +1580,27 @@ def _finalize_reservation_once(
     cost_basis: Any = 'uncertain_error',
     note: str = '',
 ) -> AssistantBudgetSettlement | None:
-    """Guarantee a single atomic settlement on ``reservation`` even across Stop races."""
+    """Guarantee a single atomic settlement on ``reservation`` without releasing chat busy ownership."""
     with active.settlement_lock:
-        if active.finalized:
+        if active.reservation_settled:
             return None
-        active.finalized = True
+        active.reservation_settled = True
     if action == 'settle' and usage is not None:
         return budget.settle(reservation, pricing, usage)
     if action == 'release':
         return budget.release(reservation, cost_basis=cost_basis, note=note)
     return budget.mark_uncertain(reservation, cost_basis=cost_basis, note=note)
+
+
+def _accepts_kwarg(fn: Callable[..., Any], kwarg: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == kwarg:
+            return True
+    return False
 
 
 def stream_private_chat_message(
@@ -1473,18 +1621,22 @@ def stream_private_chat_message(
     """Run one private chat turn end-to-end, yielding structured progress/delta/result events.
 
     Always enforces:
-    1. Outgoing-text check (remove or withhold on match; zero ``send anyway`` bypass).
-    2. Explicit assistant consent + Keychain/fallback credential resolution.
-    3. Conservative budget reservation via ``AssistantBudget``.
-    4. Exact configured provider & level call (no silent substitution, no tools).
-    5. Honest budget settlement on completion, provider error, or Stop cancellation.
+    1. Outgoing-text check on BOTH provider-bound history and the new message
+       (remove or withhold on match; zero ``send anyway`` bypass; conversation-unique placeholders).
+    2. Early active-request registration before preflight so Stop works immediately
+       and chat busy ownership stays held until SQLite persistence commits.
+    3. Explicit assistant consent + Keychain/fallback credential resolution.
+    4. Conservative budget reservation via ``AssistantBudget``.
+    5. Exact configured provider & level call (no silent substitution, no tools),
+       preserving execution ``ContextVar``s into worker threads and true SSE streaming.
+    6. Honest budget settlement on completion, provider error, or Stop cancellation.
     """
     from ..outgoing_check import (
         OUTGOING_DECISIONS,
         OutgoingCheckBypassProhibitedError,
         OutgoingCheckError,
-        prepare_outgoing_text,
-        restore_withheld_quotations,
+        apply_outgoing_decisions,
+        check_outgoing_text,
     )
 
     clean_chat_id = validate_chat_id(chat_id)
@@ -1492,24 +1644,31 @@ def stream_private_chat_message(
     clean_req_id = validate_request_id(request_id) if request_id is not None else uid('chat_req')
 
     # Reject prohibited bypass decisions immediately before touching storage or provider.
+    normalized_decision: str | None = None
     if outgoing_decision is not None:
         if not isinstance(outgoing_decision, str) or outgoing_decision.strip().lower() not in OUTGOING_DECISIONS:
             raise OutgoingCheckBypassProhibitedError(
                 "Matched Local only text cannot be sent as-is. Choose 'withhold' to replace "
                 "matched quotations with placeholders, or 'remove' to remove the matched text before sending."
             )
+        normalized_decision = outgoing_decision.strip().lower()
+    normalized_match_decisions: dict[str, str] | None = None
     if match_decisions is not None:
         if not isinstance(match_decisions, Mapping):
             raise OutgoingCheckError('match_decisions must map match identifiers to withhold or remove.')
-        for val in match_decisions.values():
+        normalized_match_decisions = {}
+        for k, val in match_decisions.items():
             if not isinstance(val, str) or val.strip().lower() not in OUTGOING_DECISIONS:
                 raise OutgoingCheckBypassProhibitedError(
                     "Matched Local only text cannot be sent as-is. Choose 'withhold' to replace "
                     "matched quotations with placeholders, or 'remove' to remove the matched text before sending."
                 )
+            normalized_match_decisions[str(k)] = val.strip().lower()
 
     state_dir = Path(lib.state)
-    chat_meta, history = _load_provider_history(lib, clean_chat_id)
+    chat_meta, history_entries, next_placeholder_num, conversation_restore = _load_provider_history(
+        lib, clean_chat_id
+    )
     raw_cfg = read_assistant_config(state_dir)
     target_level: ChatLevel = (
         validate_chat_level(level, cfg=raw_cfg)
@@ -1520,15 +1679,29 @@ def stream_private_chat_message(
         clean_chat_id,
         clean_message,
         target_level,
-        outgoing_decision=outgoing_decision.strip().lower() if isinstance(outgoing_decision, str) else None,
-        match_decisions={k: v.strip().lower() for k, v in match_decisions.items()} if match_decisions else None,
+        outgoing_decision=normalized_decision,
+        match_decisions=normalized_match_decisions,
     )
 
-    # Idempotent replay check before outgoing-check or budget reservation.
+    # Idempotent replay check before registering or reserving budget.
     replayed = _lookup_existing_request_turns(lib, clean_chat_id, clean_req_id, fingerprint)
     if replayed is not None:
         user_turn, asst_turn = replayed
         meter = assistant_budget_meter(lib)
+        if asst_turn.get('status') == 'stopped':
+            yield {
+                'type': 'stopped',
+                'dispatched': True,
+                'replayed': True,
+                'request_id': clean_req_id,
+                'message': 'Stopped early. Budget settlement was already recorded for this request.',
+                'chat': get_private_chat(lib, clean_chat_id),
+                'user_turn': user_turn,
+                'assistant_turn': asst_turn,
+                'budget': meter,
+                'settlement': None,
+            }
+            return
         yield {
             'type': 'done',
             'replayed': True,
@@ -1541,71 +1714,8 @@ def stream_private_chat_message(
         }
         return
 
-    yield {
-        'type': 'status',
-        'stage': 'checking',
-        'message': 'Checking message against indexed Local only sources…',
-        'request_id': clean_req_id,
-    }
-
-    # Step 1: Outgoing-text check (local-only protection, zero bypass).
-    prepared = prepare_outgoing_text(
-        lib,
-        text=clean_message,
-        input_kind='chat_message',
-        decision=outgoing_decision,
-        match_decisions=match_decisions,
-        project_id=None,
-        record_events=False,
-        producer='reading_room_ui',
-    )
-    if prepared['action_required']:
-        yield {
-            'type': 'outgoing_check_required',
-            'allow_send_anyway': False,
-            'outgoing_check': _outgoing_prompt_payload(prepared),
-            'request_id': clean_req_id,
-        }
-        return
-
-    prepared_text = prepared['prepared_text']
-    if not isinstance(prepared_text, str) or not prepared_text.strip():
-        raise PrivateChatError(
-            'Removing the matched Local only text left nothing to send. '
-            'Edit your message before trying again.'
-        )
-
-    restore_map = prepared.get('restore_map')
-    user_outgoing_meta = _summarize_outgoing_for_turn(prepared)
-
-    # Step 2: Fail-closed consent, credential, and exact model resolution.
-    cfg, active_settings_model, secret = require_assistant_allowed(lib, keychain=keychain)
-    target_level = (
-        validate_chat_level(level, cfg=cfg)
-        if level is not None and str(level).strip()
-        else validate_chat_level(chat_meta['level'], cfg=cfg)
-    )
-    model_info = _resolve_chat_model(cfg, target_level)
-    provider_id = model_info['provider']
-    requested_model_id = model_info['model_id']
-    level_label = model_info['level_label']
-
-    completion_messages = (*history, ChatMessage(role='user', content=prepared_text))
-    completion_request = CompletionRequest(
-        model=requested_model_id,
-        messages=completion_messages,
-        system_prompt=BASE_INSTRUCTIONS_TEXT,
-        tools=(),
-        structured_output=None,
-        max_output_tokens=int(model_info['default_max_output_tokens']),
-    )
-
-    provider_adapter = _resolve_adapter(lib, provider_id, adapter)
-    validate_fn = getattr(provider_adapter, 'validate_request', None)
-    if callable(validate_fn):
-        validate_fn(completion_request)
-    validate_sendable_completion_request(completion_request)
-
+    # Register active request BEFORE preflight so Stop works immediately and busy
+    # ownership stays held until SQLite persistence completes in ``finally``.
     active_req = _register_active_request(clean_chat_id, clean_req_id)
     if cancel_event is not None and cancel_event.is_set():
         active_req.cancel()
@@ -1613,50 +1723,287 @@ def stream_private_chat_message(
     def _is_cancelled() -> bool:
         return active_req.cancel_event.is_set() or (cancel_event is not None and cancel_event.is_set())
 
+    def _stopped_pre_dispatch_event(
+        settlement_obj: AssistantBudgetSettlement | None = None,
+    ) -> dict[str, Any]:
+        return {
+            'type': 'stopped',
+            'dispatched': False,
+            'request_id': clean_req_id,
+            'message': 'Stopped before sending. Nothing was sent or charged.',
+            'chat': get_private_chat(lib, clean_chat_id),
+            'user_turn': None,
+            'assistant_turn': None,
+            'budget': assistant_budget_meter(lib),
+            'settlement': settlement_obj.to_dict() if settlement_obj is not None else None,
+        }
+
     active_budget = budget if budget is not None else AssistantBudget(state_dir)
-    expected_pricing = resolve_request_pricing(cfg, active_settings_model, completion_request)
-
-    def _recheck_under_lock() -> None:
-        if _is_cancelled():
-            raise ChatRequestCancelledError('Stopped before sending.', dispatched=False)
-        latest_cfg = read_assistant_config(state_dir)
-        if latest_cfg['enabled'] is not True:
-            raise AssistantDisabledError(
-                'The in-app AI assistant is turned off. Turn it on in AI assistant settings '
-                'before sending assistant requests.'
-            )
-        if latest_cfg['provider'] != cfg['provider']:
-            raise PrivateChatError(
-                'AI assistant provider settings changed while preparing this message. Please try again.'
-            )
-        latest_pricing = resolve_request_pricing(
-            latest_cfg,
-            active_model_selection(latest_cfg),
-            completion_request,
-        )
-        if latest_pricing != expected_pricing:
-            raise PrivateChatError(
-                'AI assistant model pricing changed while preparing this message. Please try again.'
-            )
-
     reservation: AssistantBudgetReservation | None = None
     pricing: ResolvedRequestPricing | None = None
     streamed_parts: list[str] = []
     user_created_at = now()
 
+    # Track prepared/local values so cancellation after dispatch can still persist accurately.
+    prepared_text = clean_message
+    local_user_content = clean_message
+    user_outgoing_meta: dict[str, Any] | None = None
+    user_restore_map_compact: dict[str, str] | None = None
+    history_provider_updates: dict[str, str] = {}
+    provider_id = str(raw_cfg['provider'])
+    requested_model_id = ''
+    level_label = 'Everyday'
+
     try:
         if _is_cancelled():
-            yield {
-                'type': 'stopped',
-                'dispatched': False,
-                'request_id': clean_req_id,
-                'message': 'Stopped before sending. Nothing was sent or charged.',
-                'chat': get_private_chat(lib, clean_chat_id),
-                'user_turn': None,
-                'assistant_turn': None,
-                'budget': assistant_budget_meter(lib),
-                'settlement': None,
-            }
+            yield _stopped_pre_dispatch_event()
+            return
+
+        yield {
+            'type': 'status',
+            'stage': 'checking',
+            'message': 'Checking message and conversation history against indexed Local only sources…',
+            'request_id': clean_req_id,
+        }
+
+        # Step 1: Outgoing-text check on BOTH provider-bound history and the new message.
+        # Prior turns are re-checked against current permissions so a source later marked
+        # Local only can never leave the computer on a follow-up turn.
+        history_checks: list[tuple[int, str, ChatMessage, dict[str, Any]]] = []
+        for hist_idx, (turn_id, hist_msg) in enumerate(history_entries):
+            if _is_cancelled():
+                yield _stopped_pre_dispatch_event()
+                return
+            h_check = check_outgoing_text(
+                lib,
+                text=hist_msg.content,
+                input_kind='chat_message',
+                project_id=None,
+                record_events=False,
+                producer='reading_room_ui',
+            )
+            if h_check['coverage'].get('incomplete') or h_check['truncated']:
+                raise OutgoingCheckError(
+                    'This outgoing-text check hit a safety limit while re-checking earlier conversation history. '
+                    'Start a new private chat before sending.'
+                )
+            if h_check['match_count'] > 0:
+                history_checks.append((hist_idx, turn_id, hist_msg, h_check))
+
+        if _is_cancelled():
+            yield _stopped_pre_dispatch_event()
+            return
+
+        msg_check = check_outgoing_text(
+            lib,
+            text=clean_message,
+            input_kind='chat_message',
+            project_id=None,
+            record_events=False,
+            producer='reading_room_ui',
+        )
+        if msg_check['coverage'].get('incomplete') or msg_check['truncated']:
+            raise OutgoingCheckError(
+                'This outgoing-text check hit a safety limit and could not verify every candidate passage. '
+                'Split the message into smaller parts and try again.'
+            )
+
+        if _is_cancelled():
+            yield _stopped_pre_dispatch_event()
+            return
+
+        combined_prompt_matches: list[dict[str, Any]] = []
+        history_match_prefix_map: dict[int, str] = {}
+        for hist_idx, _turn_id, _hist_msg, h_check in history_checks:
+            prefix = f'hist_{hist_idx}_'
+            history_match_prefix_map[hist_idx] = prefix
+            for m in h_check['matches']:
+                cloned = dict(m)
+                cloned['match_id'] = f'{prefix}{m["match_id"]}'
+                if isinstance(m.get('span'), Mapping):
+                    cloned_span = dict(m['span'])
+                    cloned_span['draft_location'] = f'Earlier turn {hist_idx + 1}'
+                    cloned['span'] = cloned_span
+                combined_prompt_matches.append(cloned)
+        for m in msg_check['matches']:
+            combined_prompt_matches.append(dict(m))
+
+        outbound_history: list[ChatMessage] = [msg for _tid, msg in history_entries]
+        new_restore_compact: dict[str, str] = {}
+
+        if combined_prompt_matches:
+            if normalized_decision is None and not normalized_match_decisions:
+                yield {
+                    'type': 'outgoing_check_required',
+                    'allow_send_anyway': False,
+                    'outgoing_check': _outgoing_prompt_payload_from_matches(
+                        check_id=msg_check['check_id'],
+                        matches=combined_prompt_matches,
+                        coverage=msg_check['coverage'],
+                    ),
+                    'request_id': clean_req_id,
+                }
+                return
+
+            if normalized_match_decisions is not None:
+                valid_combined_ids = {str(m['match_id']) for m in combined_prompt_matches}
+                unknown_ids = sorted(set(normalized_match_decisions.keys()) - valid_combined_ids)
+                if unknown_ids:
+                    raise OutgoingCheckError(
+                        f"Unknown match_id(s) in match_decisions: {', '.join(unknown_ids)}."
+                    )
+
+            cursor_placeholder = next_placeholder_num
+            total_withheld = 0
+            total_removed = 0
+            decisions_seen: set[str] = set()
+
+            for hist_idx, turn_id, hist_msg, h_check in history_checks:
+                prefix = history_match_prefix_map[hist_idx]
+                h_match_decisions: dict[str, str] | None = None
+                if normalized_match_decisions is not None:
+                    scoped = {
+                        k[len(prefix):]: v
+                        for k, v in normalized_match_decisions.items()
+                        if k.startswith(prefix)
+                    }
+                    if scoped:
+                        h_match_decisions = scoped
+                applied_h = apply_outgoing_decisions(
+                    h_check['extracted_text'],
+                    h_check['matches'],
+                    check_id=h_check['check_id'],
+                    decision=normalized_decision,
+                    match_decisions=h_match_decisions,
+                    min_placeholder_number=cursor_placeholder,
+                )
+                sanitized_h = str(applied_h['prepared_text'] or '').strip()
+                if not sanitized_h:
+                    sanitized_h = '[Earlier turn text removed before sending]'
+                outbound_history[hist_idx] = ChatMessage(role=hist_msg.role, content=sanitized_h)
+                history_provider_updates[turn_id] = sanitized_h
+                total_withheld += int(applied_h['withheld_count'])
+                total_removed += int(applied_h['removed_count'])
+                if applied_h['decision'] in ('withhold', 'remove', 'mixed'):
+                    decisions_seen.add(str(applied_h['decision']))
+                h_compact = _compact_restore_map_payload(applied_h.get('restore_map'))
+                if h_compact:
+                    new_restore_compact.update(h_compact)
+                    max_used = _merge_placeholder_entries(conversation_restore, h_compact)
+                    cursor_placeholder = max(cursor_placeholder, max_used + 1)
+
+            if msg_check['match_count'] > 0:
+                msg_match_decisions: dict[str, str] | None = None
+                if normalized_match_decisions is not None:
+                    msg_ids = {str(m['match_id']) for m in msg_check['matches']}
+                    scoped_msg = {
+                        k: v for k, v in normalized_match_decisions.items() if k in msg_ids
+                    }
+                    if scoped_msg:
+                        msg_match_decisions = scoped_msg
+                applied_msg = apply_outgoing_decisions(
+                    msg_check['extracted_text'],
+                    msg_check['matches'],
+                    check_id=msg_check['check_id'],
+                    decision=normalized_decision,
+                    match_decisions=msg_match_decisions,
+                    min_placeholder_number=cursor_placeholder,
+                )
+                prepared_text = str(applied_msg['prepared_text'] or '')
+                local_user_content = str(applied_msg['baseline_text'] or '')
+                total_withheld += int(applied_msg['withheld_count'])
+                total_removed += int(applied_msg['removed_count'])
+                if applied_msg['decision'] in ('withhold', 'remove', 'mixed'):
+                    decisions_seen.add(str(applied_msg['decision']))
+                m_compact = _compact_restore_map_payload(applied_msg.get('restore_map'))
+                if m_compact:
+                    new_restore_compact.update(m_compact)
+                    max_used = _merge_placeholder_entries(conversation_restore, m_compact)
+                    cursor_placeholder = max(cursor_placeholder, max_used + 1)
+            else:
+                prepared_text = clean_message
+                local_user_content = clean_message
+
+            if not prepared_text.strip():
+                raise PrivateChatError(
+                    'Removing the matched Local only text left nothing to send. '
+                    'Edit your message before trying again.'
+                )
+
+            if new_restore_compact:
+                user_restore_map_compact = new_restore_compact
+            overall_decision = (
+                'mixed'
+                if (total_withheld > 0 and total_removed > 0) or 'mixed' in decisions_seen
+                else ('withhold' if total_withheld > 0 else 'remove')
+            )
+            user_outgoing_meta = _summarize_outgoing_for_turn(
+                check_id=msg_check['check_id'],
+                decision=overall_decision,
+                matches=combined_prompt_matches,
+                withheld_count=total_withheld,
+                removed_count=total_removed,
+            )
+
+        if _is_cancelled():
+            yield _stopped_pre_dispatch_event()
+            return
+
+        # Step 2: Fail-closed consent, credential, and exact model resolution.
+        cfg, active_settings_model, secret = require_assistant_allowed(lib, keychain=keychain)
+        target_level = (
+            validate_chat_level(level, cfg=cfg)
+            if level is not None and str(level).strip()
+            else validate_chat_level(chat_meta['level'], cfg=cfg)
+        )
+        model_info = _resolve_chat_model(cfg, target_level)
+        provider_id = model_info['provider']
+        requested_model_id = model_info['model_id']
+        level_label = model_info['level_label']
+
+        completion_messages = (*outbound_history, ChatMessage(role='user', content=prepared_text))
+        completion_request = CompletionRequest(
+            model=requested_model_id,
+            messages=completion_messages,
+            system_prompt=BASE_INSTRUCTIONS_TEXT,
+            tools=(),
+            structured_output=None,
+            max_output_tokens=int(model_info['default_max_output_tokens']),
+        )
+
+        provider_adapter = _resolve_adapter(lib, provider_id, adapter)
+        validate_fn = getattr(provider_adapter, 'validate_request', None)
+        if callable(validate_fn):
+            validate_fn(completion_request)
+        validate_sendable_completion_request(completion_request)
+
+        expected_pricing = resolve_request_pricing(cfg, active_settings_model, completion_request)
+
+        def _recheck_under_lock() -> None:
+            if _is_cancelled():
+                raise ChatRequestCancelledError('Stopped before sending.', dispatched=False)
+            latest_cfg = read_assistant_config(state_dir)
+            if latest_cfg['enabled'] is not True:
+                raise AssistantDisabledError(
+                    'The in-app AI assistant is turned off. Turn it on in AI assistant settings '
+                    'before sending assistant requests.'
+                )
+            if latest_cfg['provider'] != cfg['provider']:
+                raise PrivateChatError(
+                    'AI assistant provider settings changed while preparing this message. Please try again.'
+                )
+            latest_pricing = resolve_request_pricing(
+                latest_cfg,
+                active_model_selection(latest_cfg),
+                completion_request,
+            )
+            if latest_pricing != expected_pricing:
+                raise PrivateChatError(
+                    'AI assistant model pricing changed while preparing this message. Please try again.'
+                )
+
+        if _is_cancelled():
+            yield _stopped_pre_dispatch_event()
             return
 
         # Step 3: Reserve conservatively against the separate assistant monthly budget.
@@ -1679,17 +2026,7 @@ def stream_private_chat_message(
                 cost_basis='released_pre_dispatch',
                 note='Stopped by user before sending to provider.',
             )
-            yield {
-                'type': 'stopped',
-                'dispatched': False,
-                'request_id': clean_req_id,
-                'message': 'Stopped before sending. Nothing was sent or charged.',
-                'chat': get_private_chat(lib, clean_chat_id),
-                'user_turn': None,
-                'assistant_turn': None,
-                'budget': assistant_budget_meter(lib),
-                'settlement': settlement.to_dict() if settlement is not None else None,
-            }
+            yield _stopped_pre_dispatch_event(settlement)
             return
 
         latest_cfg = read_assistant_config(state_dir)
@@ -1711,13 +2048,14 @@ def stream_private_chat_message(
             'level_label': level_label,
         }
 
-        # Step 4: Dispatch to provider (supporting optional native streaming & Stop cancellation).
+        # Step 4: Dispatch to provider (true SSE streaming when stream=True, preserving ContextVars).
         active_req.dispatched = True
         stream_fn = getattr(provider_adapter, 'stream_complete', None)
         response: CompletionResponse | None = None
 
         if stream and callable(stream_fn):
             event_q: queue.Queue[tuple[str, Any]] = queue.Queue()
+            supports_close_hook = _accepts_kwarg(stream_fn, 'register_close_hook')
 
             def _on_delta(delta_text: str) -> None:
                 if isinstance(delta_text, str) and delta_text:
@@ -1725,17 +2063,20 @@ def stream_private_chat_message(
 
             def _run_stream_worker() -> None:
                 try:
-                    res = stream_fn(
-                        completion_request,
-                        api_key=secret,
-                        on_delta=_on_delta,
-                        cancel_event=active_req.cancel_event,
-                    )
+                    kwargs: dict[str, Any] = {
+                        'api_key': secret,
+                        'on_delta': _on_delta,
+                        'cancel_event': active_req.cancel_event,
+                    }
+                    if supports_close_hook:
+                        kwargs['register_close_hook'] = active_req.add_close_hook
+                    res = stream_fn(completion_request, **kwargs)
                     event_q.put(('done', res))
                 except BaseException as worker_exc:
                     event_q.put(('error', worker_exc))
 
-            worker = threading.Thread(target=_run_stream_worker, daemon=True)
+            stream_ctx = contextvars.copy_context()
+            worker = threading.Thread(target=stream_ctx.run, args=(_run_stream_worker,), daemon=True)
             worker.start()
             announced_receiving = False
             while True:
@@ -1781,7 +2122,8 @@ def stream_private_chat_message(
                 finally:
                     done_evt.set()
 
-            worker = threading.Thread(target=_run_complete_worker, daemon=True)
+            complete_ctx = contextvars.copy_context()
+            worker = threading.Thread(target=complete_ctx.run, args=(_run_complete_worker,), daemon=True)
             worker.start()
             while not done_evt.wait(timeout=0.05):
                 if _is_cancelled():
@@ -1814,7 +2156,7 @@ def stream_private_chat_message(
                 uncertain_cost=True,
             )
 
-        # Step 5: Honest budget settlement.
+        # Step 5: Honest budget settlement (busy ownership stays held until _persist_exchange commits).
         settlement = _finalize_reservation_once(
             active_req,
             active_budget,
@@ -1828,53 +2170,26 @@ def stream_private_chat_message(
         if not provider_reply_text.strip() and response.refusal:
             provider_reply_text = response.refusal
 
-        # If streaming mode was enabled on a non-streaming adapter, emit progressive chunks cleanly
-        # while honoring Stop if requested during delivery (budget already settled honestly to actual usage).
-        was_stopped_during_delivery = False
-        delivered_parts: list[str] = []
-        if stream and not callable(stream_fn) and provider_reply_text:
-            yield {
-                'type': 'status',
-                'stage': 'receiving',
-                'message': f'Receiving reply from Assistant ({level_label})…',
-                'request_id': clean_req_id,
-            }
-            for chunk in _split_text_for_progressive_stream(provider_reply_text):
-                if _is_cancelled():
-                    was_stopped_during_delivery = True
-                    break
-                delivered_parts.append(chunk)
-                yield {'type': 'delta', 'text': chunk}
-            if was_stopped_during_delivery:
-                provider_reply_text = ''.join(delivered_parts)
-
-        # Locally restore withheld quotation placeholders ONLY in display text,
-        # keeping ``provider_content`` sanitized so restricted quotes never leave on turn 2.
+        # Locally restore unambiguous conversation-wide withheld quotation placeholders
+        # ONLY in display text, keeping ``provider_content`` sanitized across turns.
         display_reply_text = provider_reply_text
         assistant_outgoing_meta: dict[str, Any] | None = None
-        if restore_map is not None and provider_reply_text:
-            restored = restore_withheld_quotations(
-                restore_map=restore_map,
-                text=provider_reply_text,
+        if conversation_restore and provider_reply_text:
+            restored_text, restored_count = _restore_conversation_placeholders(
+                provider_reply_text,
+                conversation_restore,
             )
-            if isinstance(restored.get('restored_text'), str):
-                display_reply_text = restored['restored_text']
-            restored_count = int(restored.get('restored_count', 0))
             if restored_count > 0:
+                display_reply_text = restored_text
                 assistant_outgoing_meta = {
                     'restored_withheld_count': restored_count,
                 }
 
         assistant_created_at = now()
-        turn_status: ChatTurnStatus = 'stopped' if was_stopped_during_delivery else 'completed'
-        finish_reason = 'cancelled' if was_stopped_during_delivery else response.finish_reason
-        if turn_status == 'stopped' and not display_reply_text.strip():
-            display_reply_text = 'Stopped before any reply text appeared.'
-
         chat_full, user_turn, asst_turn = _persist_exchange(
             lib,
             chat_id=clean_chat_id,
-            user_content=prepared_text,
+            user_content=local_user_content,
             user_provider_content=prepared_text,
             assistant_content=display_reply_text,
             assistant_provider_content=provider_reply_text,
@@ -1882,8 +2197,8 @@ def stream_private_chat_message(
             requested_model=requested_model_id,
             reported_model=response.model or requested_model_id,
             level=target_level,
-            assistant_status=turn_status,
-            finish_reason=finish_reason,
+            assistant_status='completed',
+            finish_reason=response.finish_reason,
             request_id=clean_req_id,
             request_fingerprint=fingerprint,
             usage=response.usage.to_dict(),
@@ -1892,31 +2207,20 @@ def stream_private_chat_message(
             assistant_outgoing_meta=assistant_outgoing_meta,
             user_created_at=user_created_at,
             assistant_created_at=assistant_created_at,
+            user_restore_map=user_restore_map_compact,
+            history_provider_updates=history_provider_updates or None,
         )
         meter = assistant_budget_meter(lib)
-        if was_stopped_during_delivery:
-            yield {
-                'type': 'stopped',
-                'dispatched': True,
-                'request_id': clean_req_id,
-                'message': 'Stopped early. Budget settled to the provider-reported usage.',
-                'chat': chat_full,
-                'user_turn': user_turn,
-                'assistant_turn': asst_turn,
-                'budget': meter,
-                'settlement': settlement.to_dict() if settlement is not None else None,
-            }
-        else:
-            yield {
-                'type': 'done',
-                'replayed': False,
-                'request_id': clean_req_id,
-                'chat': chat_full,
-                'user_turn': user_turn,
-                'assistant_turn': asst_turn,
-                'budget': meter,
-                'settlement': settlement.to_dict() if settlement is not None else None,
-            }
+        yield {
+            'type': 'done',
+            'replayed': False,
+            'request_id': clean_req_id,
+            'chat': chat_full,
+            'user_turn': user_turn,
+            'assistant_turn': asst_turn,
+            'budget': meter,
+            'settlement': settlement.to_dict() if settlement is not None else None,
+        }
 
     except ChatRequestCancelledError as exc:
         settlement: AssistantBudgetSettlement | None = None
@@ -1955,18 +2259,20 @@ def stream_private_chat_message(
             partial_provider = exc.partial_text or ''.join(streamed_parts)
             display_partial = partial_provider
             asst_og_meta: dict[str, Any] | None = None
-            if restore_map is not None and partial_provider:
-                restored = restore_withheld_quotations(restore_map=restore_map, text=partial_provider)
-                if isinstance(restored.get('restored_text'), str):
-                    display_partial = restored['restored_text']
-                if int(restored.get('restored_count', 0)) > 0:
-                    asst_og_meta = {'restored_withheld_count': int(restored['restored_count'])}
+            if conversation_restore and partial_provider:
+                restored_text, restored_count = _restore_conversation_placeholders(
+                    partial_provider,
+                    conversation_restore,
+                )
+                if restored_count > 0:
+                    display_partial = restored_text
+                    asst_og_meta = {'restored_withheld_count': restored_count}
             if not display_partial.strip():
                 display_partial = 'Stopped before a reply arrived.'
             chat_full, user_turn, asst_turn = _persist_exchange(
                 lib,
                 chat_id=clean_chat_id,
-                user_content=prepared_text,
+                user_content=local_user_content,
                 user_provider_content=prepared_text,
                 assistant_content=display_partial,
                 assistant_provider_content=partial_provider,
@@ -1984,6 +2290,8 @@ def stream_private_chat_message(
                 assistant_outgoing_meta=asst_og_meta,
                 user_created_at=user_created_at,
                 assistant_created_at=now(),
+                user_restore_map=user_restore_map_compact,
+                history_provider_updates=history_provider_updates or None,
             )
             honest_note = (
                 'Stopped early. Budget settled to provider-reported usage.'
@@ -2002,17 +2310,7 @@ def stream_private_chat_message(
                 'settlement': settlement.to_dict() if settlement is not None else None,
             }
         else:
-            yield {
-                'type': 'stopped',
-                'dispatched': False,
-                'request_id': clean_req_id,
-                'message': 'Stopped before sending. Nothing was sent or charged.',
-                'chat': get_private_chat(lib, clean_chat_id),
-                'user_turn': None,
-                'assistant_turn': None,
-                'budget': assistant_budget_meter(lib),
-                'settlement': settlement.to_dict() if settlement is not None else None,
-            }
+            yield _stopped_pre_dispatch_event(settlement)
 
     except (AssistantDisabledError, PaidRequestsDisabledError) as exc:
         if reservation is not None and pricing is not None:
