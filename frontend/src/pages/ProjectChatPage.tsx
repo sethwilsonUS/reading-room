@@ -27,6 +27,7 @@ import {
   type ChatOutgoingPrompt,
   type OutgoingDecision,
   type ProjectChatDetail,
+  type ProjectChatPolicyInfo,
   type ProjectChatStreamEvent,
   type ProjectChatSummary,
   type ProjectChatTurn,
@@ -694,6 +695,7 @@ export function ProjectChatPage() {
         !nextMeter.at_limit &&
         !prev.chats_unavailable &&
         !prev.project.archived &&
+        !prev.policy.forbid_all_ai &&
         (!prev.project.work_record_enabled || prev.project.work_record_valid);
       return {
         ...prev,
@@ -701,7 +703,50 @@ export function ProjectChatPage() {
         assistant: {
           ...prev.assistant,
           can_chat: canChat,
-          blocker_reason: canChat ? '' : (nextMeter.paused_reason ?? prev.assistant.blocker_reason),
+          blocker_reason: canChat
+            ? ''
+            : prev.policy.forbid_all_ai
+              ? (prev.policy.forbid_all_ai_reason ?? prev.assistant.blocker_reason)
+              : (nextMeter.paused_reason ?? prev.assistant.blocker_reason),
+        },
+      };
+    });
+  }
+
+  function applyPolicyUpdate(nextPolicy: ProjectChatPolicyInfo) {
+    if (nextPolicy.forbid_all_ai) {
+      setEditingTurnId(null);
+      setEditDraftText('');
+      setOutgoingPrompt(null);
+    }
+    setWorkspace((prev) => {
+      if (!prev) return prev;
+      const baseReady =
+        prev.assistant.enabled &&
+        prev.assistant.credential_present &&
+        prev.budget.accepted &&
+        !prev.budget.unavailable &&
+        !prev.budget.at_limit &&
+        !prev.chats_unavailable &&
+        !prev.project.archived &&
+        (!prev.project.work_record_enabled || prev.project.work_record_valid);
+      const canChat = baseReady && !nextPolicy.forbid_all_ai;
+      let blockerReason = prev.assistant.blocker_reason;
+      if (nextPolicy.forbid_all_ai) {
+        blockerReason =
+          nextPolicy.forbid_all_ai_reason ?? 'Assistant chat is unavailable under forbid_all_ai.';
+      } else if (canChat) {
+        blockerReason = '';
+      } else if (prev.policy.forbid_all_ai) {
+        blockerReason = prev.budget.paused_reason ?? '';
+      }
+      return {
+        ...prev,
+        policy: nextPolicy,
+        assistant: {
+          ...prev.assistant,
+          can_chat: canChat,
+          blocker_reason: blockerReason,
         },
       };
     });
@@ -710,6 +755,9 @@ export function ProjectChatPage() {
   function applyChatError(err: unknown) {
     if (err instanceof ChatApiError) {
       setErrorMessage(err.message);
+      if (err.recordedPolicy) {
+        applyPolicyUpdate(err.recordedPolicy);
+      }
       if (err.budget) {
         applyMeterUpdate(err.budget);
       }
@@ -751,7 +799,15 @@ export function ProjectChatPage() {
   }
 
   async function handleNewProjectChat() {
-    if (!projectId || mutatingChat || isSending || sendingGuardRef.current) return;
+    if (
+      !projectId ||
+      mutatingChat ||
+      isSending ||
+      sendingGuardRef.current ||
+      workspace?.policy.forbid_all_ai
+    ) {
+      return;
+    }
     setMutatingChat(true);
     setErrorMessage('');
     setOutgoingPrompt(null);
@@ -915,7 +971,14 @@ export function ProjectChatPage() {
       parentTurnId?: string | null;
     } = {},
   ) {
-    if (!projectId || sendingGuardRef.current || isSending || meterBusy || !isRouteChatReady) {
+    if (
+      !projectId ||
+      sendingGuardRef.current ||
+      isSending ||
+      meterBusy ||
+      !isRouteChatReady ||
+      workspace?.policy.forbid_all_ai
+    ) {
       return;
     }
     const trimmed = messageText.trim();
@@ -1030,6 +1093,7 @@ export function ProjectChatPage() {
             } else if (ev.type === 'outgoing_check_required') {
               sawTerminalEvent = true;
               retryRequestRef.current = null;
+              if (ev.policy) applyPolicyUpdate(ev.policy);
               setOutgoingPrompt({
                 kind: 'send',
                 message: messageText,
@@ -1046,6 +1110,7 @@ export function ProjectChatPage() {
               sawTerminalEvent = true;
               retryRequestRef.current = null;
               applyUpdatedChat(ev.chat, true);
+              if (ev.policy) applyPolicyUpdate(ev.policy);
               applyMeterUpdate(ev.budget);
               if (isEditBranch) {
                 setEditingTurnId(null);
@@ -1055,11 +1120,19 @@ export function ProjectChatPage() {
               }
               setStreamingPreview('');
               activeTurnNavIndexRef.current = ev.chat.turns.length - 1;
-              announceStatus('Assistant replied.');
+              if (ev.assistant_turn.policy_declines.length > 0) {
+                const rulesList = ev.assistant_turn.policy_declines
+                  .map((d) => d.rule_label)
+                  .join(', ');
+                announceStatus(`Assistant declined under ${rulesList} and replied.`);
+              } else {
+                announceStatus('Assistant replied.');
+              }
             } else if (ev.type === 'stopped') {
               sawTerminalEvent = true;
               retryRequestRef.current = null;
               applyUpdatedChat(ev.chat, true);
+              if (ev.policy) applyPolicyUpdate(ev.policy);
               applyMeterUpdate(ev.budget);
               if (ev.dispatched) {
                 if (isEditBranch) {
@@ -1087,6 +1160,7 @@ export function ProjectChatPage() {
                 ev.chat ?? null,
                 ev.user_turn ?? null,
                 ev.assistant_turn ?? null,
+                ev.policy ?? null,
               );
               if (!isAmbiguousTransportError(streamErr)) {
                 retryRequestRef.current = null;
@@ -1113,6 +1187,7 @@ export function ProjectChatPage() {
           controller.signal,
         );
         if (!isCurrentSendTarget()) return;
+        if (result.policy) applyPolicyUpdate(result.policy);
         if (result.status === 'outgoing_check_required' && result.outgoing_check) {
           retryRequestRef.current = null;
           setOutgoingPrompt({
@@ -1138,7 +1213,14 @@ export function ProjectChatPage() {
             setDraftMessage('');
           }
           activeTurnNavIndexRef.current = result.chat.turns.length - 1;
-          announceStatus('Assistant replied.');
+          if (result.assistant_turn && result.assistant_turn.policy_declines.length > 0) {
+            const rulesList = result.assistant_turn.policy_declines
+              .map((d) => d.rule_label)
+              .join(', ');
+            announceStatus(`Assistant declined under ${rulesList} and replied.`);
+          } else {
+            announceStatus('Assistant replied.');
+          }
         } else if (result.status === 'stopped' && result.chat) {
           retryRequestRef.current = null;
           applyUpdatedChat(result.chat, true);
@@ -1171,6 +1253,7 @@ export function ProjectChatPage() {
       if (err instanceof DOMException && err.name === 'AbortError') {
         const refreshed = await apiGetProjectChatWorkspace(projectId).catch(() => null);
         if (refreshed && mountedRef.current && routeEpochRef.current === sendRouteEpoch) {
+          applyPolicyUpdate(refreshed.policy);
           applyMeterUpdate(refreshed.budget);
           if (targetChat) {
             const chatAfter = await apiGetProjectChat(projectId, targetChat.id).catch(() => null);
@@ -1217,7 +1300,8 @@ export function ProjectChatPage() {
       sendingGuardRef.current ||
       isSending ||
       meterBusy ||
-      !isRouteChatReady
+      !isRouteChatReady ||
+      workspace?.policy.forbid_all_ai
     ) {
       return;
     }
@@ -1302,6 +1386,7 @@ export function ProjectChatPage() {
             } else if (ev.type === 'outgoing_check_required') {
               sawTerminalEvent = true;
               retryRequestRef.current = null;
+              if (ev.policy) applyPolicyUpdate(ev.policy);
               setOutgoingPrompt({
                 kind: 'regenerate',
                 targetTurnId,
@@ -1316,14 +1401,23 @@ export function ProjectChatPage() {
               sawTerminalEvent = true;
               retryRequestRef.current = null;
               applyUpdatedChat(ev.chat, true);
+              if (ev.policy) applyPolicyUpdate(ev.policy);
               applyMeterUpdate(ev.budget);
               setStreamingPreview('');
               activeTurnNavIndexRef.current = ev.chat.turns.length - 1;
-              announceStatus('Assistant replied.');
+              if (ev.assistant_turn.policy_declines.length > 0) {
+                const rulesList = ev.assistant_turn.policy_declines
+                  .map((d) => d.rule_label)
+                  .join(', ');
+                announceStatus(`Assistant declined under ${rulesList} and replied.`);
+              } else {
+                announceStatus('Assistant replied.');
+              }
             } else if (ev.type === 'stopped') {
               sawTerminalEvent = true;
               retryRequestRef.current = null;
               applyUpdatedChat(ev.chat, true);
+              if (ev.policy) applyPolicyUpdate(ev.policy);
               applyMeterUpdate(ev.budget);
               setStreamingPreview('');
               announceStatus(ev.message);
@@ -1343,6 +1437,7 @@ export function ProjectChatPage() {
                 ev.chat ?? null,
                 ev.user_turn ?? null,
                 ev.assistant_turn ?? null,
+                ev.policy ?? null,
               );
               if (!isAmbiguousTransportError(streamErr)) {
                 retryRequestRef.current = null;
@@ -1366,6 +1461,7 @@ export function ProjectChatPage() {
           controller.signal,
         );
         if (!isCurrentTarget()) return;
+        if (result.policy) applyPolicyUpdate(result.policy);
         if (result.status === 'outgoing_check_required' && result.outgoing_check) {
           retryRequestRef.current = null;
           setOutgoingPrompt({
@@ -1383,7 +1479,14 @@ export function ProjectChatPage() {
           applyUpdatedChat(result.chat, true);
           if (result.budget) applyMeterUpdate(result.budget);
           activeTurnNavIndexRef.current = result.chat.turns.length - 1;
-          announceStatus('Assistant replied.');
+          if (result.assistant_turn && result.assistant_turn.policy_declines.length > 0) {
+            const rulesList = result.assistant_turn.policy_declines
+              .map((d) => d.rule_label)
+              .join(', ');
+            announceStatus(`Assistant declined under ${rulesList} and replied.`);
+          } else {
+            announceStatus('Assistant replied.');
+          }
         } else if (result.status === 'stopped' && result.chat) {
           retryRequestRef.current = null;
           applyUpdatedChat(result.chat, true);
@@ -1405,6 +1508,7 @@ export function ProjectChatPage() {
       if (err instanceof DOMException && err.name === 'AbortError') {
         const refreshed = await apiGetProjectChatWorkspace(projectId).catch(() => null);
         if (refreshed && mountedRef.current && routeEpochRef.current === sendRouteEpoch) {
+          applyPolicyUpdate(refreshed.policy);
           applyMeterUpdate(refreshed.budget);
           const chatAfter = await apiGetProjectChat(projectId, chatId).catch(() => null);
           if (chatAfter && isCurrentTarget()) {
@@ -1513,9 +1617,11 @@ export function ProjectChatPage() {
   }
 
   const project = workspace?.project;
+  const policy = workspace?.policy;
   const chats = workspace?.chats ?? [];
   const assistant = workspace?.assistant;
   const budget = workspace?.budget;
+  const forbidAllAi = Boolean(policy?.forbid_all_ai);
   const activeLevelOption = assistant?.level_options.find((item) => item.level === currentLevel);
   const carefulOption = assistant?.level_options.find((item) => item.level === 'careful');
   const isSideBySide = layout === 'side-by-side';
@@ -1697,7 +1803,7 @@ export function ProjectChatPage() {
             ref={newChatButtonRef}
             type="button"
             className="secondary"
-            disabled={mutatingChat || isSending || Boolean(project?.archived)}
+            disabled={mutatingChat || isSending || Boolean(project?.archived) || forbidAllAi}
             onClick={() => void handleNewProjectChat()}
           >
             New project chat
@@ -1731,6 +1837,131 @@ export function ProjectChatPage() {
               </Link>
               {' · '}
               <Link to="/chat">Switch to Private chat (unrecorded)</Link>
+            </p>
+          </section>
+        )}
+
+        {policy && (
+          <section
+            className={`chat-policy-header${
+              policy.forbid_all_ai ? ' notice chat-policy-header--forbidden' : ''
+            }`}
+            aria-labelledby="chat-policy-heading"
+          >
+            <div className="chat-policy-header-row">
+              <h2 id="chat-policy-heading">
+                {policy.forbid_all_ai
+                  ? 'Assistant chat unavailable — No AI assistance permitted'
+                  : 'Chat activity rules'}
+              </h2>
+              <span
+                className={`chat-policy-enforcement-badge ${
+                  policy.forbid_all_ai
+                    ? 'chat-policy-enforcement-badge--code'
+                    : 'chat-policy-enforcement-badge--instruction'
+                }`}
+              >
+                {policy.forbid_all_ai
+                  ? policy.tool_rule_enforcement_label
+                  : policy.activity_rule_enforcement_label}
+              </span>
+            </div>
+
+            {policy.forbid_all_ai ? (
+              <>
+                <p>
+                  {policy.forbid_all_ai_reason ??
+                    'Assistant chat is unavailable because this scope sets forbid_all_ai.'}
+                </p>
+                <p className="hint">
+                  Sending messages, editing prompts, regenerating replies, and starting new project
+                  chats are disabled in code while <code>forbid_all_ai</code> is active (source:{' '}
+                  {policy.forbid_all_ai_source_label}). Existing conversation history stays readable
+                  below.
+                </p>
+              </>
+            ) : (
+              <>
+                <p className="hint chat-policy-intro">
+                  These four activity rules are{' '}
+                  <strong>{policy.activity_rule_enforcement_label.toLowerCase()}</strong> in this
+                  chat (unlike tool rules enforced in code). Changing a rule on the project or
+                  course page applies to the next turn.
+                </p>
+                <ul className="chat-policy-rules-list" aria-label="Effective chat activity rules">
+                  {policy.activity_rules.map((rule) => (
+                    <li
+                      key={rule.key}
+                      className={`chat-policy-rule-item ${
+                        rule.allowed
+                          ? 'chat-policy-rule-item--allowed'
+                          : 'chat-policy-rule-item--disallowed'
+                      }`}
+                    >
+                      <span className="chat-policy-rule-name">{rule.label}</span>
+                      <span className="chat-policy-rule-meta">
+                        <span
+                          className={`chat-policy-status-pill ${
+                            rule.allowed
+                              ? 'chat-policy-status-pill--allowed'
+                              : 'chat-policy-status-pill--disallowed'
+                          }`}
+                        >
+                          {rule.allowed ? 'Allowed' : 'Not allowed'}
+                        </span>
+                        <span className="chat-policy-rule-source">Source: {rule.source_label}</span>
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+                {policy.forbid_proofreading && (
+                  <p className="hint chat-policy-tool-note">
+                    <span className="chat-policy-enforcement-badge chat-policy-enforcement-badge--code">
+                      {policy.tool_rule_enforcement_label}
+                    </span>{' '}
+                    Proofreading is disabled in code (<code>forbid_proofreading</code>, source:{' '}
+                    {policy.forbid_proofreading_source_label}). Allowing draft feedback in chat does
+                    not weaken that rule.
+                  </p>
+                )}
+              </>
+            )}
+
+            {policy.syllabus_ai_statement && (
+              <details className="chat-policy-statement">
+                <summary>
+                  Course syllabus AI statement
+                  {policy.course_title ? ` (${policy.course_title})` : ''}
+                </summary>
+                <blockquote className="chat-policy-statement-body">
+                  {renderSelectableParagraphs(policy.syllabus_ai_statement)}
+                </blockquote>
+              </details>
+            )}
+
+            {policy.project_ai_policy_text && (
+              <details className="chat-policy-statement">
+                <summary>Project AI policy note</summary>
+                <blockquote className="chat-policy-statement-body">
+                  {renderSelectableParagraphs(policy.project_ai_policy_text)}
+                </blockquote>
+              </details>
+            )}
+
+            <p className="hint chat-scope-links">
+              <Link to={`/projects/${encodeURIComponent(projectId)}`}>
+                {policy.forbid_all_ai
+                  ? 'Review project AI policy'
+                  : 'Change rules or overrides on project page'}
+              </Link>
+              {policy.course_id && (
+                <>
+                  {' · '}
+                  <Link to={`/courses/${encodeURIComponent(policy.course_id)}`}>
+                    Review course AI policy ({policy.course_title ?? 'Course'})
+                  </Link>
+                </>
+              )}
             </p>
           </section>
         )}
@@ -1780,7 +2011,8 @@ export function ProjectChatPage() {
                   mutatingChat ||
                   !assistant ||
                   !isRouteChatReady ||
-                  Boolean(project?.archived)
+                  Boolean(project?.archived) ||
+                  forbidAllAi
                 }
                 onChange={(event) => {
                   const val = event.target.value;
@@ -1858,7 +2090,7 @@ export function ProjectChatPage() {
             </div>
           </section>
 
-          {assistant && !assistant.can_chat && assistant.blocker_reason && (
+          {assistant && !assistant.can_chat && assistant.blocker_reason && !forbidAllAi && (
             <section className="notice chat-blocker-notice" aria-label="Assistant readiness">
               <p>
                 <strong>Assistant cannot send messages yet:</strong> {assistant.blocker_reason}
@@ -2074,6 +2306,40 @@ export function ProjectChatPage() {
                               </div>
                             )}
                           </div>
+
+                          {turn.role === 'assistant' && turn.policy_declines.length > 0 && (
+                            <div
+                              className="chat-decline-notices"
+                              role="region"
+                              aria-label={`Recorded policy ${
+                                turn.policy_declines.length === 1 ? 'decline' : 'declines'
+                              } for ${headingText}`}
+                            >
+                              {turn.policy_declines.map((decline, decIdx) => (
+                                <div
+                                  key={`${decline.rule}-${decIdx}`}
+                                  className="notice chat-decline-notice"
+                                >
+                                  <p>
+                                    <strong>Policy decline recorded:</strong> {decline.rule_label} (
+                                    <code>{decline.rule}</code> · Source:{' '}
+                                    {decline.policy_source_label} · {decline.enforcement_label})
+                                  </p>
+                                  <p className="hint">
+                                    {decline.reason}
+                                    {decline.syllabus_statement_quoted
+                                      ? ' · Course syllabus AI statement quoted.'
+                                      : ''}
+                                    {decline.work_record_seq !== null
+                                      ? ` · Work record Entry #${decline.work_record_seq}`
+                                      : project?.work_record_enabled
+                                        ? ''
+                                        : ' · Unrecorded (work record is off)'}
+                                  </p>
+                                </div>
+                              ))}
+                            </div>
+                          )}
 
                           <div
                             className="chat-turn-body"
@@ -2384,7 +2650,9 @@ export function ProjectChatPage() {
                     name="message"
                     rows={4}
                     value={draftMessage}
-                    disabled={isSending || !isRouteChatReady || Boolean(project?.archived)}
+                    disabled={
+                      isSending || !isRouteChatReady || Boolean(project?.archived) || forbidAllAi
+                    }
                     onFocus={cancelScheduledFocus}
                     onChange={(event) => {
                       cancelScheduledFocus();

@@ -7039,6 +7039,52 @@ export interface components {
         } & {
             [key: string]: components["schemas"]["JsonValue"];
         };
+        /** ProjectChatActivityRuleDetail */
+        ProjectChatActivityRuleDetail: {
+            /**
+             * Key
+             * @enum {string}
+             */
+            key: "brainstorming_and_qa" | "outlining" | "draft_feedback" | "writing_paper_text";
+            /** Label */
+            label: string;
+            /** Description */
+            description: string;
+            /** Allowed */
+            allowed: boolean;
+            /**
+             * Course Allowed
+             * @default null
+             */
+            course_allowed: boolean | null;
+            /**
+             * Project Allowed
+             * @default null
+             */
+            project_allowed: boolean | null;
+            /**
+             * Source
+             * @enum {string}
+             */
+            source: "course" | "project" | "course_and_project" | "overridden" | "none";
+            /** Source Label */
+            source_label: string;
+            /**
+             * Enforcement
+             * @default instruction
+             * @constant
+             */
+            enforcement: "instruction";
+            /** Enforcement Label */
+            enforcement_label: string;
+            /**
+             * Blocked By Forbid All Ai
+             * @default false
+             */
+            blocked_by_forbid_all_ai: boolean;
+        } & {
+            [key: string]: components["schemas"]["JsonValue"];
+        };
         /** ProjectChatDetail */
         ProjectChatDetail: {
             /** Id */
@@ -7141,6 +7187,7 @@ export interface components {
         /** ProjectChatPageData */
         ProjectChatPageData: {
             project: components["schemas"]["ProjectChatScopeInfo"];
+            policy: components["schemas"]["ProjectChatPolicyInfo"];
             /** Chats */
             chats?: components["schemas"]["ProjectChatSummary"][];
             /** @default null */
@@ -7167,6 +7214,168 @@ export interface components {
              * @default
              */
             error: string;
+        } & {
+            [key: string]: components["schemas"]["JsonValue"];
+        };
+        /** ProjectChatPolicyDecline */
+        ProjectChatPolicyDecline: {
+            /** Rule */
+            rule: string;
+            /** Rule Label */
+            rule_label: string;
+            /** Policy Source */
+            policy_source: string;
+            /** Policy Source Label */
+            policy_source_label: string;
+            /**
+             * Enforcement
+             * @default instruction
+             * @enum {string}
+             */
+            enforcement: "instruction" | "code";
+            /** Enforcement Label */
+            enforcement_label: string;
+            /** Reason */
+            reason: string;
+            /**
+             * Offered Alternative
+             * @default
+             */
+            offered_alternative: string;
+            /**
+             * Syllabus Statement Present
+             * @default false
+             */
+            syllabus_statement_present: boolean;
+            /**
+             * Syllabus Statement Quoted
+             * @default false
+             */
+            syllabus_statement_quoted: boolean;
+            /**
+             * Tool Call Id
+             * @default null
+             */
+            tool_call_id: string | null;
+            /**
+             * Work Record Entry Id
+             * @default null
+             */
+            work_record_entry_id: string | null;
+            /**
+             * Work Record Seq
+             * @default null
+             */
+            work_record_seq: number | null;
+        } & {
+            [key: string]: components["schemas"]["JsonValue"];
+        };
+        /** ProjectChatPolicyInfo */
+        ProjectChatPolicyInfo: {
+            /**
+             * Scope Kind
+             * @default project
+             * @enum {string}
+             */
+            scope_kind: "project" | "course";
+            /** Scope Id */
+            scope_id: string;
+            /** Scope Title */
+            scope_title: string;
+            /**
+             * Course Id
+             * @default null
+             */
+            course_id: string | null;
+            /**
+             * Course Title
+             * @default null
+             */
+            course_title: string | null;
+            /**
+             * Forbid All Ai
+             * @default false
+             */
+            forbid_all_ai: boolean;
+            /**
+             * Forbid All Ai Source
+             * @default none
+             * @enum {string}
+             */
+            forbid_all_ai_source: "course" | "project" | "course_and_project" | "overridden" | "none";
+            /**
+             * Forbid All Ai Source Label
+             * @default None
+             */
+            forbid_all_ai_source_label: string;
+            /**
+             * Forbid All Ai Reason
+             * @default null
+             */
+            forbid_all_ai_reason: string | null;
+            /**
+             * Forbid Proofreading
+             * @default false
+             */
+            forbid_proofreading: boolean;
+            /**
+             * Forbid Proofreading Source
+             * @default none
+             * @enum {string}
+             */
+            forbid_proofreading_source: "course" | "project" | "course_and_project" | "overridden" | "none";
+            /**
+             * Forbid Proofreading Source Label
+             * @default None
+             */
+            forbid_proofreading_source_label: string;
+            /** Tool Rule Enforcement Label */
+            tool_rule_enforcement_label: string;
+            /** Activity Rule Enforcement Label */
+            activity_rule_enforcement_label: string;
+            /** Activity Rule Enforcement Note */
+            activity_rule_enforcement_note: string;
+            /** Activity Rules */
+            activity_rules?: components["schemas"]["ProjectChatActivityRuleDetail"][];
+            /** Effective Activity Rules */
+            effective_activity_rules?: {
+                [key: string]: boolean;
+            };
+            /** Activity Rule Sources */
+            activity_rule_sources?: {
+                [key: string]: string;
+            };
+            /** Disallowed Activity Rules */
+            disallowed_activity_rules?: string[];
+            /** Allowed Activity Rules */
+            allowed_activity_rules?: string[];
+            /**
+             * Syllabus Ai Statement
+             * @default
+             */
+            syllabus_ai_statement: string;
+            /**
+             * Project Ai Policy Text
+             * @default
+             */
+            project_ai_policy_text: string;
+            /**
+             * Effective Citation Style
+             * @default turabian
+             */
+            effective_citation_style: string;
+            /**
+             * Effective Citation Style Label
+             * @default Turabian
+             */
+            effective_citation_style_label: string;
+            /**
+             * Active Override Count
+             * @default 0
+             */
+            active_override_count: number;
+            /** Active Override Rules */
+            active_override_rules?: string[];
         } & {
             [key: string]: components["schemas"]["JsonValue"];
         };
@@ -7247,6 +7456,7 @@ export interface components {
             user_turn?: components["schemas"]["ProjectChatTurn"] | null;
             assistant_turn?: components["schemas"]["ProjectChatTurn"] | null;
             budget?: components["schemas"]["AssistantBudgetMeter"] | null;
+            policy?: components["schemas"]["ProjectChatPolicyInfo"] | null;
             /** Settlement */
             settlement?: {
                 [key: string]: components["schemas"]["JsonValue"];
@@ -7451,6 +7661,8 @@ export interface components {
              * @default false
              */
             has_restored_withheld: boolean;
+            /** Policy Declines */
+            policy_declines?: components["schemas"]["ProjectChatPolicyDecline"][];
             /** Created At */
             created_at: string;
             /**
@@ -7481,6 +7693,7 @@ export interface components {
         /** ProjectChatWorkspaceResponse */
         ProjectChatWorkspaceResponse: {
             project: components["schemas"]["ProjectChatScopeInfo"];
+            policy: components["schemas"]["ProjectChatPolicyInfo"];
             /** Chats */
             chats?: components["schemas"]["ProjectChatSummary"][];
             active_chat?: components["schemas"]["ProjectChatDetail"] | null;

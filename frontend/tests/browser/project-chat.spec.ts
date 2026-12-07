@@ -84,7 +84,7 @@ test('Project chats: live work-record append, Edit & resend + Regenerate branche
   await expect(page.getByText('Initial project reply one.')).toBeVisible();
   await expect(page.getByRole('status')).toContainText('Assistant replied.');
   await expect(page.locator('.chat-turn--assistant .chat-turn-meta').first()).toContainText(
-    /gpt-6\.2-sol.*reading-room-project-v1/,
+    /gpt-6\.2-sol.*reading-room-project-v2/,
   );
 
   const verifyAfterFirst = await (
@@ -356,6 +356,168 @@ test('Project chats: live work-record append, Edit & resend + Regenerate branche
   expect(
     unrecAxe.violations.map((v) => `${v.id}: ${v.description}`),
     'project-chat-unrecorded-axe',
+  ).toEqual([]);
+
+  expect(cspOrConsoleErrors).toEqual([]);
+});
+
+test('Project chat activity rules: header rules + honest enforcement label, syllabus quoting & structured decline recording, forbid_all_ai code block, Axe 3 themes & Zoom reflow', async ({
+  page,
+  request,
+  baseURL,
+}) => {
+  const origin = new URL(baseURL ?? 'http://127.0.0.1:18795').origin;
+  const LOCAL_ORIGIN_HEADERS = { Origin: origin };
+  const cspOrConsoleErrors: string[] = [];
+  page.on('console', (message) => {
+    if (/Content Security|Refused to|Uncaught/.test(message.text())) {
+      cspOrConsoleErrors.push(message.text());
+    }
+  });
+  page.on('pageerror', (err) => cspOrConsoleErrors.push(err.message));
+
+  expect(
+    (
+      await request.post('/__testing/assistant', {
+        headers: LOCAL_ORIGIN_HEADERS,
+        data: { mode: 'ok', reset: true, enable_ready: true, monthly_usd: '10' },
+      })
+    ).ok(),
+  ).toBe(true);
+
+  const syllabusStatement =
+    'Brainstorming and draft feedback are allowed; AI outlining and essay writing are prohibited.';
+
+  // 1. Create Course with syllabus AI statement (defaults: outlining & writing_paper_text disallowed).
+  await page.goto('/projects');
+  await page.getByRole('button', { name: 'Create a course', exact: true }).click();
+  await page.getByLabel('Term', { exact: true }).fill('Fall 2027');
+  await page.getByLabel('Course title', { exact: true }).fill('Seminar on Ethics');
+  await page.getByLabel(/Syllabus AI statement/i).fill(syllabusStatement);
+  await page.getByRole('button', { name: 'Create course', exact: true }).click();
+  await expect(page.getByRole('status').first()).toContainText('Created course');
+
+  await page.getByRole('link', { name: 'Seminar on Ethics', exact: true }).click();
+  await page.getByLabel('Project title', { exact: true }).fill('Ethics Policy Paper');
+  await page.getByRole('button', { name: 'Create project', exact: true }).click();
+  await expect(page.getByRole('status').first()).toContainText(
+    'Created project “Ethics Policy Paper”',
+  );
+
+  await page.getByRole('link', { name: 'Ethics Policy Paper', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Project chats', level: 2 })).toBeVisible();
+  const projectUrlMatch = page.url().match(/\/projects\/([^/?#]+)/);
+  expect(projectUrlMatch).not.toBeNull();
+  const projectId = projectUrlMatch![1];
+
+  await page.getByRole('link', { name: 'Open project chats', exact: true }).click();
+  await expect(page).toHaveURL(new RegExp(`/projects/${projectId}/chat$`));
+
+  // 2. Verify chat policy header shows effective rules, honest enforcement label, and syllabus statement.
+  const policyRegion = page.getByRole('region', { name: 'Chat activity rules' });
+  await expect(policyRegion).toBeVisible();
+  await expect(policyRegion).toContainText('Instruction the assistant follows');
+  await expect(policyRegion).toContainText('Brainstorming and Q&A');
+  await expect(policyRegion).toContainText('Outlining');
+  await expect(policyRegion).toContainText('Feedback on your draft');
+  await expect(policyRegion).toContainText('Writing text for your paper');
+
+  await policyRegion.locator('details.chat-policy-statement > summary').click();
+  await expect(policyRegion).toContainText(syllabusStatement);
+
+  // 3. Queue a structured outlining decline -> send message -> verify decline card + recorded agent_policy_refusal.
+  expect(
+    (
+      await request.post('/__testing/assistant', {
+        headers: LOCAL_ORIGIN_HEADERS,
+        data: {
+          mode: 'ok',
+          queue_decline: {
+            rule: 'outlining',
+            reason: 'The course policy does not allow AI outlining.',
+            offered_alternative: 'We can brainstorm central questions instead.',
+            quoted_syllabus_statement: true,
+            reply_text: `I cannot create an outline under this course’s rules. Your syllabus states: "${syllabusStatement}" We can brainstorm central questions instead.`,
+          },
+        },
+      })
+    ).ok(),
+  ).toBe(true);
+
+  await page.getByLabel('Message', { exact: true }).fill('Please outline my ethics paper.');
+  await page.getByRole('button', { name: 'Send', exact: true }).click();
+
+  await expect(page.locator('.chat-decline-notice')).toContainText(/Policy decline recorded:/i);
+  await expect(page.locator('.chat-decline-notice')).toContainText(/Outlining/);
+  await expect(page.locator('.chat-decline-notice')).toContainText(
+    /Course syllabus AI statement quoted\./,
+  );
+  await expect(page.locator('.chat-turn--assistant .chat-turn-body')).toContainText(
+    syllabusStatement,
+  );
+
+  // Verify work record contains agent_policy_refusal and stays hash-chain valid.
+  const wrVerify = await (
+    await request.get(`/api/projects/${projectId}/work-record/verify`)
+  ).json();
+  expect(wrVerify.valid).toBe(true);
+  expect(wrVerify.entry_count).toBeGreaterThanOrEqual(4);
+
+  // Axe WCAG 2.1 AA across Paper, Dark, and High-contrast on chat policy header + decline card.
+  for (const theme of ['paper', 'dark', 'high-contrast'] as const) {
+    await page.getByLabel('Appearance').selectOption(theme);
+    const axe = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa', 'wcag21aa'])
+      .analyze();
+    expect(
+      axe.violations.map((v) => `${v.id}: ${v.description}`),
+      `project-chat-activity-rules-${theme}`,
+    ).toEqual([]);
+  }
+  await page.getByLabel('Appearance').selectOption('system');
+
+  // 4. Enable forbid_all_ai in code -> reload chat -> verify Enforced in code unavailable banner & disabled controls!
+  expect(
+    (
+      await request.post('/__testing/studio-proofread-setup', {
+        headers: LOCAL_ORIGIN_HEADERS,
+        data: {
+          enable_assistant: false,
+          set_policy_project_id: projectId,
+          policy_restrictions: { forbid_all_ai: true },
+        },
+      })
+    ).ok(),
+  ).toBe(true);
+
+  await page.reload();
+  const forbiddenRegion = page.getByRole('region', {
+    name: /Assistant chat unavailable — No AI assistance permitted/i,
+  });
+  await expect(forbiddenRegion).toBeVisible();
+  await expect(forbiddenRegion).toContainText('Enforced in code');
+  await expect(forbiddenRegion).toContainText('forbid_all_ai');
+  await expect(page.getByRole('button', { name: 'New project chat' })).toBeDisabled();
+  await expect(page.getByLabel('Message', { exact: true })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Send', exact: true })).toBeDisabled();
+  // Earlier conversation remains readable!
+  await expect(page.locator('.chat-decline-notice')).toBeVisible();
+
+  // Zoom reflow & Axe on forbid_all_ai state.
+  for (const width of [426, 320]) {
+    await page.setViewportSize({ width, height: 800 });
+    const overflow = await page.evaluate(
+      () => document.documentElement.scrollWidth > document.documentElement.clientWidth,
+    );
+    expect(overflow, `forbid_all_ai overflow at ${width}px`).toBe(false);
+  }
+  await page.setViewportSize({ width: 1280, height: 900 });
+  const forbiddenAxe = await new AxeBuilder({ page })
+    .withTags(['wcag2a', 'wcag2aa', 'wcag21aa'])
+    .analyze();
+  expect(
+    forbiddenAxe.violations.map((v) => `${v.id}: ${v.description}`),
+    'project-chat-forbid-all-ai-axe',
   ).toEqual([]);
 
   expect(cspOrConsoleErrors).toEqual([]);

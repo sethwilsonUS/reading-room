@@ -119,6 +119,7 @@ export class ChatApiError extends ApiError {
     public recordedChat?: ProjectChatDetail | null,
     public recordedUserTurn?: ProjectChatTurn | null,
     public recordedAssistantTurn?: ProjectChatTurn | null,
+    public recordedPolicy?: ProjectChatPolicyInfo | null,
   ) {
     super(message, status);
     this.name = 'ChatApiError';
@@ -724,6 +725,7 @@ function buildErrorFromPayload(
     let recordedChat: ProjectChatDetail | null | undefined;
     let recordedUserTurn: ProjectChatTurn | null | undefined;
     let recordedAssistantTurn: ProjectChatTurn | null | undefined;
+    let recordedPolicy: ProjectChatPolicyInfo | null | undefined;
     if (options.isProject) {
       if (isRecord(raw.chat)) {
         try {
@@ -746,6 +748,13 @@ function buildErrorFromPayload(
           recordedAssistantTurn = null;
         }
       }
+      if (isRecord(raw.policy)) {
+        try {
+          recordedPolicy = parseProjectChatPolicyInfo(raw.policy, status);
+        } catch {
+          recordedPolicy = null;
+        }
+      }
     }
     return new ChatApiError(
       raw.error,
@@ -760,6 +769,7 @@ function buildErrorFromPayload(
       recordedChat,
       recordedUserTurn,
       recordedAssistantTurn,
+      recordedPolicy,
     );
   }
   return new ChatApiError(
@@ -1082,6 +1092,71 @@ export async function apiStreamChatMessage(
 
 export type ProjectChatTurnStatus = 'completed' | 'stopped' | 'failed' | 'interrupted' | 'error';
 
+export type ProjectChatActivityRuleKey =
+  'brainstorming_and_qa' | 'outlining' | 'draft_feedback' | 'writing_paper_text';
+
+export type ProjectChatPolicySource =
+  'course' | 'project' | 'course_and_project' | 'overridden' | 'none';
+
+export type ProjectChatActivityRuleDetail = {
+  key: ProjectChatActivityRuleKey;
+  label: string;
+  description: string;
+  allowed: boolean;
+  course_allowed: boolean | null;
+  project_allowed: boolean | null;
+  source: ProjectChatPolicySource;
+  source_label: string;
+  enforcement: 'instruction';
+  enforcement_label: string;
+  blocked_by_forbid_all_ai: boolean;
+};
+
+export type ProjectChatPolicyInfo = {
+  scope_kind: 'project' | 'course';
+  scope_id: string;
+  scope_title: string;
+  course_id: string | null;
+  course_title: string | null;
+  forbid_all_ai: boolean;
+  forbid_all_ai_source: ProjectChatPolicySource;
+  forbid_all_ai_source_label: string;
+  forbid_all_ai_reason: string | null;
+  forbid_proofreading: boolean;
+  forbid_proofreading_source: ProjectChatPolicySource;
+  forbid_proofreading_source_label: string;
+  tool_rule_enforcement_label: string;
+  activity_rule_enforcement_label: string;
+  activity_rule_enforcement_note: string;
+  activity_rules: ProjectChatActivityRuleDetail[];
+  effective_activity_rules: Record<string, boolean>;
+  activity_rule_sources: Record<string, string>;
+  disallowed_activity_rules: string[];
+  allowed_activity_rules: string[];
+  syllabus_ai_statement: string;
+  project_ai_policy_text: string;
+  effective_citation_style: string;
+  effective_citation_style_label: string;
+  active_override_count: number;
+  active_override_rules: string[];
+};
+
+export type ProjectChatPolicyDecline = {
+  rule: string;
+  rule_label: string;
+  policy_source: string;
+  policy_source_label: string;
+  enforcement: 'instruction' | 'code';
+  enforcement_label: string;
+  reason: string;
+  offered_alternative: string;
+  syllabus_statement_present: boolean;
+  syllabus_statement_quoted: boolean;
+  tool_call_id: string | null;
+  work_record_entry_id: string | null;
+  work_record_seq: number | null;
+};
+
 export type ProjectChatScopeInfo = {
   id: string;
   title: string;
@@ -1144,6 +1219,7 @@ export type ProjectChatTurn = {
   cost_basis: string | null;
   outgoing_check: Record<string, JsonValue> | null;
   has_restored_withheld: boolean;
+  policy_declines: ProjectChatPolicyDecline[];
   created_at: string;
   branch_index: number;
   branch_count: number;
@@ -1160,6 +1236,7 @@ export type ProjectChatDetail = ProjectChatSummary & {
 
 export type ProjectChatWorkspaceData = {
   project: ProjectChatScopeInfo;
+  policy: ProjectChatPolicyInfo;
   chats: ProjectChatSummary[];
   active_chat: ProjectChatDetail | null;
   chats_unavailable: boolean;
@@ -1177,6 +1254,7 @@ export type ProjectChatSendResult = {
   user_turn: ProjectChatTurn | null;
   assistant_turn: ProjectChatTurn | null;
   budget: AssistantBudgetMeterData | null;
+  policy: ProjectChatPolicyInfo | null;
   settlement: Record<string, JsonValue> | null;
   message: string;
 };
@@ -1193,6 +1271,7 @@ export type ProjectChatStreamEvent =
       allow_send_anyway: false;
       outgoing_check: ChatOutgoingPrompt;
       request_id: string;
+      policy?: ProjectChatPolicyInfo | null;
     }
   | {
       type: 'delta';
@@ -1206,6 +1285,7 @@ export type ProjectChatStreamEvent =
       user_turn: ProjectChatTurn;
       assistant_turn: ProjectChatTurn;
       budget: AssistantBudgetMeterData;
+      policy?: ProjectChatPolicyInfo | null;
     }
   | {
       type: 'stopped';
@@ -1216,6 +1296,7 @@ export type ProjectChatStreamEvent =
       user_turn: ProjectChatTurn | null;
       assistant_turn: ProjectChatTurn | null;
       budget: AssistantBudgetMeterData;
+      policy?: ProjectChatPolicyInfo | null;
     }
   | {
       type: 'error';
@@ -1231,6 +1312,7 @@ export type ProjectChatStreamEvent =
       chat?: ProjectChatDetail | null;
       user_turn?: ProjectChatTurn | null;
       assistant_turn?: ProjectChatTurn | null;
+      policy?: ProjectChatPolicyInfo | null;
     };
 
 function isProjectTurnStatus(value: unknown): value is ProjectChatTurnStatus {
@@ -1241,6 +1323,178 @@ function isProjectTurnStatus(value: unknown): value is ProjectChatTurnStatus {
     value === 'interrupted' ||
     value === 'error'
   );
+}
+
+function isActivityRuleKey(value: unknown): value is ProjectChatActivityRuleKey {
+  return (
+    value === 'brainstorming_and_qa' ||
+    value === 'outlining' ||
+    value === 'draft_feedback' ||
+    value === 'writing_paper_text'
+  );
+}
+
+function isPolicySource(value: unknown): value is ProjectChatPolicySource {
+  return (
+    value === 'course' ||
+    value === 'project' ||
+    value === 'course_and_project' ||
+    value === 'overridden' ||
+    value === 'none'
+  );
+}
+
+function parseBoolRecord(raw: unknown): Record<string, boolean> {
+  const out: Record<string, boolean> = {};
+  if (!isRecord(raw)) return out;
+  for (const [k, v] of Object.entries(raw)) {
+    if (typeof v === 'boolean') out[k] = v;
+  }
+  return out;
+}
+
+function parseStringRecord(raw: unknown): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!isRecord(raw)) return out;
+  for (const [k, v] of Object.entries(raw)) {
+    if (typeof v === 'string') out[k] = v;
+  }
+  return out;
+}
+
+function parseProjectChatActivityRuleDetail(
+  raw: unknown,
+  status: number,
+): ProjectChatActivityRuleDetail {
+  if (!isRecord(raw)) {
+    throw new ChatApiError('Invalid chat activity rule payload.', status);
+  }
+  if (
+    !isActivityRuleKey(raw.key) ||
+    typeof raw.label !== 'string' ||
+    typeof raw.description !== 'string' ||
+    typeof raw.allowed !== 'boolean'
+  ) {
+    throw new ChatApiError('Incomplete chat activity rule payload.', status);
+  }
+  return {
+    key: raw.key,
+    label: raw.label,
+    description: raw.description,
+    allowed: raw.allowed,
+    course_allowed: typeof raw.course_allowed === 'boolean' ? raw.course_allowed : null,
+    project_allowed: typeof raw.project_allowed === 'boolean' ? raw.project_allowed : null,
+    source: isPolicySource(raw.source) ? raw.source : 'project',
+    source_label: typeof raw.source_label === 'string' ? raw.source_label : 'Project',
+    enforcement: 'instruction',
+    enforcement_label:
+      typeof raw.enforcement_label === 'string'
+        ? raw.enforcement_label
+        : 'Instruction the assistant follows',
+    blocked_by_forbid_all_ai:
+      typeof raw.blocked_by_forbid_all_ai === 'boolean' ? raw.blocked_by_forbid_all_ai : false,
+  };
+}
+
+export function parseProjectChatPolicyInfo(raw: unknown, status = 500): ProjectChatPolicyInfo {
+  if (!isRecord(raw)) {
+    throw new ChatApiError('Unexpected chat policy payload from the library.', status);
+  }
+  if (
+    typeof raw.scope_id !== 'string' ||
+    typeof raw.scope_title !== 'string' ||
+    typeof raw.forbid_all_ai !== 'boolean' ||
+    !Array.isArray(raw.activity_rules)
+  ) {
+    throw new ChatApiError('Incomplete chat policy payload from the library.', status);
+  }
+  return {
+    scope_kind: raw.scope_kind === 'course' ? 'course' : 'project',
+    scope_id: raw.scope_id,
+    scope_title: raw.scope_title,
+    course_id: parseOptionalString(raw.course_id),
+    course_title: parseOptionalString(raw.course_title),
+    forbid_all_ai: raw.forbid_all_ai,
+    forbid_all_ai_source: isPolicySource(raw.forbid_all_ai_source)
+      ? raw.forbid_all_ai_source
+      : 'none',
+    forbid_all_ai_source_label:
+      typeof raw.forbid_all_ai_source_label === 'string' ? raw.forbid_all_ai_source_label : 'None',
+    forbid_all_ai_reason: parseOptionalString(raw.forbid_all_ai_reason),
+    forbid_proofreading:
+      typeof raw.forbid_proofreading === 'boolean' ? raw.forbid_proofreading : false,
+    forbid_proofreading_source: isPolicySource(raw.forbid_proofreading_source)
+      ? raw.forbid_proofreading_source
+      : 'none',
+    forbid_proofreading_source_label:
+      typeof raw.forbid_proofreading_source_label === 'string'
+        ? raw.forbid_proofreading_source_label
+        : 'None',
+    tool_rule_enforcement_label:
+      typeof raw.tool_rule_enforcement_label === 'string'
+        ? raw.tool_rule_enforcement_label
+        : 'Enforced in code',
+    activity_rule_enforcement_label:
+      typeof raw.activity_rule_enforcement_label === 'string'
+        ? raw.activity_rule_enforcement_label
+        : 'Instruction the assistant follows',
+    activity_rule_enforcement_note:
+      typeof raw.activity_rule_enforcement_note === 'string'
+        ? raw.activity_rule_enforcement_note
+        : '',
+    activity_rules: raw.activity_rules.map((item) =>
+      parseProjectChatActivityRuleDetail(item, status),
+    ),
+    effective_activity_rules: parseBoolRecord(raw.effective_activity_rules),
+    activity_rule_sources: parseStringRecord(raw.activity_rule_sources),
+    disallowed_activity_rules: Array.isArray(raw.disallowed_activity_rules)
+      ? raw.disallowed_activity_rules.filter((item): item is string => typeof item === 'string')
+      : [],
+    allowed_activity_rules: Array.isArray(raw.allowed_activity_rules)
+      ? raw.allowed_activity_rules.filter((item): item is string => typeof item === 'string')
+      : [],
+    syllabus_ai_statement:
+      typeof raw.syllabus_ai_statement === 'string' ? raw.syllabus_ai_statement : '',
+    project_ai_policy_text:
+      typeof raw.project_ai_policy_text === 'string' ? raw.project_ai_policy_text : '',
+    effective_citation_style:
+      typeof raw.effective_citation_style === 'string' ? raw.effective_citation_style : 'turabian',
+    effective_citation_style_label:
+      typeof raw.effective_citation_style_label === 'string'
+        ? raw.effective_citation_style_label
+        : 'Turabian',
+    active_override_count:
+      typeof raw.active_override_count === 'number' ? raw.active_override_count : 0,
+    active_override_rules: Array.isArray(raw.active_override_rules)
+      ? raw.active_override_rules.filter((item): item is string => typeof item === 'string')
+      : [],
+  };
+}
+
+function parseProjectChatPolicyDecline(raw: unknown): ProjectChatPolicyDecline | null {
+  if (!isRecord(raw)) return null;
+  if (typeof raw.rule !== 'string' || typeof raw.reason !== 'string') return null;
+  return {
+    rule: raw.rule,
+    rule_label: typeof raw.rule_label === 'string' ? raw.rule_label : raw.rule,
+    policy_source: typeof raw.policy_source === 'string' ? raw.policy_source : 'project',
+    policy_source_label:
+      typeof raw.policy_source_label === 'string' ? raw.policy_source_label : 'Project',
+    enforcement: raw.enforcement === 'code' ? 'code' : 'instruction',
+    enforcement_label:
+      typeof raw.enforcement_label === 'string'
+        ? raw.enforcement_label
+        : 'Instruction the assistant follows',
+    reason: raw.reason,
+    offered_alternative: typeof raw.offered_alternative === 'string' ? raw.offered_alternative : '',
+    syllabus_statement_present:
+      typeof raw.syllabus_statement_present === 'boolean' ? raw.syllabus_statement_present : false,
+    syllabus_statement_quoted:
+      typeof raw.syllabus_statement_quoted === 'boolean' ? raw.syllabus_statement_quoted : false,
+    tool_call_id: parseOptionalString(raw.tool_call_id),
+    work_record_entry_id: parseOptionalString(raw.work_record_entry_id),
+    work_record_seq: typeof raw.work_record_seq === 'number' ? raw.work_record_seq : null,
+  };
 }
 
 function parseAssistantInfo(raw: unknown, status: number): ChatAssistantInfo {
@@ -1426,6 +1680,11 @@ export function parseProjectChatTurn(raw: unknown, status = 500): ProjectChatTur
     outgoing_check: isJsonRecord(raw.outgoing_check) ? raw.outgoing_check : null,
     has_restored_withheld:
       typeof raw.has_restored_withheld === 'boolean' ? raw.has_restored_withheld : false,
+    policy_declines: Array.isArray(raw.policy_declines)
+      ? raw.policy_declines
+          .map((item) => parseProjectChatPolicyDecline(item))
+          .filter((item): item is ProjectChatPolicyDecline => item !== null)
+      : [],
     created_at: raw.created_at,
     branch_index: typeof raw.branch_index === 'number' ? raw.branch_index : 1,
     branch_count: typeof raw.branch_count === 'number' ? raw.branch_count : siblingIds.length || 1,
@@ -1465,7 +1724,12 @@ export function parseProjectChatWorkspaceData(
   if (!isRecord(raw)) {
     throw new ChatApiError('Unexpected project chat workspace payload from the library.', status);
   }
-  if (!Array.isArray(raw.chats) || !isRecord(raw.assistant) || !isRecord(raw.project)) {
+  if (
+    !Array.isArray(raw.chats) ||
+    !isRecord(raw.assistant) ||
+    !isRecord(raw.project) ||
+    !isRecord(raw.policy)
+  ) {
     throw new ChatApiError('Incomplete project chat workspace payload from the library.', status);
   }
   const budget = parseBudgetMeter(raw.budget);
@@ -1474,6 +1738,7 @@ export function parseProjectChatWorkspaceData(
   }
   return {
     project: parseProjectChatScopeInfo(raw.project, status),
+    policy: parseProjectChatPolicyInfo(raw.policy, status),
     chats: raw.chats.map((item) => parseProjectChatSummary(item, status)),
     active_chat:
       raw.active_chat !== null && raw.active_chat !== undefined
@@ -1517,6 +1782,7 @@ export function parseProjectChatSendResult(raw: unknown, status = 500): ProjectC
         ? parseProjectChatTurn(raw.assistant_turn, status)
         : null,
     budget: parseBudgetMeter(raw.budget) ?? null,
+    policy: isRecord(raw.policy) ? parseProjectChatPolicyInfo(raw.policy, status) : null,
     settlement: isJsonRecord(raw.settlement) ? raw.settlement : null,
     message: typeof raw.message === 'string' ? raw.message : '',
   };
@@ -1546,6 +1812,7 @@ export function parseProjectChatStreamEvent(raw: unknown): ProjectChatStreamEven
       allow_send_anyway: false,
       outgoing_check: parseOutgoingPrompt(raw.outgoing_check, 200),
       request_id: typeof raw.request_id === 'string' ? raw.request_id : '',
+      policy: isRecord(raw.policy) ? parseProjectChatPolicyInfo(raw.policy, 200) : null,
     };
   }
   if (raw.type === 'done') {
@@ -1561,6 +1828,7 @@ export function parseProjectChatStreamEvent(raw: unknown): ProjectChatStreamEven
       user_turn: parseProjectChatTurn(raw.user_turn, 200),
       assistant_turn: parseProjectChatTurn(raw.assistant_turn, 200),
       budget,
+      policy: isRecord(raw.policy) ? parseProjectChatPolicyInfo(raw.policy, 200) : null,
     };
   }
   if (raw.type === 'stopped') {
@@ -1583,12 +1851,14 @@ export function parseProjectChatStreamEvent(raw: unknown): ProjectChatStreamEven
           ? parseProjectChatTurn(raw.assistant_turn, 200)
           : null,
       budget,
+      policy: isRecord(raw.policy) ? parseProjectChatPolicyInfo(raw.policy, 200) : null,
     };
   }
   if (raw.type === 'error') {
     let chat: ProjectChatDetail | null | undefined;
     let userTurn: ProjectChatTurn | null | undefined;
     let assistantTurn: ProjectChatTurn | null | undefined;
+    let policy: ProjectChatPolicyInfo | null | undefined;
     if (isRecord(raw.chat)) {
       try {
         chat = parseProjectChatDetail(raw.chat, 200);
@@ -1610,6 +1880,13 @@ export function parseProjectChatStreamEvent(raw: unknown): ProjectChatStreamEven
         assistantTurn = null;
       }
     }
+    if (isRecord(raw.policy)) {
+      try {
+        policy = parseProjectChatPolicyInfo(raw.policy, 200);
+      } catch {
+        policy = null;
+      }
+    }
     return {
       type: 'error',
       status_code: typeof raw.status_code === 'number' ? raw.status_code : 500,
@@ -1627,6 +1904,7 @@ export function parseProjectChatStreamEvent(raw: unknown): ProjectChatStreamEven
       chat,
       user_turn: userTurn,
       assistant_turn: assistantTurn,
+      policy,
     };
   }
   throw new ChatApiError(`Unknown streaming event type: ${raw.type}`, 500);

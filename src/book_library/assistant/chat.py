@@ -162,6 +162,7 @@ CREATE TABLE IF NOT EXISTS chat_turns(
     work_record_entry_id TEXT,
     work_record_seq INTEGER,
     work_record_recorded INTEGER NOT NULL DEFAULT 0,
+    policy_declines_json TEXT,
     created_at TEXT NOT NULL,
     UNIQUE(chat_id, turn_index)
 );
@@ -201,6 +202,7 @@ class _ActiveChatRequest:
     settlement_lock: threading.Lock = field(default_factory=threading.Lock)
     dispatched: bool = False
     reservation_settled: bool = False
+    settled_reservation_ids: set[str] = field(default_factory=set)
     completed: bool = False
     close_hooks: list[Callable[[], None]] = field(default_factory=list)
     lease_fds: list[int] = field(default_factory=list)
@@ -746,6 +748,7 @@ def _open_chat_db_rw(state_dir: Path):
             ('work_record_entry_id', 'TEXT'),
             ('work_record_seq', 'INTEGER'),
             ('work_record_recorded', 'INTEGER NOT NULL DEFAULT 0'),
+            ('policy_declines_json', 'TEXT'),
         ):
             if col_name not in cols:
                 conn.execute(f'ALTER TABLE chat_turns ADD COLUMN {col_name} {col_def}')
@@ -1681,6 +1684,8 @@ def error_payload_from_exception(
         recorded_extras['user_turn'] = getattr(exc, 'recorded_user_turn')
     if getattr(exc, 'recorded_assistant_turn', None) is not None:
         recorded_extras['assistant_turn'] = getattr(exc, 'recorded_assistant_turn')
+    if getattr(exc, 'recorded_policy', None) is not None:
+        recorded_extras['policy'] = getattr(exc, 'recorded_policy')
 
     if isinstance(exc, WorkRecordIntegrityError):
         return {
@@ -1699,6 +1704,7 @@ def error_payload_from_exception(
             'error': exc.user_message,
             'budget_exceeded': exc.to_error_payload()['budget'],
             'budget': meter,
+            **recorded_extras,
         }
     if isinstance(exc, AssistantBudgetRequiredError):
         return {
@@ -1707,6 +1713,7 @@ def error_payload_from_exception(
             'code': exc.code,
             'error': str(exc),
             'budget': meter,
+            **recorded_extras,
         }
     if isinstance(exc, AssistantDisabledError):
         return {
@@ -1715,6 +1722,7 @@ def error_payload_from_exception(
             'code': exc.code,
             'error': str(exc),
             'budget': meter,
+            **recorded_extras,
         }
     if isinstance(exc, PaidRequestsDisabledError):
         return {
@@ -1723,6 +1731,7 @@ def error_payload_from_exception(
             'code': 'paid_requests_disabled',
             'error': str(exc),
             'budget': meter,
+            **recorded_extras,
         }
     if isinstance(exc, KeychainError):
         return {
@@ -1820,6 +1829,7 @@ def error_payload_from_exception(
             'code': exc.code,
             'error': str(exc),
             'budget': meter,
+            **recorded_extras,
         }
     if isinstance(exc, PrivateChatStorageError):
         return {
@@ -1858,10 +1868,12 @@ def _finalize_reservation_once(
     cost_basis: Any = 'uncertain_error',
     note: str = '',
 ) -> AssistantBudgetSettlement | None:
-    """Guarantee a single atomic settlement on ``reservation`` without releasing chat busy ownership."""
+    """Guarantee a single atomic settlement per ``reservation`` without releasing chat busy ownership."""
+    res_key = str(getattr(reservation, 'request_id', '') or id(reservation))
     with active.settlement_lock:
-        if active.reservation_settled:
+        if res_key in active.settled_reservation_ids:
             return None
+        active.settled_reservation_ids.add(res_key)
         active.reservation_settled = True
     if action == 'settle' and usage is not None:
         return budget.settle(reservation, pricing, usage)

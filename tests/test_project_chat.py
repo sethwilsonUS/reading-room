@@ -191,7 +191,8 @@ def test_live_append_at_send_before_provider_io_and_crash_recovery(tmp_path: Pat
         'assistant_chat_user_turn',
     ]
     assert observed_during_provider['user_content'] == 'Help me stress-test my outline structure.'
-    assert observed_during_provider['system_prompt'] == PROJECT_BASE_INSTRUCTIONS_TEXT
+    assert observed_during_provider['system_prompt'].startswith(PROJECT_BASE_INSTRUCTIONS_TEXT)
+    assert 'Effective scope policy for this turn:' in observed_during_provider['system_prompt']
 
     # After completion, BOTH turns are chained, attributed, and verified.
     ver_after = verify_project_work_record(lib, proj['id'])

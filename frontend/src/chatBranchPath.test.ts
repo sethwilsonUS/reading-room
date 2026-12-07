@@ -31,6 +31,7 @@ function makeTurn(overrides: Partial<ProjectChatTurn> & { id: string }): Project
     cost_basis: null,
     outgoing_check: null,
     has_restored_withheld: false,
+    policy_declines: overrides.policy_declines ?? [],
     created_at: '2026-12-07T09:00:00Z',
     branch_index: overrides.branch_index ?? 1,
     branch_count: overrides.branch_count ?? 1,

@@ -7,6 +7,7 @@ import * as chatApi from '../chatApi';
 import {
   ChatApiError,
   type ProjectChatDetail,
+  type ProjectChatPolicyInfo,
   type ProjectChatTurn,
   type ProjectChatWorkspaceData,
 } from '../chatApi';
@@ -67,7 +68,7 @@ function makeTurn(overrides: Partial<ProjectChatTurn> & { id: string }): Project
     requested_model: 'gpt-6.2-sol',
     level: 'everyday',
     level_label: 'Everyday',
-    instruction_version: 'reading-room-project-v1',
+    instruction_version: 'reading-room-project-v2',
     status: overrides.status ?? 'completed',
     reply_received: overrides.reply_received ?? true,
     status_reason: overrides.status_reason ?? null,
@@ -84,6 +85,7 @@ function makeTurn(overrides: Partial<ProjectChatTurn> & { id: string }): Project
     cost_basis: 'actual',
     outgoing_check: null,
     has_restored_withheld: false,
+    policy_declines: overrides.policy_declines ?? [],
     created_at: '2026-12-07T09:00:00Z',
     branch_index: overrides.branch_index ?? 1,
     branch_count: overrides.branch_count ?? 1,
@@ -123,6 +125,105 @@ function makeChatDetail(overrides: Partial<ProjectChatDetail> = {}): ProjectChat
   };
 }
 
+function makePolicy(overrides: Partial<ProjectChatPolicyInfo> = {}): ProjectChatPolicyInfo {
+  const forbidAll = overrides.forbid_all_ai ?? false;
+  return {
+    scope_kind: 'project',
+    scope_id: 'proj_seminar_01',
+    scope_title: 'Seminar Essay',
+    course_id: null,
+    course_title: null,
+    forbid_all_ai: forbidAll,
+    forbid_all_ai_source: forbidAll ? 'project' : 'none',
+    forbid_all_ai_source_label: forbidAll ? 'Project' : 'None',
+    forbid_all_ai_reason: forbidAll
+      ? 'Assistant chat is unavailable in this project because this project’s AI policy sets “No AI assistance permitted” (forbid_all_ai), which is enforced in code.'
+      : null,
+    forbid_proofreading: false,
+    forbid_proofreading_source: 'none',
+    forbid_proofreading_source_label: 'None',
+    tool_rule_enforcement_label: 'Enforced in code',
+    activity_rule_enforcement_label: 'Instruction the assistant follows',
+    activity_rule_enforcement_note:
+      'Activity rules are instructions the assistant follows in project chats.',
+    activity_rules: [
+      {
+        key: 'brainstorming_and_qa',
+        label: 'Brainstorming and Q&A',
+        description: 'Brainstorming questions and exploring source ideas.',
+        allowed: !forbidAll,
+        course_allowed: null,
+        project_allowed: true,
+        source: 'project',
+        source_label: 'Project',
+        enforcement: 'instruction',
+        enforcement_label: 'Instruction the assistant follows',
+        blocked_by_forbid_all_ai: forbidAll,
+      },
+      {
+        key: 'outlining',
+        label: 'Outlining',
+        description: 'Structuring sections or outlines.',
+        allowed: false,
+        course_allowed: false,
+        project_allowed: true,
+        source: 'course',
+        source_label: 'Course',
+        enforcement: 'instruction',
+        enforcement_label: 'Instruction the assistant follows',
+        blocked_by_forbid_all_ai: forbidAll,
+      },
+      {
+        key: 'draft_feedback',
+        label: 'Feedback on your draft',
+        description: 'Reviewing your draft with suggestions.',
+        allowed: !forbidAll,
+        course_allowed: true,
+        project_allowed: true,
+        source: 'course',
+        source_label: 'Course',
+        enforcement: 'instruction',
+        enforcement_label: 'Instruction the assistant follows',
+        blocked_by_forbid_all_ai: forbidAll,
+      },
+      {
+        key: 'writing_paper_text',
+        label: 'Writing text for your paper',
+        description: 'Drafting prose for your paper.',
+        allowed: false,
+        course_allowed: false,
+        project_allowed: false,
+        source: 'course_and_project',
+        source_label: 'Course & Project',
+        enforcement: 'instruction',
+        enforcement_label: 'Instruction the assistant follows',
+        blocked_by_forbid_all_ai: forbidAll,
+      },
+    ],
+    effective_activity_rules: {
+      brainstorming_and_qa: !forbidAll,
+      outlining: false,
+      draft_feedback: !forbidAll,
+      writing_paper_text: false,
+    },
+    activity_rule_sources: {
+      brainstorming_and_qa: 'project',
+      outlining: 'course',
+      draft_feedback: 'course',
+      writing_paper_text: 'course_and_project',
+    },
+    disallowed_activity_rules: forbidAll ? [] : ['outlining', 'writing_paper_text'],
+    allowed_activity_rules: forbidAll ? [] : ['brainstorming_and_qa', 'draft_feedback'],
+    syllabus_ai_statement: '',
+    project_ai_policy_text: '',
+    effective_citation_style: 'chicago_18',
+    effective_citation_style_label: 'Chicago 18 (Notes and Bibliography)',
+    active_override_count: 0,
+    active_override_rules: [],
+    ...overrides,
+  };
+}
+
 function makeWorkspace(
   overrides: Partial<ProjectChatWorkspaceData> = {},
 ): ProjectChatWorkspaceData {
@@ -151,6 +252,7 @@ function makeWorkspace(
         : 'This project’s work record is currently off. Project chats stay with this project, are unrecorded, and can be deleted after confirmation.',
       ...overrides.project,
     },
+    policy: overrides.policy ?? makePolicy(),
     chats: overrides.chats ?? (active ? [active] : []),
     active_chat: active,
     chats_unavailable: false,
@@ -188,7 +290,7 @@ function makeWorkspace(
           cost_note: 'about 4× the cost per message',
         },
       ],
-      instruction_version: 'reading-room-project-v1',
+      instruction_version: 'reading-room-project-v2',
       instruction_doc_path: 'docs/assistant-instructions.md',
       catalog_version: '2026-12-07',
       ...overrides.assistant,
@@ -316,6 +418,7 @@ describe('ProjectChatPage', () => {
       user_turn: t1,
       assistant_turn: t3,
       budget: makeMeter(),
+      policy: null,
       settlement: null,
       message: 'Assistant replied.',
     });
@@ -363,6 +466,7 @@ describe('ProjectChatPage', () => {
       user_turn: t4,
       assistant_turn: t5,
       budget: makeMeter(),
+      policy: null,
       settlement: null,
       message: 'Assistant replied.',
     });
@@ -607,6 +711,7 @@ describe('ProjectChatPage', () => {
       user_turn: null,
       assistant_turn: null,
       budget: null,
+      policy: null,
       settlement: null,
       message: '',
       outgoing_check: {
@@ -759,5 +864,178 @@ describe('ProjectChatPage', () => {
 
     expect(screen.getByLabelText('Model level for this chat')).toBeDisabled();
     expect(screen.getByRole('button', { name: /^Rename /i })).toBeDisabled();
+  });
+
+  it('displays effective chat activity rules, honest enforcement label, syllabus statement, and structured decline notices', async () => {
+    const t1 = makeTurn({
+      id: 'turn_decline_user_1',
+      turn_index: 1,
+      role: 'user',
+      content: 'Write an outline for my seminar essay.',
+      work_record_seq: 1,
+    });
+    const t2 = makeTurn({
+      id: 'turn_decline_asst_2',
+      turn_index: 2,
+      role: 'assistant',
+      parent_turn_id: t1.id,
+      content:
+        'I cannot create an outline under this course’s rules. Your syllabus states: "No AI outlines permitted." We can brainstorm thesis questions instead.',
+      work_record_seq: 3,
+      policy_declines: [
+        {
+          rule: 'outlining',
+          rule_label: 'Outlining',
+          policy_source: 'course',
+          policy_source_label: 'Course',
+          enforcement: 'instruction',
+          enforcement_label: 'Instruction the assistant follows',
+          reason: 'Outlining is not allowed by the course policy.',
+          offered_alternative: 'Brainstorm thesis questions instead.',
+          syllabus_statement_present: true,
+          syllabus_statement_quoted: true,
+          tool_call_id: 'call_decline_1',
+          work_record_entry_id: 'wre_decline_2',
+          work_record_seq: 2,
+        },
+      ],
+    });
+    const detail = makeChatDetail({ turns: [t1, t2], all_turns: [t1, t2] });
+    const policy = makePolicy({
+      course_id: 'course_hist_410',
+      course_title: 'HIST 410',
+      forbid_proofreading: true,
+      forbid_proofreading_source: 'course',
+      forbid_proofreading_source_label: 'Course',
+      syllabus_ai_statement: 'No AI outlines permitted.',
+    });
+    const ws = makeWorkspace({
+      active_chat: detail,
+      chats: [detail],
+      policy,
+    });
+    vi.spyOn(chatApi, 'apiGetProjectChatWorkspace').mockResolvedValue(ws);
+    vi.spyOn(chatApi, 'apiGetProjectChat').mockResolvedValue(detail);
+
+    renderProjectChat(`/projects/proj_seminar_01/chat/${detail.id}`);
+    await screen.findByText(/Policy decline recorded:/i);
+
+    const policySection = screen.getByRole('region', { name: 'Chat activity rules' });
+    expect(
+      within(policySection).getByText('Instruction the assistant follows'),
+    ).toBeInTheDocument();
+    expect(within(policySection).getByText('Brainstorming and Q&A')).toBeInTheDocument();
+    expect(within(policySection).getByText('Outlining')).toBeInTheDocument();
+    expect(within(policySection).getByText('Feedback on your draft')).toBeInTheDocument();
+    expect(within(policySection).getByText('Writing text for your paper')).toBeInTheDocument();
+    expect(within(policySection).getByText('Enforced in code')).toBeInTheDocument();
+    expect(within(policySection).getByText(/Course syllabus AI statement/i)).toBeInTheDocument();
+    expect(within(policySection).getByText('No AI outlines permitted.')).toBeInTheDocument();
+
+    const declineNotice = screen.getByRole('region', { name: /Recorded policy decline for/i });
+    expect(within(declineNotice).getByText('outlining')).toBeInTheDocument();
+    expect(
+      within(declineNotice).getByText(/Course syllabus AI statement quoted\./),
+    ).toBeInTheDocument();
+    expect(within(declineNotice).getByText(/Work record Entry #2/)).toBeInTheDocument();
+  });
+
+  it('blocks chat controls in code when forbid_all_ai is active while keeping existing turns readable', async () => {
+    const t1 = makeTurn({
+      id: 'turn_forbid_1',
+      turn_index: 1,
+      role: 'user',
+      content: 'Earlier turn before policy tightened.',
+      work_record_seq: 1,
+    });
+    const t2 = makeTurn({
+      id: 'turn_forbid_2',
+      turn_index: 2,
+      role: 'assistant',
+      parent_turn_id: t1.id,
+      content: 'Earlier answer stays readable.',
+      work_record_seq: 2,
+    });
+    const detail = makeChatDetail({ turns: [t1, t2], all_turns: [t1, t2] });
+    const policy = makePolicy({
+      forbid_all_ai: true,
+      forbid_all_ai_source: 'course',
+      forbid_all_ai_source_label: 'Course',
+      course_id: 'course_strict_01',
+      course_title: 'Strict Seminar',
+      forbid_all_ai_reason:
+        'Assistant chat is unavailable in this project because this project’s course AI policy sets “No AI assistance permitted” (forbid_all_ai), which is enforced in code.',
+    });
+    const ws = makeWorkspace({
+      active_chat: detail,
+      chats: [detail],
+      policy,
+      assistant: {
+        ...makeWorkspace().assistant,
+        can_chat: false,
+        blocker_reason: policy.forbid_all_ai_reason ?? '',
+      },
+    });
+    vi.spyOn(chatApi, 'apiGetProjectChatWorkspace').mockResolvedValue(ws);
+    vi.spyOn(chatApi, 'apiGetProjectChat').mockResolvedValue(detail);
+
+    renderProjectChat(`/projects/proj_seminar_01/chat/${detail.id}`);
+    await screen.findByText('Earlier answer stays readable.');
+
+    const unavailableBanner = screen.getByRole('region', {
+      name: /Assistant chat unavailable — No AI assistance permitted/i,
+    });
+    expect(within(unavailableBanner).getByText('Enforced in code')).toBeInTheDocument();
+    expect(within(unavailableBanner).getByText('forbid_all_ai')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'New project chat' })).toBeDisabled();
+    expect(screen.getByLabelText('Message')).toBeDisabled();
+    expect(screen.getByRole('button', { name: /^Send$/ })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /^Edit and resend:/i })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /^Regenerate reply:/i })).toBeDisabled();
+    expect(screen.getByLabelText('Model level for this chat')).toBeDisabled();
+  });
+
+  it('updates policy banner live when a send is blocked by forbid_all_ai mid-chat', async () => {
+    const user = userEvent.setup();
+    const detail = makeChatDetail({ turns: [], all_turns: [] });
+    const ws = makeWorkspace({ active_chat: detail, chats: [detail] });
+    vi.spyOn(chatApi, 'apiGetProjectChatWorkspace').mockResolvedValue(ws);
+    vi.spyOn(chatApi, 'apiGetProjectChat').mockResolvedValue(detail);
+
+    const tightenedPolicy = makePolicy({ forbid_all_ai: true });
+    vi.spyOn(chatApi, 'apiSendProjectChatMessage').mockRejectedValue(
+      new ChatApiError(
+        tightenedPolicy.forbid_all_ai_reason ?? 'Blocked under forbid_all_ai.',
+        409,
+        'ai_policy_forbidden',
+        undefined,
+        undefined,
+        null,
+        null,
+        null,
+        false,
+        null,
+        null,
+        null,
+        tightenedPolicy,
+      ),
+    );
+
+    renderProjectChat(`/projects/proj_seminar_01/chat/${detail.id}`);
+    await screen.findByRole('heading', { name: 'Chat activity rules' });
+
+    await user.type(screen.getByLabelText('Message'), 'Attempt send after tightening');
+    await user.click(screen.getByRole('button', { name: /^Send$/ }));
+
+    await screen.findByRole('heading', {
+      name: /Assistant chat unavailable — No AI assistance permitted/i,
+    });
+    expect(screen.getByLabelText('Message')).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'New project chat' })).toBeDisabled();
+  });
+
+  it('rejects malformed or missing policy payloads at the chatApi boundary', () => {
+    expect(() => chatApi.parseProjectChatPolicyInfo(null)).toThrow(ChatApiError);
+    expect(() => chatApi.parseProjectChatPolicyInfo({ scope_id: 'p1' })).toThrow(ChatApiError);
   });
 });

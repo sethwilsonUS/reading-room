@@ -1026,7 +1026,18 @@ def _render_bundle_markdown(
         f'- **Project assistant chats (recorded live):** {assistant_chats_state["chat_count"]} chat(s), '
         f'{assistant_chats_state["total_turns"]} total turn(s) '
         f'({assistant_chats_state["branch_event_count"]} branch event(s), '
-        f'{assistant_chats_state["interrupted_or_failed_count"]} stopped/failed/interrupted)',
+        f'{assistant_chats_state["interrupted_or_failed_count"]} stopped/failed/interrupted'
+        + (
+            f', {assistant_chats_state["policy_decline_count"]} policy decline(s)'
+            if assistant_chats_state.get('policy_decline_count')
+            else ''
+        )
+        + ')',
+        *(
+            [f'- **Policy refusals & activity-rule declines:** {tallies.get("agent_policy_refusal_count", 0)}']
+            if tallies.get('agent_policy_refusal_count')
+            else []
+        ),
         f'- **Linked & attached AI chats:** {tallies.get("linked_conversation_count", 0)} linked conversation(s), '
         f'{tallies.get("external_chat_attachment_count", 0)} external chat attachment(s)',
         f'- **Manual AI entries:** {tallies.get("manual_ai_count", 0)}'
@@ -1756,7 +1767,18 @@ def _render_bundle_html(
             'Project assistant chats (recorded live)',
             f'{assistant_chats_state["chat_count"]} chat(s), {assistant_chats_state["total_turns"]} total turn(s) '
             f'({assistant_chats_state["branch_event_count"]} branch event(s), '
-            f'{assistant_chats_state["interrupted_or_failed_count"]} stopped/failed/interrupted)',
+            f'{assistant_chats_state["interrupted_or_failed_count"]} stopped/failed/interrupted'
+            + (
+                f', {assistant_chats_state["policy_decline_count"]} policy decline(s)'
+                if assistant_chats_state.get('policy_decline_count')
+                else ''
+            )
+            + ')',
+        ),
+        *(
+            [('Policy refusals & activity-rule declines', str(tallies.get('agent_policy_refusal_count', 0)))]
+            if tallies.get('agent_policy_refusal_count')
+            else []
         ),
         (
             'Linked conversations & attached external chats',

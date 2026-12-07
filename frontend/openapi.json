@@ -70527,6 +70527,100 @@
         "title": "PrivateChatTurn",
         "type": "object"
       },
+      "ProjectChatActivityRuleDetail": {
+        "additionalProperties": {
+          "$ref": "#/components/schemas/JsonValue"
+        },
+        "properties": {
+          "key": {
+            "enum": [
+              "brainstorming_and_qa",
+              "outlining",
+              "draft_feedback",
+              "writing_paper_text"
+            ],
+            "title": "Key",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "description": {
+            "title": "Description",
+            "type": "string"
+          },
+          "allowed": {
+            "title": "Allowed",
+            "type": "boolean"
+          },
+          "course_allowed": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Course Allowed"
+          },
+          "project_allowed": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Project Allowed"
+          },
+          "source": {
+            "enum": [
+              "course",
+              "project",
+              "course_and_project",
+              "overridden",
+              "none"
+            ],
+            "title": "Source",
+            "type": "string"
+          },
+          "source_label": {
+            "title": "Source Label",
+            "type": "string"
+          },
+          "enforcement": {
+            "const": "instruction",
+            "default": "instruction",
+            "title": "Enforcement",
+            "type": "string"
+          },
+          "enforcement_label": {
+            "title": "Enforcement Label",
+            "type": "string"
+          },
+          "blocked_by_forbid_all_ai": {
+            "default": false,
+            "title": "Blocked By Forbid All Ai",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "key",
+          "label",
+          "description",
+          "allowed",
+          "source",
+          "source_label",
+          "enforcement_label"
+        ],
+        "title": "ProjectChatActivityRuleDetail",
+        "type": "object"
+      },
       "ProjectChatDetail": {
         "additionalProperties": {
           "$ref": "#/components/schemas/JsonValue"
@@ -70686,6 +70780,9 @@
           "project": {
             "$ref": "#/components/schemas/ProjectChatScopeInfo"
           },
+          "policy": {
+            "$ref": "#/components/schemas/ProjectChatPolicyInfo"
+          },
           "chats": {
             "items": {
               "$ref": "#/components/schemas/ProjectChatSummary"
@@ -70733,10 +70830,304 @@
         },
         "required": [
           "project",
+          "policy",
           "assistant",
           "budget"
         ],
         "title": "ProjectChatPageData",
+        "type": "object"
+      },
+      "ProjectChatPolicyDecline": {
+        "additionalProperties": {
+          "$ref": "#/components/schemas/JsonValue"
+        },
+        "properties": {
+          "rule": {
+            "title": "Rule",
+            "type": "string"
+          },
+          "rule_label": {
+            "title": "Rule Label",
+            "type": "string"
+          },
+          "policy_source": {
+            "title": "Policy Source",
+            "type": "string"
+          },
+          "policy_source_label": {
+            "title": "Policy Source Label",
+            "type": "string"
+          },
+          "enforcement": {
+            "default": "instruction",
+            "enum": [
+              "instruction",
+              "code"
+            ],
+            "title": "Enforcement",
+            "type": "string"
+          },
+          "enforcement_label": {
+            "title": "Enforcement Label",
+            "type": "string"
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          },
+          "offered_alternative": {
+            "default": "",
+            "title": "Offered Alternative",
+            "type": "string"
+          },
+          "syllabus_statement_present": {
+            "default": false,
+            "title": "Syllabus Statement Present",
+            "type": "boolean"
+          },
+          "syllabus_statement_quoted": {
+            "default": false,
+            "title": "Syllabus Statement Quoted",
+            "type": "boolean"
+          },
+          "tool_call_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Tool Call Id"
+          },
+          "work_record_entry_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Work Record Entry Id"
+          },
+          "work_record_seq": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Work Record Seq"
+          }
+        },
+        "required": [
+          "rule",
+          "rule_label",
+          "policy_source",
+          "policy_source_label",
+          "enforcement_label",
+          "reason"
+        ],
+        "title": "ProjectChatPolicyDecline",
+        "type": "object"
+      },
+      "ProjectChatPolicyInfo": {
+        "additionalProperties": {
+          "$ref": "#/components/schemas/JsonValue"
+        },
+        "properties": {
+          "scope_kind": {
+            "default": "project",
+            "enum": [
+              "project",
+              "course"
+            ],
+            "title": "Scope Kind",
+            "type": "string"
+          },
+          "scope_id": {
+            "title": "Scope Id",
+            "type": "string"
+          },
+          "scope_title": {
+            "title": "Scope Title",
+            "type": "string"
+          },
+          "course_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Course Id"
+          },
+          "course_title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Course Title"
+          },
+          "forbid_all_ai": {
+            "default": false,
+            "title": "Forbid All Ai",
+            "type": "boolean"
+          },
+          "forbid_all_ai_source": {
+            "default": "none",
+            "enum": [
+              "course",
+              "project",
+              "course_and_project",
+              "overridden",
+              "none"
+            ],
+            "title": "Forbid All Ai Source",
+            "type": "string"
+          },
+          "forbid_all_ai_source_label": {
+            "default": "None",
+            "title": "Forbid All Ai Source Label",
+            "type": "string"
+          },
+          "forbid_all_ai_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Forbid All Ai Reason"
+          },
+          "forbid_proofreading": {
+            "default": false,
+            "title": "Forbid Proofreading",
+            "type": "boolean"
+          },
+          "forbid_proofreading_source": {
+            "default": "none",
+            "enum": [
+              "course",
+              "project",
+              "course_and_project",
+              "overridden",
+              "none"
+            ],
+            "title": "Forbid Proofreading Source",
+            "type": "string"
+          },
+          "forbid_proofreading_source_label": {
+            "default": "None",
+            "title": "Forbid Proofreading Source Label",
+            "type": "string"
+          },
+          "tool_rule_enforcement_label": {
+            "title": "Tool Rule Enforcement Label",
+            "type": "string"
+          },
+          "activity_rule_enforcement_label": {
+            "title": "Activity Rule Enforcement Label",
+            "type": "string"
+          },
+          "activity_rule_enforcement_note": {
+            "title": "Activity Rule Enforcement Note",
+            "type": "string"
+          },
+          "activity_rules": {
+            "items": {
+              "$ref": "#/components/schemas/ProjectChatActivityRuleDetail"
+            },
+            "title": "Activity Rules",
+            "type": "array"
+          },
+          "effective_activity_rules": {
+            "additionalProperties": {
+              "type": "boolean"
+            },
+            "title": "Effective Activity Rules",
+            "type": "object"
+          },
+          "activity_rule_sources": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Activity Rule Sources",
+            "type": "object"
+          },
+          "disallowed_activity_rules": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Disallowed Activity Rules",
+            "type": "array"
+          },
+          "allowed_activity_rules": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Allowed Activity Rules",
+            "type": "array"
+          },
+          "syllabus_ai_statement": {
+            "default": "",
+            "title": "Syllabus Ai Statement",
+            "type": "string"
+          },
+          "project_ai_policy_text": {
+            "default": "",
+            "title": "Project Ai Policy Text",
+            "type": "string"
+          },
+          "effective_citation_style": {
+            "default": "turabian",
+            "title": "Effective Citation Style",
+            "type": "string"
+          },
+          "effective_citation_style_label": {
+            "default": "Turabian",
+            "title": "Effective Citation Style Label",
+            "type": "string"
+          },
+          "active_override_count": {
+            "default": 0,
+            "title": "Active Override Count",
+            "type": "integer"
+          },
+          "active_override_rules": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Active Override Rules",
+            "type": "array"
+          }
+        },
+        "required": [
+          "scope_id",
+          "scope_title",
+          "tool_rule_enforcement_label",
+          "activity_rule_enforcement_label",
+          "activity_rule_enforcement_note"
+        ],
+        "title": "ProjectChatPolicyInfo",
         "type": "object"
       },
       "ProjectChatScopeInfo": {
@@ -70886,6 +71277,16 @@
             "anyOf": [
               {
                 "$ref": "#/components/schemas/AssistantBudgetMeter"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "policy": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProjectChatPolicyInfo"
               },
               {
                 "type": "null"
@@ -71258,6 +71659,13 @@
             "title": "Has Restored Withheld",
             "type": "boolean"
           },
+          "policy_declines": {
+            "items": {
+              "$ref": "#/components/schemas/ProjectChatPolicyDecline"
+            },
+            "title": "Policy Declines",
+            "type": "array"
+          },
           "created_at": {
             "title": "Created At",
             "type": "string"
@@ -71312,6 +71720,9 @@
           "project": {
             "$ref": "#/components/schemas/ProjectChatScopeInfo"
           },
+          "policy": {
+            "$ref": "#/components/schemas/ProjectChatPolicyInfo"
+          },
           "chats": {
             "items": {
               "$ref": "#/components/schemas/ProjectChatSummary"
@@ -71352,6 +71763,7 @@
         "type": "object",
         "required": [
           "project",
+          "policy",
           "assistant",
           "budget"
         ],
