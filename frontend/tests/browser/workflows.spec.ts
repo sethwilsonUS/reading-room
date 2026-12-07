@@ -226,7 +226,7 @@ test('status page shows disk space estimates and announces low-disk sync refusal
     'Not enough free disk space to start the exact index build. Estimated peak space needed: 2.5 MB. Current free space: 500 MB, leaving 0 bytes available after the 1 GB safety margin.';
   await page.route('**/api/ui/sync', async (route) => {
     const statusResponse = await route.fetch({
-      url: 'http://127.0.0.1:18767/api/ui/status',
+      url: new URL('/api/ui/status', page.url()).toString(),
       method: 'GET',
     });
     const statusJson = (await statusResponse.json()) as {

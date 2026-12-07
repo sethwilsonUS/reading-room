@@ -23,6 +23,7 @@ from .assistant_web import (
     ASSISTANT_KEY_ROUTES,
     ASSISTANT_POST_ROUTES,
 )
+from .chat_web import CHAT_UI_GET_ROUTES
 from .ui_models import (
     BookPage,
     EvaluationPage,
@@ -296,6 +297,11 @@ def install_ui_routes(app: FastAPI, bundle_dir: Path) -> None:
             elif name == "ui_ai_settings_page":
                 responses.pop(404, None)
                 responses.pop(409, None)
+            elif name in CHAT_UI_GET_ROUTES:
+                if name == "ui_chat_page":
+                    responses.pop(404, None)
+                responses.pop(409, None)
+                responses[500] = {"model": UiError, "description": "Private chat storage unavailable"}
             elif name in ASSISTANT_POST_ROUTES:
                 responses.pop(404, None)
                 if name in ASSISTANT_CONFLICT_ROUTES:
@@ -430,6 +436,17 @@ def install_ui_routes(app: FastAPI, bundle_dir: Path) -> None:
             ("/api/projects/{project_id}/outgoing-check/events", "post"),
             ("/api/intake/provenance", "get"),
             ("/api/intake/provenance/{work_id}", "post"),
+            ("/api/ui/chat", "get"),
+            ("/api/ui/chat/{chat_id}", "get"),
+            ("/api/chat", "get"),
+            ("/api/chat", "post"),
+            ("/api/chat/{chat_id}", "get"),
+            ("/api/chat/{chat_id}/rename", "post"),
+            ("/api/chat/{chat_id}/level", "post"),
+            ("/api/chat/{chat_id}/delete", "post"),
+            ("/api/chat/{chat_id}/cancel", "post"),
+            ("/api/chat/{chat_id}/messages", "post"),
+            ("/api/chat/{chat_id}/messages/stream", "post"),
         ):
             op = schema.get("paths", {}).get(activity_path, {}).get(method)
             if isinstance(op, dict) and isinstance(op.get("responses"), dict):

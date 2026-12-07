@@ -26,6 +26,7 @@ const navigation = [
   ['/focus', 'Research focuses'],
   ['/history', 'History'],
   ['/status', 'Library status'],
+  ['/chat', 'Chat'],
   ['/settings/ai', 'AI assistant'],
 ] as const;
 
@@ -286,6 +287,14 @@ export const router = createBrowserRouter([
       },
       { path: '/history', lazy: admin('HistoryPage') },
       { path: '/status', lazy: admin('StatusPage') },
+      {
+        path: '/chat',
+        lazy: async () => ({ Component: (await import('./pages/ChatPage')).ChatPage }),
+      },
+      {
+        path: '/chat/:chatId',
+        lazy: async () => ({ Component: (await import('./pages/ChatPage')).ChatPage }),
+      },
       {
         path: '/settings/ai',
         lazy: async () => ({ Component: (await import('./pages/AiSettingsPage')).AiSettingsPage }),

@@ -1,0 +1,2168 @@
+"""Durable private chat storage and end-to-end private assistant conversation orchestration.
+
+Invariants (ADRs 0017, 0018, 0019):
+- Private chats live in private library state (``.library/assistant-chats.sqlite3``,
+  mode 0o600, leaf-locked via ``.library/assistant-chats.lock``, ``O_NOFOLLOW``,
+  ``open_sqlite`` only, ``PRAGMA journal_mode=DELETE; synchronous=FULL``).
+- Private chats survive exact/semantic rebuilds, storage compaction, and backups,
+  are never committed or exported publicly, and belong to zero courses, zero
+  projects, and zero project work records.
+- Every outgoing user message passes ``outgoing_check`` before any budget
+  reservation or provider call. Matched Local only text requires explicit
+  ``withhold`` or ``remove`` — never ``send anyway``.
+- Conversation history sent to providers always uses ``provider_content``
+  (placeholders intact, never locally restored Local only quotations).
+- Every turn stores ``provider``, ``model``, ``requested_model``, ``level``,
+  and ``instruction_version`` (matching ``docs/assistant-instructions.md``).
+- Every billable turn checks explicit consent, reserves conservatively against
+  ``AssistantBudget``, calls the configured provider without silent model
+  substitution, and settles honestly (including on Stop/cancellation).
+"""
+from __future__ import annotations
+
+from collections.abc import Callable, Iterator, Mapping
+import contextlib
+from dataclasses import dataclass, field
+from decimal import Decimal
+import errno
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import queue
+import re
+import sqlite3
+import stat
+import threading
+from typing import Any, Literal
+
+from ..ai_policy import (
+    PolicyConfigurationError,
+    _safe_os_error,
+    assert_ordinary_path,
+    reject_json_constant,
+    validate_json_depth,
+)
+from ..budget import PaidRequestsDisabledError, require_paid_requests_allowed
+from ..storage import fsync_dir, now, open_sqlite, uid, writer
+from .budget import (
+    AssistantBudget,
+    AssistantBudgetExceededError,
+    AssistantBudgetReservation,
+    AssistantBudgetSettlement,
+    ResolvedRequestPricing,
+    _is_confirmed_non_billed_provider_error,
+    assistant_budget_meter,
+    resolve_request_pricing,
+    unavailable_assistant_budget_meter,
+    validate_sendable_completion_request,
+)
+from .catalog import (
+    LEVELS,
+    careful_cost_note_for_provider,
+    get_curated_model,
+    get_provider_info,
+    load_catalog,
+)
+from .instructions import (
+    BASE_INSTRUCTIONS_DOC_PATH,
+    BASE_INSTRUCTIONS_TEXT,
+    BASE_INSTRUCTIONS_VERSION,
+)
+from .keychain import KeychainBackend, KeychainError, resolve_provider_credential
+from .provider import (
+    AssistantBudgetRequiredError,
+    AssistantDisabledError,
+    ChatMessage,
+    CompletionRequest,
+    CompletionResponse,
+    ProviderAdapter,
+    ProviderAuthError,
+    ProviderContextTooLongError,
+    ProviderError,
+    ProviderModelUnavailableError,
+    ProviderNetworkError,
+    ProviderRateLimitError,
+    ProviderResponseError,
+    ProviderTimeoutError,
+    TokenUsage,
+)
+from .settings import (
+    _resolve_adapter,
+    _resolve_keychain,
+    active_model_selection,
+    read_assistant_config,
+    require_assistant_allowed,
+)
+
+PRIVATE_CHAT_DB_FILENAME = 'assistant-chats.sqlite3'
+PRIVATE_CHAT_LOCK_FILENAME = 'assistant-chats.lock'
+DEFAULT_PRIVATE_CHAT_TITLE = 'New private chat'
+MAX_CHAT_TITLE_CHARS = 200
+MAX_CHAT_MESSAGE_CHARS = 100_000
+MAX_HISTORY_TURNS_FOR_PROVIDER = 60
+
+_CHAT_ID_RE = re.compile(r'^chat_[0-9a-f]{20}$')
+_SAFE_REQUEST_ID_RE = re.compile(r'^[A-Za-z0-9_.:-]{1,160}$')
+_NOFOLLOW = getattr(os, 'O_NOFOLLOW', 0)
+
+ChatLevel = Literal['everyday', 'careful', 'custom']
+ChatTurnRole = Literal['user', 'assistant']
+ChatTurnStatus = Literal['completed', 'stopped', 'error']
+
+_SCHEMA_SQL = '''
+PRAGMA journal_mode=DELETE;
+PRAGMA synchronous=FULL;
+PRAGMA foreign_keys=ON;
+CREATE TABLE IF NOT EXISTS chats(
+    id TEXT PRIMARY KEY,
+    home_kind TEXT NOT NULL DEFAULT 'private',
+    title TEXT NOT NULL,
+    title_custom INTEGER NOT NULL DEFAULT 0,
+    level TEXT NOT NULL DEFAULT 'everyday',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS chats_updated_idx ON chats(updated_at DESC, id DESC);
+CREATE TABLE IF NOT EXISTS chat_turns(
+    id TEXT PRIMARY KEY,
+    chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+    turn_index INTEGER NOT NULL,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    provider_content TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    requested_model TEXT NOT NULL,
+    level TEXT NOT NULL,
+    instruction_version TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'completed',
+    finish_reason TEXT,
+    request_id TEXT,
+    request_fingerprint TEXT,
+    usage_json TEXT,
+    cost_usd TEXT,
+    cost_basis TEXT,
+    outgoing_check_json TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE(chat_id, turn_index)
+);
+CREATE INDEX IF NOT EXISTS chat_turns_chat_idx ON chat_turns(chat_id, turn_index);
+CREATE INDEX IF NOT EXISTS chat_turns_request_idx ON chat_turns(request_id);
+'''
+
+
+class PrivateChatError(ValueError):
+    """Base validation or state error for private assistant chats."""
+
+
+class PrivateChatNotFoundError(LookupError):
+    """Raised when a referenced private chat does not exist."""
+
+
+class PrivateChatConflictError(RuntimeError):
+    """Raised when a concurrent or conflicting request collides with chat state."""
+
+    code = 'chat_conflict'
+
+
+class PrivateChatStorageError(RuntimeError):
+    """Raised when the private chat SQLite store cannot be safely opened or updated."""
+
+    code = 'chat_storage_error'
+
+
+class ChatRequestCancelledError(RuntimeError):
+    """Raised when a user stops an in-flight assistant reply."""
+
+    code = 'chat_cancelled'
+
+    def __init__(
+        self,
+        message: str = 'Stopped by user.',
+        *,
+        dispatched: bool = False,
+        partial_text: str = '',
+        usage: TokenUsage | None = None,
+        reported_model: str = '',
+    ) -> None:
+        super().__init__(message)
+        self.dispatched = bool(dispatched)
+        self.partial_text = partial_text
+        self.usage = usage
+        self.reported_model = reported_model
+
+
+@dataclass
+class _ActiveChatRequest:
+    request_id: str
+    chat_id: str
+    cancel_event: threading.Event = field(default_factory=threading.Event)
+    settlement_lock: threading.Lock = field(default_factory=threading.Lock)
+    dispatched: bool = False
+    finalized: bool = False
+    close_hooks: list[Callable[[], None]] = field(default_factory=list)
+
+    def add_close_hook(self, hook: Callable[[], None]) -> None:
+        with self.settlement_lock:
+            self.close_hooks.append(hook)
+            already_cancelled = self.cancel_event.is_set()
+        if already_cancelled:
+            try:
+                hook()
+            except Exception:
+                pass
+
+    def cancel(self) -> None:
+        self.cancel_event.set()
+        with self.settlement_lock:
+            hooks = list(self.close_hooks)
+        for hook in hooks:
+            try:
+                hook()
+            except Exception:
+                pass
+
+
+_ACTIVE_LOCK = threading.Lock()
+_ACTIVE_BY_REQUEST: dict[str, _ActiveChatRequest] = {}
+_ACTIVE_BY_CHAT: dict[str, str] = {}
+
+
+def _register_active_request(chat_id: str, request_id: str) -> _ActiveChatRequest:
+    with _ACTIVE_LOCK:
+        existing_req_id = _ACTIVE_BY_CHAT.get(chat_id)
+        if existing_req_id is not None:
+            existing = _ACTIVE_BY_REQUEST.get(existing_req_id)
+            if existing is not None and not existing.finalized:
+                raise PrivateChatConflictError(
+                    'A reply is already in progress in this chat. Wait for it to finish or press Stop first.'
+                )
+        if request_id in _ACTIVE_BY_REQUEST:
+            raise PrivateChatConflictError(
+                'That message request is already in progress.'
+            )
+        active = _ActiveChatRequest(request_id=request_id, chat_id=chat_id)
+        _ACTIVE_BY_REQUEST[request_id] = active
+        _ACTIVE_BY_CHAT[chat_id] = request_id
+        return active
+
+
+def _unregister_active_request(active: _ActiveChatRequest) -> None:
+    with _ACTIVE_LOCK:
+        if _ACTIVE_BY_REQUEST.get(active.request_id) is active:
+            _ACTIVE_BY_REQUEST.pop(active.request_id, None)
+        if _ACTIVE_BY_CHAT.get(active.chat_id) == active.request_id:
+            _ACTIVE_BY_CHAT.pop(active.chat_id, None)
+
+
+def cancel_chat_request(chat_id: str, request_id: str) -> dict[str, Any]:
+    """Signal cancellation for an active in-flight chat request."""
+    clean_chat_id = validate_chat_id(chat_id)
+    clean_req_id = validate_request_id(request_id)
+    with _ACTIVE_LOCK:
+        active = _ACTIVE_BY_REQUEST.get(clean_req_id)
+    if active is None or active.chat_id != clean_chat_id:
+        return {
+            'ok': True,
+            'found': False,
+            'cancelled': False,
+            'request_id': clean_req_id,
+            'chat_id': clean_chat_id,
+        }
+    active.cancel()
+    return {
+        'ok': True,
+        'found': True,
+        'cancelled': True,
+        'request_id': clean_req_id,
+        'chat_id': clean_chat_id,
+    }
+
+
+def validate_chat_id(raw: Any) -> str:
+    if not isinstance(raw, str) or _CHAT_ID_RE.fullmatch(raw) is None:
+        raise PrivateChatError('Invalid private chat identifier.')
+    return raw
+
+
+def validate_request_id(raw: Any) -> str:
+    if not isinstance(raw, str) or _SAFE_REQUEST_ID_RE.fullmatch(raw) is None:
+        raise PrivateChatError('Invalid chat request identifier.')
+    return raw
+
+
+def _validate_utf8_no_controls(
+    raw: Any,
+    *,
+    label: str,
+    max_len: int,
+    allow_newlines: bool = False,
+) -> str:
+    if not isinstance(raw, str):
+        raise PrivateChatError(f'{label} must be text.')
+    if len(raw) > max_len:
+        raise PrivateChatError(f'{label} must be {max_len:,} characters or fewer.')
+    for ch in raw:
+        code = ord(ch)
+        if allow_newlines and ch in ('\n', '\r', '\t'):
+            continue
+        if code < 32 or code == 127:
+            raise PrivateChatError(f'{label} contains unsupported control characters.')
+    try:
+        raw.encode('utf-8')
+    except UnicodeEncodeError as exc:
+        raise PrivateChatError(f'{label} contains invalid Unicode.') from exc
+    return raw
+
+
+def validate_chat_title(raw: Any) -> str:
+    text_val = _validate_utf8_no_controls(
+        raw,
+        label='Chat title',
+        max_len=MAX_CHAT_TITLE_CHARS,
+        allow_newlines=False,
+    )
+    cleaned = ' '.join(text_val.split()).strip()
+    if not cleaned:
+        raise PrivateChatError('Enter a non-empty title for this private chat.')
+    return cleaned
+
+
+def validate_chat_message(raw: Any) -> str:
+    text_val = _validate_utf8_no_controls(
+        raw,
+        label='Message',
+        max_len=MAX_CHAT_MESSAGE_CHARS,
+        allow_newlines=True,
+    )
+    if not text_val.strip():
+        raise PrivateChatError('Write a message before sending.')
+    return text_val
+
+
+def validate_chat_level(raw: Any, *, cfg: Mapping[str, Any] | None = None) -> ChatLevel:
+    if not isinstance(raw, str):
+        raise PrivateChatError('Choose Everyday or Careful for the model level.')
+    cleaned = raw.strip().lower()
+    if cleaned == 'everyday':
+        return 'everyday'
+    if cleaned == 'careful':
+        return 'careful'
+    if cleaned == 'custom':
+        if cfg is not None and not isinstance(cfg.get('custom_model'), Mapping):
+            raise PrivateChatError(
+                'No custom model is currently configured in AI assistant settings. '
+                'Choose Everyday or Careful, or configure a custom model in settings.'
+            )
+        return 'custom'
+    raise PrivateChatError('Choose Everyday or Careful for the model level.')
+
+
+def _auto_title_from_text(prepared_text: str) -> str:
+    """Build a calm short title strictly from sanitized outgoing text."""
+    for line in prepared_text.splitlines():
+        compact = ' '.join(line.split()).strip()
+        if compact:
+            if len(compact) <= 72:
+                return compact
+            cut = compact[:72].rsplit(' ', 1)[0].strip()
+            return (cut if len(cut) >= 24 else compact[:71]).rstrip('.,;:!?-') + '…'
+    return DEFAULT_PRIVATE_CHAT_TITLE
+
+
+def _request_fingerprint(
+    chat_id: str,
+    message: str,
+    level: str,
+    outgoing_decision: str | None = None,
+    match_decisions: Mapping[str, str] | None = None,
+) -> str:
+    payload = json.dumps(
+        {
+            'chat_id': chat_id,
+            'message': message,
+            'level': level,
+            'outgoing_decision': outgoing_decision,
+            'match_decisions': dict(sorted(match_decisions.items())) if match_decisions else None,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    return hashlib.sha256(payload.encode('utf-8')).hexdigest()
+
+
+def _assert_safe_ancestors_and_state_dir(state_dir: Path, *, create: bool) -> bool:
+    """Validate ``state_dir`` without following symlinks; optionally create it safely."""
+    path = Path(state_dir)
+    # Walk existing ancestors to reject symlinked parents inside the library root.
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        if not create:
+            return False
+        parent = path.parent
+        try:
+            parent_info = parent.lstat()
+        except OSError as exc:
+            raise PrivateChatStorageError(
+                f'Library directory is unavailable: {_safe_os_error(exc)}'
+            ) from None
+        if stat.S_ISLNK(parent_info.st_mode) or not stat.S_ISDIR(parent_info.st_mode):
+            raise PrivateChatStorageError('Library directory must be an ordinary directory.')
+        try:
+            path.mkdir(mode=0o700, exist_ok=True)
+            fsync_dir(parent)
+        except OSError as exc:
+            raise PrivateChatStorageError(
+                f'Private chat storage directory could not be created: {_safe_os_error(exc)}'
+            ) from None
+        info = path.lstat()
+    except OSError as exc:
+        raise PrivateChatStorageError(
+            f'Private chat storage directory could not be read: {_safe_os_error(exc)}'
+        ) from None
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise PrivateChatStorageError('Library state directory must be an ordinary directory.')
+    return True
+
+
+def _assert_chat_store_paths(state_dir: Path) -> Path:
+    db_path = state_dir / PRIVATE_CHAT_DB_FILENAME
+    try:
+        assert_ordinary_path(db_path, 'Private chat database', expect_dir=False)
+        for suffix in ('-journal', '-wal', '-shm'):
+            assert_ordinary_path(
+                state_dir / f'{PRIVATE_CHAT_DB_FILENAME}{suffix}',
+                f'Private chat database sidecar ({suffix})',
+                expect_dir=False,
+            )
+    except PolicyConfigurationError as exc:
+        raise PrivateChatStorageError(str(exc)) from None
+    return db_path
+
+
+@contextlib.contextmanager
+def _chat_store_lock(state_dir: Path):
+    """Acquire a leaf-only exclusive lock on ``.library/assistant-chats.lock``."""
+    _assert_safe_ancestors_and_state_dir(state_dir, create=True)
+    lock_path = state_dir / PRIVATE_CHAT_LOCK_FILENAME
+    try:
+        assert_ordinary_path(lock_path, 'Private chat lock', expect_dir=False)
+    except PolicyConfigurationError as exc:
+        raise PrivateChatStorageError(str(exc)) from None
+    flags = os.O_CREAT | os.O_RDWR | os.O_APPEND | _NOFOLLOW
+    try:
+        fd = os.open(lock_path, flags, 0o600)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, getattr(errno, 'EMLINK', -1)):
+            raise PrivateChatStorageError('Private chat lock must be an ordinary file, not a symlink.') from None
+        raise PrivateChatStorageError(
+            f'Private chat lock could not be opened: {_safe_os_error(exc)}'
+        ) from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PrivateChatStorageError('Private chat lock must be an ordinary file.')
+    except Exception:
+        os.close(fd)
+        raise
+    with os.fdopen(fd, 'a+') as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def _open_chat_db_rw(state_dir: Path):
+    """Open or safely create ``.library/assistant-chats.sqlite3`` (caller holds leaf lock)."""
+    db_path = _assert_chat_store_paths(state_dir)
+    try:
+        existed = assert_ordinary_path(db_path, 'Private chat database', expect_dir=False)
+    except PolicyConfigurationError as exc:
+        raise PrivateChatStorageError(str(exc)) from None
+    if not existed:
+        try:
+            create_fd = os.open(db_path, os.O_CREAT | os.O_EXCL | os.O_RDWR | _NOFOLLOW, 0o600)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, getattr(errno, 'EMLINK', -1)):
+                raise PrivateChatStorageError(
+                    'Private chat database must be an ordinary file, not a symlink.'
+                ) from None
+            raise PrivateChatStorageError(
+                f'Private chat database could not be created: {_safe_os_error(exc)}'
+            ) from None
+        try:
+            os.close(create_fd)
+        finally:
+            fsync_dir(state_dir)
+    try:
+        conn = open_sqlite(db_path)
+    except (sqlite3.Error, OSError) as exc:
+        detail = _safe_os_error(exc) if isinstance(exc, OSError) else str(exc)
+        raise PrivateChatStorageError(f'Private chat database could not be opened: {detail}') from None
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.executescript(_SCHEMA_SQL)
+        conn.execute('PRAGMA foreign_keys=ON')
+        return conn
+    except (sqlite3.Error, OSError) as exc:
+        conn.close()
+        detail = _safe_os_error(exc) if isinstance(exc, OSError) else str(exc)
+        raise PrivateChatStorageError(f'Private chat database schema could not be verified: {detail}') from None
+
+
+def _open_chat_db_ro(state_dir: Path):
+    """Open ``.library/assistant-chats.sqlite3`` read-only, or return None if absent."""
+    if not _assert_safe_ancestors_and_state_dir(state_dir, create=False):
+        return None
+    db_path = _assert_chat_store_paths(state_dir)
+    try:
+        if not assert_ordinary_path(db_path, 'Private chat database', expect_dir=False):
+            return None
+    except PolicyConfigurationError as exc:
+        raise PrivateChatStorageError(str(exc)) from None
+    try:
+        uri = db_path.resolve().as_uri() + '?mode=ro'
+        conn = open_sqlite(uri, uri=True)
+        conn.row_factory = sqlite3.Row
+        return conn
+    except (sqlite3.Error, OSError) as exc:
+        detail = _safe_os_error(exc) if isinstance(exc, OSError) else str(exc)
+        raise PrivateChatStorageError(f'Private chat database could not be read: {detail}') from None
+
+
+def _parse_optional_json_dict(raw: Any, label: str) -> dict[str, Any] | None:
+    if raw is None or raw == '':
+        return None
+    if not isinstance(raw, str):
+        raise PrivateChatStorageError(f'Stored {label} metadata is corrupted.')
+    try:
+        parsed = json.loads(raw, parse_constant=reject_json_constant)
+        validate_json_depth(parsed, label)
+    except (ValueError, PolicyConfigurationError, RecursionError):
+        raise PrivateChatStorageError(f'Stored {label} metadata is corrupted.') from None
+    if not isinstance(parsed, dict):
+        raise PrivateChatStorageError(f'Stored {label} metadata must be a JSON object.')
+    return parsed
+
+
+def _level_label(level: str) -> str:
+    if level == 'everyday':
+        return 'Everyday'
+    if level == 'careful':
+        return 'Careful'
+    if level == 'custom':
+        return 'Custom model'
+    return level.title()
+
+
+def _serialize_chat_row(row: sqlite3.Row, *, turn_count: int = 0) -> dict[str, Any]:
+    level = str(row['level'])
+    return {
+        'id': str(row['id']),
+        'home_kind': 'private',
+        'title': str(row['title']),
+        'title_custom': bool(row['title_custom']),
+        'level': level,
+        'level_label': _level_label(level),
+        'turn_count': int(turn_count),
+        'belongs_to_work_record': False,
+        'deletable': True,
+        'created_at': str(row['created_at']),
+        'updated_at': str(row['updated_at']),
+    }
+
+
+def _serialize_turn_row(row: sqlite3.Row) -> dict[str, Any]:
+    usage = _parse_optional_json_dict(row['usage_json'], 'turn usage')
+    outgoing = _parse_optional_json_dict(row['outgoing_check_json'], 'turn outgoing check')
+    level = str(row['level'])
+    has_restored_withheld = bool(outgoing and outgoing.get('restored_withheld_count', 0) > 0)
+    return {
+        'id': str(row['id']),
+        'chat_id': str(row['chat_id']),
+        'turn_index': int(row['turn_index']),
+        'role': str(row['role']),
+        'content': str(row['content']),
+        'provider': str(row['provider']),
+        'model': str(row['model']),
+        'requested_model': str(row['requested_model']),
+        'level': level,
+        'level_label': _level_label(level),
+        'instruction_version': str(row['instruction_version']),
+        'status': str(row['status']),
+        'finish_reason': str(row['finish_reason']) if row['finish_reason'] is not None else None,
+        'request_id': str(row['request_id']) if row['request_id'] is not None else None,
+        'usage': usage,
+        'cost_usd': str(row['cost_usd']) if row['cost_usd'] is not None else None,
+        'cost_basis': str(row['cost_basis']) if row['cost_basis'] is not None else None,
+        'outgoing_check': outgoing,
+        'has_restored_withheld': has_restored_withheld,
+        'created_at': str(row['created_at']),
+    }
+
+
+def list_private_chats(lib: Any) -> list[dict[str, Any]]:
+    """List all private chats ordered by most recently updated first (read-only)."""
+    state_dir = Path(lib.state)
+    conn = _open_chat_db_ro(state_dir)
+    if conn is None:
+        return []
+    try:
+        with conn:
+            rows = conn.execute(
+                'SELECT c.id, c.home_kind, c.title, c.title_custom, c.level, c.created_at, c.updated_at, '
+                'COUNT(t.id) AS turn_count '
+                'FROM chats c LEFT JOIN chat_turns t ON t.chat_id = c.id '
+                "WHERE c.home_kind = 'private' "
+                'GROUP BY c.id '
+                'ORDER BY c.updated_at DESC, c.id DESC'
+            ).fetchall()
+    except sqlite3.Error as exc:
+        raise PrivateChatStorageError(f'Private chats could not be read: {exc}') from None
+    return [_serialize_chat_row(row, turn_count=int(row['turn_count'])) for row in rows]
+
+
+def get_private_chat(lib: Any, chat_id: str) -> dict[str, Any]:
+    """Return one private chat and its ordered turns (read-only)."""
+    clean_id = validate_chat_id(chat_id)
+    state_dir = Path(lib.state)
+    conn = _open_chat_db_ro(state_dir)
+    if conn is None:
+        raise PrivateChatNotFoundError('That private chat was not found.')
+    try:
+        with conn:
+            chat_row = conn.execute(
+                'SELECT id, home_kind, title, title_custom, level, created_at, updated_at '
+                "FROM chats WHERE id = ? AND home_kind = 'private'",
+                (clean_id,),
+            ).fetchone()
+            if chat_row is None:
+                raise PrivateChatNotFoundError('That private chat was not found.')
+            turn_rows = conn.execute(
+                'SELECT id, chat_id, turn_index, role, content, provider_content, provider, model, '
+                'requested_model, level, instruction_version, status, finish_reason, request_id, '
+                'request_fingerprint, usage_json, cost_usd, cost_basis, outgoing_check_json, created_at '
+                'FROM chat_turns WHERE chat_id = ? ORDER BY turn_index ASC',
+                (clean_id,),
+            ).fetchall()
+    except PrivateChatNotFoundError:
+        raise
+    except sqlite3.Error as exc:
+        raise PrivateChatStorageError(f'Private chat could not be read: {exc}') from None
+    turns = [_serialize_turn_row(row) for row in turn_rows]
+    return {
+        **_serialize_chat_row(chat_row, turn_count=len(turns)),
+        'turns': turns,
+    }
+
+
+def _default_level_for_new_chat(lib: Any) -> ChatLevel:
+    try:
+        cfg = read_assistant_config(Path(lib.state))
+        active = active_model_selection(cfg)
+        lvl = active['level']
+        if lvl in ('everyday', 'careful', 'custom'):
+            return lvl
+    except (ValueError, OSError):
+        pass
+    return 'everyday'
+
+
+def create_private_chat(
+    lib: Any,
+    *,
+    title: str | None = None,
+    level: str | None = None,
+) -> dict[str, Any]:
+    """Create a new durable private chat in ``.library/assistant-chats.sqlite3``."""
+    state_dir = Path(lib.state)
+    cfg = read_assistant_config(state_dir)
+    if level is not None and str(level).strip():
+        chosen_level = validate_chat_level(level, cfg=cfg)
+    else:
+        chosen_level = _default_level_for_new_chat(lib)
+    if title is not None and str(title).strip():
+        clean_title = validate_chat_title(title)
+        title_custom = 1
+    else:
+        clean_title = DEFAULT_PRIVATE_CHAT_TITLE
+        title_custom = 0
+    chat_id = uid('chat')
+    ts = now()
+    with _chat_store_lock(state_dir):
+        with _open_chat_db_rw(state_dir) as conn:
+            conn.execute(
+                'INSERT INTO chats(id, home_kind, title, title_custom, level, created_at, updated_at) '
+                "VALUES(?, 'private', ?, ?, ?, ?, ?)",
+                (chat_id, clean_title, title_custom, chosen_level, ts, ts),
+            )
+    return {
+        'id': chat_id,
+        'home_kind': 'private',
+        'title': clean_title,
+        'title_custom': bool(title_custom),
+        'level': chosen_level,
+        'level_label': _level_label(chosen_level),
+        'turn_count': 0,
+        'belongs_to_work_record': False,
+        'deletable': True,
+        'created_at': ts,
+        'updated_at': ts,
+        'turns': [],
+    }
+
+
+def _db_exists_for_update(state_dir: Path) -> bool:
+    db_path = _assert_chat_store_paths(state_dir)
+    try:
+        return assert_ordinary_path(db_path, 'Private chat database', expect_dir=False)
+    except PolicyConfigurationError as exc:
+        raise PrivateChatStorageError(str(exc)) from None
+
+
+def rename_private_chat(lib: Any, chat_id: str, title: str) -> dict[str, Any]:
+    """Rename an existing private chat."""
+    clean_id = validate_chat_id(chat_id)
+    clean_title = validate_chat_title(title)
+    state_dir = Path(lib.state)
+    ts = now()
+    with _chat_store_lock(state_dir):
+        if not _db_exists_for_update(state_dir):
+            raise PrivateChatNotFoundError('That private chat was not found.')
+        with _open_chat_db_rw(state_dir) as conn:
+            cursor = conn.execute(
+                'UPDATE chats SET title = ?, title_custom = 1, updated_at = ? '
+                "WHERE id = ? AND home_kind = 'private'",
+                (clean_title, ts, clean_id),
+            )
+            if cursor.rowcount == 0:
+                raise PrivateChatNotFoundError('That private chat was not found.')
+    return get_private_chat(lib, clean_id)
+
+
+def set_private_chat_level(lib: Any, chat_id: str, level: str) -> dict[str, Any]:
+    """Switch the model level for one private chat (Everyday, Careful, or configured Custom)."""
+    clean_id = validate_chat_id(chat_id)
+    state_dir = Path(lib.state)
+    cfg = read_assistant_config(state_dir)
+    chosen_level = validate_chat_level(level, cfg=cfg)
+    ts = now()
+    with _chat_store_lock(state_dir):
+        if not _db_exists_for_update(state_dir):
+            raise PrivateChatNotFoundError('That private chat was not found.')
+        with _open_chat_db_rw(state_dir) as conn:
+            cursor = conn.execute(
+                'UPDATE chats SET level = ?, updated_at = ? '
+                "WHERE id = ? AND home_kind = 'private'",
+                (chosen_level, ts, clean_id),
+            )
+            if cursor.rowcount == 0:
+                raise PrivateChatNotFoundError('That private chat was not found.')
+    return get_private_chat(lib, clean_id)
+
+
+def delete_private_chat(lib: Any, chat_id: str, *, confirmed: bool = False) -> dict[str, Any]:
+    """Delete a private chat strictly after explicit confirmation."""
+    clean_id = validate_chat_id(chat_id)
+    if confirmed is not True:
+        raise PrivateChatError(
+            'Confirm deletion before removing this private chat.'
+        )
+    state_dir = Path(lib.state)
+    with _ACTIVE_LOCK:
+        active_req_id = _ACTIVE_BY_CHAT.get(clean_id)
+        active = _ACTIVE_BY_REQUEST.get(active_req_id) if active_req_id else None
+    if active is not None and not active.finalized:
+        raise PrivateChatConflictError(
+            'Stop the in-progress reply before deleting this private chat.'
+        )
+    with _chat_store_lock(state_dir):
+        if not _db_exists_for_update(state_dir):
+            raise PrivateChatNotFoundError('That private chat was not found.')
+        with _open_chat_db_rw(state_dir) as conn:
+            row = conn.execute(
+                "SELECT id, title FROM chats WHERE id = ? AND home_kind = 'private'",
+                (clean_id,),
+            ).fetchone()
+            if row is None:
+                raise PrivateChatNotFoundError('That private chat was not found.')
+            deleted_title = str(row['title'])
+            conn.execute('DELETE FROM chat_turns WHERE chat_id = ?', (clean_id,))
+            conn.execute("DELETE FROM chats WHERE id = ? AND home_kind = 'private'", (clean_id,))
+    return {
+        'ok': True,
+        'deleted_id': clean_id,
+        'deleted_title': deleted_title,
+        'message': f'Deleted private chat “{deleted_title}”.',
+    }
+
+
+def _resolve_chat_model(
+    cfg: Mapping[str, Any],
+    level: ChatLevel,
+) -> dict[str, Any]:
+    """Resolve exact model metadata for ``level`` without silent substitution."""
+    provider_id = str(cfg['provider'])
+    provider_info = get_provider_info(provider_id)
+    if level == 'custom':
+        custom = cfg.get('custom_model')
+        if not isinstance(custom, Mapping):
+            raise PrivateChatError(
+                'This chat is set to a custom model, but no custom model is currently configured '
+                'in AI assistant settings. Switch this chat to Everyday or Careful, or configure a custom model in settings.'
+            )
+        return {
+            'provider': provider_id,
+            'provider_display_name': provider_info.display_name,
+            'level': 'custom',
+            'level_label': 'Custom model',
+            'model_id': str(custom['model_id']),
+            'display_name': str(custom['model_id']),
+            'default_max_output_tokens': 4096,
+            'is_custom': True,
+            'pricing_mode': str(custom['pricing_mode']),
+            'input_usd_per_million': custom.get('input_usd_per_million'),
+            'output_usd_per_million': custom.get('output_usd_per_million'),
+            'conservative_hold_usd': custom.get('conservative_hold_usd'),
+        }
+    curated = get_curated_model(provider_id, level)
+    return {
+        'provider': provider_id,
+        'provider_display_name': provider_info.display_name,
+        'level': curated.level,
+        'level_label': curated.label,
+        'model_id': curated.model_id,
+        'display_name': curated.display_name,
+        'default_max_output_tokens': curated.default_max_output_tokens,
+        'is_custom': False,
+        'pricing_mode': 'curated',
+        'input_usd_per_million': format(curated.input_usd_per_million, 'f'),
+        'output_usd_per_million': format(curated.output_usd_per_million, 'f'),
+        'conservative_hold_usd': None,
+    }
+
+
+def chat_workspace_view(
+    lib: Any,
+    *,
+    chat_id: str | None = None,
+    keychain: KeychainBackend | None = None,
+) -> dict[str, Any]:
+    """Read-only workspace snapshot for ``/chat`` and ``/api/chat``."""
+    state_dir = Path(lib.state)
+    config_error = ''
+    try:
+        cfg = read_assistant_config(state_dir)
+    except ValueError as exc:
+        cfg = None
+        config_error = str(exc)
+
+    catalog = load_catalog()
+    provider_id = cfg['provider'] if cfg is not None else 'openai'
+    provider_info = get_provider_info(provider_id)
+    backend = _resolve_keychain(lib, keychain)
+    cred = resolve_provider_credential(provider_id, state_dir, keychain=backend)
+
+    try:
+        budget_meter = assistant_budget_meter(lib)
+    except (ValueError, OSError) as exc:
+        budget_meter = unavailable_assistant_budget_meter(str(exc), provider=provider_id)
+
+    chats_unavailable = False
+    chats_error = ''
+    chats: list[dict[str, Any]] = []
+    active_chat: dict[str, Any] | None = None
+    try:
+        chats = list_private_chats(lib)
+        if chat_id is not None:
+            active_chat = get_private_chat(lib, chat_id)
+    except PrivateChatNotFoundError:
+        raise
+    except PrivateChatStorageError as exc:
+        chats_unavailable = True
+        chats_error = str(exc)
+
+    level_options: list[dict[str, Any]] = []
+    for lvl in LEVELS:
+        cm = provider_info.levels[lvl]
+        level_options.append({
+            'level': lvl,
+            'label': cm.label,
+            'description': cm.description,
+            'model_id': cm.model_id,
+            'display_name': cm.display_name,
+            'input_usd_per_million': format(cm.input_usd_per_million, 'f'),
+            'output_usd_per_million': format(cm.output_usd_per_million, 'f'),
+            'cost_note': careful_cost_note_for_provider(provider_info) if lvl == 'careful' else None,
+        })
+    if cfg is not None and isinstance(cfg.get('custom_model'), Mapping):
+        cm_custom = cfg['custom_model']
+        level_options.append({
+            'level': 'custom',
+            'label': 'Custom model',
+            'description': 'Your configured advanced custom model from AI assistant settings.',
+            'model_id': str(cm_custom['model_id']),
+            'display_name': str(cm_custom['model_id']),
+            'input_usd_per_million': cm_custom.get('input_usd_per_million'),
+            'output_usd_per_million': cm_custom.get('output_usd_per_million'),
+            'cost_note': (
+                f"Uses ${cm_custom['conservative_hold_usd']} conservative hold per request"
+                if cm_custom.get('pricing_mode') == 'conservative_hold'
+                else None
+            ),
+        })
+
+    enabled = bool(cfg is not None and cfg['enabled'] is True)
+    can_chat = bool(
+        enabled
+        and cred.present
+        and budget_meter.get('accepted') is True
+        and budget_meter.get('unavailable') is not True
+        and budget_meter.get('at_limit') is not True
+        and not config_error
+        and not chats_unavailable
+    )
+    blocker_reason = ''
+    if config_error:
+        blocker_reason = config_error
+    elif chats_unavailable:
+        blocker_reason = chats_error
+    elif not enabled:
+        blocker_reason = (
+            'The optional in-app AI assistant is currently off. '
+            'Turn it on in AI assistant settings to start chatting.'
+        )
+    elif not cred.present:
+        if cred.keychain_error:
+            blocker_reason = cred.keychain_error
+        else:
+            blocker_reason = (
+                f'No {provider_info.display_name} API key is configured. '
+                'Add your key in AI assistant settings before sending messages.'
+            )
+    elif budget_meter.get('unavailable') is True:
+        blocker_reason = str(budget_meter.get('paused_reason') or 'Assistant budget ledger is unavailable.')
+    elif budget_meter.get('accepted') is not True:
+        blocker_reason = (
+            'Accept the separate AI assistant monthly budget (suggested $10 per month) '
+            'in AI assistant settings before sending messages.'
+        )
+    elif budget_meter.get('at_limit') is True:
+        blocker_reason = str(
+            budget_meter.get('paused_reason')
+            or "AI assistant requests are paused because this month's budget limit has been reached."
+        )
+
+    return {
+        'chats': chats,
+        'active_chat': active_chat,
+        'chats_unavailable': chats_unavailable,
+        'chats_error': chats_error,
+        'assistant': {
+            'enabled': enabled,
+            'provider': provider_id,
+            'provider_display_name': provider_info.display_name,
+            'default_level': (
+                active_model_selection(cfg)['level'] if cfg is not None else 'everyday'
+            ),
+            'credential_present': bool(cred.present),
+            'credential_source_label': cred.active_source_label,
+            'keychain_error': cred.keychain_error,
+            'can_chat': can_chat,
+            'blocker_reason': blocker_reason,
+            'careful_cost_note': careful_cost_note_for_provider(provider_info),
+            'level_options': level_options,
+            'instruction_version': BASE_INSTRUCTIONS_VERSION,
+            'instruction_doc_path': BASE_INSTRUCTIONS_DOC_PATH,
+            'catalog_version': catalog.catalog_version,
+        },
+        'budget': budget_meter,
+    }
+
+
+def _load_provider_history(lib: Any, chat_id: str) -> tuple[dict[str, Any], list[ChatMessage]]:
+    """Load chat metadata and sanitized provider-facing message history (never restored restricted quotes)."""
+    state_dir = Path(lib.state)
+    conn = _open_chat_db_ro(state_dir)
+    if conn is None:
+        raise PrivateChatNotFoundError('That private chat was not found.')
+    try:
+        with conn:
+            chat_row = conn.execute(
+                'SELECT id, home_kind, title, title_custom, level, created_at, updated_at '
+                "FROM chats WHERE id = ? AND home_kind = 'private'",
+                (chat_id,),
+            ).fetchone()
+            if chat_row is None:
+                raise PrivateChatNotFoundError('That private chat was not found.')
+            turn_rows = conn.execute(
+                'SELECT id, role, provider_content, status, request_id, request_fingerprint '
+                'FROM chat_turns WHERE chat_id = ? ORDER BY turn_index ASC',
+                (chat_id,),
+            ).fetchall()
+    except PrivateChatNotFoundError:
+        raise
+    except sqlite3.Error as exc:
+        raise PrivateChatStorageError(f'Private chat history could not be read: {exc}') from None
+
+    # Build alternating user/assistant history from completed or non-empty stopped turns.
+    pairs: list[tuple[ChatMessage, ChatMessage]] = []
+    pending_user: ChatMessage | None = None
+    for row in turn_rows:
+        role = str(row['role'])
+        pcontent = str(row['provider_content'])
+        if role == 'user':
+            if pcontent.strip():
+                pending_user = ChatMessage(role='user', content=pcontent)
+            else:
+                pending_user = None
+        elif role == 'assistant':
+            if pending_user is not None and pcontent.strip():
+                pairs.append((pending_user, ChatMessage(role='assistant', content=pcontent)))
+            pending_user = None
+
+    max_pairs = MAX_HISTORY_TURNS_FOR_PROVIDER // 2
+    history: list[ChatMessage] = []
+    for user_msg, asst_msg in pairs[-max_pairs:]:
+        history.append(user_msg)
+        history.append(asst_msg)
+
+    chat_meta = _serialize_chat_row(chat_row, turn_count=len(turn_rows))
+    return chat_meta, history
+
+
+def _lookup_existing_request_turns(
+    lib: Any,
+    chat_id: str,
+    request_id: str,
+    fingerprint: str,
+) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """Return already-persisted (user_turn, assistant_turn) for an idempotent request_id replay."""
+    state_dir = Path(lib.state)
+    conn = _open_chat_db_ro(state_dir)
+    if conn is None:
+        return None
+    try:
+        with conn:
+            rows = conn.execute(
+                'SELECT id, chat_id, turn_index, role, content, provider_content, provider, model, '
+                'requested_model, level, instruction_version, status, finish_reason, request_id, '
+                'request_fingerprint, usage_json, cost_usd, cost_basis, outgoing_check_json, created_at '
+                'FROM chat_turns WHERE request_id = ? ORDER BY turn_index ASC',
+                (request_id,),
+            ).fetchall()
+    except sqlite3.Error as exc:
+        raise PrivateChatStorageError(f'Private chat replay lookup failed: {exc}') from None
+    if not rows:
+        return None
+    for row in rows:
+        if str(row['chat_id']) != chat_id or str(row['request_fingerprint'] or '') != fingerprint:
+            raise PrivateChatConflictError(
+                'That request identifier was already used for a different message.'
+            )
+    user_row = next((r for r in rows if str(r['role']) == 'user'), None)
+    asst_row = next((r for r in rows if str(r['role']) == 'assistant'), None)
+    if user_row is not None and asst_row is not None:
+        return _serialize_turn_row(user_row), _serialize_turn_row(asst_row)
+    return None
+
+
+def _persist_exchange(
+    lib: Any,
+    *,
+    chat_id: str,
+    user_content: str,
+    user_provider_content: str,
+    assistant_content: str,
+    assistant_provider_content: str,
+    provider: str,
+    requested_model: str,
+    reported_model: str,
+    level: ChatLevel,
+    assistant_status: ChatTurnStatus,
+    finish_reason: str | None,
+    request_id: str,
+    request_fingerprint: str,
+    usage: dict[str, Any] | None,
+    settlement: AssistantBudgetSettlement | None,
+    user_outgoing_meta: dict[str, Any] | None,
+    assistant_outgoing_meta: dict[str, Any] | None,
+    user_created_at: str,
+    assistant_created_at: str,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Atomically append the user + assistant turn pair and auto-title if still untitled."""
+    state_dir = Path(lib.state)
+    user_turn_id = uid('turn')
+    asst_turn_id = uid('turn')
+    usage_json = json.dumps(usage, ensure_ascii=False) if usage is not None else None
+    user_og_json = json.dumps(user_outgoing_meta, ensure_ascii=False) if user_outgoing_meta is not None else None
+    asst_og_json = json.dumps(assistant_outgoing_meta, ensure_ascii=False) if assistant_outgoing_meta is not None else None
+    cost_usd = format(settlement.dollars, 'f') if settlement is not None else None
+    cost_basis = settlement.cost_basis if settlement is not None else None
+
+    with _chat_store_lock(state_dir):
+        with _open_chat_db_rw(state_dir) as conn:
+            chat_row = conn.execute(
+                "SELECT id, title, title_custom, level FROM chats WHERE id = ? AND home_kind = 'private'",
+                (chat_id,),
+            ).fetchone()
+            if chat_row is None:
+                raise PrivateChatNotFoundError('That private chat was deleted before the reply finished.')
+            max_row = conn.execute(
+                'SELECT COALESCE(MAX(turn_index), 0) AS max_idx FROM chat_turns WHERE chat_id = ?',
+                (chat_id,),
+            ).fetchone()
+            base_idx = int(max_row['max_idx']) if max_row is not None else 0
+
+            conn.execute(
+                'INSERT INTO chat_turns('
+                'id, chat_id, turn_index, role, content, provider_content, provider, model, '
+                'requested_model, level, instruction_version, status, finish_reason, request_id, '
+                'request_fingerprint, usage_json, cost_usd, cost_basis, outgoing_check_json, created_at'
+                ') VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                (
+                    user_turn_id,
+                    chat_id,
+                    base_idx + 1,
+                    'user',
+                    user_content,
+                    user_provider_content,
+                    provider,
+                    requested_model,
+                    requested_model,
+                    level,
+                    BASE_INSTRUCTIONS_VERSION,
+                    'completed',
+                    None,
+                    request_id,
+                    request_fingerprint,
+                    None,
+                    None,
+                    None,
+                    user_og_json,
+                    user_created_at,
+                ),
+            )
+            conn.execute(
+                'INSERT INTO chat_turns('
+                'id, chat_id, turn_index, role, content, provider_content, provider, model, '
+                'requested_model, level, instruction_version, status, finish_reason, request_id, '
+                'request_fingerprint, usage_json, cost_usd, cost_basis, outgoing_check_json, created_at'
+                ') VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                (
+                    asst_turn_id,
+                    chat_id,
+                    base_idx + 2,
+                    'assistant',
+                    assistant_content,
+                    assistant_provider_content,
+                    provider,
+                    reported_model,
+                    requested_model,
+                    level,
+                    BASE_INSTRUCTIONS_VERSION,
+                    assistant_status,
+                    finish_reason,
+                    request_id,
+                    request_fingerprint,
+                    usage_json,
+                    cost_usd,
+                    cost_basis,
+                    asst_og_json,
+                    assistant_created_at,
+                ),
+            )
+
+            next_title = str(chat_row['title'])
+            if base_idx == 0 and not bool(chat_row['title_custom']) and next_title == DEFAULT_PRIVATE_CHAT_TITLE:
+                next_title = _auto_title_from_text(user_provider_content)
+            conn.execute(
+                'UPDATE chats SET title = ?, level = ?, updated_at = ? WHERE id = ?',
+                (next_title, level, assistant_created_at, chat_id),
+            )
+            saved_user = conn.execute(
+                'SELECT * FROM chat_turns WHERE id = ?',
+                (user_turn_id,),
+            ).fetchone()
+            saved_asst = conn.execute(
+                'SELECT * FROM chat_turns WHERE id = ?',
+                (asst_turn_id,),
+            ).fetchone()
+
+    chat_full = get_private_chat(lib, chat_id)
+    return chat_full, _serialize_turn_row(saved_user), _serialize_turn_row(saved_asst)
+
+
+def _summarize_outgoing_for_turn(prepared: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Build wording-free outgoing-check audit metadata stored on a private chat turn."""
+    check = prepared.get('check')
+    if not isinstance(check, Mapping):
+        return None
+    match_count = int(check.get('match_count', 0))
+    if match_count <= 0:
+        return None
+    sources: list[dict[str, str]] = []
+    for item in check.get('matches', []):
+        if not isinstance(item, Mapping):
+            continue
+        src = item.get('source') if isinstance(item.get('source'), Mapping) else {}
+        loc = item.get('locator') if isinstance(item.get('locator'), Mapping) else {}
+        sources.append({
+            'work_title': str(src.get('work_title') or ''),
+            'author': str(src.get('author') or ''),
+            'locator': str(loc.get('display') or ''),
+        })
+    return {
+        'check_id': str(check.get('check_id') or ''),
+        'decision': str(prepared.get('decision') or ''),
+        'match_count': match_count,
+        'withheld_count': int(prepared.get('withheld_count', 0)),
+        'removed_count': int(prepared.get('removed_count', 0)),
+        'sources': sources,
+    }
+
+
+def _outgoing_prompt_payload(prepared: Mapping[str, Any]) -> dict[str, Any]:
+    """Build the outgoing-check prompt payload (zero added Local only source wording, no send anyway)."""
+    from ..outgoing_check import OUTGOING_DECISIONS
+
+    check = prepared['check']
+    return {
+        'check_id': check['check_id'],
+        'match_count': check['match_count'],
+        'matches': check['matches'],
+        'allowed_decisions': list(OUTGOING_DECISIONS),
+        'allow_send_anyway': False,
+        'scope_note': check['coverage']['scope_note'],
+        'coverage': check['coverage'],
+    }
+
+
+def _split_text_for_progressive_stream(text: str) -> list[str]:
+    """Split a non-streaming adapter's reply into readable chunks when streaming UI is enabled."""
+    if not text:
+        return []
+    parts = re.findall(r'\S+\s*|\s+', text)
+    if not parts:
+        return [text]
+    chunks: list[str] = []
+    buf: list[str] = []
+    buf_len = 0
+    for token in parts:
+        buf.append(token)
+        buf_len += len(token)
+        if buf_len >= 48 or token.endswith(('\n', '.', '!', '?')):
+            chunks.append(''.join(buf))
+            buf = []
+            buf_len = 0
+    if buf:
+        chunks.append(''.join(buf))
+    return chunks
+
+
+def error_payload_from_exception(
+    exc: Exception,
+    *,
+    lib: Any,
+    provider_id: str | None = None,
+) -> dict[str, Any]:
+    """Translate typed backend errors into plain-language structured error payloads."""
+    resolved_provider = provider_id
+    if resolved_provider is None:
+        try:
+            resolved_provider = read_assistant_config(Path(lib.state))['provider']
+        except (ValueError, OSError):
+            resolved_provider = 'openai'
+    try:
+        meter = assistant_budget_meter(lib)
+    except (ValueError, OSError) as meter_exc:
+        meter = unavailable_assistant_budget_meter(str(meter_exc), provider=resolved_provider)
+
+    if isinstance(exc, AssistantBudgetExceededError):
+        return {
+            'type': 'error',
+            'status_code': 409,
+            'code': exc.code,
+            'error': exc.user_message,
+            'budget_exceeded': exc.to_error_payload()['budget'],
+            'budget': meter,
+        }
+    if isinstance(exc, AssistantBudgetRequiredError):
+        return {
+            'type': 'error',
+            'status_code': 409,
+            'code': exc.code,
+            'error': str(exc),
+            'budget': meter,
+        }
+    if isinstance(exc, AssistantDisabledError):
+        return {
+            'type': 'error',
+            'status_code': 409,
+            'code': exc.code,
+            'error': str(exc),
+            'budget': meter,
+        }
+    if isinstance(exc, PaidRequestsDisabledError):
+        return {
+            'type': 'error',
+            'status_code': 409,
+            'code': 'paid_requests_disabled',
+            'error': str(exc),
+            'budget': meter,
+        }
+    if isinstance(exc, KeychainError):
+        return {
+            'type': 'error',
+            'status_code': 503,
+            'code': 'keychain_error',
+            'error': str(exc),
+            'budget': meter,
+        }
+    from ..outgoing_check import (
+        OutgoingCheckBypassProhibitedError,
+        OutgoingCheckError,
+        OutgoingCheckPermissionError,
+    )
+
+    if isinstance(exc, OutgoingCheckPermissionError):
+        return {
+            'type': 'error',
+            'status_code': 409,
+            'code': 'outgoing_check_permission_error',
+            'error': str(exc),
+            'budget': meter,
+        }
+    if isinstance(exc, OutgoingCheckBypassProhibitedError):
+        return {
+            'type': 'error',
+            'status_code': 400,
+            'code': 'outgoing_check_bypass_prohibited',
+            'error': str(exc),
+            'budget': meter,
+        }
+    if isinstance(exc, ProviderModelUnavailableError):
+        return {
+            'type': 'error',
+            'status_code': 424,
+            'code': exc.code,
+            'error': exc.user_message,
+            'requested_model': exc.requested_model,
+            'suggested_level': exc.suggested_level,
+            'suggested_model_id': exc.suggested_model_id,
+            'suggested_model_label': exc.suggested_model_label,
+            'budget': meter,
+        }
+    if isinstance(exc, ProviderAuthError):
+        return {
+            'type': 'error',
+            'status_code': 502,
+            'code': exc.code,
+            'error': exc.user_message,
+            'budget': meter,
+        }
+    if isinstance(exc, ProviderRateLimitError):
+        return {
+            'type': 'error',
+            'status_code': 429,
+            'code': exc.code,
+            'error': exc.user_message,
+            'retry_after_seconds': exc.retry_after_seconds,
+            'budget': meter,
+        }
+    if isinstance(exc, ProviderContextTooLongError):
+        return {
+            'type': 'error',
+            'status_code': 400,
+            'code': exc.code,
+            'error': exc.user_message,
+            'budget': meter,
+        }
+    if isinstance(exc, (ProviderTimeoutError, ProviderNetworkError, ProviderResponseError, ProviderError)):
+        return {
+            'type': 'error',
+            'status_code': 502,
+            'code': exc.code,
+            'error': exc.user_message,
+            'uncertain_cost': exc.uncertain_cost,
+            'budget': meter,
+        }
+    if isinstance(exc, PrivateChatNotFoundError):
+        return {
+            'type': 'error',
+            'status_code': 404,
+            'code': 'chat_not_found',
+            'error': str(exc),
+            'budget': meter,
+        }
+    if isinstance(exc, PrivateChatConflictError):
+        return {
+            'type': 'error',
+            'status_code': 409,
+            'code': exc.code,
+            'error': str(exc),
+            'budget': meter,
+        }
+    if isinstance(exc, PrivateChatStorageError):
+        return {
+            'type': 'error',
+            'status_code': 500,
+            'code': exc.code,
+            'error': str(exc),
+            'budget': meter,
+        }
+    if isinstance(exc, (OutgoingCheckError, PrivateChatError, ValueError)):
+        return {
+            'type': 'error',
+            'status_code': 400,
+            'code': 'invalid_request',
+            'error': str(exc),
+            'budget': meter,
+        }
+    return {
+        'type': 'error',
+        'status_code': 500,
+        'code': 'unexpected_error',
+        'error': 'The assistant request could not finish. Check AI assistant settings and try again.',
+        'budget': meter,
+    }
+
+
+def _finalize_reservation_once(
+    active: _ActiveChatRequest,
+    budget: AssistantBudget,
+    reservation: AssistantBudgetReservation,
+    pricing: ResolvedRequestPricing,
+    *,
+    action: Literal['settle', 'release', 'uncertain'],
+    usage: TokenUsage | None = None,
+    cost_basis: Any = 'uncertain_error',
+    note: str = '',
+) -> AssistantBudgetSettlement | None:
+    """Guarantee a single atomic settlement on ``reservation`` even across Stop races."""
+    with active.settlement_lock:
+        if active.finalized:
+            return None
+        active.finalized = True
+    if action == 'settle' and usage is not None:
+        return budget.settle(reservation, pricing, usage)
+    if action == 'release':
+        return budget.release(reservation, cost_basis=cost_basis, note=note)
+    return budget.mark_uncertain(reservation, cost_basis=cost_basis, note=note)
+
+
+def stream_private_chat_message(
+    lib: Any,
+    chat_id: str,
+    message: str,
+    *,
+    level: str | None = None,
+    outgoing_decision: str | None = None,
+    match_decisions: Mapping[str, str] | None = None,
+    stream: bool = True,
+    request_id: str | None = None,
+    keychain: KeychainBackend | None = None,
+    adapter: ProviderAdapter | None = None,
+    budget: AssistantBudget | None = None,
+    cancel_event: threading.Event | None = None,
+) -> Iterator[dict[str, Any]]:
+    """Run one private chat turn end-to-end, yielding structured progress/delta/result events.
+
+    Always enforces:
+    1. Outgoing-text check (remove or withhold on match; zero ``send anyway`` bypass).
+    2. Explicit assistant consent + Keychain/fallback credential resolution.
+    3. Conservative budget reservation via ``AssistantBudget``.
+    4. Exact configured provider & level call (no silent substitution, no tools).
+    5. Honest budget settlement on completion, provider error, or Stop cancellation.
+    """
+    from ..outgoing_check import (
+        OUTGOING_DECISIONS,
+        OutgoingCheckBypassProhibitedError,
+        OutgoingCheckError,
+        prepare_outgoing_text,
+        restore_withheld_quotations,
+    )
+
+    clean_chat_id = validate_chat_id(chat_id)
+    clean_message = validate_chat_message(message)
+    clean_req_id = validate_request_id(request_id) if request_id is not None else uid('chat_req')
+
+    # Reject prohibited bypass decisions immediately before touching storage or provider.
+    if outgoing_decision is not None:
+        if not isinstance(outgoing_decision, str) or outgoing_decision.strip().lower() not in OUTGOING_DECISIONS:
+            raise OutgoingCheckBypassProhibitedError(
+                "Matched Local only text cannot be sent as-is. Choose 'withhold' to replace "
+                "matched quotations with placeholders, or 'remove' to remove the matched text before sending."
+            )
+    if match_decisions is not None:
+        if not isinstance(match_decisions, Mapping):
+            raise OutgoingCheckError('match_decisions must map match identifiers to withhold or remove.')
+        for val in match_decisions.values():
+            if not isinstance(val, str) or val.strip().lower() not in OUTGOING_DECISIONS:
+                raise OutgoingCheckBypassProhibitedError(
+                    "Matched Local only text cannot be sent as-is. Choose 'withhold' to replace "
+                    "matched quotations with placeholders, or 'remove' to remove the matched text before sending."
+                )
+
+    state_dir = Path(lib.state)
+    chat_meta, history = _load_provider_history(lib, clean_chat_id)
+    raw_cfg = read_assistant_config(state_dir)
+    target_level: ChatLevel = (
+        validate_chat_level(level, cfg=raw_cfg)
+        if level is not None and str(level).strip()
+        else validate_chat_level(chat_meta['level'], cfg=raw_cfg)
+    )
+    fingerprint = _request_fingerprint(
+        clean_chat_id,
+        clean_message,
+        target_level,
+        outgoing_decision=outgoing_decision.strip().lower() if isinstance(outgoing_decision, str) else None,
+        match_decisions={k: v.strip().lower() for k, v in match_decisions.items()} if match_decisions else None,
+    )
+
+    # Idempotent replay check before outgoing-check or budget reservation.
+    replayed = _lookup_existing_request_turns(lib, clean_chat_id, clean_req_id, fingerprint)
+    if replayed is not None:
+        user_turn, asst_turn = replayed
+        meter = assistant_budget_meter(lib)
+        yield {
+            'type': 'done',
+            'replayed': True,
+            'request_id': clean_req_id,
+            'chat': get_private_chat(lib, clean_chat_id),
+            'user_turn': user_turn,
+            'assistant_turn': asst_turn,
+            'budget': meter,
+            'settlement': None,
+        }
+        return
+
+    yield {
+        'type': 'status',
+        'stage': 'checking',
+        'message': 'Checking message against indexed Local only sources…',
+        'request_id': clean_req_id,
+    }
+
+    # Step 1: Outgoing-text check (local-only protection, zero bypass).
+    prepared = prepare_outgoing_text(
+        lib,
+        text=clean_message,
+        input_kind='chat_message',
+        decision=outgoing_decision,
+        match_decisions=match_decisions,
+        project_id=None,
+        record_events=False,
+        producer='reading_room_ui',
+    )
+    if prepared['action_required']:
+        yield {
+            'type': 'outgoing_check_required',
+            'allow_send_anyway': False,
+            'outgoing_check': _outgoing_prompt_payload(prepared),
+            'request_id': clean_req_id,
+        }
+        return
+
+    prepared_text = prepared['prepared_text']
+    if not isinstance(prepared_text, str) or not prepared_text.strip():
+        raise PrivateChatError(
+            'Removing the matched Local only text left nothing to send. '
+            'Edit your message before trying again.'
+        )
+
+    restore_map = prepared.get('restore_map')
+    user_outgoing_meta = _summarize_outgoing_for_turn(prepared)
+
+    # Step 2: Fail-closed consent, credential, and exact model resolution.
+    cfg, active_settings_model, secret = require_assistant_allowed(lib, keychain=keychain)
+    target_level = (
+        validate_chat_level(level, cfg=cfg)
+        if level is not None and str(level).strip()
+        else validate_chat_level(chat_meta['level'], cfg=cfg)
+    )
+    model_info = _resolve_chat_model(cfg, target_level)
+    provider_id = model_info['provider']
+    requested_model_id = model_info['model_id']
+    level_label = model_info['level_label']
+
+    completion_messages = (*history, ChatMessage(role='user', content=prepared_text))
+    completion_request = CompletionRequest(
+        model=requested_model_id,
+        messages=completion_messages,
+        system_prompt=BASE_INSTRUCTIONS_TEXT,
+        tools=(),
+        structured_output=None,
+        max_output_tokens=int(model_info['default_max_output_tokens']),
+    )
+
+    provider_adapter = _resolve_adapter(lib, provider_id, adapter)
+    validate_fn = getattr(provider_adapter, 'validate_request', None)
+    if callable(validate_fn):
+        validate_fn(completion_request)
+    validate_sendable_completion_request(completion_request)
+
+    active_req = _register_active_request(clean_chat_id, clean_req_id)
+    if cancel_event is not None and cancel_event.is_set():
+        active_req.cancel()
+
+    def _is_cancelled() -> bool:
+        return active_req.cancel_event.is_set() or (cancel_event is not None and cancel_event.is_set())
+
+    active_budget = budget if budget is not None else AssistantBudget(state_dir)
+    expected_pricing = resolve_request_pricing(cfg, active_settings_model, completion_request)
+
+    def _recheck_under_lock() -> None:
+        if _is_cancelled():
+            raise ChatRequestCancelledError('Stopped before sending.', dispatched=False)
+        latest_cfg = read_assistant_config(state_dir)
+        if latest_cfg['enabled'] is not True:
+            raise AssistantDisabledError(
+                'The in-app AI assistant is turned off. Turn it on in AI assistant settings '
+                'before sending assistant requests.'
+            )
+        if latest_cfg['provider'] != cfg['provider']:
+            raise PrivateChatError(
+                'AI assistant provider settings changed while preparing this message. Please try again.'
+            )
+        latest_pricing = resolve_request_pricing(
+            latest_cfg,
+            active_model_selection(latest_cfg),
+            completion_request,
+        )
+        if latest_pricing != expected_pricing:
+            raise PrivateChatError(
+                'AI assistant model pricing changed while preparing this message. Please try again.'
+            )
+
+    reservation: AssistantBudgetReservation | None = None
+    pricing: ResolvedRequestPricing | None = None
+    streamed_parts: list[str] = []
+    user_created_at = now()
+
+    try:
+        if _is_cancelled():
+            yield {
+                'type': 'stopped',
+                'dispatched': False,
+                'request_id': clean_req_id,
+                'message': 'Stopped before sending. Nothing was sent or charged.',
+                'chat': get_private_chat(lib, clean_chat_id),
+                'user_turn': None,
+                'assistant_turn': None,
+                'budget': assistant_budget_meter(lib),
+                'settlement': None,
+            }
+            return
+
+        # Step 3: Reserve conservatively against the separate assistant monthly budget.
+        reservation, pricing = active_budget.reserve(
+            cfg,
+            active_settings_model,
+            completion_request,
+            request_id=clean_req_id,
+            before_reserve=_recheck_under_lock,
+        )
+
+        # Re-check consent & cancellation right before dispatching to the provider.
+        if _is_cancelled():
+            settlement = _finalize_reservation_once(
+                active_req,
+                active_budget,
+                reservation,
+                pricing,
+                action='release',
+                cost_basis='released_pre_dispatch',
+                note='Stopped by user before sending to provider.',
+            )
+            yield {
+                'type': 'stopped',
+                'dispatched': False,
+                'request_id': clean_req_id,
+                'message': 'Stopped before sending. Nothing was sent or charged.',
+                'chat': get_private_chat(lib, clean_chat_id),
+                'user_turn': None,
+                'assistant_turn': None,
+                'budget': assistant_budget_meter(lib),
+                'settlement': settlement.to_dict() if settlement is not None else None,
+            }
+            return
+
+        latest_cfg = read_assistant_config(state_dir)
+        if latest_cfg['enabled'] is not True:
+            raise AssistantDisabledError(
+                'The in-app AI assistant is turned off. Turn it on in AI assistant settings '
+                'before sending assistant requests.'
+            )
+        require_paid_requests_allowed('In-app AI assistant request')
+
+        yield {
+            'type': 'status',
+            'stage': 'waiting',
+            'message': f'Waiting for Assistant ({level_label})…',
+            'request_id': clean_req_id,
+            'provider': provider_id,
+            'model': requested_model_id,
+            'level': target_level,
+            'level_label': level_label,
+        }
+
+        # Step 4: Dispatch to provider (supporting optional native streaming & Stop cancellation).
+        active_req.dispatched = True
+        stream_fn = getattr(provider_adapter, 'stream_complete', None)
+        response: CompletionResponse | None = None
+
+        if stream and callable(stream_fn):
+            event_q: queue.Queue[tuple[str, Any]] = queue.Queue()
+
+            def _on_delta(delta_text: str) -> None:
+                if isinstance(delta_text, str) and delta_text:
+                    event_q.put(('delta', delta_text))
+
+            def _run_stream_worker() -> None:
+                try:
+                    res = stream_fn(
+                        completion_request,
+                        api_key=secret,
+                        on_delta=_on_delta,
+                        cancel_event=active_req.cancel_event,
+                    )
+                    event_q.put(('done', res))
+                except BaseException as worker_exc:
+                    event_q.put(('error', worker_exc))
+
+            worker = threading.Thread(target=_run_stream_worker, daemon=True)
+            worker.start()
+            announced_receiving = False
+            while True:
+                if _is_cancelled() and not active_req.cancel_event.is_set():
+                    active_req.cancel()
+                try:
+                    ev_kind, ev_val = event_q.get(timeout=0.05)
+                except queue.Empty:
+                    if not worker.is_alive():
+                        break
+                    continue
+                if ev_kind == 'delta':
+                    streamed_parts.append(ev_val)
+                    if not announced_receiving:
+                        announced_receiving = True
+                        yield {
+                            'type': 'status',
+                            'stage': 'receiving',
+                            'message': f'Receiving reply from Assistant ({level_label})…',
+                            'request_id': clean_req_id,
+                        }
+                    yield {'type': 'delta', 'text': ev_val}
+                elif ev_kind == 'done':
+                    response = ev_val
+                    break
+                elif ev_kind == 'error':
+                    if isinstance(ev_val, Exception):
+                        raise ev_val
+                    raise RuntimeError('Provider stream stopped unexpectedly.') from ev_val
+            worker.join(timeout=1.0)
+        else:
+            result_box: dict[str, Any] = {}
+            done_evt = threading.Event()
+
+            def _run_complete_worker() -> None:
+                try:
+                    result_box['response'] = provider_adapter.complete(
+                        completion_request,
+                        api_key=secret,
+                    )
+                except BaseException as worker_exc:
+                    result_box['error'] = worker_exc
+                finally:
+                    done_evt.set()
+
+            worker = threading.Thread(target=_run_complete_worker, daemon=True)
+            worker.start()
+            while not done_evt.wait(timeout=0.05):
+                if _is_cancelled():
+                    raise ChatRequestCancelledError(
+                        'Stopped while waiting for the assistant reply.',
+                        dispatched=True,
+                        partial_text='',
+                    )
+            if _is_cancelled():
+                early_resp = result_box.get('response')
+                raise ChatRequestCancelledError(
+                    'Stopped while waiting for the assistant reply.',
+                    dispatched=True,
+                    partial_text='',
+                    usage=early_resp.usage if isinstance(early_resp, CompletionResponse) else None,
+                    reported_model=early_resp.model if isinstance(early_resp, CompletionResponse) else requested_model_id,
+                )
+            if 'error' in result_box:
+                err_val = result_box['error']
+                if isinstance(err_val, Exception):
+                    raise err_val
+                raise RuntimeError('Provider completion failed unexpectedly.') from err_val
+            response = result_box.get('response')
+
+        if not isinstance(response, CompletionResponse):
+            raise ProviderResponseError(
+                'The provider returned an unreadable reply.',
+                provider=provider_id,
+                model=requested_model_id,
+                uncertain_cost=True,
+            )
+
+        # Step 5: Honest budget settlement.
+        settlement = _finalize_reservation_once(
+            active_req,
+            active_budget,
+            reservation,
+            pricing,
+            action='settle',
+            usage=response.usage,
+        )
+
+        provider_reply_text = response.text
+        if not provider_reply_text.strip() and response.refusal:
+            provider_reply_text = response.refusal
+
+        # If streaming mode was enabled on a non-streaming adapter, emit progressive chunks cleanly
+        # while honoring Stop if requested during delivery (budget already settled honestly to actual usage).
+        was_stopped_during_delivery = False
+        delivered_parts: list[str] = []
+        if stream and not callable(stream_fn) and provider_reply_text:
+            yield {
+                'type': 'status',
+                'stage': 'receiving',
+                'message': f'Receiving reply from Assistant ({level_label})…',
+                'request_id': clean_req_id,
+            }
+            for chunk in _split_text_for_progressive_stream(provider_reply_text):
+                if _is_cancelled():
+                    was_stopped_during_delivery = True
+                    break
+                delivered_parts.append(chunk)
+                yield {'type': 'delta', 'text': chunk}
+            if was_stopped_during_delivery:
+                provider_reply_text = ''.join(delivered_parts)
+
+        # Locally restore withheld quotation placeholders ONLY in display text,
+        # keeping ``provider_content`` sanitized so restricted quotes never leave on turn 2.
+        display_reply_text = provider_reply_text
+        assistant_outgoing_meta: dict[str, Any] | None = None
+        if restore_map is not None and provider_reply_text:
+            restored = restore_withheld_quotations(
+                restore_map=restore_map,
+                text=provider_reply_text,
+            )
+            if isinstance(restored.get('restored_text'), str):
+                display_reply_text = restored['restored_text']
+            restored_count = int(restored.get('restored_count', 0))
+            if restored_count > 0:
+                assistant_outgoing_meta = {
+                    'restored_withheld_count': restored_count,
+                }
+
+        assistant_created_at = now()
+        turn_status: ChatTurnStatus = 'stopped' if was_stopped_during_delivery else 'completed'
+        finish_reason = 'cancelled' if was_stopped_during_delivery else response.finish_reason
+        if turn_status == 'stopped' and not display_reply_text.strip():
+            display_reply_text = 'Stopped before any reply text appeared.'
+
+        chat_full, user_turn, asst_turn = _persist_exchange(
+            lib,
+            chat_id=clean_chat_id,
+            user_content=prepared_text,
+            user_provider_content=prepared_text,
+            assistant_content=display_reply_text,
+            assistant_provider_content=provider_reply_text,
+            provider=response.provider or provider_id,
+            requested_model=requested_model_id,
+            reported_model=response.model or requested_model_id,
+            level=target_level,
+            assistant_status=turn_status,
+            finish_reason=finish_reason,
+            request_id=clean_req_id,
+            request_fingerprint=fingerprint,
+            usage=response.usage.to_dict(),
+            settlement=settlement,
+            user_outgoing_meta=user_outgoing_meta,
+            assistant_outgoing_meta=assistant_outgoing_meta,
+            user_created_at=user_created_at,
+            assistant_created_at=assistant_created_at,
+        )
+        meter = assistant_budget_meter(lib)
+        if was_stopped_during_delivery:
+            yield {
+                'type': 'stopped',
+                'dispatched': True,
+                'request_id': clean_req_id,
+                'message': 'Stopped early. Budget settled to the provider-reported usage.',
+                'chat': chat_full,
+                'user_turn': user_turn,
+                'assistant_turn': asst_turn,
+                'budget': meter,
+                'settlement': settlement.to_dict() if settlement is not None else None,
+            }
+        else:
+            yield {
+                'type': 'done',
+                'replayed': False,
+                'request_id': clean_req_id,
+                'chat': chat_full,
+                'user_turn': user_turn,
+                'assistant_turn': asst_turn,
+                'budget': meter,
+                'settlement': settlement.to_dict() if settlement is not None else None,
+            }
+
+    except ChatRequestCancelledError as exc:
+        settlement: AssistantBudgetSettlement | None = None
+        if reservation is not None and pricing is not None:
+            if not exc.dispatched and not active_req.dispatched:
+                settlement = _finalize_reservation_once(
+                    active_req,
+                    active_budget,
+                    reservation,
+                    pricing,
+                    action='release',
+                    cost_basis='released_pre_dispatch',
+                    note='Stopped by user before sending to provider.',
+                )
+            elif isinstance(exc.usage, TokenUsage) and exc.usage.complete:
+                settlement = _finalize_reservation_once(
+                    active_req,
+                    active_budget,
+                    reservation,
+                    pricing,
+                    action='settle',
+                    usage=exc.usage,
+                )
+            else:
+                settlement = _finalize_reservation_once(
+                    active_req,
+                    active_budget,
+                    reservation,
+                    pricing,
+                    action='uncertain',
+                    cost_basis='uncertain_error',
+                    note='Stopped by user during generation; conservative reservation retained.',
+                )
+        dispatched = bool(exc.dispatched or active_req.dispatched)
+        if dispatched:
+            partial_provider = exc.partial_text or ''.join(streamed_parts)
+            display_partial = partial_provider
+            asst_og_meta: dict[str, Any] | None = None
+            if restore_map is not None and partial_provider:
+                restored = restore_withheld_quotations(restore_map=restore_map, text=partial_provider)
+                if isinstance(restored.get('restored_text'), str):
+                    display_partial = restored['restored_text']
+                if int(restored.get('restored_count', 0)) > 0:
+                    asst_og_meta = {'restored_withheld_count': int(restored['restored_count'])}
+            if not display_partial.strip():
+                display_partial = 'Stopped before a reply arrived.'
+            chat_full, user_turn, asst_turn = _persist_exchange(
+                lib,
+                chat_id=clean_chat_id,
+                user_content=prepared_text,
+                user_provider_content=prepared_text,
+                assistant_content=display_partial,
+                assistant_provider_content=partial_provider,
+                provider=provider_id,
+                requested_model=requested_model_id,
+                reported_model=exc.reported_model or requested_model_id,
+                level=target_level,
+                assistant_status='stopped',
+                finish_reason='cancelled',
+                request_id=clean_req_id,
+                request_fingerprint=fingerprint,
+                usage=exc.usage.to_dict() if isinstance(exc.usage, TokenUsage) else None,
+                settlement=settlement,
+                user_outgoing_meta=user_outgoing_meta,
+                assistant_outgoing_meta=asst_og_meta,
+                user_created_at=user_created_at,
+                assistant_created_at=now(),
+            )
+            honest_note = (
+                'Stopped early. Budget settled to provider-reported usage.'
+                if settlement is not None and settlement.cost_basis == 'actual'
+                else 'Stopped early. Because the request had already been sent, the conservative budget reservation was retained.'
+            )
+            yield {
+                'type': 'stopped',
+                'dispatched': True,
+                'request_id': clean_req_id,
+                'message': honest_note,
+                'chat': chat_full,
+                'user_turn': user_turn,
+                'assistant_turn': asst_turn,
+                'budget': assistant_budget_meter(lib),
+                'settlement': settlement.to_dict() if settlement is not None else None,
+            }
+        else:
+            yield {
+                'type': 'stopped',
+                'dispatched': False,
+                'request_id': clean_req_id,
+                'message': 'Stopped before sending. Nothing was sent or charged.',
+                'chat': get_private_chat(lib, clean_chat_id),
+                'user_turn': None,
+                'assistant_turn': None,
+                'budget': assistant_budget_meter(lib),
+                'settlement': settlement.to_dict() if settlement is not None else None,
+            }
+
+    except (AssistantDisabledError, PaidRequestsDisabledError) as exc:
+        if reservation is not None and pricing is not None:
+            _finalize_reservation_once(
+                active_req,
+                active_budget,
+                reservation,
+                pricing,
+                action='release',
+                cost_basis='released_pre_dispatch',
+                note=str(exc),
+            )
+        raise
+
+    except ProviderError as exc:
+        if reservation is not None and pricing is not None:
+            confirmed_free, basis = _is_confirmed_non_billed_provider_error(exc)
+            if confirmed_free:
+                _finalize_reservation_once(
+                    active_req,
+                    active_budget,
+                    reservation,
+                    pricing,
+                    action='release',
+                    cost_basis=basis,
+                    note=str(exc),
+                )
+            elif (
+                isinstance(exc.usage, TokenUsage)
+                and exc.usage.complete
+                and not exc.uncertain_cost
+            ):
+                _finalize_reservation_once(
+                    active_req,
+                    active_budget,
+                    reservation,
+                    pricing,
+                    action='settle',
+                    usage=exc.usage,
+                )
+            else:
+                _finalize_reservation_once(
+                    active_req,
+                    active_budget,
+                    reservation,
+                    pricing,
+                    action='uncertain',
+                    cost_basis=basis,
+                    note=str(exc),
+                )
+        raise
+
+    except BaseException as exc:
+        if reservation is not None and pricing is not None:
+            if not active_req.dispatched:
+                _finalize_reservation_once(
+                    active_req,
+                    active_budget,
+                    reservation,
+                    pricing,
+                    action='release',
+                    cost_basis='released_pre_dispatch',
+                    note=f'Interrupted before dispatch ({type(exc).__name__}); reservation released.',
+                )
+            else:
+                _finalize_reservation_once(
+                    active_req,
+                    active_budget,
+                    reservation,
+                    pricing,
+                    action='uncertain',
+                    cost_basis='uncertain_error',
+                    note=f'Interrupted ({type(exc).__name__}); conservative reservation retained.',
+                )
+        raise
+
+    finally:
+        _unregister_active_request(active_req)
+
+
+def send_private_chat_message(
+    lib: Any,
+    chat_id: str,
+    message: str,
+    *,
+    level: str | None = None,
+    outgoing_decision: str | None = None,
+    match_decisions: Mapping[str, str] | None = None,
+    request_id: str | None = None,
+    keychain: KeychainBackend | None = None,
+    adapter: ProviderAdapter | None = None,
+    budget: AssistantBudget | None = None,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
+    """Run one private chat turn all-at-once and return the final structured response."""
+    final_event: dict[str, Any] | None = None
+    for event in stream_private_chat_message(
+        lib,
+        chat_id,
+        message,
+        level=level,
+        outgoing_decision=outgoing_decision,
+        match_decisions=match_decisions,
+        stream=False,
+        request_id=request_id,
+        keychain=keychain,
+        adapter=adapter,
+        budget=budget,
+        cancel_event=cancel_event,
+    ):
+        ev_type = event.get('type')
+        if ev_type in ('outgoing_check_required', 'done', 'stopped'):
+            final_event = event
+    if final_event is None:
+        raise PrivateChatError('The private chat request ended without producing a result.')
+    if final_event['type'] == 'outgoing_check_required':
+        return {
+            'status': 'outgoing_check_required',
+            'allow_send_anyway': False,
+            'outgoing_check': final_event['outgoing_check'],
+            'request_id': final_event['request_id'],
+            'chat': None,
+            'user_turn': None,
+            'assistant_turn': None,
+            'budget': None,
+            'settlement': None,
+            'message': 'Review matched Local only text before sending.',
+        }
+    if final_event['type'] == 'stopped':
+        return {
+            'status': 'stopped',
+            'allow_send_anyway': False,
+            'outgoing_check': None,
+            'request_id': final_event.get('request_id') or request_id or '',
+            'chat': final_event['chat'],
+            'user_turn': final_event['user_turn'],
+            'assistant_turn': final_event['assistant_turn'],
+            'budget': final_event['budget'],
+            'settlement': final_event['settlement'],
+            'message': final_event['message'],
+        }
+    return {
+        'status': 'completed',
+        'allow_send_anyway': False,
+        'outgoing_check': None,
+        'request_id': final_event.get('request_id') or final_event['assistant_turn']['request_id'] or '',
+        'chat': final_event['chat'],
+        'user_turn': final_event['user_turn'],
+        'assistant_turn': final_event['assistant_turn'],
+        'budget': final_event['budget'],
+        'settlement': final_event['settlement'],
+        'message': 'Assistant replied.',
+    }

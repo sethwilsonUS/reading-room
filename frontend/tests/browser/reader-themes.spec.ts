@@ -205,10 +205,11 @@ test('Atkinson Hyperlegible bundles and loads locally with zero remote requests 
     .evaluate((el) => getComputedStyle(el).fontFamily);
   expect(computedFont).toContain('Atkinson Hyperlegible');
 
+  const origin = new URL(page.url()).origin;
   expect(fontResponses.length).toBeGreaterThan(0);
   for (const response of fontResponses) {
     expect(response.status).toBe(200);
-    expect(response.url).toMatch(/^http:\/\/127\.0\.0\.1:18767\/assets\//);
+    expect(response.url.startsWith(`${origin}/assets/`)).toBe(true);
   }
   expect(remoteRequests).toEqual([]);
   expect(consoleErrors).toEqual([]);

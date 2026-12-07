@@ -1,0 +1,747 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import {
+  parseChatSendResult,
+  parseChatStreamEvent,
+  parseChatWorkspaceData,
+  parsePrivateChatDetail,
+  type ChatWorkspaceData,
+  type PrivateChatDetail,
+  type PrivateChatTurn,
+} from '../chatApi';
+import { CHAT_PREFERENCES_STORAGE_KEY, syncChatPreferencesFromStorage } from '../chatPreferences';
+import { matchChatShortcut } from '../chatShortcuts';
+import { resetAssistantBudgetAnnouncements } from '../components/AssistantBudgetMeter';
+import { ChatPage } from './ChatPage';
+
+const CHAT_ID_1 = 'chat_11111111111111111111';
+const CHAT_ID_2 = 'chat_22222222222222222222';
+
+function makeBudget(overrides: Partial<ChatWorkspaceData['budget']> = {}) {
+  return {
+    accepted: true,
+    accepted_at: '2026-12-07T08:00:00+00:00',
+    approval_evidence: 'Synthetic test budget',
+    suggested_monthly_usd: '10',
+    base_monthly_usd: '10',
+    raised_this_month_usd: '0',
+    effective_limit_usd: '10',
+    spent_or_reserved_usd: '0.12',
+    remaining_usd: '9.88',
+    spent_display: '$0.12',
+    limit_display: '$10',
+    remaining_display: '$9.88',
+    percent_used: 1.2,
+    threshold_level: 'normal' as const,
+    at_limit: false,
+    can_spend: true,
+    paused_reason: null,
+    summary_text: 'AI assistant this month: $0.12 of $10',
+    announcement_text: null,
+    announcement_key: null,
+    period: '2026-12',
+    timezone: 'UTC',
+    timezone_inherited: false,
+    resets_at: '2027-01-01T00:00:00+00:00',
+    requests: 1,
+    actual_tokens: 100,
+    uncertain_reservations: 0,
+    estimated_holds: 0,
+    raises: [],
+    suggested_raise_usd: '5',
+    can_raise: true,
+    tool_step_cap: 8,
+    careful_cost_note: 'about 4× the cost per message',
+    unavailable: false,
+    error: null,
+    ...overrides,
+  };
+}
+
+function makeTurn(overrides: Partial<PrivateChatTurn> = {}): PrivateChatTurn {
+  return {
+    id: 'turn_11111111111111111111',
+    chat_id: CHAT_ID_1,
+    turn_index: 1,
+    role: 'user',
+    content: 'What is a helpful starting question?',
+    provider: 'openai',
+    model: 'gpt-6.2-sol',
+    requested_model: 'gpt-6.2-sol',
+    level: 'everyday',
+    level_label: 'Everyday',
+    instruction_version: 'reading-room-base-v1',
+    status: 'completed',
+    finish_reason: null,
+    request_id: 'chat_req_1',
+    usage: null,
+    cost_usd: null,
+    cost_basis: null,
+    outgoing_check: null,
+    has_restored_withheld: false,
+    created_at: '2026-12-07T15:14:00+00:00',
+    ...overrides,
+  };
+}
+
+function makeChatDetail(overrides: Partial<PrivateChatDetail> = {}): PrivateChatDetail {
+  return {
+    id: CHAT_ID_1,
+    home_kind: 'private',
+    title: 'Morning notes',
+    title_custom: true,
+    level: 'everyday',
+    level_label: 'Everyday',
+    turn_count: 2,
+    belongs_to_work_record: false,
+    deletable: true,
+    created_at: '2026-12-07T15:10:00+00:00',
+    updated_at: '2026-12-07T15:15:00+00:00',
+    turns: [
+      makeTurn(),
+      makeTurn({
+        id: 'turn_22222222222222222222',
+        turn_index: 2,
+        role: 'assistant',
+        content: 'Start by framing the central tension.\n\nThen trace how each theme develops.',
+        finish_reason: 'stop',
+        cost_usd: '0.0012',
+        cost_basis: 'actual',
+        created_at: '2026-12-07T15:15:00+00:00',
+      }),
+    ],
+    ...overrides,
+  };
+}
+
+function makeWorkspace(overrides: Partial<ChatWorkspaceData> = {}): ChatWorkspaceData {
+  const detail = makeChatDetail();
+  return {
+    chats: [
+      {
+        id: detail.id,
+        home_kind: 'private',
+        title: detail.title,
+        title_custom: detail.title_custom,
+        level: detail.level,
+        level_label: detail.level_label,
+        turn_count: detail.turns.length,
+        belongs_to_work_record: false,
+        deletable: true,
+        created_at: detail.created_at,
+        updated_at: detail.updated_at,
+      },
+      {
+        id: CHAT_ID_2,
+        home_kind: 'private',
+        title: 'Second draft chat',
+        title_custom: true,
+        level: 'careful',
+        level_label: 'Careful',
+        turn_count: 0,
+        belongs_to_work_record: false,
+        deletable: true,
+        created_at: '2026-12-07T14:00:00+00:00',
+        updated_at: '2026-12-07T14:00:00+00:00',
+      },
+    ],
+    active_chat: null,
+    chats_unavailable: false,
+    chats_error: '',
+    assistant: {
+      enabled: true,
+      provider: 'openai',
+      provider_display_name: 'OpenAI',
+      default_level: 'everyday',
+      credential_present: true,
+      credential_source_label: 'macOS Keychain',
+      keychain_error: null,
+      can_chat: true,
+      blocker_reason: '',
+      careful_cost_note: 'about 4× the cost per message',
+      level_options: [
+        {
+          level: 'everyday',
+          label: 'Everyday',
+          description: 'Fast, inexpensive everyday chat.',
+          model_id: 'gpt-6.2-sol',
+          display_name: 'GPT-6.2 Sol',
+          input_usd_per_million: '2.00',
+          output_usd_per_million: '10.00',
+          cost_note: null,
+        },
+        {
+          level: 'careful',
+          label: 'Careful',
+          description: 'Strongest reasoning model.',
+          model_id: 'gpt-6.2-astra',
+          display_name: 'GPT-6.2 Astra',
+          input_usd_per_million: '8.00',
+          output_usd_per_million: '40.00',
+          cost_note: 'about 4× the cost per message',
+        },
+      ],
+      instruction_version: 'reading-room-base-v1',
+      instruction_doc_path: 'docs/assistant-instructions.md',
+      catalog_version: '2026-12-06',
+    },
+    budget: makeBudget(),
+    ...overrides,
+  };
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+function ndjsonResponse(events: unknown[]): Response {
+  const payload = events.map((ev) => JSON.stringify(ev)).join('\n') + '\n';
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      const encoder = new TextEncoder();
+      for (const ev of events) {
+        controller.enqueue(encoder.encode(JSON.stringify(ev) + '\n'));
+      }
+      controller.close();
+    },
+  });
+  return new Response(stream, {
+    status: 200,
+    headers: { 'Content-Type': 'application/x-ndjson', 'X-Payload-Length': String(payload.length) },
+  });
+}
+
+function renderChat(initialPath = '/chat') {
+  return render(
+    <MemoryRouter initialEntries={[initialPath]}>
+      <Routes>
+        <Route path="/chat" element={<ChatPage />} />
+        <Route path="/chat/:chatId" element={<ChatPage />} />
+        <Route path="/settings/ai" element={<h1>AI assistant settings</h1>} />
+      </Routes>
+    </MemoryRouter>,
+  );
+}
+
+describe('chatApi runtime validation guards', () => {
+  it('rejects missing or wrong-typed required fields at runtime boundaries', () => {
+    expect(() => parsePrivateChatDetail({ id: CHAT_ID_1, title: 'x' }, 200)).toThrow();
+    expect(() =>
+      parseChatWorkspaceData(
+        { chats: [], assistant: { enabled: 'yes' }, budget: makeBudget() },
+        200,
+      ),
+    ).toThrow();
+    expect(() => parseChatSendResult({ status: 'unknown_status' }, 200)).toThrow();
+    expect(() => parseChatStreamEvent({ type: 'delta', text: 123 })).toThrow();
+  });
+});
+
+describe('matchChatShortcut non-VoiceOver keyboard shortcuts', () => {
+  it('matches non-VoiceOver shortcuts and never intercepts VoiceOver or Speak Selection', () => {
+    const base = {
+      altKey: true,
+      shiftKey: true,
+      ctrlKey: false,
+      metaKey: false,
+      defaultPrevented: false,
+      isComposing: false,
+      target: document.body,
+    };
+    expect(matchChatShortcut({ ...base, code: 'KeyL', key: 'L' }, { isBusy: false })).toBe(
+      'latest-reply',
+    );
+    expect(matchChatShortcut({ ...base, code: 'ArrowUp', key: 'ArrowUp' }, { isBusy: false })).toBe(
+      'prev-turn',
+    );
+    expect(
+      matchChatShortcut({ ...base, code: 'ArrowDown', key: 'ArrowDown' }, { isBusy: false }),
+    ).toBe('next-turn');
+    expect(matchChatShortcut({ ...base, code: 'KeyM', key: 'M' }, { isBusy: false })).toBe(
+      'focus-composer',
+    );
+    expect(matchChatShortcut({ ...base, code: 'KeyX', key: 'X' }, { isBusy: true })).toBe('stop');
+
+    // VoiceOver chord (Control+Option) is NEVER intercepted.
+    expect(
+      matchChatShortcut({ ...base, ctrlKey: true, code: 'KeyL', key: 'L' }, { isBusy: true }),
+    ).toBeNull();
+    // macOS Speak Selection (Option+Escape) is NEVER intercepted.
+    expect(
+      matchChatShortcut(
+        {
+          altKey: true,
+          shiftKey: false,
+          ctrlKey: false,
+          metaKey: false,
+          code: 'Escape',
+          key: 'Escape',
+          defaultPrevented: false,
+          target: document.body,
+        },
+        { isBusy: true },
+      ),
+    ).toBeNull();
+    // Plain Escape stops ONLY when busy.
+    expect(
+      matchChatShortcut(
+        {
+          altKey: false,
+          shiftKey: false,
+          ctrlKey: false,
+          metaKey: false,
+          code: 'Escape',
+          key: 'Escape',
+          defaultPrevented: false,
+          target: document.body,
+        },
+        { isBusy: true },
+      ),
+    ).toBe('stop');
+    expect(
+      matchChatShortcut(
+        {
+          altKey: false,
+          shiftKey: false,
+          ctrlKey: false,
+          metaKey: false,
+          code: 'Escape',
+          key: 'Escape',
+          defaultPrevented: false,
+          target: document.body,
+        },
+        { isBusy: false },
+      ),
+    ).toBeNull();
+    // Option+Shift+ArrowUp inside textarea is never hijacked.
+    const textarea = document.createElement('textarea');
+    expect(
+      matchChatShortcut(
+        { ...base, code: 'ArrowUp', key: 'ArrowUp', target: textarea },
+        { isBusy: false },
+      ),
+    ).toBeNull();
+  });
+});
+
+describe('ChatPage', () => {
+  beforeEach(() => {
+    window.localStorage.removeItem(CHAT_PREFERENCES_STORAGE_KEY);
+    syncChatPreferencesFromStorage();
+    resetAssistantBudgetAnnouncements();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it('sends all-at-once by default, announces Assistant replied once, selects full reply text, and handles shortcuts & read-aloud', async () => {
+    const ws = makeWorkspace();
+    const initialDetail = makeChatDetail();
+    const updatedDetail = makeChatDetail({
+      turn_count: 4,
+      turns: [
+        ...initialDetail.turns,
+        makeTurn({
+          id: 'turn_33333333333333333333',
+          turn_index: 3,
+          role: 'user',
+          content: 'Explain how to structure a seminar response.',
+          created_at: '2026-12-07T15:16:00+00:00',
+        }),
+        makeTurn({
+          id: 'turn_44444444444444444444',
+          turn_index: 4,
+          role: 'assistant',
+          content: 'Begin with a focused claim.\n\nSupport it with clear textual evidence.',
+          finish_reason: 'stop',
+          cost_usd: '0.0014',
+          cost_basis: 'actual',
+          created_at: '2026-12-07T15:17:00+00:00',
+        }),
+      ],
+    });
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/api/ui/bootstrap') return jsonResponse({ csrf: 'a'.repeat(64) });
+      if (url === '/api/chat') return jsonResponse(ws);
+      if (url === `/api/chat/${CHAT_ID_1}`) return jsonResponse(initialDetail);
+      if (url === `/api/chat/${CHAT_ID_1}/messages`) {
+        return jsonResponse({
+          status: 'completed',
+          allow_send_anyway: false,
+          outgoing_check: null,
+          request_id: 'chat_req_test',
+          chat: updatedDetail,
+          user_turn: updatedDetail.turns[2],
+          assistant_turn: updatedDetail.turns[3],
+          budget: makeBudget({ spent_or_reserved_usd: '0.13', spent_display: '$0.13' }),
+          settlement: null,
+          message: 'Assistant replied.',
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    // Stub on-device speechSynthesis
+    const spoken: string[] = [];
+    const speakMock = vi.fn((utt: SpeechSynthesisUtterance) => {
+      spoken.push(utt.text);
+    });
+    const cancelMock = vi.fn();
+    vi.stubGlobal('speechSynthesis', {
+      speak: speakMock,
+      cancel: cancelMock,
+      resume: vi.fn(),
+      paused: false,
+      getVoices: () => [
+        {
+          voiceURI: 'local-en',
+          name: 'Samantha',
+          lang: 'en-US',
+          localService: true,
+          default: true,
+        },
+      ],
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    });
+    vi.stubGlobal(
+      'SpeechSynthesisUtterance',
+      class MockUtterance {
+        text: string;
+        voice: unknown = null;
+        rate = 1;
+        onend: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        constructor(t: string) {
+          this.text = t;
+        }
+      },
+    );
+
+    const user = userEvent.setup();
+    renderChat();
+
+    // Permanently mounted role="status" exists immediately.
+    const statusRegion = screen.getByRole('status');
+    expect(statusRegion).toBeInTheDocument();
+
+    await screen.findByText('Start by framing the central tension.');
+    // Careful cost note visible.
+    expect(screen.getAllByText(/about 4× the cost per message/i).length).toBeGreaterThanOrEqual(1);
+    // Reply delivery defaults to all-at-once and layout defaults to full-page.
+    expect(screen.getByLabelText('Reply delivery')).toHaveValue('all-at-once');
+    expect(screen.getByLabelText('Page layout')).toHaveValue('full-page');
+
+    // Plain Enter inside textarea does NOT submit (dictation-friendly).
+    const composer = screen.getByLabelText('Message');
+    await user.type(composer, 'Explain how to structure a seminar response.{enter}');
+    expect(fetchMock).not.toHaveBeenCalledWith(
+      `/api/chat/${CHAT_ID_1}/messages`,
+      expect.anything(),
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Send' }));
+    await screen.findByText('Begin with a focused claim.');
+    await waitFor(() => {
+      expect(statusRegion).toHaveTextContent('Assistant replied.');
+    });
+
+    // Select reply selects the full reply body text for Option+Esc Speak Selection.
+    const selectButtons = screen.getAllByRole('button', { name: /Select reply:/i });
+    await user.click(selectButtons[selectButtons.length - 1]);
+    const selectedText = window.getSelection()?.toString() ?? '';
+    expect(selectedText).toContain('Begin with a focused claim.');
+    expect(selectedText).toContain('Support it with clear textual evidence.');
+    await waitFor(() => {
+      expect(statusRegion).toHaveTextContent(/Reply selected\. Press Option\+Escape/i);
+    });
+
+    // Read aloud uses local voice.
+    const readAloudButtons = screen.getAllByRole('button', { name: /Read aloud:/i });
+    await user.click(readAloudButtons[readAloudButtons.length - 1]);
+    expect(speakMock).toHaveBeenCalled();
+    expect(spoken[0]).toContain('Begin with a focused claim.');
+
+    // Keyboard shortcuts: Alt+Shift+L jumps to latest reply; Alt+Shift+M returns to composer.
+    await act(async () => {
+      fireEvent.keyDown(window, { altKey: true, shiftKey: true, code: 'KeyL', key: 'L' });
+    });
+    expect(document.activeElement?.tagName).toBe('H3');
+    expect(document.activeElement?.textContent).toMatch(/^Assistant, Everyday,/);
+
+    await act(async () => {
+      fireEvent.keyDown(window, { altKey: true, shiftKey: true, code: 'ArrowUp', key: 'ArrowUp' });
+    });
+    expect(document.activeElement?.textContent).toMatch(/^You,/);
+
+    await act(async () => {
+      fireEvent.keyDown(window, { altKey: true, shiftKey: true, code: 'KeyM', key: 'M' });
+    });
+    expect(document.activeElement).toBe(composer);
+  });
+
+  it('supports opt-in streaming without announcing fragments and supports outgoing-check withhold/remove (zero send anyway)', async () => {
+    const ws = makeWorkspace();
+    const initialDetail = makeChatDetail({ turns: [], turn_count: 0 });
+    const afterWithhold = makeChatDetail({
+      turn_count: 2,
+      turns: [
+        makeTurn({
+          content: 'Discuss [Quotation 1, kept on this computer].',
+          outgoing_check: { withheld_count: 1, removed_count: 0 },
+        }),
+        makeTurn({
+          id: 'turn_99999999999999999999',
+          turn_index: 2,
+          role: 'assistant',
+          content: 'Streamed reply alpha beta.',
+        }),
+      ],
+    });
+
+    const receivedPayloads: Array<Record<string, unknown>> = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/api/ui/bootstrap') return jsonResponse({ csrf: 'b'.repeat(64) });
+      if (url === '/api/chat') return jsonResponse(ws);
+      if (url === `/api/chat/${CHAT_ID_1}`) return jsonResponse(initialDetail);
+      if (url === `/api/chat/${CHAT_ID_1}/messages/stream`) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        receivedPayloads.push(body);
+        if (!body.outgoing_decision) {
+          return ndjsonResponse([
+            { type: 'status', stage: 'checking', message: 'Checking message…' },
+            {
+              type: 'outgoing_check_required',
+              allow_send_anyway: false,
+              request_id: 'chat_req_og',
+              outgoing_check: {
+                check_id: 'ogc_1',
+                match_count: 1,
+                allowed_decisions: ['withhold', 'remove'],
+                allow_send_anyway: false,
+                scope_note: 'Checks indexed Local only sources only.',
+                coverage: {
+                  scope: 'indexed_local_only_quotations',
+                  local_only_work_count: 1,
+                  indexed_local_only_work_count: 1,
+                  unindexed_local_only_work_count: 0,
+                  stale_local_only_work_count: 0,
+                  index_available: true,
+                  incomplete: false,
+                  matches_paraphrase: false,
+                  scope_note: 'Checks indexed Local only sources only.',
+                  warnings: [],
+                },
+                matches: [
+                  {
+                    match_id: 'match_1',
+                    number: 1,
+                    placeholder: '[Quotation 1, kept on this computer]',
+                    match_kind: 'exact',
+                    matched_word_count: 10,
+                    similarity: 1,
+                    alterations_tolerated: [],
+                    source: {
+                      work_id: 'w1',
+                      work_title: 'Northern Canal Chronicles',
+                      author: 'Mira Vance',
+                      editors: '',
+                      contributor_role: 'author',
+                      section_id: 's1',
+                      section_title: 'Chapter One',
+                      passage_id: 'p1',
+                      ai_permission: 'local_only',
+                      permission_origin: 'institutional_license',
+                      permission_reason: 'Licensed copy',
+                    },
+                    locator: {
+                      rung: 'section',
+                      display: 'sec. "Chapter One"',
+                      value: 'Chapter One',
+                      origin: 'section_heading',
+                      origin_label: 'Section heading',
+                      uses_page_witness: false,
+                      verified: null,
+                    },
+                    additional_sources: [],
+                    span: {
+                      start: 8,
+                      end: 48,
+                      length: 40,
+                      area: 'text',
+                      paragraph_index: 0,
+                      note_id: null,
+                      draft_location: 'paragraph 1',
+                      segment_start: 8,
+                      segment_end: 48,
+                      matched_text: 'Velvet lanterns drift slowly across the canal.',
+                      matched_text_sha256: 'abc',
+                    },
+                  },
+                ],
+              },
+            },
+          ]);
+        }
+        return ndjsonResponse([
+          { type: 'status', stage: 'waiting', message: 'Waiting for Assistant (Everyday)…' },
+          { type: 'status', stage: 'receiving', message: 'Receiving reply…' },
+          { type: 'delta', text: 'Streamed reply ' },
+          { type: 'delta', text: 'alpha beta.' },
+          {
+            type: 'done',
+            chat: afterWithhold,
+            user_turn: afterWithhold.turns[0],
+            assistant_turn: afterWithhold.turns[1],
+            budget: makeBudget(),
+          },
+        ]);
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const user = userEvent.setup();
+    renderChat();
+
+    await screen.findByLabelText('Reply delivery');
+    await user.selectOptions(screen.getByLabelText('Reply delivery'), 'stream');
+    await user.type(
+      screen.getByLabelText('Message'),
+      'Discuss Velvet lanterns drift slowly across the canal.',
+    );
+    await user.click(screen.getByRole('button', { name: 'Send' }));
+
+    // Outgoing-check prompt appears with Withhold & Remove only (zero "Send anyway").
+    await screen.findByRole('heading', { name: /Local only text detected/i });
+    expect(screen.getByText(/Northern Canal Chronicles/i)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /send anyway/i })).toBeNull();
+
+    await user.click(screen.getByRole('button', { name: 'Withhold matched quotations and send' }));
+    await screen.findByText('Streamed reply alpha beta.');
+    expect(receivedPayloads[1]?.outgoing_decision).toBe('withhold');
+
+    const statusRegion = screen.getByRole('status');
+    await waitFor(() => {
+      expect(statusRegion).toHaveTextContent('Assistant replied.');
+    });
+    expect(statusRegion.textContent).not.toContain('Streamed reply');
+  });
+
+  it('requires explicit confirmation before deleting a private chat and handles budget pause & model unavailable', async () => {
+    const ws = makeWorkspace();
+    const detail = makeChatDetail();
+    const deleteCalls: Array<Record<string, unknown>> = [];
+    let sendMode: 'budget' | 'model_unavailable' = 'budget';
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/api/ui/bootstrap') return jsonResponse({ csrf: 'c'.repeat(64) });
+      if (url === '/api/chat') return jsonResponse(ws);
+      if (url === `/api/chat/${CHAT_ID_1}`) return jsonResponse(detail);
+      if (url === `/api/chat/${CHAT_ID_2}`) {
+        return jsonResponse(
+          makeChatDetail({ id: CHAT_ID_2, title: 'Second draft chat', turns: [], turn_count: 0 }),
+        );
+      }
+      if (url === `/api/chat/${CHAT_ID_1}/messages`) {
+        if (sendMode === 'budget') {
+          return jsonResponse(
+            {
+              error:
+                "AI assistant requests are paused because this month's $10 limit has been reached.",
+              code: 'assistant_budget_exceeded',
+              budget: makeBudget({
+                at_limit: true,
+                can_spend: false,
+                threshold_level: 'limit_100',
+                spent_or_reserved_usd: '10.00',
+                spent_display: '$10.00',
+                remaining_usd: '0',
+                remaining_display: '$0.00',
+                percent_used: 100,
+                summary_text: 'AI assistant this month: $10.00 of $10',
+                paused_reason:
+                  "AI assistant requests are paused because this month's $10 limit has been reached.",
+              }),
+            },
+            409,
+          );
+        }
+        return jsonResponse(
+          {
+            error:
+              'The selected OpenAI model (gpt-6.2-sol) is unavailable. Reading Room did not substitute another model.',
+            code: 'model_unavailable',
+            suggested_level: 'careful',
+            suggested_model_id: 'gpt-6.2-astra',
+            suggested_model_label: 'Careful (GPT-6.2 Astra)',
+          },
+          424,
+        );
+      }
+      if (url === `/api/chat/${CHAT_ID_1}/level`) {
+        return jsonResponse(makeChatDetail({ level: 'careful', level_label: 'Careful' }));
+      }
+      if (url === `/api/chat/${CHAT_ID_1}/delete`) {
+        deleteCalls.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+        return jsonResponse({
+          ok: true,
+          deleted_id: CHAT_ID_1,
+          deleted_title: 'Morning notes',
+          message: 'Deleted private chat “Morning notes”.',
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const user = userEvent.setup();
+    renderChat();
+    await screen.findByText('Start by framing the central tension.');
+
+    // 1. Model unavailable offers explicit switch without silent retry.
+    sendMode = 'model_unavailable';
+    await user.type(screen.getByLabelText('Message'), 'Test unavailable model');
+    await user.click(screen.getByRole('button', { name: 'Send' }));
+    await screen.findByText(/did not substitute another model/i);
+    const switchBtn = screen.getByRole('button', { name: /Switch this chat to Careful/i });
+    await user.click(switchBtn);
+    await waitFor(() => {
+      expect(screen.getByLabelText('Model level for this chat')).toHaveValue('careful');
+    });
+
+    // 2. Budget limit pause surfaces plain explanation and opens meter.
+    sendMode = 'budget';
+    await user.click(screen.getByRole('button', { name: 'Send' }));
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(
+        /paused because this month's \$10 limit has been reached/i,
+      );
+    });
+
+    // 3. Delete requires explicit confirmation; Cancel does NOT delete; Confirm delete sends confirmed: true.
+    await user.click(screen.getByRole('button', { name: 'Delete Morning notes' }));
+    expect(deleteCalls).toEqual([]);
+    await screen.findByText(/Delete private chat “Morning notes”\?/i);
+    await user.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(deleteCalls).toEqual([]);
+
+    await user.click(screen.getByRole('button', { name: 'Delete Morning notes' }));
+    await user.click(screen.getByRole('button', { name: 'Confirm delete' }));
+    await waitFor(() => {
+      expect(deleteCalls).toEqual([{ confirmed: true }]);
+    });
+  });
+});
