@@ -221,12 +221,6 @@ export function ProofreadingSection({
                         paragraphs, {number(pass.footnote_count)} footnotes)
                       </dd>
                     </div>
-                    <div>
-                      <dt>Snapshot SHA-256</dt>
-                      <dd className="work-record-hash">
-                        <code>{contentSha256}</code>
-                      </dd>
-                    </div>
                     {sourcePath && (
                       <div>
                         <dt>Exported draft path</dt>
@@ -254,6 +248,19 @@ export function ProofreadingSection({
                       </div>
                     )}
                   </dl>
+                  {contentSha256 && (
+                    <details className="technical-details">
+                      <summary>Technical details</summary>
+                      <dl className="work-record-entry-meta">
+                        <div>
+                          <dt>Snapshot SHA-256</dt>
+                          <dd className="work-record-hash">
+                            <code>{contentSha256}</code>
+                          </dd>
+                        </div>
+                      </dl>
+                    </details>
+                  )}
 
                   {cleanPass && edits.length === 0 && comments.length === 0 && (
                     <p className="hint">
@@ -361,8 +368,7 @@ export function ProofreadingSection({
                         {text(latestRec.current_sha256) ? (
                           <>
                             Compared against{' '}
-                            <strong>{text(latestRec.current_filename, filename)}</strong> (
-                            <code>{text(latestRec.current_sha256)}</code>):{' '}
+                            <strong>{text(latestRec.current_filename, filename)}</strong>:{' '}
                           </>
                         ) : (
                           'Author editorial decision summary (no diff comparison recorded yet): '
@@ -373,6 +379,19 @@ export function ProofreadingSection({
                         {number(latestRec.ambiguous_count)} ambiguous (
                         {number(latestRec.unresolved_count)} unresolved).
                       </p>
+                      {text(latestRec.current_sha256) && (
+                        <details className="technical-details">
+                          <summary>Technical details</summary>
+                          <dl className="work-record-entry-meta">
+                            <div>
+                              <dt>Compared draft SHA-256</dt>
+                              <dd className="work-record-hash">
+                                <code>{text(latestRec.current_sha256)}</code>
+                              </dd>
+                            </div>
+                          </dl>
+                        </details>
+                      )}
                       <p className="hint">
                         {latestRec.provisional === true
                           ? 'Provisional reconciliation observation only: observed wording matches do not establish author intent until the author confirms.'

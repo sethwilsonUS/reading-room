@@ -367,7 +367,7 @@ describe('standalone HTML verifier shared vectors and parity', () => {
     const manifestOnly = await verifier.verifyBundleManifest(defaultManifest);
     expect(manifestOnly.valid).toBe(true);
     expect(manifestOnly.report?.overall.files_checked).toBe(false);
-    expect(manifestOnly.report?.overall.headline).toContain('manifest and chain only');
+    expect(manifestOnly.report?.overall.headline).toContain('manifest and record only');
 
     // verifyBundleHandles reads missing-manifest without touching any binary payload handles
     let binaryReadCount = 0;

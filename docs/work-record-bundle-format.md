@@ -1,8 +1,18 @@
-# Work-Record Chain, Fingerprint, and Bundle Format (v1)
+# Work-Record Chain, Stamp (Fingerprint), and Packet (Bundle) Format (v1)
 
-This specification documents the public **Project work record** hash-chain format (`schema_version = 1`), **Record fingerprint** line format (`RRFP1`), **Submission seal** metadata, and offline **submission bundle** format (`bundle_format_version = 1`). It pairs with the self-contained no-install browser verifier ([`examples/work-record-verifier.html`](../examples/work-record-verifier.html)) and the shared synthetic test vectors ([`tests/vectors/work_record_bundle_vectors.json`](../tests/vectors/work_record_bundle_vectors.json)).
+This specification documents the public **Project work record** hash-chain format (`schema_version = 1`), **Record stamp** / **Record fingerprint** line format (`RRFP1`), **Submission seal** metadata, and offline **Record packet** / **submission bundle** format (`bundle_format_version = 1`). It pairs with the self-contained no-install browser verifier ([`examples/work-record-verifier.html`](../examples/work-record-verifier.html)) and the shared synthetic test vectors ([`tests/vectors/work_record_bundle_vectors.json`](../tests/vectors/work_record_bundle_vectors.json)).
 
 For domain terminology and trust boundaries, see [the glossary](../GLOSSARY.md), [ADR 0011](adr/0011-project-work-records.md), and [known limitations](limitations.md).
+
+## Plain-language terminology mapping
+
+Everyday UI copy, CLI help text, and the no-install browser verifier use plain-language names while preserving all v1 wire formats, JSON field names, file layouts, and CLI commands unchanged:
+
+| Plain-language name (UI / everyday docs) | Technical / wire name (v1 format & legacy CLI) | Wire & CLI details |
+| --- | --- | --- |
+| **Record stamp** (labeled **work record reference** in the app) | Record fingerprint | Single-line `RRFP1 rec=... seq=... sha256=... utc=...`, entry type `record_fingerprint_shared`, manifest field `post_seal_fingerprint`, CLI `work-record stamp` (alias of `work-record fingerprint`) |
+| **Record packet** | Submission / export bundle | `bundle_format_version = 1`, `manifest.json`, `index.html`, `index.md`, `attachments/`, `submitted/`, wire cause `not in this bundle`, CLI `work-record export-packet` / `verify-packet` (aliases of `export-bundle` / `verify-bundle`) |
+| **Ready-to-submit check** | Pre-submission check | Entry types `pre_submission_check`, `pre_submission_acknowledged`, `pre_submission_acknowledgment_revoked`, CLI `work-record ready-to-submit-check` / `acknowledge-ready-to-submit` / `unacknowledge-ready-to-submit` (aliases of `pre-submission-check` / `acknowledge-pre-submission` / `unacknowledge-pre-submission`) |
 
 ## 1. Canonical JSON serialization and number rules
 
@@ -143,17 +153,17 @@ Visible export redactions never modify the underlying work record, and redacted 
 - **Redacted submission seal / post-seal fingerprint**: carries `"redacted": true`, `"bundle_path": null`, `"redaction_notice"`, `redaction_ids`, and hashes only; disclosure text, note, and submitted file copy are omitted.
 - **Tampered source chain at export (`content_withheld = true`)**: when the source work record fails verification during export, active redactions cannot be cryptographically trusted, so all entries, attachments, and seals are withheld as hash-only gaps, `chain.head` is `null`, and verification reports `source_record_tampered`.
 
-## 7. Verification tools and what a bundle cannot prove
+## 7. Verification tools and what a Record packet cannot prove
 
-Recipients can verify an unzipped bundle folder without installing Python or Reading Room by opening [`examples/work-record-verifier.html`](../examples/work-record-verifier.html) directly via `file://` in Safari, Chrome, or Firefox. Reading Room users can also run:
+Recipients can verify an unzipped Record packet folder without installing Python or Reading Room by opening [`examples/work-record-verifier.html`](../examples/work-record-verifier.html) directly via `file://` in Safari, Chrome, or Firefox. Reading Room users can also run (using either `verify-packet` or the legacy alias `verify-bundle`):
 
 ```sh
-./bin/library work-record verify-bundle /path/to/bundle_or_zip --json
-./bin/library work-record verify-bundle /path/to/bundle_or_zip --against 'RRFP1 rec=... seq=... sha256=... utc=...'
+./bin/library work-record verify-packet /path/to/packet_or_zip --json
+./bin/library work-record verify-packet /path/to/packet_or_zip --against 'RRFP1 rec=... seq=... sha256=... utc=...'
 ```
 
-Both the CLI and the standalone HTML verifier report the same 7 sections (overall result, chain, seal and submitted file, each attachment, optional pasted Record fingerprint, what could not be checked, and what the bundle cannot prove), naming every failure's cause (`altered`, `missing`, `rebuilt`, or `not in this bundle`).
+Both the CLI and the standalone HTML verifier report the same 7 sections (1. Overall result, 2. Record integrity, 3. Seal and submitted file, 4. Each attachment, 5. Optional pasted Record stamp, 6. What could not be checked, and 7. What this Record packet cannot prove), naming every failure's cause (`altered`, `missing`, `rebuilt`, or wire cause `not in this bundle`, shown in plain language as `not in this Record packet`).
 
-**Fixed statement of what a bundle cannot prove:**
+**Fixed statement of what a Record packet cannot prove:**
 
-> A valid bundle shows that its unredacted entries and bundled files match their recorded SHA-256 hashes and chain links—and, when matched against a previously shared Record fingerprint, that the fingerprinted prefix existed in that state by the time it was shared and still anchors this chain. It does not prove that no AI was used outside the record, where ideas originated, that the record is complete, that entries appended after a shared Record fingerprint were never replaced, or (without an externally timestamped Record fingerprint) when the record was created or that the entire chain was not rebuilt from scratch.
+> A valid Record packet shows that its unredacted entries and included files match their recorded integrity checks—and, when matched against a previously shared Record stamp (work record reference), that the stamped entries existed in that state by the time the stamp was shared and still start this record. It does not prove that no AI was used outside the record, where ideas originated, that the record is complete, that entries added after a shared Record stamp were never replaced, or (without an externally timestamped Record stamp) when the record was created or that the entire record was not rebuilt from scratch.

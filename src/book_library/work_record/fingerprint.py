@@ -180,22 +180,22 @@ def format_record_fingerprint(
 def parse_record_fingerprint(raw: Any) -> ParsedRecordFingerprint:
     """Strictly parse and validate a single-line Record fingerprint string."""
     if not isinstance(raw, str):
-        raise ValueError('Malformed Record fingerprint: fingerprint must be plain text.')
-    _assert_utf8_encodable(raw, 'Record fingerprint')
+        raise ValueError('Malformed work record reference (Record stamp): reference must be plain text.')
+    _assert_utf8_encodable(raw, 'Record stamp')
     cleaned = raw.strip()
     if not cleaned:
-        raise ValueError('Malformed Record fingerprint: fingerprint is empty.')
+        raise ValueError('Malformed work record reference (Record stamp): reference is empty.')
     if len(cleaned) > MAX_FINGERPRINT_LENGTH:
-        raise ValueError('Malformed Record fingerprint: exceeds maximum length.')
+        raise ValueError('Malformed work record reference (Record stamp): exceeds maximum length.')
     if not cleaned.isascii():
-        raise ValueError('Malformed Record fingerprint: must contain ASCII characters only.')
+        raise ValueError('Malformed work record reference (Record stamp): must contain ASCII characters only.')
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
-        raise ValueError('Malformed Record fingerprint: cannot contain line breaks or control characters.')
+        raise ValueError('Malformed work record reference (Record stamp): cannot contain line breaks or control characters.')
 
     tokens = [tok for tok in cleaned.split(' ') if tok]
     if len(tokens) != 5 or tokens[0] != FINGERPRINT_FORMAT_VERSION:
         raise ValueError(
-            f'Malformed Record fingerprint: expected {FINGERPRINT_FORMAT_VERSION} rec=... seq=... sha256=... utc=....'
+            f'Malformed work record reference (Record stamp): expected a valid {FINGERPRINT_FORMAT_VERSION} line.'
         )
 
     expected_keys = ('rec', 'seq', 'sha256', 'utc')
@@ -204,30 +204,30 @@ def parse_record_fingerprint(raw: Any) -> ParsedRecordFingerprint:
         key, sep, val = token.partition('=')
         if sep != '=' or key != expected_key or not val:
             raise ValueError(
-                f'Malformed Record fingerprint: expected {expected_key}=... in canonical order.'
+                'Malformed work record reference (Record stamp): fields are missing or out of order.'
             )
         parsed_fields[key] = val
 
     record_tag = parsed_fields['rec']
     if not _RECORD_TAG_RE.fullmatch(record_tag):
-        raise ValueError('Malformed Record fingerprint: invalid record label.')
+        raise ValueError('Malformed work record reference (Record stamp): invalid record label.')
 
     seq_raw = parsed_fields['seq']
     if not _SEQ_RE.fullmatch(seq_raw):
-        raise ValueError('Malformed Record fingerprint: sequence number must be a positive integer.')
+        raise ValueError('Malformed work record reference (Record stamp): sequence number must be a positive integer.')
     head_seq = int(seq_raw)
 
     head_hash = parsed_fields['sha256']
     if not _HEX64_RE.fullmatch(head_hash):
-        raise ValueError('Malformed Record fingerprint: sha256 digest must be 64 lowercase hex characters.')
+        raise ValueError('Malformed work record reference (Record stamp): verification code must be 64 lowercase hexadecimal characters.')
 
     utc_raw = parsed_fields['utc']
     if not _UTC_RE.fullmatch(utc_raw):
-        raise ValueError('Malformed Record fingerprint: utc timestamp must use YYYY-MM-DDTHH:MM:SSZ format.')
+        raise ValueError('Malformed work record reference (Record stamp): UTC timestamp must use YYYY-MM-DDTHH:MM:SSZ format.')
     try:
         dt.datetime.strptime(utc_raw, '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=dt.timezone.utc)
     except ValueError:
-        raise ValueError('Malformed Record fingerprint: utc timestamp is not a valid calendar date and time.') from None
+        raise ValueError('Malformed work record reference (Record stamp): UTC timestamp is not a valid calendar date and time.') from None
 
     canonical = format_record_fingerprint(
         record_tag=record_tag,
@@ -280,7 +280,7 @@ def verify_fingerprint_against_chain(
         first_issue = (
             verification.issues[0].message
             if verification.issues
-            else 'Work-record hash-chain verification failed.'
+            else 'Work-record integrity verification failed.'
         )
         entry_tampered = is_entry_chain_tampered(verification)
         if not entry_tampered:
@@ -290,7 +290,7 @@ def verify_fingerprint_against_chain(
                 status='archive_verification_failed',
                 failure_code='archive_verification_failed',
                 message=(
-                    'Work-record entry hash chain is intact, but linked conversation archive '
+                    'Work-record entries are intact, but linked conversation archive '
                     f'verification failed: {first_issue}'
                 ),
                 chain_valid=True,
@@ -311,7 +311,7 @@ def verify_fingerprint_against_chain(
             valid=False,
             status='chain_tampering',
             failure_code='chain_tampering',
-            message=f'Work-record verification failed due to entry-chain tampering or corruption: {first_issue}',
+            message=f'Work-record verification failed due to tampering or corruption: {first_issue}',
             chain_valid=False,
             chain_status=verification.status,
             current_entry_count=verification.entry_count,
@@ -333,7 +333,7 @@ def verify_fingerprint_against_chain(
             status='unknown_or_other_record',
             failure_code='unknown_or_other_record',
             message=(
-                f'This Record fingerprint belongs to another or unknown work record '
+                f'This Record stamp (work record reference) belongs to another or unknown work record '
                 f'(tag {parsed_fp.record_tag}, expected {expected_tag}).'
             ),
             chain_valid=True,
@@ -353,13 +353,13 @@ def verify_fingerprint_against_chain(
     if parsed_fp.head_seq > verification.head_seq:
         if verification.head_seq == 0:
             msg = (
-                f'Record fingerprint names sequence #{parsed_fp.head_seq} ({parsed_fp.utc_time}), '
+                f'Record stamp names sequence #{parsed_fp.head_seq} ({parsed_fp.utc_time}), '
                 'but this work record currently has 0 entries (empty or deleted).'
             )
         else:
             msg = (
-                f'Record fingerprint names sequence #{parsed_fp.head_seq} ({parsed_fp.utc_time}), '
-                f'which is beyond the current head (sequence #{verification.head_seq}; the record may have been truncated or rebuilt).'
+                f'Record stamp names sequence #{parsed_fp.head_seq} ({parsed_fp.utc_time}), '
+                f'which is beyond the current record head (sequence #{verification.head_seq}; the record may have been truncated or rebuilt).'
             )
         return FingerprintVerificationResult(
             record_id=cleaned_record_id,
@@ -410,8 +410,8 @@ def verify_fingerprint_against_chain(
             status='hash_mismatch',
             failure_code='hash_mismatch',
             message=(
-                f'Hash mismatch at sequence #{parsed_fp.head_seq}: the entry hash in this record does not '
-                'match the Record fingerprint (the record was rebuilt or altered).'
+                f'Record mismatch at sequence #{parsed_fp.head_seq}: the entry in this record does not '
+                'match the Record stamp (the record was rebuilt or altered).'
             ),
             chain_valid=True,
             chain_status=verification.status,
@@ -433,15 +433,17 @@ def verify_fingerprint_against_chain(
     total_unit = 'entry' if verification.entry_count == 1 else 'entries'
     if added_since == 0:
         success_msg = (
-            f'Full current chain verified ({verification.entry_count} {total_unit}). '
-            f'Entry #{parsed_fp.head_seq} matches the exact fingerprinted prefix hash; '
-            '0 chained entries currently follow it.'
+            f'Full current work record verified ({verification.entry_count} {total_unit}). '
+            f"The record through entry #{parsed_fp.head_seq} matches the Record stamp's "
+            'verification code; 0 entries currently follow it '
+            '(the time of sharing still requires independent evidence).'
         )
     else:
         success_msg = (
-            f'Full current chain verified ({verification.entry_count} {total_unit}). '
-            f'Entry #{parsed_fp.head_seq} matches the exact fingerprinted prefix hash, '
-            f'with {added_since} chained {added_unit} currently following it.'
+            f'Full current work record verified ({verification.entry_count} {total_unit}). '
+            f"The record through entry #{parsed_fp.head_seq} matches the Record stamp's "
+            f'verification code, with {added_since} {added_unit} currently following it '
+            '(the time of sharing still requires independent evidence).'
         )
     return FingerprintVerificationResult(
         record_id=cleaned_record_id,

@@ -198,7 +198,7 @@ describe('PreSubmissionCheckSection', () => {
       />,
     );
 
-    expect(screen.getByRole('heading', { name: 'Pre-submission check' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Ready-to-submit check' })).toBeInTheDocument();
     expect(screen.getByText('Review recommended (soft gate)')).toBeInTheDocument();
     expect(
       screen.getByRole('heading', { name: 'Severity-ordered findings (4)' }),
@@ -218,7 +218,7 @@ describe('PreSubmissionCheckSection', () => {
     expect(toggle).not.toBeChecked();
 
     // Submitting without file/text validates client-side and calls announceError.
-    fireEvent.click(screen.getByRole('button', { name: 'Run pre-submission check' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Run ready-to-submit check' }));
     expect(runAction).not.toHaveBeenCalled();
     expect(announceError).toHaveBeenCalledWith(
       expect.stringMatching(/Choose a \.docx, \.md, or \.txt/i),
@@ -275,7 +275,7 @@ describe('PreSubmissionCheckSection', () => {
 
     const pasteBox = screen.getByLabelText(/Or paste Markdown \/ plain-text draft/i);
     fireEvent.change(pasteBox, { target: { value: '"Copper birds gather beside the river."' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Run pre-submission check' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Run ready-to-submit check' }));
 
     expect(runAction).toHaveBeenCalledWith(
       '/projects/project_1/work-record/pre-submission-check',
@@ -447,11 +447,11 @@ describe('PreSubmissionCheckSection', () => {
 
     expect(
       screen.getByText(
-        /This project is archived\. Restore it before running a new pre-submission check\./i,
+        /This project is archived\. Restore it before running a new ready-to-submit check\./i,
       ),
     ).toBeInTheDocument();
     expect(
-      screen.queryByRole('button', { name: 'Run pre-submission check' }),
+      screen.queryByRole('button', { name: 'Run ready-to-submit check' }),
     ).not.toBeInTheDocument();
   });
 
@@ -532,10 +532,10 @@ describe('PreSubmissionCheckSection', () => {
     fireEvent.change(screen.getByLabelText(/Or paste Markdown \/ plain-text draft/i), {
       target: { value: 'Pure author draft prose.' },
     });
-    fireEvent.click(screen.getByRole('button', { name: 'Run pre-submission check' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Run ready-to-submit check' }));
 
     const reportHeading = await screen.findByRole('heading', {
-      name: /Pre-submission report:/,
+      name: /Ready-to-submit report:/,
       level: 3,
     });
     expect(reportHeading).toHaveFocus();

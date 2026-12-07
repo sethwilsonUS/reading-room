@@ -978,6 +978,7 @@ def run(args):
 
 
 def main():
+    from . import work_record_cli
     from .agent_checkpoint import PolicyRefusalError, PolicyStateError
     from .ai_policy import PolicyConfigurationError
     from .assistant.keychain import KeychainError
@@ -1002,6 +1003,11 @@ def main():
     except (ValueError,OSError,LookupError,WorkRecordIntegrityError) as exc:
         print(json.dumps({'error':str(exc)},ensure_ascii=False) if as_json else 'Error: '+str(exc),file=sys.stderr); return 1
     if result is None: return 0
+    wr_action = (
+        work_record_cli.canonical_work_record_action(args.action)
+        if args.command == 'work-record'
+        else ''
+    )
     if as_json:
         print(json.dumps(result,ensure_ascii=False,indent=2))
     elif args.command=='quotation-check' and args.qc_action=='check':
@@ -1010,10 +1016,10 @@ def main():
     elif args.command=='scripture' and args.scripture_action=='passage':
         from .scripture_cli import format_passage_text
         print(format_passage_text(result))
-    elif args.command=='work-record' and args.action=='pre-submission-check':
+    elif args.command=='work-record' and wr_action=='pre-submission-check':
         from .work_record import format_pre_submission_text
         print(format_pre_submission_text(result))
-    elif args.command=='work-record' and args.action=='export' and 'content' in result:
+    elif args.command=='work-record' and wr_action=='export' and 'content' in result:
         sys.stdout.write(result['content'])
     elif args.command=='zotero':
         if args.action=='status':
@@ -1030,32 +1036,32 @@ def main():
             else:
                 print(json.dumps(result['items'],ensure_ascii=False,indent=2))
             for warning in result.get('warnings',[]):print('Review: '+str(warning),file=sys.stderr)
-    elif args.command=='work-record' and args.action=='fingerprint':
+    elif args.command=='work-record' and wr_action=='fingerprint':
         print(result['fingerprint'])
         print(f"Spoken summary: {result['spoken_summary']}")
-    elif args.command=='work-record' and args.action=='verify' and getattr(args,'against',None) is not None:
+    elif args.command=='work-record' and wr_action=='verify' and getattr(args,'against',None) is not None:
         print(result['message'])
         if result.get('spoken_summary'):
             print(f"Spoken summary: {result['spoken_summary']}")
-    elif args.command=='work-record' and args.action=='seal-submission':
+    elif args.command=='work-record' and wr_action=='seal-submission':
         print(result['message'])
         sub=result.get('submission') or {}
         if sub.get('has_submitted_file'):
-            print(f"Submitted file SHA-256: {sub.get('file_sha256')}")
+            print(f"Submitted file: {sub.get('raw_filename')} ({sub.get('byte_size', 0):,} bytes)")
         else:
             print('Submission mode: Submitted without an attached file (no_file_attached)')
-        print(f"Post-seal Record fingerprint (for LMS comment): {result['fingerprint']}")
+        print(f"Post-seal Record stamp (work record reference): {result['fingerprint']}")
         print(f"Spoken summary: {result['spoken_summary']}")
-    elif args.command=='work-record' and args.action=='export-bundle':
+    elif args.command=='work-record' and wr_action=='export-bundle':
         targets=[]
         if result.get('output_zip'):
             targets.append(f"zip {result['output_zip']} ({result.get('zip_bytes_written', 0):,} bytes)")
         if result.get('output_dir'):
             targets.append(f"directory {result['output_dir']} ({result.get('dir_bytes_written', 0):,} bytes)")
-        print(f"Exported submission bundle ({result.get('file_count', 0)} files) to {', '.join(targets)}")
+        print(f"Exported Record packet ({result.get('file_count', 0)} files) to {', '.join(targets)}")
         if result.get('active_redaction_count'):
-            print(f"Visible redactions applied: {result['active_redaction_count']} (hashes only)")
-    elif args.command=='work-record' and args.action=='verify-bundle':
+            print(f"Visible redactions applied: {result['active_redaction_count']} (redacted content withheld)")
+    elif args.command=='work-record' and wr_action=='verify-bundle':
         from .work_record import format_bundle_verification_text
         print(format_bundle_verification_text(result))
     elif args.command=='cite':
@@ -1101,7 +1107,7 @@ def main():
             print(summary)
         print('\n'.join(result['warnings']))
     else: print(json.dumps(result,ensure_ascii=False,indent=2))
-    if args.command=='work-record' and args.action in ('verify', 'verify-bundle') and not result.get('valid',False):
+    if args.command=='work-record' and wr_action in ('verify', 'verify-bundle') and not result.get('valid',False):
         return 1
     if args.command=='zotero' and args.action=='send' and not result.get('sent'):
         return 1

@@ -54,7 +54,7 @@ test('project work record defaults, manual AI entry, verification, exports, and 
   ).toBeUndefined();
 
   // 3. Verify hash chain from the UI and preserve focus.
-  const verifyBtn = page.getByRole('button', { name: 'Verify chain', exact: true });
+  const verifyBtn = page.getByRole('button', { name: 'Verify work record', exact: true });
   await verifyBtn.focus();
   await verifyBtn.click();
   await expect(page.getByRole('status').first()).toContainText(
@@ -76,7 +76,7 @@ test('project work record defaults, manual AI entry, verification, exports, and 
 
   // Print hides interactive controls while keeping work record summary and entries visible.
   await page.emulateMedia({ media: 'print' });
-  await expect(page.getByRole('button', { name: 'Verify chain', exact: true })).toBeHidden();
+  await expect(page.getByRole('button', { name: 'Verify work record', exact: true })).toBeHidden();
   await expect(page.locator('.work-record-entry').first()).toBeVisible();
   await page.emulateMedia({ media: 'screen' });
 
@@ -1071,15 +1071,15 @@ test('project record fingerprint: produce, spoken summary, one-action copy live 
   );
 
   await page.getByRole('link', { name: 'Confidential Essay Draft', exact: true }).click();
-  await expect(page.getByRole('heading', { name: 'Record fingerprint', level: 3 })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Record stamp', level: 3 })).toBeVisible();
 
-  // Produce a Record fingerprint with an optional note.
-  await page.getByLabel(/Sharing note/i).fill('Canvas comment, Paper 1 outline');
-  const produceBtn = page.getByRole('button', { name: 'Produce Record fingerprint', exact: true });
+  // Produce a Record stamp with an optional note.
+  await page.getByLabel(/Sharing note/i).fill('Paper 1 AI disclosure, Paper 1 outline');
+  const produceBtn = page.getByRole('button', { name: 'Produce Record stamp', exact: true });
   await produceBtn.focus();
   await produceBtn.click();
 
-  const fpInput = page.getByLabel('Latest Record fingerprint', { exact: true });
+  const fpInput = page.getByLabel('Latest work record reference (Record stamp)', { exact: true });
   await expect(fpInput).toBeVisible();
   const fpValue = await fpInput.inputValue();
   expect(fpValue).toMatch(
@@ -1090,28 +1090,30 @@ test('project record fingerprint: produce, spoken summary, one-action copy live 
   await expect(page.locator('#latest-record-fingerprint-spoken')).toContainText('Sequence 1,');
   await expect(produceBtn).toBeFocused();
 
-  // One keyboard action copies the fingerprint and announces "Fingerprint copied" in the live region.
-  const copyBtn = page.getByRole('button', { name: 'Copy fingerprint', exact: true });
+  // One keyboard action copies the work record reference and announces in the live region.
+  const copyBtn = page.getByRole('button', { name: 'Copy work record reference', exact: true });
   await copyBtn.focus();
   await page.keyboard.press('Enter');
-  await expect(page.getByRole('status').first()).toContainText('Fingerprint copied');
+  await expect(page.getByRole('status').first()).toContainText('Work record reference copied');
   const copiedText = await page.evaluate(() => navigator.clipboard.readText());
   expect(copiedText).toBe(fpValue);
 
-  // Append another entry, then verify against the earlier fingerprint.
+  // Append another entry, then verify against the earlier Record stamp.
   await page.getByLabel('Date of AI use', { exact: true }).fill('2026-12-06');
   await page.getByLabel('AI tool or platform', { exact: true }).fill('Synthetic Notes');
   await page.getByLabel('Description of AI assistance', { exact: true }).fill('Checked outline.');
   await page.getByRole('button', { name: 'Add Manual AI entry', exact: true }).click();
   await expect(page.getByRole('status').first()).toContainText('Added Manual AI entry');
 
-  await page.getByLabel('Verify against a Record fingerprint', { exact: true }).fill(fpValue);
-  const verifyBtn = page.getByRole('button', { name: 'Verify fingerprint', exact: true });
+  await page
+    .getByLabel('Verify against a Record stamp (work record reference)', { exact: true })
+    .fill(fpValue);
+  const verifyBtn = page.getByRole('button', { name: 'Verify Record stamp', exact: true });
   await verifyBtn.focus();
   await verifyBtn.click();
   await expect(
     page.getByRole('heading', {
-      name: 'Fingerprint verified — matching prefix intact',
+      name: 'Record stamp verified — matching entries intact',
       level: 4,
     }),
   ).toBeVisible();
@@ -1120,17 +1122,22 @@ test('project record fingerprint: produce, spoken summary, one-action copy live 
   await expect(verifyBtn).toBeFocused();
 
   // Editing the verification input hides the stale verification result.
-  const verifyField = page.getByLabel('Verify against a Record fingerprint', { exact: true });
+  const verifyField = page.getByLabel('Verify against a Record stamp (work record reference)', {
+    exact: true,
+  });
   await verifyField.fill('');
   await expect(page.locator('.work-record-fingerprint-result')).toHaveCount(0);
 
-  // Malformed fingerprint reports typed failure message in text and role="alert".
+  // Malformed Record stamp reports typed failure message in text and role="alert".
   await verifyField.fill('not-a-fingerprint');
   await verifyBtn.click();
   await expect(
-    page.getByRole('heading', { name: 'Verification failed — Malformed fingerprint', level: 4 }),
+    page.getByRole('heading', {
+      name: 'Verification failed — Malformed work record reference',
+      level: 4,
+    }),
   ).toBeVisible();
-  await expect(page.getByRole('alert').first()).toContainText('Malformed Record fingerprint');
+  await expect(page.getByRole('alert').first()).toContainText('Malformed work record reference');
 
   // Check axe across all three themes and 320px / 200% reflow.
   for (const theme of ['paper', 'dark', 'high-contrast'] as const) {

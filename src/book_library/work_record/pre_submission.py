@@ -841,7 +841,7 @@ def build_pre_submission_report(
 
     disc_word = 'discrepancy' if open_quotation_discrepancies == 1 else 'discrepancies'
     spoken_parts: list[str] = [
-        f'Pre-submission check for {draft_info["filename"]}: {"Ready" if ready else "Review recommended"} (soft gate; never blocks submission).',
+        f'Ready-to-submit check for {draft_info["filename"]}: {"Ready" if ready else "Review recommended"} (soft gate; never blocks submission).',
         f'Quotations: {total_quotations} checked, {open_quotation_discrepancies} open {disc_word}.',
     ]
     if proofread_summaries:
@@ -960,7 +960,7 @@ def format_pre_submission_text(report: dict[str, Any]) -> str:
     disclosure = report.get('disclosure_draft') if isinstance(report.get('disclosure_draft'), dict) else {}
 
     lines: list[str] = [
-        f"Pre-submission check: {report.get('project_title', report.get('project_id', 'Project'))} — {draft.get('filename', 'Draft')}",
+        f"Ready-to-submit check: {report.get('project_title', report.get('project_id', 'Project'))} — {draft.get('filename', 'Draft')}",
         str(report.get('soft_gate_notice') or ''),
         (
             f"Summary: {counts.get('blocking_count', 0)} blocking, "

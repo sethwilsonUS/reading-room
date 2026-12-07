@@ -119,7 +119,7 @@ test('pre-submission check flow, remediation to ready, assistive-tech persistenc
 
   const preSubSection = page.locator('.pre-submission-section');
   await expect(
-    preSubSection.getByRole('heading', { name: 'Pre-submission check', level: 2 }),
+    preSubSection.getByRole('heading', { name: 'Ready-to-submit check', level: 2 }),
   ).toBeVisible();
 
   // Assistive technology toggle starts OFF by default.
@@ -138,7 +138,7 @@ test('pre-submission check flow, remediation to ready, assistive-tech persistenc
       ].join('\n\n'),
     );
   await preSubSection
-    .getByRole('button', { name: 'Run pre-submission check', exact: true })
+    .getByRole('button', { name: 'Run ready-to-submit check', exact: true })
     .click();
 
   await expect(
@@ -148,7 +148,7 @@ test('pre-submission check flow, remediation to ready, assistive-tech persistenc
 
   // Focus lands on the report heading for keyboard/screen-reader continuity.
   await expect(
-    preSubSection.getByRole('heading', { name: /Pre-submission report:/, level: 3 }),
+    preSubSection.getByRole('heading', { name: /Ready-to-submit report:/, level: 3 }),
   ).toBeFocused();
 
   // Verify Work record export remains completely unblocked despite Review recommended (soft gate).
@@ -189,12 +189,12 @@ test('pre-submission check flow, remediation to ready, assistive-tech persistenc
   });
   await page
     .locator('.pre-submission-section')
-    .getByRole('button', { name: 'Run pre-submission check', exact: true })
+    .getByRole('button', { name: 'Run ready-to-submit check', exact: true })
     .click();
 
   const preSubAfterDocx = page.locator('.pre-submission-section');
   await expect(
-    preSubAfterDocx.getByRole('heading', { name: 'Pre-submission report: paper.docx', level: 3 }),
+    preSubAfterDocx.getByRole('heading', { name: 'Ready-to-submit report: paper.docx', level: 3 }),
   ).toBeVisible();
   await preSubAfterDocx
     .getByRole('button', { name: 'Acknowledge with reason', exact: true })

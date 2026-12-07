@@ -196,6 +196,7 @@ test('returning from a reading unit restores the originating contents link', asy
 test('selection exposes a quotation receipt and resolves deterministically in the UI', async ({
   page,
   request,
+  baseURL,
 }) => {
   const initial = await source(request);
   const readingRes = await request.get(`/api/units/${initial.node.unit_id}`);
@@ -208,9 +209,10 @@ test('selection exposes a quotation receipt and resolves deterministically in th
   );
   expect(block).toBeDefined();
   const bootstrap = (await (await request.get('/api/ui/bootstrap')).json()) as { csrf: string };
+  const origin = new URL(baseURL ?? 'http://127.0.0.1:18767').origin;
   const createRes = await request.post('/api/selections', {
     headers: {
-      Origin: 'http://127.0.0.1:18767',
+      Origin: origin,
       'X-CSRF-Token': bootstrap.csrf,
       'Content-Type': 'application/json',
     },
@@ -233,6 +235,8 @@ test('selection exposes a quotation receipt and resolves deterministically in th
   await page.goto(`/selections/${created.id}`);
   await expect(page.getByRole('heading', { level: 2, name: 'Quotation receipt' })).toBeVisible();
   await expect(page.getByText(created.receipt_id)).toBeVisible();
+  await expect(page.getByText(created.quotation_sha256)).not.toBeVisible();
+  await page.locator('details.technical-details > summary').first().click();
   await expect(page.getByText(created.quotation_sha256)).toBeVisible();
 
   await page.getByRole('link', { name: 'Verify or resolve a quotation receipt' }).click();

@@ -462,7 +462,7 @@ def test_five_section_report_docx_body_footnotes_proofreading_notes_and_remediat
 
     # Listenable text format works cleanly and never mentions MCP.
     spoken = format_pre_submission_text(report)
-    assert 'Pre-submission check' in spoken
+    assert 'Ready-to-submit check' in spoken
     assert 'MCP' not in spoken
     assert 'Agent CLI' in spoken
 
@@ -847,7 +847,7 @@ def test_cli_agent_cli_and_web_api_parity_and_csrf_guards(
 
     # Work-record HTML export escapes draft filenames/text safely.
     exported_html = lib.export_work_record(pid, fmt='html')['content']
-    assert 'Pre-submission check' in exported_html
+    assert 'Ready-to-submit check' in exported_html
     assert '<script>alert(1)</script>' not in exported_html
 
 

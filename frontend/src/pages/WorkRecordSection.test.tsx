@@ -262,7 +262,7 @@ describe('Project work record UI controls', () => {
       ),
     );
 
-    fireEvent.click(screen.getByRole('button', { name: 'Verify chain' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Verify work record' }));
     await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('verification failed'));
     expect(screen.getByText('Integrity warning — tampering detected')).toBeInTheDocument();
     expect(screen.getByText('content_hash_mismatch')).toBeInTheDocument();
@@ -1171,7 +1171,7 @@ describe('Project work record UI controls', () => {
         name: `Unlink from project (Shared Research Chat (${idTwo}))`,
       }),
     ).toBeInTheDocument();
-    expect(screen.getAllByText('Not recorded')).toHaveLength(2);
+    expect(screen.getAllByText('Not recorded')).toHaveLength(1);
   });
 
   it('hides conversation unlink, import, and link-existing forms when tampered or verification is unavailable', () => {
@@ -1225,7 +1225,9 @@ describe('Project work record UI controls', () => {
       () => Response.json(tamperedPage),
     );
     expect(
-      screen.getByText(/Conversation linking and unlinking are disabled while hash-chain/i),
+      screen.getByText(
+        /Conversation linking and unlinking are disabled while work-record integrity/i,
+      ),
     ).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /Unlink from project/i })).not.toBeInTheDocument();
     expect(
@@ -1853,8 +1855,8 @@ describe('Project work record UI controls', () => {
       </QueryClientProvider>,
     );
 
-    // Click Verify chain twice with identical message: status clears before restoring!
-    const verifyBtn = screen.getByRole('button', { name: 'Verify chain' });
+    // Click Verify work record twice with identical message: status clears before restoring!
+    const verifyBtn = screen.getByRole('button', { name: 'Verify work record' });
     fireEvent.click(verifyBtn);
     await waitFor(() =>
       expect(screen.getByRole('status')).toHaveTextContent(
@@ -2379,7 +2381,7 @@ describe('Project work record UI controls', () => {
     expect(screen.queryByRole('button', { name: /Remove redaction/i })).not.toBeInTheDocument();
     expect(
       screen.getByText(
-        'New redactions cannot be appended while hash-chain verification is failing.',
+        'New redactions cannot be appended while work-record integrity verification is failing.',
       ),
     ).toBeInTheDocument();
   });
@@ -2803,53 +2805,59 @@ describe('Project work record UI controls', () => {
       },
     );
 
-    // Produce fingerprint with note.
+    // Produce Record stamp with note.
     const noteInput = await screen.findByLabelText(/Sharing note/i);
-    expect(screen.getByText(/excluded from the copied fingerprint/i)).toBeInTheDocument();
-    fireEvent.change(noteInput, { target: { value: 'Canvas comment, Paper 1 outline' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Produce Record fingerprint' }));
+    expect(screen.getByText(/excluded from the copied work record reference/i)).toBeInTheDocument();
+    fireEvent.change(noteInput, { target: { value: 'Paper 1 AI disclosure, Paper 1 outline' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Produce Record stamp' }));
 
     await waitFor(() =>
-      expect(screen.getByLabelText('Latest Record fingerprint')).toHaveValue(sampleFp),
+      expect(screen.getByLabelText('Latest work record reference (Record stamp)')).toHaveValue(
+        sampleFp,
+      ),
     );
     expect(document.getElementById('latest-record-fingerprint-spoken')).toHaveTextContent(spoken);
     expect(requests.some((r) => r.path.endsWith('/work-record/fingerprint'))).toBe(true);
 
     // Concurrent latest_fingerprint never overrides the request's produced_fingerprint.
-    fireEvent.click(screen.getByRole('button', { name: 'Produce Record fingerprint' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Produce Record stamp' }));
     await waitFor(() =>
       expect(
-        screen.getByText(/Showing the fingerprint produced by this request/i),
+        screen.getByText(/Showing the Record stamp produced by this request/i),
       ).toBeInTheDocument(),
     );
-    expect(screen.getByLabelText('Latest Record fingerprint')).toHaveValue(sampleFp);
+    expect(screen.getByLabelText('Latest work record reference (Record stamp)')).toHaveValue(
+      sampleFp,
+    );
 
     // One-action keyboard/click copy announces in permanently mounted status live region.
-    fireEvent.click(screen.getByRole('button', { name: 'Copy fingerprint' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Copy work record reference' }));
     await waitFor(() => expect(writeTextMock).toHaveBeenCalledWith(sampleFp));
     await waitFor(() =>
-      expect(screen.getByRole('status')).toHaveTextContent('Fingerprint copied.'),
+      expect(screen.getByRole('status')).toHaveTextContent('Work record reference copied.'),
     );
 
     // Clipboard failure falls back to selecting the read-only input without falsely claiming copied.
     writeTextMock.mockRejectedValueOnce(new Error('Clipboard blocked'));
-    fireEvent.click(screen.getByRole('button', { name: 'Copy fingerprint' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Copy work record reference' }));
     await waitFor(() =>
       expect(screen.getByRole('status')).toHaveTextContent(
-        'Fingerprint selected. Press Command+C or Control+C to copy it.',
+        'Work record reference selected. Press Command+C or Control+C to copy it.',
       ),
     );
 
-    // Verify matching fingerprint reports intact prefix and shows the checked fingerprint.
-    const verifyInput = screen.getByLabelText('Verify against a Record fingerprint');
+    // Verify matching Record stamp reports intact entries and shows the checked reference.
+    const verifyInput = screen.getByLabelText(
+      'Verify against a Record stamp (work record reference)',
+    );
     fireEvent.change(verifyInput, {
       target: { value: sampleFp },
     });
-    fireEvent.click(screen.getByRole('button', { name: 'Verify fingerprint' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Verify Record stamp' }));
     await waitFor(() =>
       expect(
         screen.getByRole('heading', {
-          name: 'Fingerprint verified — matching prefix intact',
+          name: 'Record stamp verified — matching entries intact',
         }),
       ).toBeInTheDocument(),
     );
@@ -2858,7 +2866,7 @@ describe('Project work record UI controls', () => {
 
     // A failed retry (e.g. HTTP 500 without a replacement page) never restores the stale verified verdict.
     failVerifyRetry = true;
-    fireEvent.click(screen.getByRole('button', { name: 'Verify fingerprint' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Verify Record stamp' }));
     await waitFor(() =>
       expect(screen.getByRole('alert')).toHaveTextContent('Local server verification failure.'),
     );
@@ -2866,11 +2874,11 @@ describe('Project work record UI controls', () => {
     failVerifyRetry = false;
 
     // Re-verifying works cleanly, and editing/clearing the input clears the verdict panel permanently.
-    fireEvent.click(screen.getByRole('button', { name: 'Verify fingerprint' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Verify Record stamp' }));
     await waitFor(() =>
       expect(
         screen.getByRole('heading', {
-          name: 'Fingerprint verified — matching prefix intact',
+          name: 'Record stamp verified — matching entries intact',
         }),
       ).toBeInTheDocument(),
     );
@@ -2879,15 +2887,15 @@ describe('Project work record UI controls', () => {
     fireEvent.change(verifyInput, { target: { value: sampleFp } });
     expect(document.querySelector('.work-record-fingerprint-result')).toBeNull();
 
-    // Verify mismatched fingerprint renders typed failure heading & alert.
+    // Verify mismatched Record stamp renders typed failure heading & alert.
     fireEvent.change(verifyInput, {
       target: { value: mismatchedFp },
     });
-    fireEvent.click(screen.getByRole('button', { name: 'Verify fingerprint' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Verify Record stamp' }));
     await waitFor(() =>
       expect(
         screen.getByRole('heading', {
-          name: 'Verification failed — Hash mismatch (rebuilt or altered)',
+          name: 'Verification failed — Record mismatch (rebuilt or altered)',
         }),
       ).toBeInTheDocument(),
     );
