@@ -642,6 +642,10 @@ class OpenAIAdapter:
             payload['text'] = {'format': fmt}
         return payload
 
+    def validate_request(self, request: CompletionRequest) -> None:
+        """Validate locally that ``request`` can be serialized for OpenAI without network calls."""
+        self._build_responses_payload(request)
+
     def complete(
         self,
         request: CompletionRequest,

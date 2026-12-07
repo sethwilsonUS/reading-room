@@ -4993,6 +4993,84 @@
   .ai-test-result-ok {
     border-left: 5px solid var(--teal);
   }
+  .ai-meter-card {
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+    padding: 1rem;
+    margin-top: 0.75rem;
+    border: 1.5px solid var(--control-border);
+    border-radius: 3px;
+    background: var(--paper-light);
+    min-width: 0;
+  }
+  .ai-meter-summary {
+    margin: 0;
+    font-size: 1.1rem;
+  }
+  .ai-meter-meta {
+    margin: 0;
+  }
+  .ai-meter-progress {
+    width: 100%;
+    height: 0.9rem;
+    appearance: none;
+    border: 1.5px solid var(--control-border);
+    border-radius: 3px;
+    background: var(--paper);
+    overflow: hidden;
+  }
+  .ai-meter-progress::-webkit-progress-bar {
+    background: var(--paper);
+  }
+  .ai-meter-progress::-webkit-progress-value {
+    background: var(--teal);
+  }
+  .ai-meter-progress::-moz-progress-bar {
+    background: var(--teal);
+  }
+  .ai-meter-progress-warning_80::-webkit-progress-value {
+    background: var(--focus);
+  }
+  .ai-meter-progress-warning_80::-moz-progress-bar {
+    background: var(--focus);
+  }
+  .ai-meter-progress-limit_100::-webkit-progress-value {
+    background: var(--binding);
+  }
+  .ai-meter-progress-limit_100::-moz-progress-bar {
+    background: var(--binding);
+  }
+  .ai-meter-warning,
+  .ai-meter-paused,
+  .ai-careful-cost-callout {
+    margin: 0;
+  }
+  .ai-careful-cost-callout {
+    border-left: 5px solid var(--focus);
+  }
+  .ai-budget-edit,
+  .ai-raise-custom {
+    margin-top: 0.5rem;
+  }
+  .ai-raise-history {
+    padding-top: 0.5rem;
+    border-top: 1px solid var(--soft-line);
+  }
+  .ai-raise-history h3 {
+    font-size: 1rem;
+    margin-bottom: 0.4rem;
+  }
+  .ai-raise-list {
+    margin: 0;
+    padding-left: 1.25rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+  }
+  .ai-step-cap-field {
+    max-width: 24rem;
+  }
   @media (max-width: 600px) {
     .ai-provider-group,
     .ai-price-grid {
@@ -5001,7 +5079,8 @@
     .ai-level-card,
     .ai-fieldset,
     .ai-advanced-disclosure,
-    button.ai-provider-btn {
+    button.ai-provider-btn,
+    .ai-meter-card {
       padding: 0.75rem;
     }
   }
@@ -5009,9 +5088,13 @@
     :root[data-theme='high-contrast'] .ai-level-card,
     :root[data-theme='high-contrast'] .ai-fieldset,
     :root[data-theme='high-contrast'] .ai-advanced-disclosure,
-    :root[data-theme='high-contrast'] button.ai-provider-btn {
+    :root[data-theme='high-contrast'] button.ai-provider-btn,
+    :root[data-theme='high-contrast'] .ai-meter-card {
       border: 2px solid var(--control-border);
       box-shadow: none;
+    }
+    :root[data-theme='high-contrast'] .ai-meter-progress {
+      border: 2px solid var(--control-border);
     }
     :root[data-theme='high-contrast'] .ai-level-card:has(input:checked),
     :root[data-theme='high-contrast'] button.ai-provider-btn.ai-provider-btn-active {
@@ -5022,8 +5105,18 @@
     .ai-level-card,
     .ai-fieldset,
     .ai-advanced-disclosure,
-    button.ai-provider-btn {
+    button.ai-provider-btn,
+    .ai-meter-card {
       border: 2px solid ButtonText;
+    }
+    .ai-meter-progress {
+      border: 2px solid ButtonText;
+    }
+    .ai-meter-progress::-webkit-progress-value {
+      background: Highlight;
+    }
+    .ai-meter-progress::-moz-progress-bar {
+      background: Highlight;
     }
     .ai-level-card:has(input:checked),
     button.ai-provider-btn.ai-provider-btn-active {
@@ -5033,7 +5126,9 @@
   @media print {
     .ai-provider-picker,
     .ai-settings-form,
-    .ai-button-row {
+    .ai-button-row,
+    .ai-raise-custom,
+    .ai-budget-edit {
       display: none !important;
     }
     .ai-provider-group,
@@ -5042,7 +5137,8 @@
     }
     .ai-level-card,
     .ai-fieldset,
-    .ai-advanced-disclosure {
+    .ai-advanced-disclosure,
+    .ai-meter-card {
       background: #ffffff;
       color: #000000;
       border: 1.5px solid #000000;

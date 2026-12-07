@@ -1,22 +1,36 @@
-"""Local-only web routes for the optional in-app AI assistant setup screen.
+"""Local-only web routes for the optional in-app AI assistant setup, budget, and meter.
 
 Security invariants:
-- GET /settings/ai is strictly read-only: it never runs Test connection, never
-  sends network requests, and never mutates Keychain or config.json.
-- Every state-changing or network-capable route is POST and goes through the
-  shared localhost Host, Origin/Referer, body-size, and CSRF checks.
+- GET /settings/ai and GET /api/assistant/meter are strictly read-only: they
+  never run Test connection, never send network requests, and never mutate
+  Keychain, config.json, or assistant-costs.jsonl.
+- Every state-changing, budget-raising, or network-capable route is POST and
+  goes through the shared localhost Host, Origin/Referer, body-size, and CSRF
+  checks.
 - API keys are never returned in responses, error messages, or logs. Responses
   return only key presence, active source, and last four characters.
 """
 from __future__ import annotations
 
+from copy import deepcopy
+from decimal import Decimal
 from typing import Any
 
 from fastapi import HTTPException, Request
 from starlette.concurrency import run_in_threadpool
 
+from .assistant.budget import (
+    DEFAULT_RAISE_USD,
+    AssistantBudgetConflictError,
+    accept_assistant_budget,
+    assistant_budget_meter,
+    configure_tool_step_cap,
+    format_usd_limit,
+    raise_assistant_monthly_limit,
+)
 from .assistant.catalog import get_provider_info
 from .assistant.keychain import KeychainError, key_last_four, resolve_provider_credential
+from .assistant.provider import AssistantBudgetRequiredError
 from .assistant.settings import (
     _resolve_keychain,
     assistant_settings_view,
@@ -27,14 +41,25 @@ from .assistant.settings import (
     set_assistant_enabled,
     test_assistant_connection,
 )
+from .assistant.step_cap import parse_tool_step_cap_text
+from .ui_models import (
+    AssistantBudgetMeter,
+    AssistantBudgetRaiseResponse,
+    UiAction,
+    UiError,
+)
 
 ASSISTANT_KEY_ROUTES = frozenset({'ui_ai_save_key', 'ui_ai_delete_key'})
+ASSISTANT_CONFLICT_ROUTES = frozenset({'ui_ai_raise_budget'})
 ASSISTANT_POST_ROUTES = frozenset({
     'ui_ai_save_key',
     'ui_ai_delete_key',
     'ui_ai_update_consent',
     'ui_ai_update_model',
     'ui_ai_test_connection',
+    'ui_ai_update_budget',
+    'ui_ai_raise_budget',
+    'ui_ai_update_step_cap',
 })
 
 
@@ -57,10 +82,44 @@ _HTML_KEY_POST_RESPONSES: dict[int | str, dict[str, Any]] = {
     **_HTML_POST_RESPONSES,
     503: {'content': {'text/html': {'schema': {'type': 'string'}}}, 'description': 'macOS Keychain unavailable or locked'},
 }
+_HTML_RAISE_POST_RESPONSES: dict[int | str, dict[str, Any]] = {
+    **_HTML_POST_RESPONSES,
+    409: {
+        'content': {'text/html': {'schema': {'type': 'string'}}},
+        'description': 'Assistant budget must be accepted first or the displayed month/limit is out of date',
+    },
+}
+_API_METER_RESPONSES: dict[int | str, dict[str, Any]] = {
+    400: {'model': UiError, 'description': 'Assistant budget configuration or cost ledger is invalid'},
+}
+_API_RAISE_RESPONSES: dict[int | str, dict[str, Any]] = {
+    400: {'model': UiError, 'description': 'Invalid budget raise request'},
+    403: {'model': UiError, 'description': 'CSRF or origin check failed'},
+    409: {
+        'model': UiError,
+        'description': 'Assistant budget must be accepted first or the displayed month/limit is out of date',
+    },
+    413: {'model': UiError, 'description': 'Request body too large'},
+    415: {'model': UiError, 'description': 'Unsupported request content type'},
+}
+_API_ACTION_OPENAPI: dict[str, Any] = {
+    'requestBody': {
+        'required': True,
+        'content': {
+            'application/json': {'schema': UiAction.model_json_schema()},
+            'application/x-www-form-urlencoded': {
+                'schema': {
+                    'type': 'object',
+                    'additionalProperties': {'type': 'string'},
+                }
+            },
+        },
+    }
+}
 
 
 def register_assistant_routes(app: Any, library: Any, page: Any, form: Any) -> None:
-    """Register AI assistant settings GET/POST routes before install_ui_routes."""
+    """Register AI assistant settings, budget, and meter GET/POST routes before install_ui_routes."""
 
     def render_page(
         request: Request,
@@ -89,7 +148,60 @@ def register_assistant_routes(app: Any, library: Any, page: Any, form: Any) -> N
             raise HTTPException(400, str(exc)) from None
         return render_page(request, view)
 
-    @app.post('/settings/ai/key', name='ai_save_key', responses=_HTML_KEY_POST_RESPONSES)
+    @app.get(
+        '/api/assistant/meter',
+        name='api_assistant_meter',
+        response_model=AssistantBudgetMeter,
+        responses=deepcopy(_API_METER_RESPONSES),
+    )
+    async def api_assistant_meter() -> dict[str, Any]:
+        """Read-only on-demand plain-language meter for the separate assistant monthly budget."""
+        try:
+            return await run_in_threadpool(assistant_budget_meter, library)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+
+    @app.post(
+        '/api/assistant/budget/raise',
+        name='api_assistant_budget_raise',
+        response_model=AssistantBudgetRaiseResponse,
+        openapi_extra=deepcopy(_API_ACTION_OPENAPI),
+        responses=deepcopy(_API_RAISE_RESPONSES),
+    )
+    async def api_assistant_budget_raise(request: Request) -> dict[str, Any]:
+        """Explicitly record a timestamped increase to this month's assistant budget."""
+        data = await form(request)
+        amount_value: Any = data['amount_usd'].strip() if 'amount_usd' in data else DEFAULT_RAISE_USD
+        reason = data.get('reason', '').strip() or "Explicit user increase of this month's AI assistant limit"
+        req_id = data.get('request_id', '').strip() or None
+        expected_period = data.get('expected_period', '').strip() or None
+        expected_limit = data.get('expected_limit_usd', '').strip() or None
+        try:
+            record, meter = await run_in_threadpool(
+                raise_assistant_monthly_limit,
+                library,
+                amount_usd=amount_value,
+                reason=reason,
+                request_id=req_id,
+                expected_period=expected_period,
+                expected_limit_usd=expected_limit,
+            )
+        except (AssistantBudgetRequiredError, AssistantBudgetConflictError) as exc:
+            raise HTTPException(409, str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        notice = (
+            f"Raised this month's AI assistant limit by {format_usd_limit(Decimal(record.amount_usd))} "
+            f"to {format_usd_limit(Decimal(record.new_limit_usd))}."
+        )
+        return {
+            'ok': True,
+            'message': notice,
+            'raise_record': record.to_dict(),
+            'meter': meter,
+        }
+
+    @app.post('/settings/ai/key', name='ai_save_key', responses=deepcopy(_HTML_KEY_POST_RESPONSES))
     async def ai_save_key(request: Request) -> Any:
         data = await form(request)
         provider = data.get('provider', '').strip()
@@ -128,7 +240,7 @@ def register_assistant_routes(app: Any, library: Any, page: Any, form: Any) -> N
             )
         return render_page(request, view, message=notice)
 
-    @app.post('/settings/ai/key/delete', name='ai_delete_key', responses=_HTML_KEY_POST_RESPONSES)
+    @app.post('/settings/ai/key/delete', name='ai_delete_key', responses=deepcopy(_HTML_KEY_POST_RESPONSES))
     async def ai_delete_key(request: Request) -> Any:
         data = await form(request)
         provider = data.get('provider', '').strip()
@@ -168,7 +280,7 @@ def register_assistant_routes(app: Any, library: Any, page: Any, form: Any) -> N
             notice = f'Removed the {provider_name} API key from macOS Keychain. No API key is currently active.'
         return render_page(request, view, message=notice)
 
-    @app.post('/settings/ai/consent', name='ai_update_consent', responses=_HTML_POST_RESPONSES)
+    @app.post('/settings/ai/consent', name='ai_update_consent', responses=deepcopy(_HTML_POST_RESPONSES))
     async def ai_update_consent(request: Request) -> Any:
         data = await form(request)
         raw_enabled = data.get('enabled', '').strip().lower()
@@ -208,7 +320,86 @@ def register_assistant_routes(app: Any, library: Any, page: Any, form: Any) -> N
         )
         return render_page(request, view, message=notice)
 
-    @app.post('/settings/ai/model', name='ai_update_model', responses=_HTML_POST_RESPONSES)
+    @app.post('/settings/ai/budget', name='ai_update_budget', responses=deepcopy(_HTML_POST_RESPONSES))
+    async def ai_update_budget(request: Request) -> Any:
+        data = await form(request)
+        monthly_arg: Any = data['monthly_usd'].strip() if 'monthly_usd' in data else None
+        raw_tz = data.get('timezone', '').strip() or None
+        raw_cap = data.get('tool_step_cap', '').strip()
+        evidence = data.get('approval_evidence', '').strip() or (
+            'Explicitly accepted AI assistant monthly budget in Reading Room settings'
+        )
+        parsed_cap: int | None = None
+        if 'tool_step_cap' in data and raw_cap:
+            try:
+                parsed_cap = parse_tool_step_cap_text(raw_cap)
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from None
+        try:
+            meter = await run_in_threadpool(
+                accept_assistant_budget,
+                library,
+                monthly_usd=monthly_arg,
+                timezone=raw_tz,
+                approval_evidence=evidence,
+                tool_step_cap=parsed_cap,
+            )
+            view = await run_in_threadpool(assistant_settings_view, library)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        notice = (
+            f"Saved AI assistant monthly budget: {format_usd_limit(Decimal(meter['base_monthly_usd']))} "
+            f"per month ({meter['timezone']})."
+        )
+        return render_page(request, view, message=notice)
+
+    @app.post('/settings/ai/budget/raise', name='ai_raise_budget', responses=deepcopy(_HTML_RAISE_POST_RESPONSES))
+    async def ai_raise_budget(request: Request) -> Any:
+        data = await form(request)
+        amount_value: Any = data['amount_usd'].strip() if 'amount_usd' in data else DEFAULT_RAISE_USD
+        reason = data.get('reason', '').strip() or "Explicit user increase of this month's AI assistant limit"
+        req_id = data.get('request_id', '').strip() or None
+        expected_period = data.get('expected_period', '').strip() or None
+        expected_limit = data.get('expected_limit_usd', '').strip() or None
+        try:
+            record, _meter = await run_in_threadpool(
+                raise_assistant_monthly_limit,
+                library,
+                amount_usd=amount_value,
+                reason=reason,
+                request_id=req_id,
+                expected_period=expected_period,
+                expected_limit_usd=expected_limit,
+            )
+            view = await run_in_threadpool(assistant_settings_view, library)
+        except (AssistantBudgetRequiredError, AssistantBudgetConflictError) as exc:
+            raise HTTPException(409, str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        notice = (
+            f"Raised this month's AI assistant limit by {format_usd_limit(Decimal(record.amount_usd))} "
+            f"to {format_usd_limit(Decimal(record.new_limit_usd))}."
+        )
+        return render_page(request, view, message=notice)
+
+    @app.post('/settings/ai/step-cap', name='ai_update_step_cap', responses=deepcopy(_HTML_POST_RESPONSES))
+    async def ai_update_step_cap(request: Request) -> Any:
+        data = await form(request)
+        raw_cap = data.get('tool_step_cap', '').strip()
+        try:
+            parsed_cap = parse_tool_step_cap_text(raw_cap)
+            await run_in_threadpool(configure_tool_step_cap, library, parsed_cap)
+            view = await run_in_threadpool(assistant_settings_view, library)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        step_word = 'step' if parsed_cap == 1 else 'steps'
+        notice = (
+            f'Saved tool-step cap: {parsed_cap} {step_word} per question. '
+            'The assistant will stop and ask before continuing beyond that limit.'
+        )
+        return render_page(request, view, message=notice)
+
+    @app.post('/settings/ai/model', name='ai_update_model', responses=deepcopy(_HTML_POST_RESPONSES))
     async def ai_update_model(request: Request) -> Any:
         data = await form(request)
         provider = data.get('provider', '').strip() or None
@@ -260,7 +451,7 @@ def register_assistant_routes(app: Any, library: Any, page: Any, form: Any) -> N
             notice = f'Saved default level: {active["level_label"]} ({active["display_name"]}).'
         return render_page(request, view, message=notice)
 
-    @app.post('/settings/ai/test', name='ai_test_connection', responses=_HTML_POST_RESPONSES)
+    @app.post('/settings/ai/test', name='ai_test_connection', responses=deepcopy(_HTML_POST_RESPONSES))
     async def ai_test_connection(request: Request) -> Any:
         await form(request)
         try:

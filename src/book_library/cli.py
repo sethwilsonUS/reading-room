@@ -981,7 +981,9 @@ def main():
     from . import work_record_cli
     from .agent_checkpoint import PolicyRefusalError, PolicyStateError
     from .ai_policy import PolicyConfigurationError
+    from .assistant.budget import AssistantBudgetConflictError, AssistantBudgetExceededError
     from .assistant.keychain import KeychainError
+    from .assistant.provider import AssistantBudgetRequiredError
     from .disk_guard import InsufficientDiskSpace
     from .work_record import WorkRecordIntegrityError
     args=parser().parse_args()
@@ -998,6 +1000,12 @@ def main():
         print(json.dumps(payload,ensure_ascii=False) if as_json else 'Error: '+str(exc),file=sys.stderr); return 1
     except InsufficientDiskSpace as exc:
         print(json.dumps({'error':str(exc),'code':'insufficient_disk_space','disk':exc.details},ensure_ascii=False) if as_json else 'Error: '+str(exc),file=sys.stderr); return 1
+    except AssistantBudgetExceededError as exc:
+        print(json.dumps(exc.to_error_payload(),ensure_ascii=False) if as_json else 'Error: '+str(exc),file=sys.stderr); return 1
+    except AssistantBudgetConflictError as exc:
+        print(json.dumps(exc.to_error_payload(),ensure_ascii=False) if as_json else 'Error: '+str(exc),file=sys.stderr); return 1
+    except AssistantBudgetRequiredError as exc:
+        print(json.dumps({'error':str(exc),'code':exc.code},ensure_ascii=False) if as_json else 'Error: '+str(exc),file=sys.stderr); return 1
     except KeychainError as exc:
         print(json.dumps({'error':str(exc),'code':'keychain_error'},ensure_ascii=False) if as_json else 'Error: '+str(exc),file=sys.stderr); return 1
     except (ValueError,OSError,LookupError,WorkRecordIntegrityError) as exc:
@@ -1010,6 +1018,10 @@ def main():
     )
     if as_json:
         print(json.dumps(result,ensure_ascii=False,indent=2))
+    elif args.command=='assistant' and args.action=='meter' and isinstance(result,dict) and 'summary_text' in result:
+        print(result['summary_text'])
+        if result.get('paused_reason'):
+            print(result['paused_reason'])
     elif args.command=='quotation-check' and args.qc_action=='check':
         from .quotation_check_cli import format_report_text
         print(format_report_text(result))

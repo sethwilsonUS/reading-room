@@ -18,7 +18,11 @@ from fastapi.routing import APIRoute
 from fastapi.staticfiles import StaticFiles
 from pydantic import TypeAdapter, ValidationError
 
-from .assistant_web import ASSISTANT_KEY_ROUTES, ASSISTANT_POST_ROUTES
+from .assistant_web import (
+    ASSISTANT_CONFLICT_ROUTES,
+    ASSISTANT_KEY_ROUTES,
+    ASSISTANT_POST_ROUTES,
+)
 from .ui_models import (
     BookPage,
     EvaluationPage,
@@ -294,7 +298,10 @@ def install_ui_routes(app: FastAPI, bundle_dir: Path) -> None:
                 responses.pop(409, None)
             elif name in ASSISTANT_POST_ROUTES:
                 responses.pop(404, None)
-                responses.pop(409, None)
+                if name in ASSISTANT_CONFLICT_ROUTES:
+                    responses[409] = {"model": UiError, "description": "Assistant budget must be accepted first"}
+                else:
+                    responses.pop(409, None)
                 responses[413] = {"model": UiError, "description": "Request body too large"}
                 responses[415] = {"model": UiError, "description": "Unsupported request content type"}
                 if name in ASSISTANT_KEY_ROUTES:
@@ -397,14 +404,22 @@ def install_ui_routes(app: FastAPI, bundle_dir: Path) -> None:
             ("/settings/ai/key", "post"),
             ("/settings/ai/key/delete", "post"),
             ("/settings/ai/consent", "post"),
+            ("/settings/ai/budget", "post"),
+            ("/settings/ai/budget/raise", "post"),
+            ("/settings/ai/step-cap", "post"),
             ("/settings/ai/model", "post"),
             ("/settings/ai/test", "post"),
             ("/api/ui/settings/ai", "get"),
             ("/api/ui/settings/ai/key", "post"),
             ("/api/ui/settings/ai/key/delete", "post"),
             ("/api/ui/settings/ai/consent", "post"),
+            ("/api/ui/settings/ai/budget", "post"),
+            ("/api/ui/settings/ai/budget/raise", "post"),
+            ("/api/ui/settings/ai/step-cap", "post"),
             ("/api/ui/settings/ai/model", "post"),
             ("/api/ui/settings/ai/test", "post"),
+            ("/api/assistant/meter", "get"),
+            ("/api/assistant/budget/raise", "post"),
             ("/api/ui/projects/{project_id}/studio", "get"),
             ("/api/projects/{project_id}/studio/latest-download", "get"),
             ("/api/projects/{project_id}/studio/check-quotations", "post"),

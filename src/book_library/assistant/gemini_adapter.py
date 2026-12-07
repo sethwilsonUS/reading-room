@@ -788,6 +788,11 @@ class GeminiAdapter:
             ]
         return payload
 
+    def validate_request(self, request: CompletionRequest) -> None:
+        """Validate locally that ``request`` can be serialized for Gemini without network calls."""
+        _normalize_model_slug(request.model)
+        self._build_generate_content_payload(request)
+
     def complete(
         self,
         request: CompletionRequest,

@@ -149,7 +149,8 @@ from book_library import intake as intake_module
 for _ in range(10):
     if not intake_module.run_next(library):
         break
-library._local_base_url = "http://127.0.0.1:18767"
+TEST_PORT = int(os.environ.get("READING_ROOM_TEST_PORT", "18767"))
+library._local_base_url = f"http://127.0.0.1:{TEST_PORT}"
 with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as _probe:
     _probe.bind(("127.0.0.1", 0))
     library._zotero_url = f"http://127.0.0.1:{_probe.getsockname()[1]}"
@@ -240,6 +241,7 @@ async def configure_testing_assistant(request_body: dict):
         for pid in assistant_fake_providers:
             assistant_keychain.delete_key(pid)
     if request_body.get("reset"):
+        from book_library.assistant.budget import ASSISTANT_COSTS_FILENAME, default_assistant_budget_config
         from book_library.assistant.settings import default_assistant_config
         from book_library.public_config import read_settings
         from book_library.storage import atomic_json, writer
@@ -247,7 +249,69 @@ async def configure_testing_assistant(request_body: dict):
         with writer(library.state):
             cfg = read_settings(library.state)
             cfg["assistant"] = default_assistant_config()
+            cfg["assistant_budget"] = default_assistant_budget_config()
             atomic_json(library.state / "config.json", cfg)
+            ledger = library.state / ASSISTANT_COSTS_FILENAME
+            if ledger.exists():
+                ledger.unlink()
+    spend_usd = request_body.get("record_spend_usd")
+    if spend_usd is not None:
+        from decimal import Decimal
+        from book_library.assistant.budget import (
+            AssistantBudget,
+            _append_ledger_event,
+        )
+        from book_library.storage import now, uid, writer
+
+        dollars = Decimal(str(spend_usd))
+        budget = AssistantBudget(library.state)
+        period = budget.current_period()
+        rid = uid("asst_synth")
+        ts = now()
+        with writer(library.state):
+            _append_ledger_event(
+                library.state,
+                {
+                    "kind": "reserve",
+                    "request_id": rid,
+                    "period": period,
+                    "provider": "openai",
+                    "level": "everyday",
+                    "model": "gpt-6.2-sol",
+                    "pricing_mode": "curated",
+                    "estimated_input_tokens": 100,
+                    "max_output_tokens": 100,
+                    "dollars": format(dollars, "f"),
+                    "created_at": ts,
+                },
+            )
+            _append_ledger_event(
+                library.state,
+                {
+                    "kind": "settle",
+                    "request_id": rid,
+                    "period": period,
+                    "provider": "openai",
+                    "level": "everyday",
+                    "model": "gpt-6.2-sol",
+                    "dollars": format(dollars, "f"),
+                    "reserved_dollars": format(dollars, "f"),
+                    "cost_basis": "actual",
+                    "uncertain": False,
+                    "estimated": False,
+                    "tokens": 100,
+                    "usage": {
+                        "input_tokens": 60,
+                        "output_tokens": 40,
+                        "total_tokens": 100,
+                        "cached_input_tokens": 0,
+                        "reasoning_tokens": 0,
+                        "complete": True,
+                    },
+                    "note": "Synthetic browser meter fixture",
+                    "created_at": ts,
+                },
+            )
     return {"mode": mode}
 
 
@@ -320,4 +384,4 @@ def observations():
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="127.0.0.1", port=18767)
+    uvicorn.run(app, host="127.0.0.1", port=TEST_PORT)
