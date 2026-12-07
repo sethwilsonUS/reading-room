@@ -641,6 +641,143 @@ class ScripturePage(Page):
     data: ScriptureData
 
 
+class AiCatalogModel(Record):
+    level: Literal["everyday", "careful"]
+    label: str
+    description: str
+    model_id: str
+    display_name: str
+    input_usd_per_million: str
+    output_usd_per_million: str
+    cached_input_usd_per_million: str | None = None
+    long_context_threshold_tokens: int | None = None
+    long_context_input_multiplier: str = "1"
+    long_context_output_multiplier: str = "1"
+    context_window_tokens: int
+    default_max_output_tokens: int
+    max_output_tokens: int
+    tool_support_confirmed: bool
+    structured_output_confirmed: bool
+    price_check_date: str
+
+
+class AiCatalogProvider(Record):
+    id: str
+    display_name: str
+    data_use_terms_url: str
+    pricing_url: str
+    free_tier_training_warning: str
+    billing_note: str
+    env_var: str
+    env_file_var: str | None = None
+    config_env_file_key: str | None = None
+    careful_relative_cost_multiple: str | None = None
+    levels: dict[str, AiCatalogModel] = Field(default_factory=dict)
+
+
+class AiModelCatalog(Record):
+    schema_version: int
+    catalog_version: str
+    price_check_date: str
+    custom_model_default_hold_usd: str
+    providers: dict[str, AiCatalogProvider] = Field(default_factory=dict)
+
+
+class AiCustomModel(Record):
+    model_id: str
+    pricing_mode: Literal["per_million", "conservative_hold"]
+    input_usd_per_million: str | None = None
+    output_usd_per_million: str | None = None
+    conservative_hold_accepted: bool = False
+    conservative_hold_usd: str | None = None
+
+
+class AiAssistantState(Record):
+    version: int = 1
+    enabled: bool = False
+    consent_recorded_at: str | None = None
+    consent_evidence: str | None = None
+    disabled_at: str | None = None
+    provider: str = "openai"
+    default_level: Literal["everyday", "careful"] = "everyday"
+    custom_model: AiCustomModel | None = None
+    updated_at: str | None = None
+    state: Literal["ready_on", "enabled_no_key", "ready_off", "not_configured"] = "not_configured"
+    state_label: str = ""
+    can_send_requests: bool = False
+
+
+class AiActiveModel(Record):
+    provider: str
+    level: Literal["everyday", "careful", "custom"]
+    level_label: str
+    model_id: str
+    display_name: str
+    is_custom: bool = False
+    pricing_mode: Literal["curated", "per_million", "conservative_hold"]
+    input_usd_per_million: str | None = None
+    output_usd_per_million: str | None = None
+    conservative_hold_usd: str | None = None
+    price_check_date: str | None = None
+    tool_support_confirmed: bool = False
+
+
+class AiCredentialStatus(Record):
+    provider: str
+    present: bool = False
+    active_source: Literal["keychain", "env", "env_file_override", "config_env_file", "none"] = "none"
+    active_source_label: str = "Not configured"
+    last_four: str | None = None
+    keychain_available: bool = False
+    keychain_present: bool = False
+    keychain_last_four: str | None = None
+    keychain_error: str | None = None
+    fallback_present: bool = False
+    fallback_source: Literal["env", "env_file_override", "config_env_file", "none"] = "none"
+    fallback_source_label: str = "Not configured"
+    fallback_last_four: str | None = None
+    fallback_error: str | None = None
+
+
+class AiConnectionTestResult(Record):
+    ok: bool
+    outcome: Literal[
+        "ok",
+        "key_rejected",
+        "model_unavailable",
+        "network_unavailable",
+        "rate_limited",
+        "timeout",
+        "provider_error",
+        "not_configured",
+    ]
+    provider: str
+    model: str
+    level: str
+    billable: bool = False
+    message: str
+    suggested_level: str | None = None
+    suggested_model_id: str | None = None
+    suggested_model_label: str | None = None
+    checked_at: str
+
+
+class AiSettingsData(Record):
+    assistant: AiAssistantState
+    active_model: AiActiveModel
+    credential: AiCredentialStatus
+    catalog: AiModelCatalog
+    test_result: AiConnectionTestResult | None = None
+    chat_available: bool = False
+    message: str = ""
+    error: str = ""
+
+
+class AiSettingsPage(Page):
+    page: Literal["ai_settings"]
+    data: AiSettingsData
+
+
 class StatusPage(Page):
     page: Literal["status"]
     data: StatusData
@@ -668,7 +805,7 @@ UiPage = Annotated[Union[
     IntakeListPage, IntakeDetailPage, TaxonomyPage, TaxonomyBooksPage,
     TaxonomyTermPage, FocusesPage, FocusPage, FocusBooksPage, MetadataPage,
     HistoryPage, ProjectsPage, CoursePage, SeriesPage, ProjectPage,
-    QuotationCheckPage, ScripturePage,
+    QuotationCheckPage, ScripturePage, AiSettingsPage,
     StatusPage, EvaluationPage, IllustrationPage, ErrorPage,
 ], Field(discriminator="page")]
 PAGE_ADAPTER = TypeAdapter(UiPage)

@@ -1,0 +1,892 @@
+import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useLocation } from 'react-router-dom';
+import { useQueryClient } from '@tanstack/react-query';
+import { ApiError, apiAction, pageKey, usePage, type Fields } from '../api';
+import type { components } from '../generated/api';
+import { PageLoading } from './AdminShared';
+
+type AiSettingsPagePayload = components['schemas']['AiSettingsPage'];
+type AiSettingsDataPayload = components['schemas']['AiSettingsData'];
+type AiCatalogProvider = components['schemas']['AiCatalogProvider'];
+type AiCatalogModel = components['schemas']['AiCatalogModel'];
+type AiConnectionTestResult = components['schemas']['AiConnectionTestResult'];
+
+type BusyAction = null | 'save_key' | 'delete_key' | 'consent' | 'model' | 'test';
+type PendingFocus = null | 'api_key_input' | 'consent_button' | 'model_save_button';
+
+function isAiSettingsPage(value: unknown): value is AiSettingsPagePayload {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    'page' in value &&
+    value.page === 'ai_settings' &&
+    'data' in value &&
+    typeof value.data === 'object' &&
+    value.data !== null
+  );
+}
+
+function safeHttpsUrl(raw: string | undefined): string {
+  if (!raw) return '';
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'https:' ? parsed.toString() : '';
+  } catch {
+    return '';
+  }
+}
+
+function formatIsoTimestamp(iso: string | null | undefined): string {
+  if (!iso) return '';
+  const parsed = new Date(iso);
+  if (Number.isNaN(parsed.getTime())) return iso;
+  return parsed.toLocaleString(undefined, {
+    dateStyle: 'medium',
+    timeStyle: 'short',
+  });
+}
+
+function outcomeHeading(outcome: AiConnectionTestResult['outcome']): string {
+  switch (outcome) {
+    case 'ok':
+      return 'Connection verified (non-billable)';
+    case 'key_rejected':
+      return 'API key rejected';
+    case 'model_unavailable':
+      return 'Selected model unavailable';
+    case 'network_unavailable':
+      return 'Network unavailable';
+    case 'rate_limited':
+      return 'Provider rate-limited the check';
+    case 'timeout':
+      return 'Connection check timed out';
+    case 'not_configured':
+      return 'No API key configured';
+    default:
+      return 'Connection check failed';
+  }
+}
+
+function formatMaskedSuffix(lastFour: string | null | undefined): string {
+  return lastFour ? `ending in ••••${lastFour}` : 'present';
+}
+
+export function AiSettingsPage() {
+  const location = useLocation();
+  const address = location.pathname + location.search;
+  const query = usePage();
+  const queryClient = useQueryClient();
+
+  const pageData: AiSettingsDataPayload | null = isAiSettingsPage(query.data)
+    ? query.data.data
+    : null;
+
+  // Key form state
+  const [apiKeyInput, setApiKeyInput] = useState('');
+  const [showKey, setShowKey] = useState(false);
+
+  // Consent checkbox state (explicit opt-in required each time turning on)
+  const [consentChecked, setConsentChecked] = useState(false);
+
+  // Model form state (hydrated from server once and on explicit model saves)
+  const [modelHydrated, setModelHydrated] = useState(false);
+  const [selectedLevel, setSelectedLevel] = useState<'everyday' | 'careful'>('everyday');
+  const [useCustomModel, setUseCustomModel] = useState(false);
+  const [customOpen, setCustomOpen] = useState(false);
+  const [customModelId, setCustomModelId] = useState('');
+  const [customPricingMode, setCustomPricingMode] = useState<'per_million' | 'conservative_hold'>(
+    'per_million',
+  );
+  const [customInputPrice, setCustomInputPrice] = useState('');
+  const [customOutputPrice, setCustomOutputPrice] = useState('');
+  const [acceptConservativeHold, setAcceptConservativeHold] = useState(false);
+
+  // Request lifecycle, live-region announcements, and focus refs
+  const [busyAction, setBusyAction] = useState<BusyAction>(null);
+  const busyRef = useRef(false);
+  const requestIdRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(false);
+
+  const [statusMessage, setStatusMessage] = useState('');
+  const [errorMessage, setErrorMessage] = useState('');
+  const statusTimerRef = useRef<number | null>(null);
+  const alertTimerRef = useRef<number | null>(null);
+
+  const [pendingFocus, setPendingFocus] = useState<PendingFocus>(null);
+  const focusOriginRef = useRef<Element | null>(null);
+  const apiKeyInputRef = useRef<HTMLInputElement | null>(null);
+  const consentButtonRef = useRef<HTMLButtonElement | null>(null);
+  const modelSaveButtonRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    document.title = 'AI assistant settings · The Reading Room';
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      abortRef.current?.abort();
+      if (statusTimerRef.current !== null) window.clearTimeout(statusTimerRef.current);
+      if (alertTimerRef.current !== null) window.clearTimeout(alertTimerRef.current);
+    };
+  }, []);
+
+  function syncModelFormFromData(data: AiSettingsDataPayload) {
+    const level = data.assistant.default_level === 'careful' ? 'careful' : 'everyday';
+    setSelectedLevel(level);
+    const custom = data.assistant.custom_model;
+    if (custom) {
+      setUseCustomModel(true);
+      setCustomOpen(true);
+      setCustomModelId(custom.model_id);
+      setCustomPricingMode(
+        custom.pricing_mode === 'conservative_hold' ? 'conservative_hold' : 'per_million',
+      );
+      setCustomInputPrice(custom.input_usd_per_million ?? '');
+      setCustomOutputPrice(custom.output_usd_per_million ?? '');
+      setAcceptConservativeHold(custom.conservative_hold_accepted === true);
+    } else {
+      setUseCustomModel(false);
+      setCustomModelId('');
+      setCustomPricingMode('per_million');
+      setCustomInputPrice('');
+      setCustomOutputPrice('');
+      setAcceptConservativeHold(false);
+    }
+  }
+
+  useEffect(() => {
+    if (pageData && !modelHydrated) {
+      syncModelFormFromData(pageData);
+      setModelHydrated(true);
+    }
+  }, [pageData, modelHydrated]);
+
+  useEffect(() => {
+    if (!pendingFocus) return;
+    const target = pendingFocus;
+    setPendingFocus(null);
+    // Only transfer focus if the user has not already moved focus elsewhere.
+    const active = document.activeElement;
+    const focusDropped =
+      active === null || active === document.body || active === focusOriginRef.current;
+    focusOriginRef.current = null;
+    if (!focusDropped) return;
+    if (target === 'api_key_input') apiKeyInputRef.current?.focus();
+    else if (target === 'consent_button') consentButtonRef.current?.focus();
+    else if (target === 'model_save_button') modelSaveButtonRef.current?.focus();
+  }, [pendingFocus, pageData]);
+
+  function announceStatus(message: string) {
+    if (statusTimerRef.current !== null) window.clearTimeout(statusTimerRef.current);
+    setStatusMessage('');
+    if (!message) return;
+    if (alertTimerRef.current !== null) window.clearTimeout(alertTimerRef.current);
+    setErrorMessage('');
+    statusTimerRef.current = window.setTimeout(() => {
+      if (mountedRef.current) setStatusMessage(message);
+    }, 20);
+  }
+
+  function announceError(message: string) {
+    if (alertTimerRef.current !== null) window.clearTimeout(alertTimerRef.current);
+    setErrorMessage('');
+    if (!message) return;
+    if (statusTimerRef.current !== null) window.clearTimeout(statusTimerRef.current);
+    setStatusMessage('');
+    alertTimerRef.current = window.setTimeout(() => {
+      if (mountedRef.current) setErrorMessage(message);
+    }, 20);
+  }
+
+  async function submitAction(
+    actionKind: Exclude<BusyAction, null>,
+    path: string,
+    fields: Fields,
+    options?: {
+      onSuccess?: (data: AiSettingsDataPayload) => void;
+      focusAfter?: PendingFocus;
+    },
+  ) {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setBusyAction(actionKind);
+    announceStatus('');
+    announceError('');
+    focusOriginRef.current = document.activeElement;
+
+    const controller = new AbortController();
+    abortRef.current?.abort();
+    abortRef.current = controller;
+    const myRequestId = ++requestIdRef.current;
+
+    try {
+      const response = await apiAction(path, fields, controller.signal);
+      if (!mountedRef.current || requestIdRef.current !== myRequestId) return;
+      if (isAiSettingsPage(response)) {
+        queryClient.setQueryData(pageKey(address), response);
+        const nextData = response.data;
+        if (nextData.error) {
+          announceError(nextData.error);
+        } else if (nextData.message) {
+          announceStatus(nextData.message);
+        } else if (nextData.test_result) {
+          if (nextData.test_result.ok) {
+            announceStatus(nextData.test_result.message);
+          } else {
+            announceError(nextData.test_result.message);
+          }
+        }
+        options?.onSuccess?.(nextData);
+        if (options?.focusAfter) {
+          setPendingFocus(options.focusAfter);
+        }
+      }
+    } catch (error) {
+      if (!mountedRef.current || requestIdRef.current !== myRequestId) return;
+      if (error instanceof DOMException && error.name === 'AbortError') return;
+      if (error instanceof ApiError && isAiSettingsPage(error.page)) {
+        queryClient.setQueryData(pageKey(address), error.page);
+      }
+      announceError(error instanceof Error ? error.message : String(error));
+    } finally {
+      if (requestIdRef.current === myRequestId) {
+        busyRef.current = false;
+        if (mountedRef.current) setBusyAction(null);
+      }
+    }
+  }
+
+  if (!pageData) return <PageLoading query={query} />;
+
+  const {
+    assistant,
+    active_model: activeModel,
+    credential,
+    catalog,
+    test_result: testResult,
+  } = pageData;
+  const providerId = assistant.provider || 'openai';
+  const providerInfo: AiCatalogProvider | undefined = catalog.providers?.[providerId];
+  const everydayModel: AiCatalogModel | undefined = providerInfo?.levels?.everyday;
+  const carefulModel: AiCatalogModel | undefined = providerInfo?.levels?.careful;
+  const dataTermsUrl = safeHttpsUrl(providerInfo?.data_use_terms_url);
+  const pricingUrl = safeHttpsUrl(providerInfo?.pricing_url);
+  const defaultHoldUsd = catalog.custom_model_default_hold_usd || '0.50';
+  const isBusy = busyAction !== null;
+
+  function handleSaveKey(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    void submitAction(
+      'save_key',
+      '/settings/ai/key',
+      {
+        provider: providerId,
+        api_key: apiKeyInput,
+      },
+      {
+        onSuccess: () => {
+          setApiKeyInput('');
+          setShowKey(false);
+        },
+      },
+    );
+  }
+
+  function handleDeleteKey() {
+    void submitAction(
+      'delete_key',
+      '/settings/ai/key/delete',
+      { provider: providerId },
+      { focusAfter: 'api_key_input' },
+    );
+  }
+
+  function handleConsentToggle(nextEnabled: boolean) {
+    if (nextEnabled && !consentChecked) {
+      announceError('Check the confirmation box before turning the AI assistant on.');
+      return;
+    }
+    void submitAction(
+      'consent',
+      '/settings/ai/consent',
+      {
+        enabled: nextEnabled ? 'true' : 'false',
+        consent_acknowledged: nextEnabled && consentChecked ? 'true' : 'false',
+        consent_evidence: nextEnabled
+          ? 'Explicitly enabled in Reading Room AI assistant settings'
+          : 'Explicitly disabled in Reading Room AI assistant settings',
+      },
+      {
+        onSuccess: () => {
+          setConsentChecked(false);
+        },
+        focusAfter: 'consent_button',
+      },
+    );
+  }
+
+  function handleSaveModel(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    void submitAction(
+      'model',
+      '/settings/ai/model',
+      {
+        provider: providerId,
+        default_level: selectedLevel,
+        use_custom_model: useCustomModel ? 'true' : 'false',
+        custom_model_id: useCustomModel ? customModelId : '',
+        custom_pricing_mode: useCustomModel ? customPricingMode : '',
+        custom_input_usd_per_million:
+          useCustomModel && customPricingMode === 'per_million' ? customInputPrice : '',
+        custom_output_usd_per_million:
+          useCustomModel && customPricingMode === 'per_million' ? customOutputPrice : '',
+        accept_conservative_hold:
+          useCustomModel && customPricingMode === 'conservative_hold' && acceptConservativeHold
+            ? 'true'
+            : 'false',
+      },
+      {
+        onSuccess: (nextData) => {
+          syncModelFormFromData(nextData);
+        },
+      },
+    );
+  }
+
+  function handleSwitchToSuggestedLevel(suggestedLevel: string) {
+    const normalized = suggestedLevel === 'careful' ? 'careful' : 'everyday';
+    void submitAction(
+      'model',
+      '/settings/ai/model',
+      {
+        provider: providerId,
+        default_level: normalized,
+        use_custom_model: 'false',
+      },
+      {
+        onSuccess: (nextData) => {
+          syncModelFormFromData(nextData);
+        },
+        focusAfter: 'model_save_button',
+      },
+    );
+  }
+
+  function handleTestConnection() {
+    void submitAction('test', '/settings/ai/test', {});
+  }
+
+  const keySummary = credential.present
+    ? `${credential.active_source_label} (${formatMaskedSuffix(credential.last_four)})`
+    : 'Not configured';
+
+  const activeModelSummary = activeModel.is_custom
+    ? `Custom model — ${activeModel.model_id}`
+    : `${activeModel.level_label} — ${activeModel.display_name} (${activeModel.model_id})`;
+
+  return (
+    <div className="ai-settings-page">
+      <section className="page-intro">
+        <p className="eyebrow">Optional in-app assistant</p>
+        <h1>AI assistant settings.</h1>
+        <p className="lede">
+          Connect your own OpenAI API key to prepare the optional in-app assistant. Reading, exact
+          search, and manual citation work stay available without any API key.
+        </p>
+        <p className="hint">
+          In-app chat arrives in a later update. Completing setup here verifies your key and records
+          your preferences without spending money.
+        </p>
+      </section>
+
+      <div className="live-region" role="status" aria-live="polite" aria-atomic="true">
+        {statusMessage && <div className="notice">{statusMessage}</div>}
+      </div>
+      <div className="live-region" role="alert" aria-atomic="true">
+        {errorMessage && <div className="notice review-error">{errorMessage}</div>}
+      </div>
+
+      <section className="status-panel ai-settings-section" aria-labelledby="ai-status-heading">
+        <h2 id="ai-status-heading">Current status</h2>
+        <dl className="metadata-grid">
+          <div>
+            <dt>Assistant permission</dt>
+            <dd>{assistant.state_label || (assistant.enabled ? 'Enabled' : 'Off')}</dd>
+          </div>
+          <div>
+            <dt>Provider</dt>
+            <dd>{providerInfo?.display_name || 'OpenAI'}</dd>
+          </div>
+          <div>
+            <dt>Active key source</dt>
+            <dd>{keySummary}</dd>
+          </div>
+          <div>
+            <dt>Selected model</dt>
+            <dd>{activeModelSummary}</dd>
+          </div>
+        </dl>
+      </section>
+
+      <section className="status-panel ai-settings-section" aria-labelledby="ai-key-heading">
+        <h2 id="ai-key-heading">Provider and API key</h2>
+        <div className="notice ai-warning-box">
+          <p>
+            <strong>Billing and data-use notice:</strong>{' '}
+            {providerInfo?.billing_note ||
+              'API billing is pay-as-you-go and separate from a consumer ChatGPT subscription.'}
+          </p>
+          <p>
+            {providerInfo?.free_tier_training_warning ||
+              'Some free API tiers may use requests to train models. Review your provider’s data-use terms before sending notes or drafts.'}{' '}
+            {dataTermsUrl && (
+              <a href={dataTermsUrl} target="_blank" rel="noopener noreferrer">
+                Read {providerInfo?.display_name || 'OpenAI'}’s data-use terms (opens in a new tab)
+              </a>
+            )}
+          </p>
+        </div>
+
+        <div className="ai-credential-summary">
+          <h3>Active credential source</h3>
+          <p>
+            <strong>Active source:</strong> {keySummary}.
+          </p>
+          {credential.keychain_present && credential.fallback_present && (
+            <p className="hint">
+              macOS Keychain takes priority. Your fallback ({credential.fallback_source_label},{' '}
+              {formatMaskedSuffix(credential.fallback_last_four)}) remains configured if you delete
+              the Keychain key.
+            </p>
+          )}
+          {!credential.keychain_present && credential.fallback_present && (
+            <p className="hint">
+              Using the power-user fallback ({credential.fallback_source_label}). Saving a key to
+              macOS Keychain below will become the active source.
+            </p>
+          )}
+          {!credential.keychain_available && (
+            <p className="notice">
+              macOS Keychain is not available on this system. Use the{' '}
+              <code>{providerInfo?.env_var || 'OPENAI_API_KEY'}</code> environment variable or a
+              private credential file referenced by <code>LIBRARY_OPENAI_ENV</code> /{' '}
+              <code>openai_env_file</code>.
+            </p>
+          )}
+          {credential.keychain_error && (
+            <p className="notice review-error">{credential.keychain_error}</p>
+          )}
+          {credential.fallback_error && (
+            <p className="notice review-error">{credential.fallback_error}</p>
+          )}
+        </div>
+
+        <form className="ai-settings-form" onSubmit={handleSaveKey} noValidate>
+          <div className="ai-field">
+            <label htmlFor="ai-api-key">
+              {credential.keychain_present
+                ? 'Replace OpenAI API key in macOS Keychain'
+                : 'OpenAI API key'}
+            </label>
+            <input
+              ref={apiKeyInputRef}
+              id="ai-api-key"
+              name="api_key"
+              type={showKey ? 'text' : 'password'}
+              autoComplete="off"
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
+              value={apiKeyInput}
+              onChange={(event) => setApiKeyInput(event.target.value)}
+              aria-describedby="ai-api-key-help"
+              disabled={!credential.keychain_available}
+            />
+            <p id="ai-api-key-help" className="hint">
+              Stored in your macOS Keychain (one entry for OpenAI). After saving, Reading Room shows
+              only the last four characters and never writes your key to logs, exports, work
+              records, or configuration files.
+            </p>
+          </div>
+
+          <div className="ai-checkbox-row">
+            <input
+              id="ai-show-key"
+              type="checkbox"
+              checked={showKey}
+              onChange={(event) => setShowKey(event.target.checked)}
+              disabled={!credential.keychain_available}
+            />
+            <label htmlFor="ai-show-key">Show key while typing</label>
+          </div>
+
+          <div className="ai-button-row">
+            <button
+              type="submit"
+              aria-disabled={isBusy || !credential.keychain_available || undefined}
+              disabled={!credential.keychain_available}
+            >
+              {busyAction === 'save_key'
+                ? 'Saving key…'
+                : credential.keychain_present
+                  ? 'Replace saved key'
+                  : 'Save key to Keychain'}
+            </button>
+
+            {credential.keychain_present && (
+              <button
+                type="button"
+                className="secondary"
+                aria-disabled={isBusy || undefined}
+                onClick={handleDeleteKey}
+              >
+                {busyAction === 'delete_key' ? 'Removing key…' : 'Delete saved Keychain key'}
+              </button>
+            )}
+          </div>
+        </form>
+      </section>
+
+      <section className="status-panel ai-settings-section" aria-labelledby="ai-consent-heading">
+        <h2 id="ai-consent-heading">Assistant permission</h2>
+        <p>
+          A saved API key makes the assistant <strong>ready</strong>, not <strong>allowed</strong>.
+          Turning the assistant on is a separate recorded choice. Turning it off stops all assistant
+          requests immediately while keeping your saved key.
+        </p>
+
+        {assistant.enabled ? (
+          <div className="ai-consent-box">
+            <p>
+              <strong>Status:</strong> Assistant is turned on.
+              {assistant.consent_recorded_at && (
+                <> Consent recorded on {formatIsoTimestamp(assistant.consent_recorded_at)}.</>
+              )}
+            </p>
+            {!credential.present && (
+              <p className="notice review-error">
+                No API key is currently active. Add a key above before using the assistant.
+              </p>
+            )}
+            <div className="ai-button-row">
+              <button
+                ref={consentButtonRef}
+                type="button"
+                className="secondary"
+                aria-disabled={isBusy || undefined}
+                onClick={() => handleConsentToggle(false)}
+              >
+                {busyAction === 'consent' ? 'Turning off…' : 'Turn assistant off'}
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="ai-consent-box">
+            <p>
+              <strong>Status:</strong> Assistant is turned off.
+              {assistant.disabled_at && (
+                <> Turned off on {formatIsoTimestamp(assistant.disabled_at)}.</>
+              )}
+            </p>
+            {!credential.present && (
+              <p className="hint">
+                Add an OpenAI API key above (or configure an environment fallback) first, then turn
+                the assistant on here.
+              </p>
+            )}
+            <div className="ai-checkbox-row">
+              <input
+                id="ai-consent-ack"
+                type="checkbox"
+                checked={consentChecked}
+                onChange={(event) => setConsentChecked(event.target.checked)}
+              />
+              <label htmlFor="ai-consent-ack">
+                I want to turn on the optional in-app AI assistant using my own{' '}
+                {providerInfo?.display_name || 'OpenAI'} API key, and I understand API billing and
+                data-use terms are governed by my provider account.
+              </label>
+            </div>
+            <div className="ai-button-row">
+              <button
+                ref={consentButtonRef}
+                type="button"
+                aria-disabled={isBusy || !credential.present || undefined}
+                onClick={() => {
+                  if (!credential.present) {
+                    announceError(
+                      'Add an OpenAI API key (or configure a fallback key) before turning the AI assistant on.',
+                    );
+                    return;
+                  }
+                  handleConsentToggle(true);
+                }}
+              >
+                {busyAction === 'consent' ? 'Enabling…' : 'Turn assistant on'}
+              </button>
+            </div>
+          </div>
+        )}
+      </section>
+
+      <section className="status-panel ai-settings-section" aria-labelledby="ai-model-heading">
+        <h2 id="ai-model-heading">Default model level</h2>
+        <p>
+          Choose a curated level below instead of managing raw model names. Reading Room never swaps
+          to another model silently if a model is unavailable or retired.
+        </p>
+        <p className="hint">
+          Curated list version <code>{catalog.catalog_version}</code> · Prices checked{' '}
+          {catalog.price_check_date}.{' '}
+          {pricingUrl && (
+            <a href={pricingUrl} target="_blank" rel="noopener noreferrer">
+              Check current {providerInfo?.display_name || 'OpenAI'} pricing (opens in a new tab)
+            </a>
+          )}
+        </p>
+
+        <form className="ai-settings-form" onSubmit={handleSaveModel} noValidate>
+          <fieldset className="ai-fieldset">
+            <legend>Curated model level</legend>
+            <div className="ai-level-options">
+              {everydayModel && (
+                <label className="ai-level-card" htmlFor="ai-level-everyday">
+                  <input
+                    id="ai-level-everyday"
+                    type="radio"
+                    name="default_level"
+                    value="everyday"
+                    checked={!useCustomModel && selectedLevel === 'everyday'}
+                    onChange={() => {
+                      setSelectedLevel('everyday');
+                      setUseCustomModel(false);
+                    }}
+                  />
+                  <span className="ai-level-body">
+                    <span className="ai-level-title">
+                      <strong>{everydayModel.label}</strong> — {everydayModel.display_name}{' '}
+                      <code>{everydayModel.model_id}</code>
+                    </span>
+                    <span className="ai-level-desc">{everydayModel.description}</span>
+                    <span className="hint">
+                      ${everydayModel.input_usd_per_million} / 1M input · $
+                      {everydayModel.output_usd_per_million} / 1M output · Tool support confirmed ·
+                      Checked {everydayModel.price_check_date}
+                    </span>
+                  </span>
+                </label>
+              )}
+
+              {carefulModel && (
+                <label className="ai-level-card" htmlFor="ai-level-careful">
+                  <input
+                    id="ai-level-careful"
+                    type="radio"
+                    name="default_level"
+                    value="careful"
+                    checked={!useCustomModel && selectedLevel === 'careful'}
+                    onChange={() => {
+                      setSelectedLevel('careful');
+                      setUseCustomModel(false);
+                    }}
+                  />
+                  <span className="ai-level-body">
+                    <span className="ai-level-title">
+                      <strong>{carefulModel.label}</strong> — {carefulModel.display_name}{' '}
+                      <code>{carefulModel.model_id}</code>
+                    </span>
+                    <span className="ai-level-desc">{carefulModel.description}</span>
+                    <span className="hint">
+                      ${carefulModel.input_usd_per_million} / 1M input · $
+                      {carefulModel.output_usd_per_million} / 1M output
+                      {providerInfo?.careful_relative_cost_multiple
+                        ? ` · About ${providerInfo.careful_relative_cost_multiple}× the cost per message compared to Everyday`
+                        : ''}{' '}
+                      · Tool support confirmed · Checked {carefulModel.price_check_date}
+                    </span>
+                  </span>
+                </label>
+              )}
+            </div>
+          </fieldset>
+
+          <details
+            className="ai-advanced-disclosure"
+            open={customOpen}
+            onToggle={(event) => setCustomOpen(event.currentTarget.open)}
+          >
+            <summary>Advanced: custom model identifier</summary>
+            <div className="ai-advanced-body">
+              <p className="hint">
+                Optional override for power users. A custom model must support function tool calls
+                and structured JSON output, and requires either entered input/output token prices or
+                explicit acceptance of a conservative ${defaultHoldUsd} per-request budget hold.
+              </p>
+
+              <div className="ai-checkbox-row">
+                <input
+                  id="ai-use-custom-model"
+                  type="checkbox"
+                  checked={useCustomModel}
+                  onChange={(event) => setUseCustomModel(event.target.checked)}
+                />
+                <label htmlFor="ai-use-custom-model">
+                  Use a custom model identifier instead of the curated level
+                </label>
+              </div>
+
+              {useCustomModel && (
+                <div className="ai-custom-fields">
+                  <div className="ai-field">
+                    <label htmlFor="ai-custom-model-id">Custom model identifier</label>
+                    <input
+                      id="ai-custom-model-id"
+                      type="text"
+                      value={customModelId}
+                      onChange={(event) => setCustomModelId(event.target.value)}
+                      placeholder="For example, gpt-6-luna"
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck={false}
+                    />
+                  </div>
+
+                  <fieldset className="ai-fieldset">
+                    <legend>Pricing for custom model</legend>
+                    <div className="ai-radio-row">
+                      <input
+                        id="ai-custom-pricing-per-million"
+                        type="radio"
+                        name="custom_pricing_mode"
+                        value="per_million"
+                        checked={customPricingMode === 'per_million'}
+                        onChange={() => setCustomPricingMode('per_million')}
+                      />
+                      <label htmlFor="ai-custom-pricing-per-million">
+                        Enter input and output prices (USD per 1M tokens)
+                      </label>
+                    </div>
+
+                    {customPricingMode === 'per_million' && (
+                      <div className="ai-price-grid">
+                        <div className="ai-field">
+                          <label htmlFor="ai-custom-input-price">
+                            Input price (USD per 1M tokens)
+                          </label>
+                          <input
+                            id="ai-custom-input-price"
+                            type="text"
+                            inputMode="decimal"
+                            value={customInputPrice}
+                            onChange={(event) => setCustomInputPrice(event.target.value)}
+                            placeholder="0.10"
+                          />
+                        </div>
+                        <div className="ai-field">
+                          <label htmlFor="ai-custom-output-price">
+                            Output price (USD per 1M tokens)
+                          </label>
+                          <input
+                            id="ai-custom-output-price"
+                            type="text"
+                            inputMode="decimal"
+                            value={customOutputPrice}
+                            onChange={(event) => setCustomOutputPrice(event.target.value)}
+                            placeholder="0.50"
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="ai-radio-row">
+                      <input
+                        id="ai-custom-pricing-hold"
+                        type="radio"
+                        name="custom_pricing_mode"
+                        value="conservative_hold"
+                        checked={customPricingMode === 'conservative_hold'}
+                        onChange={() => setCustomPricingMode('conservative_hold')}
+                      />
+                      <label htmlFor="ai-custom-pricing-hold">
+                        Use a conservative ${defaultHoldUsd} per-request budget hold
+                      </label>
+                    </div>
+
+                    {customPricingMode === 'conservative_hold' && (
+                      <div className="ai-checkbox-row ai-hold-confirm">
+                        <input
+                          id="ai-accept-conservative-hold"
+                          type="checkbox"
+                          checked={acceptConservativeHold}
+                          onChange={(event) => setAcceptConservativeHold(event.target.checked)}
+                        />
+                        <label htmlFor="ai-accept-conservative-hold">
+                          I accept a conservative ${defaultHoldUsd} per-request hold for this custom
+                          model (enforced by the assistant budget ledger so unknown pricing cannot
+                          bypass monthly limits).
+                        </label>
+                      </div>
+                    )}
+                  </fieldset>
+                </div>
+              )}
+            </div>
+          </details>
+
+          <div className="ai-button-row">
+            <button ref={modelSaveButtonRef} type="submit" aria-disabled={isBusy || undefined}>
+              {busyAction === 'model' ? 'Saving model choice…' : 'Save model choice'}
+            </button>
+          </div>
+        </form>
+      </section>
+
+      <section className="status-panel ai-settings-section" aria-labelledby="ai-test-heading">
+        <h2 id="ai-test-heading">Test connection</h2>
+        <p>
+          Checks your active {providerInfo?.display_name || 'OpenAI'} key and verifies that{' '}
+          <code>{activeModel.model_id}</code> is available using a non-billable model listing check.
+          No library text is sent and nothing is charged.
+        </p>
+        <div className="ai-button-row">
+          <button type="button" aria-disabled={isBusy || undefined} onClick={handleTestConnection}>
+            {busyAction === 'test' ? 'Testing connection…' : 'Test connection'}
+          </button>
+        </div>
+
+        {testResult && (
+          <div
+            className={`notice ai-test-result${testResult.ok ? ' ai-test-result-ok' : ' review-error'}`}
+            aria-label="Connection test result"
+          >
+            <h3>{outcomeHeading(testResult.outcome)}</h3>
+            <p>{testResult.message}</p>
+            <p className="hint">
+              Checked model <code>{testResult.model}</code> · Non-billable check ·{' '}
+              {formatIsoTimestamp(testResult.checked_at)}
+            </p>
+            {testResult.outcome === 'model_unavailable' &&
+              testResult.suggested_level &&
+              testResult.suggested_model_label && (
+                <div className="ai-button-row">
+                  <button
+                    type="button"
+                    className="secondary"
+                    aria-disabled={isBusy || undefined}
+                    onClick={() =>
+                      handleSwitchToSuggestedLevel(testResult.suggested_level ?? 'everyday')
+                    }
+                  >
+                    Switch to {testResult.suggested_model_label}
+                  </button>
+                </div>
+              )}
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}

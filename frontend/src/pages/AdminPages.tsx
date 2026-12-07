@@ -1099,6 +1099,18 @@ export function StatusPage() {
           </dl>
         </section>
       )}
+      <section aria-labelledby="ai-assistant-link-heading">
+        <h2 id="ai-assistant-link-heading">AI assistant setup</h2>
+        <p>
+          Configure your own OpenAI API key in macOS Keychain, manage separate opt-in permission,
+          choose Everyday or Careful model levels, and test your connection without spending money.
+        </p>
+        <p>
+          <Link className="button secondary" to="/settings/ai">
+            Open AI assistant settings
+          </Link>
+        </p>
+      </section>
       <section aria-labelledby="evaluation-link-heading">
         <h2 id="evaluation-link-heading">Retrieval evaluation</h2>
         <p>

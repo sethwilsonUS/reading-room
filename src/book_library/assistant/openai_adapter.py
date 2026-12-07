@@ -1,0 +1,759 @@
+"""Thin in-house OpenAI adapter behind the shared ProviderAdapter interface.
+
+Security and parity invariants:
+- Never enables OpenAI-only tools (web search, file search, code interpreter,
+  computer use) or server-side conversation state (``store=False``).
+- Disables hidden SDK retries (``max_retries=0``) so future budget reservations
+  correspond 1-to-1 with actual attempts.
+- Never silently substitutes another model when a requested model is unavailable
+  or retired.
+- Never includes the API key in returned errors, logs, or connection results.
+"""
+from __future__ import annotations
+
+import json
+import logging
+from typing import Any, Callable
+
+import httpx
+
+from ..storage import now
+from .catalog import get_provider_info
+from .keychain import redact_secret
+from .provider import (
+    CompletionRequest,
+    CompletionResponse,
+    ConnectionTestResult,
+    FinishReason,
+    ProviderAuthError,
+    ProviderContextTooLongError,
+    ProviderError,
+    ProviderModelUnavailableError,
+    ProviderNetworkError,
+    ProviderRateLimitError,
+    ProviderResponseError,
+    ProviderTimeoutError,
+    TokenUsage,
+    ToolCall,
+    loads_strict_json,
+    suggest_alternative_model,
+)
+
+LOG = logging.getLogger(__name__)
+
+
+def _plain(value: Any) -> Any:
+    if isinstance(value, dict):
+        return value
+    if hasattr(value, 'model_dump'):
+        return value.model_dump(mode='json')
+    if hasattr(value, '__dict__'):
+        return vars(value)
+    return value
+
+
+def _error_code_and_text(exc: Exception) -> tuple[str, str]:
+    body = getattr(exc, 'body', None)
+    code = ''
+    message = ''
+    if isinstance(body, dict):
+        err = body.get('error') if isinstance(body.get('error'), dict) else body
+        if isinstance(err, dict):
+            raw_code = err.get('code') or err.get('type') or ''
+            raw_msg = err.get('message') or ''
+            if isinstance(raw_code, str):
+                code = raw_code.casefold()
+            if isinstance(raw_msg, str):
+                message = raw_msg.casefold()
+    if not message:
+        message = str(exc).casefold()
+    return code, message
+
+
+def _retry_after_seconds(exc: Exception) -> float | None:
+    response = getattr(exc, 'response', None)
+    headers = getattr(response, 'headers', None)
+    if headers is None:
+        return None
+    raw = headers.get('retry-after') if hasattr(headers, 'get') else None
+    if not isinstance(raw, str):
+        return None
+    try:
+        val = float(raw.strip())
+    except ValueError:
+        return None
+    return val if val >= 0 else None
+
+
+def _is_model_unavailable_error(status: int | None, code: str, text: str) -> bool:
+    if code in {'model_not_found', 'model_deprecated', 'model_unavailable'}:
+        return True
+    if status == 404:
+        return True
+    if status in (400, 403) and (
+        'model' in text
+        and any(
+            marker in text
+            for marker in (
+                'does not exist',
+                'do not have access',
+                'not found',
+                'deprecated',
+                'retired',
+                'not available',
+                'no longer supported',
+            )
+        )
+    ):
+        return True
+    return False
+
+
+def _is_context_length_error(status: int | None, code: str, text: str) -> bool:
+    if code in {'context_length_exceeded', 'string_above_max_length'}:
+        return True
+    if status == 400 and any(
+        marker in text
+        for marker in (
+            'context_length_exceeded',
+            'maximum context length',
+            'context window',
+            'input tokens exceed',
+            'too many tokens',
+        )
+    ):
+        return True
+    return False
+
+
+def _default_openai_client_factory(api_key: str, base_url: str, timeout: float) -> Any:
+    from openai import OpenAI
+
+    return OpenAI(
+        api_key=api_key,
+        base_url=base_url,
+        max_retries=0,
+        timeout=timeout,
+    )
+
+
+def _extract_listed_model_ids(page: Any) -> set[str]:
+    ids: set[str] = set()
+    data = getattr(page, 'data', None)
+    items = data if isinstance(data, list) else (page if isinstance(page, list) else [])
+    for item in items:
+        mid = item.get('id') if isinstance(item, dict) else getattr(item, 'id', None)
+        if isinstance(mid, str) and mid.strip():
+            ids.add(mid.strip())
+    return ids
+
+
+def _extract_usage(raw_usage: Any) -> TokenUsage:
+    if raw_usage is None:
+        return TokenUsage(complete=False)
+    usage = _plain(raw_usage)
+    if not isinstance(usage, dict):
+        return TokenUsage(complete=False)
+    inp = usage.get('input_tokens')
+    out = usage.get('output_tokens')
+    if type(inp) is not int or inp < 0 or type(out) is not int or out < 0:
+        return TokenUsage(complete=False)
+    total = usage.get('total_tokens')
+    if type(total) is not int or total < inp + out:
+        total = inp + out
+    cached = 0
+    in_details = _plain(usage.get('input_tokens_details'))
+    if isinstance(in_details, dict):
+        raw_cached = in_details.get('cached_tokens', 0)
+        if type(raw_cached) is int and 0 <= raw_cached <= inp:
+            cached = raw_cached
+    reasoning = 0
+    out_details = _plain(usage.get('output_tokens_details'))
+    if isinstance(out_details, dict):
+        raw_reasoning = out_details.get('reasoning_tokens', 0)
+        if type(raw_reasoning) is int and 0 <= raw_reasoning <= out:
+            reasoning = raw_reasoning
+    return TokenUsage(
+        input_tokens=inp,
+        output_tokens=out,
+        total_tokens=total,
+        cached_input_tokens=cached,
+        reasoning_tokens=reasoning,
+        complete=True,
+    )
+
+
+def _close_client_safely(client: Any) -> None:
+    close = getattr(client, 'close', None)
+    if callable(close):
+        try:
+            close()
+        except Exception as exc:
+            LOG.warning('OpenAI assistant client cleanup failed (%s).', type(exc).__name__)
+
+
+class OpenAIAdapter:
+    """ProviderAdapter implementation for the OpenAI API."""
+
+    provider_id: str = 'openai'
+
+    def __init__(
+        self,
+        *,
+        base_url: str | None = None,
+        client_factory: Callable[[str, str, float], Any] | None = None,
+    ) -> None:
+        info = get_provider_info(self.provider_id)
+        self.base_url = base_url or info.api_base_url
+        self._client_factory = client_factory or _default_openai_client_factory
+
+    def _map_exception(
+        self,
+        exc: Exception,
+        *,
+        model: str,
+        level: str = 'everyday',
+        secret: str | None = None,
+    ) -> ProviderError:
+        import openai
+
+        if isinstance(exc, ProviderError):
+            return exc
+        if isinstance(exc, (openai.APITimeoutError, TimeoutError, httpx.TimeoutException)):
+            return ProviderTimeoutError(
+                'The request to OpenAI timed out before a complete reply arrived.',
+                provider=self.provider_id,
+                model=model,
+            )
+        if isinstance(exc, (openai.APIConnectionError, httpx.TransportError, OSError)):
+            return ProviderNetworkError(
+                'Could not reach OpenAI over the network. Check your internet connection and try again.',
+                provider=self.provider_id,
+                model=model,
+            )
+        if isinstance(exc, openai.AuthenticationError):
+            return ProviderAuthError(
+                'OpenAI rejected this API key. Check that the key is active and enabled for API use.',
+                provider=self.provider_id,
+                model=model,
+                http_status=getattr(exc, 'status_code', 401),
+            )
+        if isinstance(exc, openai.RateLimitError):
+            return ProviderRateLimitError(
+                'OpenAI rate-limited this request. Wait a moment and try again.',
+                provider=self.provider_id,
+                model=model,
+                http_status=getattr(exc, 'status_code', 429),
+                retry_after_seconds=_retry_after_seconds(exc),
+            )
+        status = getattr(exc, 'status_code', None)
+        code, lower_text = _error_code_and_text(exc)
+        if _is_model_unavailable_error(status, code, lower_text):
+            alt_level, alt_model_id, alt_label = suggest_alternative_model(self.provider_id, level, model)
+            offer = (
+                f' You can switch to the {alt_label} level ({alt_model_id}) in AI assistant settings.'
+                if alt_label and alt_model_id
+                else ''
+            )
+            return ProviderModelUnavailableError(
+                f'The selected OpenAI model ({model}) is unavailable or retired on this account. '
+                f'Reading Room did not substitute another model.{offer}',
+                provider=self.provider_id,
+                model=model,
+                http_status=status if isinstance(status, int) else 404,
+                suggested_level=alt_level,
+                suggested_model_id=alt_model_id,
+                suggested_model_label=alt_label,
+            )
+        if isinstance(exc, openai.PermissionDeniedError) or status == 403:
+            return ProviderAuthError(
+                'OpenAI denied access for this API key. Check your OpenAI project permissions and API billing status.',
+                provider=self.provider_id,
+                model=model,
+                http_status=403,
+            )
+        if _is_context_length_error(status, code, lower_text):
+            return ProviderContextTooLongError(
+                'This request exceeded the selected OpenAI model’s context limit. Shorten the message or start a new chat.',
+                provider=self.provider_id,
+                model=model,
+                http_status=status if isinstance(status, int) else 400,
+            )
+        if isinstance(exc, openai.APIStatusError):
+            safe_status = status if isinstance(status, int) else None
+            msg = redact_secret(
+                f'OpenAI returned an unexpected error (HTTP {safe_status}).'
+                if safe_status is not None
+                else 'OpenAI returned an unexpected error.',
+                secret,
+            )
+            return ProviderError(
+                msg,
+                provider=self.provider_id,
+                model=model,
+                retryable=bool(safe_status and safe_status >= 500),
+                http_status=safe_status,
+            )
+        return ProviderError(
+            redact_secret(f'OpenAI request failed ({type(exc).__name__}).', secret),
+            provider=self.provider_id,
+            model=model,
+        )
+
+    def test_connection(
+        self,
+        *,
+        api_key: str,
+        model: str,
+        level: str = 'everyday',
+        timeout_seconds: float = 15.0,
+    ) -> ConnectionTestResult:
+        """Non-billable connection and model-availability check via GET /v1/models."""
+        checked_at = now()
+        client = self._client_factory(api_key, self.base_url, float(timeout_seconds))
+        try:
+            try:
+                page = client.models.list(timeout=timeout_seconds)
+            except Exception as exc:
+                mapped = self._map_exception(exc, model=model, level=level, secret=api_key)
+                if isinstance(mapped, ProviderAuthError):
+                    return ConnectionTestResult(
+                        ok=False,
+                        outcome='key_rejected',
+                        provider=self.provider_id,
+                        model=model,
+                        level=level,
+                        billable=False,
+                        message=mapped.user_message,
+                        checked_at=checked_at,
+                    )
+                if isinstance(mapped, ProviderRateLimitError):
+                    return ConnectionTestResult(
+                        ok=False,
+                        outcome='rate_limited',
+                        provider=self.provider_id,
+                        model=model,
+                        level=level,
+                        billable=False,
+                        message=mapped.user_message,
+                        checked_at=checked_at,
+                    )
+                if isinstance(mapped, ProviderTimeoutError):
+                    return ConnectionTestResult(
+                        ok=False,
+                        outcome='timeout',
+                        provider=self.provider_id,
+                        model=model,
+                        level=level,
+                        billable=False,
+                        message='Timed out while reaching OpenAI. Check your internet connection and try again.',
+                        checked_at=checked_at,
+                    )
+                if isinstance(mapped, ProviderNetworkError):
+                    return ConnectionTestResult(
+                        ok=False,
+                        outcome='network_unavailable',
+                        provider=self.provider_id,
+                        model=model,
+                        level=level,
+                        billable=False,
+                        message=mapped.user_message,
+                        checked_at=checked_at,
+                    )
+                return ConnectionTestResult(
+                    ok=False,
+                    outcome='provider_error',
+                    provider=self.provider_id,
+                    model=model,
+                    level=level,
+                    billable=False,
+                    message=mapped.user_message,
+                    checked_at=checked_at,
+                )
+
+            listed_ids = _extract_listed_model_ids(page)
+            if model in listed_ids:
+                return ConnectionTestResult(
+                    ok=True,
+                    outcome='ok',
+                    provider=self.provider_id,
+                    model=model,
+                    level=level,
+                    billable=False,
+                    message=(
+                        f'Connection verified (non-billable model check). '
+                        f'Your OpenAI key is valid and {model} is available on this account.'
+                    ),
+                    checked_at=checked_at,
+                )
+
+            # Some accounts expose model aliases via direct GET /v1/models/{id}
+            # even when omitted from the first page of /v1/models. Still non-billable.
+            retrieve_fn = getattr(client.models, 'retrieve', None)
+            if callable(retrieve_fn):
+                try:
+                    retrieved = retrieve_fn(model, timeout=timeout_seconds)
+                    retrieved_id = (
+                        retrieved.get('id')
+                        if isinstance(retrieved, dict)
+                        else getattr(retrieved, 'id', None)
+                    )
+                    if isinstance(retrieved_id, str) and retrieved_id.strip():
+                        return ConnectionTestResult(
+                            ok=True,
+                            outcome='ok',
+                            provider=self.provider_id,
+                            model=model,
+                            level=level,
+                            billable=False,
+                            message=(
+                                f'Connection verified (non-billable model check). '
+                                f'Your OpenAI key is valid and {model} is available on this account.'
+                            ),
+                            checked_at=checked_at,
+                        )
+                except Exception as exc:
+                    mapped = self._map_exception(exc, model=model, level=level, secret=api_key)
+                    # models.list() already succeeded with this key, so a 403 on
+                    # models.retrieve(model) indicates per-model access denial rather
+                    # than an invalid API key.
+                    if isinstance(mapped, ProviderAuthError) and mapped.http_status == 403:
+                        pass
+                    elif isinstance(mapped, ProviderAuthError):
+                        return ConnectionTestResult(
+                            ok=False,
+                            outcome='key_rejected',
+                            provider=self.provider_id,
+                            model=model,
+                            level=level,
+                            billable=False,
+                            message=mapped.user_message,
+                            checked_at=checked_at,
+                        )
+                    elif isinstance(mapped, ProviderTimeoutError):
+                        return ConnectionTestResult(
+                            ok=False,
+                            outcome='timeout',
+                            provider=self.provider_id,
+                            model=model,
+                            level=level,
+                            billable=False,
+                            message='Timed out while checking model availability with OpenAI. Check your internet connection and try again.',
+                            checked_at=checked_at,
+                        )
+                    elif isinstance(mapped, ProviderNetworkError):
+                        return ConnectionTestResult(
+                            ok=False,
+                            outcome='network_unavailable',
+                            provider=self.provider_id,
+                            model=model,
+                            level=level,
+                            billable=False,
+                            message=mapped.user_message,
+                            checked_at=checked_at,
+                        )
+                    elif not isinstance(mapped, ProviderModelUnavailableError):
+                        return ConnectionTestResult(
+                            ok=False,
+                            outcome='provider_error',
+                            provider=self.provider_id,
+                            model=model,
+                            level=level,
+                            billable=False,
+                            message=mapped.user_message,
+                            checked_at=checked_at,
+                        )
+
+            alt_level, alt_model_id, alt_label = suggest_alternative_model(self.provider_id, level, model)
+            if alt_model_id and alt_label:
+                in_list_note = (
+                    f'{alt_label} ({alt_model_id}) is available on this account'
+                    if alt_model_id in listed_ids
+                    else f'You can try switching to {alt_label} ({alt_model_id})'
+                )
+                suggestion_text = f' {in_list_note} using the button below.'
+            else:
+                suggestion_text = ''
+            return ConnectionTestResult(
+                ok=False,
+                outcome='model_unavailable',
+                provider=self.provider_id,
+                model=model,
+                level=level,
+                billable=False,
+                message=(
+                    f'Your OpenAI key was accepted, but the selected model ({model}) is not available on this account '
+                    f'(it may be retired or require different model access). '
+                    f'Reading Room did not switch models automatically.{suggestion_text}'
+                ),
+                suggested_level=alt_level,
+                suggested_model_id=alt_model_id,
+                suggested_model_label=alt_label,
+                checked_at=checked_at,
+            )
+        finally:
+            _close_client_safely(client)
+
+    def _build_responses_payload(self, request: CompletionRequest) -> dict[str, Any]:
+        instructions_parts: list[str] = []
+        if request.system_prompt and request.system_prompt.strip():
+            instructions_parts.append(request.system_prompt.strip())
+        input_items: list[dict[str, Any]] = []
+        for msg in request.messages:
+            if msg.role == 'system':
+                if msg.content.strip():
+                    instructions_parts.append(msg.content.strip())
+            elif msg.role == 'user':
+                input_items.append({'role': 'user', 'content': msg.content})
+            elif msg.role == 'assistant':
+                if msg.content:
+                    input_items.append({'role': 'assistant', 'content': msg.content})
+                for tc in msg.tool_calls:
+                    args_str = tc.raw_arguments or json.dumps(tc.arguments, ensure_ascii=False)
+                    input_items.append({
+                        'type': 'function_call',
+                        'call_id': tc.id,
+                        'name': tc.name,
+                        'arguments': args_str,
+                    })
+            elif msg.role == 'tool':
+                input_items.append({
+                    'type': 'function_call_output',
+                    'call_id': msg.tool_call_id,
+                    'output': msg.content,
+                })
+        if not input_items:
+            raise ValueError('Completion request must include at least one non-system message.')
+
+        # Provider-only features (hosted search, file stores, computer use,
+        # server-side stored threads) stay explicitly off.
+        payload: dict[str, Any] = {
+            'model': request.model,
+            'input': input_items,
+            'store': False,
+            'truncation': 'disabled',
+            'max_output_tokens': request.max_output_tokens,
+        }
+        if instructions_parts:
+            payload['instructions'] = '\n\n'.join(instructions_parts)
+        if request.temperature is not None:
+            payload['temperature'] = float(request.temperature)
+        if request.tools:
+            payload['tools'] = [
+                {
+                    'type': 'function',
+                    'name': tool.name,
+                    'description': tool.description,
+                    'parameters': tool.parameters,
+                    'strict': False,
+                }
+                for tool in request.tools
+            ]
+        if request.structured_output is not None:
+            so = request.structured_output
+            fmt: dict[str, Any] = {
+                'type': 'json_schema',
+                'name': so.name,
+                'strict': True,
+                'schema': so.schema,
+            }
+            if so.description:
+                fmt['description'] = so.description
+            payload['text'] = {'format': fmt}
+        return payload
+
+    def complete(
+        self,
+        request: CompletionRequest,
+        *,
+        api_key: str,
+    ) -> CompletionResponse:
+        """Execute one cross-provider chat/tool/structured turn against OpenAI Responses API."""
+        payload = self._build_responses_payload(request)
+        client = self._client_factory(api_key, self.base_url, float(request.timeout_seconds))
+        info = get_provider_info(self.provider_id)
+        inferred_level = (
+            'everyday'
+            if request.model == info.levels['everyday'].model_id
+            else 'careful'
+            if request.model == info.levels['careful'].model_id
+            else 'custom'
+        )
+        try:
+            try:
+                raw_response = client.responses.create(**payload)
+            except Exception as exc:
+                raise self._map_exception(
+                    exc, model=request.model, level=inferred_level, secret=api_key
+                ) from None
+        finally:
+            _close_client_safely(client)
+
+        data = _plain(raw_response)
+        if not isinstance(data, dict):
+            raise ProviderResponseError(
+                'OpenAI returned an unreadable response payload.',
+                provider=self.provider_id,
+                model=request.model,
+            )
+
+        if data.get('status') == 'failed':
+            err_obj = data.get('error') if isinstance(data.get('error'), dict) else {}
+            err_code = str(err_obj.get('code') or '').casefold()
+            err_msg = str(err_obj.get('message') or '').casefold()
+            if _is_model_unavailable_error(404 if 'model' in err_code else None, err_code, err_msg):
+                alt_level, alt_model_id, alt_label = suggest_alternative_model(
+                    self.provider_id, inferred_level, request.model
+                )
+                raise ProviderModelUnavailableError(
+                    f'The selected OpenAI model ({request.model}) is unavailable or retired on this account. '
+                    'Reading Room did not substitute another model.',
+                    provider=self.provider_id,
+                    model=request.model,
+                    suggested_level=alt_level,
+                    suggested_model_id=alt_model_id,
+                    suggested_model_label=alt_label,
+                )
+            if _is_context_length_error(400, err_code, err_msg):
+                raise ProviderContextTooLongError(
+                    'This request exceeded the selected OpenAI model’s context limit. Shorten the message or start a new chat.',
+                    provider=self.provider_id,
+                    model=request.model,
+                    http_status=400,
+                )
+            if err_code == 'rate_limit_exceeded':
+                raise ProviderRateLimitError(
+                    'OpenAI rate-limited this request. Wait a moment and try again.',
+                    provider=self.provider_id,
+                    model=request.model,
+                )
+            raise ProviderError(
+                'OpenAI reported that this request failed before completing.',
+                provider=self.provider_id,
+                model=request.model,
+            )
+
+        output_items = data.get('output')
+        if not isinstance(output_items, list):
+            output_items = []
+
+        text_parts: list[str] = []
+        tool_calls: list[ToolCall] = []
+        for item in output_items:
+            if not isinstance(item, dict):
+                continue
+            item_type = item.get('type')
+            if item_type == 'message':
+                content_list = item.get('content')
+                if isinstance(content_list, list):
+                    for part in content_list:
+                        if isinstance(part, dict) and part.get('type') == 'output_text':
+                            chunk = part.get('text')
+                            if isinstance(chunk, str):
+                                text_parts.append(chunk)
+            elif item_type == 'function_call':
+                call_id = item.get('call_id') or item.get('id')
+                name = item.get('name')
+                raw_args = item.get('arguments')
+                if not isinstance(call_id, str) or not call_id.strip() or not isinstance(name, str):
+                    raise ProviderResponseError(
+                        'OpenAI returned a malformed tool call.',
+                        provider=self.provider_id,
+                        model=request.model,
+                    )
+                if isinstance(raw_args, dict):
+                    parsed_args = raw_args
+                    raw_args_str = json.dumps(raw_args, ensure_ascii=False)
+                elif isinstance(raw_args, str):
+                    raw_args_str = raw_args
+                    try:
+                        parsed_args = loads_strict_json(raw_args or '{}')
+                    except ValueError as exc:
+                        raise ProviderResponseError(
+                            f'OpenAI returned invalid JSON arguments for tool {name}.',
+                            provider=self.provider_id,
+                            model=request.model,
+                        ) from exc
+                else:
+                    raise ProviderResponseError(
+                        f'OpenAI returned missing arguments for tool {name}.',
+                        provider=self.provider_id,
+                        model=request.model,
+                    )
+                if not isinstance(parsed_args, dict):
+                    raise ProviderResponseError(
+                        f'OpenAI returned non-object arguments for tool {name}.',
+                        provider=self.provider_id,
+                        model=request.model,
+                    )
+                try:
+                    tool_calls.append(
+                        ToolCall(
+                            id=call_id,
+                            name=name,
+                            arguments=parsed_args,
+                            raw_arguments=raw_args_str,
+                        )
+                    )
+                except ValueError as exc:
+                    raise ProviderResponseError(
+                        f'OpenAI returned an invalid tool call ({exc}).',
+                        provider=self.provider_id,
+                        model=request.model,
+                    ) from exc
+
+        text = '\n'.join(text_parts)
+        if not text and isinstance(data.get('output_text'), str):
+            text = data['output_text']
+
+        status = data.get('status')
+        incomplete = data.get('incomplete_details') if isinstance(data.get('incomplete_details'), dict) else {}
+        incomplete_reason = incomplete.get('reason')
+        finish_reason: FinishReason
+        if tool_calls:
+            finish_reason = 'tool_calls'
+        elif status == 'incomplete' and incomplete_reason == 'max_output_tokens':
+            finish_reason = 'length'
+        elif status == 'incomplete' and incomplete_reason == 'content_filter':
+            finish_reason = 'content_filter'
+        elif status == 'completed':
+            finish_reason = 'stop'
+        else:
+            finish_reason = 'unknown'
+
+        structured_data: Any = None
+        if request.structured_output is not None and not tool_calls:
+            if not text.strip():
+                raise ProviderResponseError(
+                    'OpenAI returned an empty structured response.',
+                    provider=self.provider_id,
+                    model=request.model,
+                )
+            try:
+                structured_data = loads_strict_json(text)
+            except ValueError as exc:
+                raise ProviderResponseError(
+                    'OpenAI returned malformed JSON for the requested structured output.',
+                    provider=self.provider_id,
+                    model=request.model,
+                ) from exc
+            if not isinstance(structured_data, dict):
+                raise ProviderResponseError(
+                    'OpenAI structured output must be a JSON object.',
+                    provider=self.provider_id,
+                    model=request.model,
+                )
+
+        reported_model = data.get('model') if isinstance(data.get('model'), str) and data.get('model').strip() else request.model
+        usage = _extract_usage(data.get('usage'))
+
+        return CompletionResponse(
+            provider=self.provider_id,
+            model=reported_model,
+            requested_model=request.model,
+            text=text,
+            tool_calls=tuple(tool_calls),
+            structured_data=structured_data,
+            finish_reason=finish_reason,
+            usage=usage,
+        )

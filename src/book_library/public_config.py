@@ -172,6 +172,8 @@ def initialize(lib, timezone=None, *, locked=False):
                                          'timezone': timezone or detected_timezone(), 'accepted_at': None})
             config.setdefault('metadata_review', {'enabled': False})
             config.setdefault('semantic', {'enabled': False})
+            from .assistant.settings import default_assistant_config
+            config.setdefault('assistant', default_assistant_config())
             atomic_json(lib.state / 'config.json', config)
     return settings_status(lib)
 
@@ -245,6 +247,7 @@ def set_review_default(lib, enabled, *, approval_evidence='Explicit automatic-re
 
 
 def settings_status(lib):
+    from .assistant.settings import assistant_config_summary
     from .hybrid import hybrid_settings
     from .local_embeddings import restricted_local_settings
     config = read_settings(lib.state)
@@ -258,6 +261,7 @@ def settings_status(lib):
             'semantic_engine': semantic.get('engine'),
             'restricted_local_semantic': restricted_local_settings(lib.state),
             'automatic_metadata_review': review.get('enabled') is True,
+            'assistant': assistant_config_summary(lib.state),
             'hybrid_search': hybrid_settings(lib.state, root_path=getattr(lib, 'root', None)),
             'budget': budget,
             'budget_accepted': bool(budget['accepted_at'] or budget['legacy']),

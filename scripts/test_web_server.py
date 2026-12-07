@@ -15,6 +15,7 @@ sys.path[:0] = [str(ROOT / "src"), str(ROOT / "tests")]
 from book_library.service import Library
 from book_library.web import create_app
 from book_library import review_ai
+from book_library.assistant import FakeAssistantProvider, MemoryKeychainBackend
 from test_service import docx
 
 directory = TemporaryDirectory(prefix="reading-room-browser-")
@@ -145,7 +146,39 @@ def disabled_ai(*args, **kwargs):
 library.search = search
 library.sync = lambda *args, **kwargs: original_sync(*args, **{**kwargs, "semantic": False})
 review_ai.suggest = disabled_ai
+assistant_keychain = MemoryKeychainBackend()
+assistant_fake_provider = FakeAssistantProvider(
+    available_models={"gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-luna"},
+)
+library._assistant_keychain = assistant_keychain
+library._assistant_adapters = {"openai": assistant_fake_provider}
 app = create_app(library, enable_intake_worker=False)
+
+
+@app.post("/__testing/assistant")
+async def configure_testing_assistant(request_body: dict):
+    """Configure deterministic fake provider outcomes for browser tests (zero network)."""
+    mode = str(request_body.get("mode", "ok"))
+    assistant_fake_provider.reject_all_keys = mode == "key_rejected"
+    assistant_fake_provider.network_unavailable = mode == "network_unavailable"
+    assistant_fake_provider.timeout_on_connect = mode == "timeout"
+    assistant_fake_provider.rate_limited = mode == "rate_limited"
+    if mode == "model_unavailable":
+        assistant_fake_provider.available_models = {"gpt-6.2-astra"}
+    else:
+        assistant_fake_provider.available_models = {"gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-luna"}
+    if request_body.get("reset_keychain") or request_body.get("reset"):
+        assistant_keychain.delete_key("openai")
+    if request_body.get("reset"):
+        from book_library.assistant.settings import default_assistant_config
+        from book_library.public_config import read_settings
+        from book_library.storage import atomic_json, writer
+
+        with writer(library.state):
+            cfg = read_settings(library.state)
+            cfg["assistant"] = default_assistant_config()
+            atomic_json(library.state / "config.json", cfg)
+    return {"mode": mode}
 
 
 @app.get("/__testing/state")

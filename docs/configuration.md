@@ -51,7 +51,13 @@ The example is a placeholder, not a usable key. Restrict the actual file to your
 
 Keep existing configuration fields when adding it. The key itself stays in the private file, not the JSON. The loader reads a value; it does not execute the file as a shell script. Diagnostics report credential readiness/source without printing the secret.
 
-Credential precedence is direct `OPENAI_API_KEY` → file named by `LIBRARY_OPENAI_ENV` → configured `openai_env_file`. If a selected credential file is wrong or unreadable, fix that reference rather than expecting a different key source to mask it.
+Credential precedence for semantic search and metadata review is direct `OPENAI_API_KEY` → file named by `LIBRARY_OPENAI_ENV` → configured `openai_env_file`. If a selected credential file is wrong or unreadable, fix that reference rather than expecting a different key source to mask it.
+
+### In-app AI assistant credentials (macOS Keychain + fallback)
+
+For the optional in-app AI assistant (`/settings/ai`), credentials live in the **macOS Keychain** (one entry per provider under service `com.reading-room.ai-provider`, account `openai`). Saving a key writes it directly to Keychain without passing the key in process arguments, and Reading Room exposes only presence, active source, and the last four characters. Deleting a key removes the Keychain item.
+
+If no Keychain entry is present (or on platforms without macOS Keychain), the assistant falls back to the same power-user credential chain: `OPENAI_API_KEY` → `LIBRARY_OPENAI_ENV` → `openai_env_file`. The **AI assistant settings** page and `./bin/library assistant status --json` always show which source is active. Saving or configuring a key never enables the assistant on its own; turning the assistant on is a separate recorded consent. API keys are never stored in `.library/config.json` and never accepted as CLI flags.
 
 ## Supported settings
 
@@ -64,6 +70,7 @@ Credential precedence is direct `OPENAI_API_KEY` → file named by `LIBRARY_OPEN
 | `budget.timezone` | IANA timezone for calendar-month accounting. New initialization detects the system zone when possible, otherwise UTC; review or choose it explicitly at opt-in. |
 | `semantic.enabled` and `semantic.engine` | Semantic authorization and selected engine; use `semantic enable` / `disable`. Public setup supports OpenAI. |
 | `metadata_review.enabled` | Remembered automatic-review default for future intake; use `review enable` / `disable`. |
+| `assistant` | Optional in-app AI assistant consent (`enabled`, recorded timestamp/evidence), selected provider (`openai`), default curated level (`everyday` or `careful`), and optional custom model pricing settings. Never stores API keys; change via `/settings/ai` or `library assistant ...`. |
 | `agent_policy.local_only_max_excerpt_chars` | Maximum excerpt characters returned per Agent CLI call for `local_only` sources (default `600`, allowed range `100`–`4000`); author-only change via `agent policy configure --local-only-max-excerpt-chars N`. |
 | `agent_policy.local_only_max_blocks` | Maximum source blocks returned per Agent CLI reading call for `local_only` sources (default `3`, allowed range `1`–`10`); author-only change via `agent policy configure --local-only-max-blocks N`. |
 
@@ -93,6 +100,7 @@ The application is not a remotely hosted or authenticated multi-user service. Bi
 ./bin/library budget status --json
 ./bin/library semantic status --json
 ./bin/library review status --json
+./bin/library assistant status --json
 ```
 
 Doctor checks installation/configuration. Library status checks source freshness and indexing/metadata coverage. A configured credential is not proof that the provider account can use a model; errors leave local features available.
