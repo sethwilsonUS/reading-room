@@ -22,6 +22,7 @@ from ..storage import atomic_json, now, writer
 from .budget import (
     AssistantBudget,
     assistant_budget_summary,
+    unavailable_assistant_budget_meter,
 )
 from .catalog import (
     LEVELS,
@@ -300,7 +301,10 @@ def assistant_settings_view(
     cred = resolve_provider_credential(cfg['provider'], lib.state, keychain=backend)
     state_code, state_label = _assistant_state_info(cfg['enabled'], cred)
     catalog = load_catalog()
-    budget_meter = AssistantBudget(lib.state).meter(provider=cfg['provider'])
+    try:
+        budget_meter = AssistantBudget(lib.state).meter(provider=cfg['provider'])
+    except (ValueError, OSError) as exc:
+        budget_meter = unavailable_assistant_budget_meter(str(exc), provider=cfg['provider'])
     return {
         'assistant': {
             **cfg,
@@ -622,6 +626,9 @@ def complete_assistant_request(
         active_budget = budget if budget is not None else AssistantBudget(lib.state)
         active_gate = active_budget.make_gate(lib, request_id=request_id, on_event=on_budget_event)
     provider_adapter = _resolve_adapter(lib, cfg['provider'], adapter)
+    validate_fn = getattr(provider_adapter, 'validate_request', None)
+    if callable(validate_fn):
+        validate_fn(request)
 
     def _dispatch() -> CompletionResponse:
         latest_cfg = read_assistant_config(lib.state)

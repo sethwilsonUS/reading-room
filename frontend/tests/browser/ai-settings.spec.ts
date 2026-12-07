@@ -312,6 +312,9 @@ test('AI assistant monthly budget, plain-language meter, 80%/100% live-region an
   await expect(page.locator('.ai-meter-summary')).toHaveText(
     'AI assistant this month: $1.24 of $10',
   );
+  await expect(page.getByRole('status')).toContainText(
+    'Meter updated: AI assistant this month: $1.24 of $10.',
+  );
   await expect(page.getByRole('status')).not.toContainText(/reached 80%/i);
 
   // 3. Cross 80% ($8.20 of $10) -> announces 80% ONCE in permanently mounted role="status"
@@ -342,7 +345,10 @@ test('AI assistant monthly budget, plain-language meter, 80%/100% live-region an
   await expect(page.locator('.ai-meter-summary')).toHaveText(
     'AI assistant this month: $8.70 of $10',
   );
-  await expect(page.getByRole('status')).not.toContainText(/\$8\.70 of \$10/i);
+  await expect(page.getByRole('status')).toContainText(
+    'Meter updated: AI assistant this month: $8.70 of $10.',
+  );
+  await expect(page.getByRole('status')).not.toContainText(/reached 80%/i);
 
   // 4. Hit 100% ($10.00 of $10) -> pauses assistant and announces 100% ONCE
   expect(

@@ -981,7 +981,7 @@ def main():
     from . import work_record_cli
     from .agent_checkpoint import PolicyRefusalError, PolicyStateError
     from .ai_policy import PolicyConfigurationError
-    from .assistant.budget import AssistantBudgetExceededError
+    from .assistant.budget import AssistantBudgetConflictError, AssistantBudgetExceededError
     from .assistant.keychain import KeychainError
     from .assistant.provider import AssistantBudgetRequiredError
     from .disk_guard import InsufficientDiskSpace
@@ -1001,6 +1001,8 @@ def main():
     except InsufficientDiskSpace as exc:
         print(json.dumps({'error':str(exc),'code':'insufficient_disk_space','disk':exc.details},ensure_ascii=False) if as_json else 'Error: '+str(exc),file=sys.stderr); return 1
     except AssistantBudgetExceededError as exc:
+        print(json.dumps(exc.to_error_payload(),ensure_ascii=False) if as_json else 'Error: '+str(exc),file=sys.stderr); return 1
+    except AssistantBudgetConflictError as exc:
         print(json.dumps(exc.to_error_payload(),ensure_ascii=False) if as_json else 'Error: '+str(exc),file=sys.stderr); return 1
     except AssistantBudgetRequiredError as exc:
         print(json.dumps({'error':str(exc),'code':exc.code},ensure_ascii=False) if as_json else 'Error: '+str(exc),file=sys.stderr); return 1

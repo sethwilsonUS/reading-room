@@ -10,6 +10,7 @@ from .budget import (
     MAX_MONTHLY_USD,
     SUGGESTED_MONTHLY_USD,
     AssistantBudget,
+    AssistantBudgetConflictError,
     AssistantBudgetExceededError,
     AssistantBudgetRaiseRecord,
     AssistantBudgetReservation,
@@ -30,9 +31,11 @@ from .budget import (
     raise_assistant_monthly_limit,
     read_assistant_budget_config,
     resolve_request_pricing,
+    unavailable_assistant_budget_meter,
     validate_assistant_budget_config,
     validate_monthly_usd,
     validate_raise_usd,
+    validate_sendable_completion_request,
 )
 from .catalog import (
     LEVELS,
@@ -151,6 +154,7 @@ __all__ = [
     'ASSISTANT_CONFIG_VERSION',
     'ASSISTANT_COSTS_FILENAME',
     'AssistantBudget',
+    'AssistantBudgetConflictError',
     'AssistantBudgetExceededError',
     'AssistantBudgetRaiseRecord',
     'AssistantBudgetRequiredError',
@@ -246,6 +250,7 @@ __all__ = [
     'set_assistant_enabled',
     'supported_providers',
     'test_assistant_connection',
+    'unavailable_assistant_budget_meter',
     'use_keychain_backend',
     'use_provider_adapter',
     'validate_api_key',
@@ -255,5 +260,6 @@ __all__ = [
     'validate_monthly_usd',
     'validate_price_per_million',
     'validate_raise_usd',
+    'validate_sendable_completion_request',
     'validate_tool_step_cap',
 ]

@@ -274,6 +274,8 @@ function makeAiSettingsPage(overrides?: {
         can_raise: false,
         tool_step_cap: 8,
         careful_cost_note: 'about 4× the cost per message',
+        unavailable: false,
+        error: null,
         ...(overrides?.budget ?? {}),
       },
       test_result: overrides?.test_result ?? null,
@@ -1115,5 +1117,191 @@ describe('AiSettingsPage', () => {
       expect(screen.getByRole('status')).toHaveTextContent(/Saved tool-step cap: 12 steps/i),
     );
     expect(screen.getByText('12 steps per question')).toBeInTheDocument();
+  });
+
+  it('preserves mid-flight edits in the accepted-budget editor and clears stale status on threshold announcement', async () => {
+    const user = userEvent.setup();
+    let resolveBudgetSave: ((response: Response) => void) | null = null;
+
+    const acceptedInitial = makeAiSettingsPage({
+      budget: {
+        accepted: true,
+        accepted_at: '2026-12-07T01:00:00+00:00',
+        base_monthly_usd: '10',
+        effective_limit_usd: '10',
+        timezone: 'America/Chicago',
+        summary_text: 'AI assistant this month: $1.00 of $10',
+        can_spend: true,
+        can_raise: true,
+        paused_reason: null,
+      },
+    });
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/ui/bootstrap') return jsonResponse({ csrf: 'e'.repeat(64) });
+      if (url === '/api/ui/settings/ai') return jsonResponse(acceptedInitial);
+      if (url === '/api/ui/settings/ai/budget' && init?.method === 'POST') {
+        return new Promise<Response>((resolve) => {
+          resolveBudgetSave = resolve;
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    const { queryClient } = renderPage();
+    await screen.findByRole('heading', { level: 1, name: /AI assistant settings/i });
+
+    // Open the accepted-budget editor and start a save
+    await user.click(screen.getByText('Change ongoing monthly budget or accounting timezone'));
+    const limitInput = screen.getByLabelText('Ongoing monthly limit (USD)');
+    const tzInput = screen.getByLabelText('Accounting timezone (IANA)');
+    await user.clear(limitInput);
+    await user.type(limitInput, '20');
+    await user.click(screen.getByRole('button', { name: 'Save monthly budget' }));
+    await waitFor(() => expect(resolveBudgetSave).not.toBeNull());
+
+    // Keep typing newer edits while the first save is still in flight
+    await user.clear(limitInput);
+    await user.type(limitInput, '35');
+    await user.clear(tzInput);
+    await user.type(tzInput, 'Europe/London');
+
+    act(() => {
+      resolveBudgetSave?.(
+        jsonResponse(
+          makeAiSettingsPage({
+            budget: {
+              accepted: true,
+              accepted_at: '2026-12-07T01:00:00+00:00',
+              base_monthly_usd: '20',
+              effective_limit_usd: '20',
+              timezone: 'America/Chicago',
+              summary_text: 'AI assistant this month: $1.00 of $20',
+              can_spend: true,
+              can_raise: true,
+              paused_reason: null,
+            },
+            message: 'Saved AI assistant monthly budget: $20 per month (America/Chicago).',
+          }),
+        ),
+      );
+    });
+
+    await waitFor(() =>
+      expect(screen.getByRole('status')).toHaveTextContent(
+        /Saved AI assistant monthly budget: \$20/i,
+      ),
+    );
+    // Mid-flight edits MUST survive and the <details> disclosure MUST stay open
+    expect(limitInput).toHaveValue('35');
+    expect(tzInput).toHaveValue('Europe/London');
+    expect(limitInput.closest('details')).toHaveAttribute('open');
+
+    // When a passive threshold update arrives, statusMessage is cleared so aria-atomic="true" does not concatenate stale status
+    act(() => {
+      queryClient.setQueryData(
+        pageKey('/settings/ai'),
+        makeAiSettingsPage({
+          budget: {
+            accepted: true,
+            accepted_at: '2026-12-07T01:00:00+00:00',
+            base_monthly_usd: '20',
+            effective_limit_usd: '20',
+            spent_or_reserved_usd: '16.50',
+            remaining_usd: '3.50',
+            spent_display: '$16.50',
+            limit_display: '$20',
+            remaining_display: '$3.50',
+            percent_used: 82.5,
+            threshold_level: 'warning_80',
+            summary_text: 'AI assistant this month: $16.50 of $20',
+            announcement_text:
+              'AI assistant monthly budget has reached 80%: $16.50 of $20 used this month.',
+            announcement_key: '2026-12:20:warning_80',
+            can_spend: true,
+            can_raise: true,
+            paused_reason: null,
+          },
+        }),
+      );
+    });
+    await waitFor(() =>
+      expect(screen.getByRole('status')).toHaveTextContent(/reached 80%: \$16\.50 of \$20/i),
+    );
+    expect(screen.getByRole('status')).not.toHaveTextContent(/Saved AI assistant monthly budget/i);
+  });
+
+  it('keeps assistant disable and key deletion operable when the budget ledger is unavailable', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/ui/bootstrap') return jsonResponse({ csrf: 'f'.repeat(64) });
+      if (url === '/api/ui/settings/ai') {
+        return jsonResponse(
+          makeAiSettingsPage({
+            assistant: { enabled: true, state: 'ready_on', state_label: 'Enabled and ready' },
+            credential: {
+              present: true,
+              active_source: 'keychain',
+              active_source_label: 'macOS Keychain',
+              last_four: '9999',
+              keychain_present: true,
+              keychain_last_four: '9999',
+            },
+            budget: {
+              accepted: false,
+              can_spend: false,
+              can_raise: false,
+              unavailable: true,
+              error: 'Assistant cost ledger contains a corrupt record.',
+              summary_text: 'AI assistant monthly budget unavailable',
+            },
+          }),
+        );
+      }
+      if (url === '/api/ui/settings/ai/consent' && init?.method === 'POST') {
+        return jsonResponse(
+          makeAiSettingsPage({
+            assistant: {
+              enabled: false,
+              state: 'ready_off',
+              state_label: 'Key ready · Assistant is off',
+            },
+            credential: {
+              present: true,
+              active_source: 'keychain',
+              active_source_label: 'macOS Keychain',
+              last_four: '9999',
+              keychain_present: true,
+              keychain_last_four: '9999',
+            },
+            budget: {
+              accepted: false,
+              can_spend: false,
+              can_raise: false,
+              unavailable: true,
+              error: 'Assistant cost ledger contains a corrupt record.',
+              summary_text: 'AI assistant monthly budget unavailable',
+            },
+            message: 'AI assistant turned off. No assistant requests can run while it is off.',
+          }),
+        );
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    renderPage();
+    await screen.findByRole('heading', { level: 1, name: /AI assistant settings/i });
+
+    expect(screen.getByText(/Budget ledger unavailable:/i)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Accept assistant monthly budget' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Save tool-step limit' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Delete saved Keychain key' })).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Turn assistant off' }));
+    await waitFor(() =>
+      expect(screen.getByRole('status')).toHaveTextContent(/AI assistant turned off/i),
+    );
   });
 });

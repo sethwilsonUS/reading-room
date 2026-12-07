@@ -71,7 +71,7 @@ SUGGESTED_MONTHLY_USD = Decimal('10')
 DEFAULT_RAISE_USD = Decimal('5')
 MAX_MONTHLY_USD = Decimal('10000')
 ASSISTANT_COSTS_FILENAME = 'assistant-costs.jsonl'
-_MAX_LEDGER_BYTES = 32 * 1024 * 1024
+_MAX_LEDGER_LINE_BYTES = 64 * 1024
 _PERIOD_RE = re.compile(r'^\d{4}-(?:0[1-9]|1[0-2])$')
 _SAFE_ID_RE = re.compile(r'^[A-Za-z0-9_.:-]{1,160}$')
 
@@ -144,6 +144,40 @@ class AssistantBudgetExceededError(BudgetExceeded):
                 'suggested_raise_usd': self.suggested_raise_usd,
                 'can_raise': self.can_raise,
                 'raise_endpoint': self.raise_endpoint,
+            },
+        }
+
+
+class AssistantBudgetConflictError(RuntimeError):
+    """Raised when a monthly budget raise targets an outdated month or superseded limit."""
+
+    code = 'assistant_budget_conflict'
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        current_period: str,
+        current_limit_usd: str,
+        expected_period: str | None = None,
+        expected_limit_usd: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.user_message = message
+        self.current_period = current_period
+        self.current_limit_usd = current_limit_usd
+        self.expected_period = expected_period
+        self.expected_limit_usd = expected_limit_usd
+
+    def to_error_payload(self) -> dict[str, Any]:
+        return {
+            'error': self.user_message,
+            'code': self.code,
+            'budget': {
+                'period': self.current_period,
+                'effective_limit_usd': self.current_limit_usd,
+                'expected_period': self.expected_period,
+                'expected_limit_usd': self.expected_limit_usd,
             },
         }
 
@@ -413,8 +447,27 @@ def _validate_ledger_event(event: Any) -> dict[str, Any]:
     return event
 
 
+def _parse_completed_ledger_line(raw_line: bytes, events: list[dict[str, Any]]) -> None:
+    line = raw_line.rstrip(b'\r')
+    if not line.strip():
+        return
+    try:
+        text = line.decode('utf-8')
+    except UnicodeDecodeError as exc:
+        raise ValueError('Assistant cost ledger contains invalid UTF-8 in a completed record.') from exc
+    try:
+        parsed = loads_strict_json(text)
+        events.append(_validate_ledger_event(parsed))
+    except ValueError as exc:
+        raise ValueError(f'Assistant cost ledger contains a corrupt record: {exc}') from exc
+
+
 def _read_ledger_events(state: Path) -> list[dict[str, Any]]:
-    """Read and strictly validate ``.library/assistant-costs.jsonl`` safely (no symlinks/FIFOs)."""
+    """Stream and strictly validate ``.library/assistant-costs.jsonl`` safely (no symlinks/FIFOs).
+
+    Enforces a per-line byte ceiling instead of a lifetime file-size cap so long-lived
+    libraries never hit a ledger bricking cliff while keeping per-line memory bounded.
+    """
     state_path = _check_state_dir(state, create=False)
     path = state_path / ASSISTANT_COSTS_FILENAME
     flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
@@ -428,50 +481,51 @@ def _read_ledger_events(state: Path) -> list[dict[str, Any]]:
         if exc.errno == errno.ENXIO:
             raise ValueError('Assistant cost ledger must be an ordinary file.') from exc
         raise ValueError(f'Assistant cost ledger is unreadable ({exc.strerror or "I/O error"}).') from exc
+    events: list[dict[str, Any]] = []
+    pending = bytearray()
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise ValueError('Assistant cost ledger must be an ordinary file.')
-        if st.st_size > _MAX_LEDGER_BYTES:
-            raise ValueError('Assistant cost ledger exceeds the supported file size limit.')
-        chunks: list[bytes] = []
-        total = 0
+        # Split strictly on physical newline bytes (never str.splitlines, which splits U+2028/U+2029).
         while True:
             chunk = os.read(fd, 65536)
             if not chunk:
                 break
-            total += len(chunk)
-            if total > _MAX_LEDGER_BYTES:
-                raise ValueError('Assistant cost ledger exceeds the supported file size limit.')
-            chunks.append(chunk)
-        raw = b''.join(chunks)
+            start = 0
+            while True:
+                nl = chunk.find(b'\n', start)
+                if nl == -1:
+                    segment = chunk[start:]
+                    if len(pending) + len(segment) > _MAX_LEDGER_LINE_BYTES:
+                        raise ValueError('Assistant cost ledger contains an oversized record.')
+                    pending.extend(segment)
+                    break
+                segment = chunk[start:nl]
+                if len(pending) + len(segment) > _MAX_LEDGER_LINE_BYTES:
+                    raise ValueError('Assistant cost ledger contains an oversized record.')
+                if pending:
+                    pending.extend(segment)
+                    raw_line = bytes(pending)
+                    pending.clear()
+                else:
+                    raw_line = segment
+                start = nl + 1
+                _parse_completed_ledger_line(raw_line, events)
     except OSError as exc:
         raise ValueError(f'Assistant cost ledger is unreadable ({exc.strerror or "I/O error"}).') from exc
     finally:
         os.close(fd)
 
-    events: list[dict[str, Any]] = []
-    # Split strictly on physical newline bytes (never str.splitlines, which splits U+2028/U+2029).
-    parts = raw.split(b'\n')
-    last_idx = len(parts) - 1
-    for idx, raw_line in enumerate(parts):
-        line = raw_line.rstrip(b'\r')
-        if not line.strip():
-            continue
-        is_unterminated_tail = idx == last_idx
-        try:
-            text = line.decode('utf-8')
-        except UnicodeDecodeError as exc:
-            if is_unterminated_tail:
-                continue
-            raise ValueError('Assistant cost ledger contains invalid UTF-8 in a completed record.') from exc
-        try:
-            parsed = loads_strict_json(text)
-            events.append(_validate_ledger_event(parsed))
-        except ValueError as exc:
-            if is_unterminated_tail:
-                continue
-            raise ValueError(f'Assistant cost ledger contains a corrupt record: {exc}') from exc
+    if pending:
+        tail = bytes(pending).rstrip(b'\r')
+        if tail.strip():
+            try:
+                parsed = loads_strict_json(tail.decode('utf-8'))
+                events.append(_validate_ledger_event(parsed))
+            except (UnicodeDecodeError, ValueError):
+                # Tolerate an interrupted partial trailing write until the next append repairs it.
+                pass
     return events
 
 
@@ -504,6 +558,8 @@ def _append_ledger_event(state: Path, record: dict[str, Any]) -> None:
     """
     _validate_ledger_event(record)
     encoded = (json.dumps(record, ensure_ascii=False) + '\n').encode('utf-8')
+    if len(encoded) - 1 > _MAX_LEDGER_LINE_BYTES:
+        raise ValueError('Assistant cost ledger record exceeds the maximum record size.')
     state_path = _check_state_dir(state, create=True)
     path = state_path / ASSISTANT_COSTS_FILENAME
     create_flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, 'O_NOFOLLOW', 0)
@@ -548,16 +604,28 @@ def _append_ledger_event(state: Path, record: dict[str, Any]) -> None:
             os.lseek(fd, st.st_size - 1, os.SEEK_SET)
             last_byte = os.read(fd, 1)
             if last_byte != b'\n':
-                os.lseek(fd, 0, os.SEEK_SET)
+                tail_window = min(st.st_size, _MAX_LEDGER_LINE_BYTES + 1)
+                window_start = st.st_size - tail_window
+                os.lseek(fd, window_start, os.SEEK_SET)
                 chunks: list[bytes] = []
-                while True:
-                    chunk = os.read(fd, 65536)
+                remaining = tail_window
+                while remaining > 0:
+                    chunk = os.read(fd, min(65536, remaining))
                     if not chunk:
                         break
                     chunks.append(chunk)
-                raw = b''.join(chunks)
-                tail_start = raw.rfind(b'\n') + 1
-                if _is_valid_ledger_tail(raw[tail_start:]):
+                    remaining -= len(chunk)
+                tail_buf = b''.join(chunks)
+                nl_pos = tail_buf.rfind(b'\n')
+                if nl_pos == -1:
+                    if window_start > 0:
+                        raise ValueError('Assistant cost ledger contains an oversized unterminated record.')
+                    tail_start = 0
+                    tail_bytes = tail_buf
+                else:
+                    tail_start = window_start + nl_pos + 1
+                    tail_bytes = tail_buf[nl_pos + 1 :]
+                if _is_valid_ledger_tail(tail_bytes):
                     os.lseek(fd, 0, os.SEEK_END)
                     _write_all(fd, b'\n')
                 else:
@@ -697,55 +765,78 @@ class AssistantBudgetRaiseRecord:
         }
 
 
-def estimate_input_tokens(request: CompletionRequest) -> int:
-    """Conservatively estimate input tokens without network calls or model-specific downloads.
+def _utf8_byte_len(text: str) -> int:
+    try:
+        return len(text.encode('utf-8'))
+    except UnicodeEncodeError as exc:
+        raise ValueError('Completion request contains invalid Unicode text.') from exc
 
-    Uses UTF-8 byte length divided by 3 (ceiling) plus per-message, tool-schema,
-    and structured-output framing overhead so English prose, JSON schemas, and
-    multibyte Greek/Hebrew text are all reserved conservatively across providers.
+
+def validate_sendable_completion_request(request: CompletionRequest) -> None:
+    """Reject locally unsendable requests before reserving any budget."""
+    has_sendable = False
+    for msg in request.messages:
+        if msg.role in ('user', 'tool'):
+            has_sendable = True
+            break
+        if msg.role == 'assistant' and (msg.content or msg.tool_calls or msg.continuation_items):
+            has_sendable = True
+            break
+    if not has_sendable:
+        raise ValueError('Completion request must include at least one non-system message.')
+
+
+def estimate_input_tokens(request: CompletionRequest) -> int:
+    """Conservatively upper-bound input tokens without network calls or model downloads.
+
+    Uses 1 token per UTF-8 byte (a conservative upper bound across byte-level BPE
+    tokenizers such as ``o200k_base``) plus per-message, tool-schema, and
+    structured-output framing overhead so token-dense punctuation, code, JSON
+    schemas, and multibyte Greek/Hebrew text never under-reserve or miss
+    long-context pricing thresholds before sending.
     """
     total_bytes = 0
     overhead_tokens = 16
 
     if request.system_prompt:
-        total_bytes += len(request.system_prompt.encode('utf-8'))
+        total_bytes += _utf8_byte_len(request.system_prompt)
         overhead_tokens += 8
 
     for message in request.messages:
         overhead_tokens += 8
-        total_bytes += len(message.role.encode('utf-8'))
+        total_bytes += _utf8_byte_len(message.role)
         if message.content:
-            total_bytes += len(message.content.encode('utf-8'))
+            total_bytes += _utf8_byte_len(message.content)
         if message.tool_name:
-            total_bytes += len(message.tool_name.encode('utf-8'))
+            total_bytes += _utf8_byte_len(message.tool_name)
         if message.tool_call_id:
-            total_bytes += len(message.tool_call_id.encode('utf-8'))
+            total_bytes += _utf8_byte_len(message.tool_call_id)
         for call in message.tool_calls:
             overhead_tokens += 12
-            total_bytes += len(call.id.encode('utf-8')) + len(call.name.encode('utf-8'))
+            total_bytes += _utf8_byte_len(call.id) + _utf8_byte_len(call.name)
             args_text = call.raw_arguments or json.dumps(call.arguments, ensure_ascii=False, separators=(',', ':'))
-            total_bytes += len(args_text.encode('utf-8'))
+            total_bytes += _utf8_byte_len(args_text)
         for item in message.continuation_items:
             overhead_tokens += 12
             serialized = json.dumps(item.payload, ensure_ascii=False, separators=(',', ':'))
-            total_bytes += len(serialized.encode('utf-8'))
+            total_bytes += _utf8_byte_len(serialized)
 
     for tool in request.tools:
         overhead_tokens += 16
-        total_bytes += len(tool.name.encode('utf-8')) + len(tool.description.encode('utf-8'))
+        total_bytes += _utf8_byte_len(tool.name) + _utf8_byte_len(tool.description)
         schema_text = json.dumps(tool.parameters, ensure_ascii=False, separators=(',', ':'))
-        total_bytes += len(schema_text.encode('utf-8'))
+        total_bytes += _utf8_byte_len(schema_text)
 
     if request.structured_output is not None:
         overhead_tokens += 24
         total_bytes += (
-            len(request.structured_output.name.encode('utf-8'))
-            + len(request.structured_output.description.encode('utf-8'))
+            _utf8_byte_len(request.structured_output.name)
+            + _utf8_byte_len(request.structured_output.description)
         )
         schema_text = json.dumps(request.structured_output.schema, ensure_ascii=False, separators=(',', ':'))
-        total_bytes += len(schema_text.encode('utf-8'))
+        total_bytes += _utf8_byte_len(schema_text)
 
-    estimated = (total_bytes + 2) // 3 + overhead_tokens
+    estimated = total_bytes + overhead_tokens
     return max(1, estimated)
 
 
@@ -916,7 +1007,7 @@ def _is_confirmed_non_billed_provider_error(exc: ProviderError) -> tuple[bool, C
 
 def _suggested_raise_amount(effective_limit: Decimal, shortfall: Decimal) -> tuple[Decimal, bool]:
     headroom = MAX_MONTHLY_USD - effective_limit
-    if headroom <= 0:
+    if headroom <= 0 or shortfall > headroom:
         return Decimal('0'), False
     needed_whole = shortfall.to_integral_value(rounding=ROUND_CEILING) if shortfall > 0 else Decimal('0')
     desired = max(DEFAULT_RAISE_USD, needed_whole)
@@ -1074,6 +1165,7 @@ class AssistantBudget:
     ) -> tuple[AssistantBudgetReservation, ResolvedRequestPricing]:
         """Conservatively reserve spend before sending an assistant request."""
         require_paid_requests_allowed('In-app AI assistant budget reservation')
+        validate_sendable_completion_request(request)
         pricing = resolve_request_pricing(cfg, active, request)
         est_input, reserve_dollars = calculate_reservation_dollars(pricing, request)
         clean_rid = _validate_safe_id(request_id, 'request_id') if request_id is not None else None
@@ -1095,8 +1187,8 @@ class AssistantBudget:
             limit = summary['effective_limit']
             remaining = summary['remaining']
 
-            if spent + reserve_dollars > limit:
-                shortfall = (spent + reserve_dollars) - limit
+            if limit <= 0 or spent >= limit or spent + reserve_dollars > limit:
+                shortfall = max(Decimal('0'), (spent + reserve_dollars) - limit)
                 suggested_raise, can_raise = _suggested_raise_amount(limit, shortfall)
                 spent_str = format_usd_spent(spent, below_cap=limit if spent < limit else None)
                 limit_str = format_usd_limit(limit)
@@ -1107,15 +1199,33 @@ class AssistantBudget:
                         f"You can raise this month's limit by {format_usd_limit(suggested_raise)} "
                         f"to {format_usd_limit(limit + suggested_raise)} to continue."
                     )
-                else:
+                elif limit >= MAX_MONTHLY_USD:
                     raise_hint = (
                         f"This month's limit has already reached the maximum of {format_usd_limit(MAX_MONTHLY_USD)}."
                     )
-                message = (
-                    f"This request needs up to {required_str}, which exceeds the {remaining_str} remaining "
-                    f"in this month's {limit_str} AI assistant budget ({spent_str} of {limit_str} used or reserved). "
-                    f"Nothing was sent. {raise_hint}"
-                )
+                else:
+                    raise_hint = (
+                        f"Even raising this month's limit to the maximum of {format_usd_limit(MAX_MONTHLY_USD)} "
+                        f"would not cover this request. Shorten the prompt or lower the maximum response length "
+                        f"before trying again."
+                    )
+                if limit <= 0:
+                    message = (
+                        f"AI assistant requests are paused because this month's AI assistant budget "
+                        f"is set to {limit_str}. Nothing was sent. {raise_hint}"
+                    )
+                elif spent >= limit:
+                    message = (
+                        f"AI assistant requests are paused because this month's {limit_str} AI assistant "
+                        f"limit has been reached ({spent_str} of {limit_str} used or reserved). "
+                        f"Nothing was sent. {raise_hint}"
+                    )
+                else:
+                    message = (
+                        f"This request needs up to {required_str}, which exceeds the {remaining_str} remaining "
+                        f"in this month's {limit_str} AI assistant budget ({spent_str} of {limit_str} used or reserved). "
+                        f"Nothing was sent. {raise_hint}"
+                    )
                 raise AssistantBudgetExceededError(
                     message,
                     period=period,
@@ -1330,12 +1440,24 @@ class AssistantBudget:
         *,
         reason: str = "Explicit user increase of this month's AI assistant limit",
         request_id: str | None = None,
+        expected_period: str | None = None,
+        expected_limit_usd: Any = None,
     ) -> tuple[AssistantBudgetRaiseRecord, dict[str, Any]]:
         """Explicitly record a timestamped increase to the current month's assistant limit."""
         amount_str = validate_raise_usd(amount_usd)
         amount_dec = Decimal(amount_str)
         clean_reason = _validate_text(reason, 'reason', max_len=1000) or ''
         clean_req_id = _validate_safe_id(request_id, 'request_id') if request_id is not None else None
+        clean_expected_period: str | None = None
+        if expected_period is not None:
+            if not isinstance(expected_period, str) or not _PERIOD_RE.fullmatch(expected_period.strip()):
+                raise ValueError('Expected accounting period must use YYYY-MM format.')
+            clean_expected_period = expected_period.strip()
+        clean_expected_limit: Decimal | None = None
+        if expected_limit_usd is not None:
+            clean_expected_limit = Decimal(
+                validate_monthly_usd(expected_limit_usd, field_label='Expected monthly limit')
+            )
 
         with writer(self.state):
             cfg = self.require_accepted()
@@ -1352,8 +1474,18 @@ class AssistantBudget:
                     None,
                 )
                 if prior is not None:
+                    period_matches = (
+                        prior['period'] == clean_expected_period
+                        if clean_expected_period is not None
+                        else prior['period'] == period
+                    )
+                    limit_matches = (
+                        clean_expected_limit is None
+                        or Decimal(str(prior['previous_limit_usd'])) == clean_expected_limit
+                    )
                     if (
-                        prior['period'] == period
+                        period_matches
+                        and limit_matches
                         and Decimal(str(prior['amount_usd'])) == amount_dec
                         and prior.get('reason') == clean_reason
                     ):
@@ -1372,6 +1504,27 @@ class AssistantBudget:
 
             summary = self._summarize_period(events, period, Decimal(cfg['monthly_usd']))
             previous_limit = summary['effective_limit']
+            if clean_expected_period is not None and clean_expected_period != period:
+                raise AssistantBudgetConflictError(
+                    f"This month's AI assistant budget rolled over from {clean_expected_period} to {period} "
+                    f"(current limit {format_usd_limit(previous_limit)}). Refresh the meter before raising "
+                    f"this month's limit.",
+                    current_period=period,
+                    current_limit_usd=_canonical_usd_str(previous_limit),
+                    expected_period=clean_expected_period,
+                    expected_limit_usd=(
+                        _canonical_usd_str(clean_expected_limit) if clean_expected_limit is not None else None
+                    ),
+                )
+            if clean_expected_limit is not None and clean_expected_limit != previous_limit:
+                raise AssistantBudgetConflictError(
+                    f"This month's AI assistant limit already changed from {format_usd_limit(clean_expected_limit)} "
+                    f"to {format_usd_limit(previous_limit)}. Refresh the meter before raising it again.",
+                    current_period=period,
+                    current_limit_usd=_canonical_usd_str(previous_limit),
+                    expected_period=clean_expected_period,
+                    expected_limit_usd=_canonical_usd_str(clean_expected_limit),
+                )
             new_limit = previous_limit + amount_dec
             if new_limit > MAX_MONTHLY_USD:
                 raise ValueError(
@@ -1532,6 +1685,8 @@ class AssistantBudget:
             'can_raise': accepted and can_raise,
             'tool_step_cap': cfg['tool_step_cap'],
             'careful_cost_note': careful_note,
+            'unavailable': False,
+            'error': None,
         }
 
     def make_gate(
@@ -1584,7 +1739,18 @@ class AssistantBudget:
                 before_reserve=_recheck_under_lock,
             )
             if on_event is not None:
-                on_event({'event': 'reserved', 'reservation': reservation.to_dict()})
+                try:
+                    on_event({'event': 'reserved', 'reservation': reservation.to_dict()})
+                except BaseException as exc:
+                    try:
+                        self.release(
+                            reservation,
+                            cost_basis='released_pre_dispatch',
+                            note=f'Pre-dispatch callback failed ({type(exc).__name__}); reservation released.',
+                        )
+                    except OSError:
+                        pass
+                    raise
 
             try:
                 response = dispatch()
@@ -1643,6 +1809,59 @@ class AssistantBudget:
         return _gate
 
 
+def unavailable_assistant_budget_meter(
+    error: str,
+    *,
+    provider: str | None = None,
+) -> dict[str, Any]:
+    """Return a fail-closed, read-only meter payload when budget config or ledger cannot be read."""
+    clean_error = str(error).strip() or 'Assistant budget configuration or cost ledger could not be read.'
+    try:
+        careful_note = careful_cost_note_for_provider(provider or 'openai')
+    except ValueError:
+        careful_note = None
+    return {
+        'accepted': False,
+        'accepted_at': None,
+        'approval_evidence': None,
+        'suggested_monthly_usd': _canonical_usd_str(SUGGESTED_MONTHLY_USD),
+        'base_monthly_usd': _canonical_usd_str(SUGGESTED_MONTHLY_USD),
+        'raised_this_month_usd': '0',
+        'effective_limit_usd': _canonical_usd_str(SUGGESTED_MONTHLY_USD),
+        'spent_or_reserved_usd': '0',
+        'remaining_usd': '0',
+        'spent_display': '$0.00',
+        'limit_display': format_usd_limit(SUGGESTED_MONTHLY_USD),
+        'remaining_display': '$0.00',
+        'percent_used': 0.0,
+        'threshold_level': 'normal',
+        'at_limit': False,
+        'can_spend': False,
+        'paused_reason': (
+            'AI assistant requests are blocked because the assistant budget configuration or '
+            'cost ledger could not be read.'
+        ),
+        'summary_text': 'AI assistant monthly budget unavailable',
+        'announcement_text': None,
+        'announcement_key': None,
+        'period': '',
+        'timezone': 'UTC',
+        'timezone_inherited': True,
+        'resets_at': '',
+        'requests': 0,
+        'actual_tokens': 0,
+        'uncertain_reservations': 0,
+        'estimated_holds': 0,
+        'raises': [],
+        'suggested_raise_usd': _canonical_usd_str(DEFAULT_RAISE_USD),
+        'can_raise': False,
+        'tool_step_cap': DEFAULT_TOOL_STEP_CAP,
+        'careful_cost_note': careful_note,
+        'unavailable': True,
+        'error': clean_error,
+    }
+
+
 def accept_assistant_budget(
     lib: Any,
     *,
@@ -1650,6 +1869,7 @@ def accept_assistant_budget(
     timezone: str | None = None,
     approval_evidence: str = 'Explicit AI assistant monthly budget acceptance',
     tool_step_cap: int | None = None,
+    now_fn: Callable[[], datetime] | None = None,
 ) -> dict[str, Any]:
     """Explicitly accept or edit the separate AI assistant monthly budget."""
     evidence = _validate_text(approval_evidence, 'approval_evidence', max_len=4000)
@@ -1663,11 +1883,23 @@ def accept_assistant_budget(
         config = read_settings(lib.state)
         fallback_tz = _library_accounting_timezone(lib.state)
         current = validate_assistant_budget_config(config.get('assistant_budget'), fallback_timezone=fallback_tz)
+        next_monthly = validated_monthly if validated_monthly is not None else current['monthly_usd']
+        next_tz = validate_timezone(timezone) if timezone is not None else current['timezone']
+        budget_tracker = AssistantBudget(lib.state, now_fn=now_fn)
+        target_period = budget_tracker._period_for_timezone(next_tz)
+        events = _read_ledger_events(lib.state)
+        projected = budget_tracker._summarize_period(events, target_period, Decimal(next_monthly))
+        if projected['effective_limit'] > MAX_MONTHLY_USD:
+            raise ValueError(
+                f"Setting the ongoing monthly budget to {format_usd_limit(Decimal(next_monthly))} plus "
+                f"{format_usd_limit(projected['raised_total'])} already added in {target_period} would exceed "
+                f"the maximum monthly limit of {format_usd_limit(MAX_MONTHLY_USD)}."
+            )
         timestamp = now()
         updated = {
             'version': ASSISTANT_BUDGET_VERSION,
-            'monthly_usd': validated_monthly if validated_monthly is not None else current['monthly_usd'],
-            'timezone': validate_timezone(timezone) if timezone is not None else current['timezone'],
+            'monthly_usd': next_monthly,
+            'timezone': next_tz,
             'accepted_at': timestamp,
             'approval_evidence': evidence,
             'tool_step_cap': validated_cap if validated_cap is not None else current['tool_step_cap'],
@@ -1675,7 +1907,7 @@ def accept_assistant_budget(
         }
         config['assistant_budget'] = updated
         atomic_json(lib.state / 'config.json', config)
-    return AssistantBudget(lib.state).meter()
+    return AssistantBudget(lib.state, now_fn=now_fn).meter()
 
 
 def configure_tool_step_cap(lib: Any, max_steps: int) -> dict[str, Any]:
@@ -1706,6 +1938,8 @@ def raise_assistant_monthly_limit(
     amount_usd: Any = DEFAULT_RAISE_USD,
     reason: str = "Explicit user increase of this month's AI assistant limit",
     request_id: str | None = None,
+    expected_period: str | None = None,
+    expected_limit_usd: Any = None,
     now_fn: Callable[[], datetime] | None = None,
 ) -> tuple[AssistantBudgetRaiseRecord, dict[str, Any]]:
     """Record an explicit, timestamped increase to this month's assistant limit."""
@@ -1713,6 +1947,8 @@ def raise_assistant_monthly_limit(
         amount_usd=amount_usd,
         reason=reason,
         request_id=request_id,
+        expected_period=expected_period,
+        expected_limit_usd=expected_limit_usd,
     )
 
 

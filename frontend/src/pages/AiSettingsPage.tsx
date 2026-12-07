@@ -121,6 +121,7 @@ function modelConfigSignature(data: AiSettingsDataPayload): string {
 
 function budgetConfigSignature(data: AiSettingsDataPayload): string {
   return JSON.stringify({
+    unavailable: data.budget.unavailable === true,
     accepted: data.budget.accepted,
     base_monthly_usd: data.budget.base_monthly_usd,
     timezone: data.budget.timezone,
@@ -253,8 +254,10 @@ export function AiSettingsPage() {
 
   const serverModelSignature = pageData ? modelConfigSignature(pageData) : null;
   const activeServerProvider = pageData ? pageData.assistant.provider || 'openai' : null;
-  const serverBudgetSignature = pageData ? budgetConfigSignature(pageData) : null;
-  const serverStepCap = pageData ? pageData.budget.tool_step_cap : null;
+  const serverBudgetSignature =
+    pageData && !pageData.budget.unavailable ? budgetConfigSignature(pageData) : null;
+  const serverStepCap =
+    pageData && !pageData.budget.unavailable ? pageData.budget.tool_step_cap : null;
 
   useEffect(() => {
     if (!pageData || serverModelSignature === null || activeServerProvider === null) return;
@@ -317,8 +320,15 @@ export function AiSettingsPage() {
   }, []);
 
   const announceThreshold = useCallback((message: string) => {
-    if (!message || !mountedRef.current) return;
-    setThresholdMessage(message);
+    if (statusTimerRef.current !== null) window.clearTimeout(statusTimerRef.current);
+    setStatusMessage('');
+    setThresholdMessage('');
+    if (!message) return;
+    if (alertTimerRef.current !== null) window.clearTimeout(alertTimerRef.current);
+    setErrorMessage('');
+    statusTimerRef.current = window.setTimeout(() => {
+      if (mountedRef.current) setThresholdMessage(message);
+    }, 20);
   }, []);
 
   const announceError = useCallback((message: string) => {
@@ -706,7 +716,9 @@ export function AiSettingsPage() {
           <div>
             <dt>Tool-step cap</dt>
             <dd>
-              {budget.tool_step_cap} {budget.tool_step_cap === 1 ? 'step' : 'steps'} per question
+              {budget.unavailable
+                ? 'Unavailable'
+                : `${budget.tool_step_cap} ${budget.tool_step_cap === 1 ? 'step' : 'steps'} per question`}
             </dd>
           </div>
         </dl>
@@ -730,7 +742,12 @@ export function AiSettingsPage() {
           onThresholdAnnouncement={announceThreshold}
         />
 
-        {!budget.accepted ? (
+        {budget.unavailable ? (
+          <p className="hint">
+            Budget changes wait until the assistant budget configuration and cost ledger can be read
+            again. Turning the assistant off or deleting saved API keys below remains available.
+          </p>
+        ) : !budget.accepted ? (
           <form className="ai-settings-form" onSubmit={handleSaveBudget} noValidate>
             <p className="hint">
               Setup suggests <strong>${budget.suggested_monthly_usd} per month</strong>. Accept this
@@ -802,7 +819,7 @@ export function AiSettingsPage() {
                     value={monthlyUsdInput}
                     onChange={(event) => {
                       setMonthlyUsdInput(event.target.value);
-                      setBudgetFormDirty(true);
+                      markBudgetFormDirty();
                     }}
                   />
                 </div>
@@ -815,7 +832,7 @@ export function AiSettingsPage() {
                     value={budgetTimezoneInput}
                     onChange={(event) => {
                       setBudgetTimezoneInput(event.target.value);
-                      setBudgetFormDirty(true);
+                      markBudgetFormDirty();
                     }}
                     placeholder="America/Chicago"
                     autoCapitalize="none"
@@ -1038,11 +1055,18 @@ export function AiSettingsPage() {
                 No API key is currently active. Add a key above before using the assistant.
               </p>
             )}
-            {!budget.accepted && (
+            {budget.unavailable ? (
               <p className="hint">
-                Accept the separate assistant monthly budget above before sending assistant
-                requests.
+                Assistant requests are blocked while the assistant budget configuration or cost
+                ledger is unavailable. You can still turn the assistant off below.
               </p>
+            ) : (
+              !budget.accepted && (
+                <p className="hint">
+                  Accept the separate assistant monthly budget above before sending assistant
+                  requests.
+                </p>
+              )
             )}
             <div className="ai-button-row">
               <button
@@ -1357,32 +1381,39 @@ export function AiSettingsPage() {
           Controls how many library tool steps the assistant may take while answering one question
           before pausing and asking whether you want to continue.
         </p>
-        <form className="ai-settings-form" onSubmit={handleSaveStepCap} noValidate>
-          <div className="ai-field ai-step-cap-field">
-            <label htmlFor="ai-tool-step-cap">Maximum tool steps per question (1–20)</label>
-            <input
-              id="ai-tool-step-cap"
-              name="tool_step_cap"
-              type="text"
-              inputMode="numeric"
-              value={stepCapInput}
-              onChange={(event) => {
-                setStepCapInput(event.target.value);
-                markStepCapDirty();
-              }}
-              aria-describedby="ai-tool-step-cap-help"
-            />
-            <p id="ai-tool-step-cap-help" className="hint">
-              Default is 8 steps. Keeping a moderate limit prevents runaway tool loops and surprises
-              in your monthly budget.
-            </p>
-          </div>
-          <div className="ai-button-row">
-            <button type="submit" className="secondary" aria-disabled={isBusy || undefined}>
-              {busyAction === 'step_cap' ? 'Saving step limit…' : 'Save tool-step limit'}
-            </button>
-          </div>
-        </form>
+        {budget.unavailable ? (
+          <p className="hint">
+            Tool-step limit changes wait until the assistant budget configuration and cost ledger
+            can be read again.
+          </p>
+        ) : (
+          <form className="ai-settings-form" onSubmit={handleSaveStepCap} noValidate>
+            <div className="ai-field ai-step-cap-field">
+              <label htmlFor="ai-tool-step-cap">Maximum tool steps per question (1–20)</label>
+              <input
+                id="ai-tool-step-cap"
+                name="tool_step_cap"
+                type="text"
+                inputMode="numeric"
+                value={stepCapInput}
+                onChange={(event) => {
+                  setStepCapInput(event.target.value);
+                  markStepCapDirty();
+                }}
+                aria-describedby="ai-tool-step-cap-help"
+              />
+              <p id="ai-tool-step-cap-help" className="hint">
+                Default is 8 steps. Keeping a moderate limit prevents runaway tool loops and
+                surprises in your monthly budget.
+              </p>
+            </div>
+            <div className="ai-button-row">
+              <button type="submit" className="secondary" aria-disabled={isBusy || undefined}>
+                {busyAction === 'step_cap' ? 'Saving step limit…' : 'Save tool-step limit'}
+              </button>
+            </div>
+          </form>
+        )}
       </section>
 
       <section className="status-panel ai-settings-section" aria-labelledby="ai-test-heading">

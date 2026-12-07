@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import {
+  ApiError,
   apiGetAssistantMeter,
   apiRaiseAssistantBudget,
   type AssistantBudgetMeterData,
@@ -129,6 +130,7 @@ export function AssistantBudgetMeter({
   const busyRef = useRef(false);
   const requestIdRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
+  const pendingRaiseAttemptRef = useRef<{ signature: string; requestId: string } | null>(null);
   const thresholdTimerRef = useRef<number | null>(null);
   const ownStatusTimerRef = useRef<number | null>(null);
   const ownErrorTimerRef = useRef<number | null>(null);
@@ -169,13 +171,17 @@ export function AssistantBudgetMeter({
     }, 20);
   }
 
+  useEffect(() => {
+    pendingRaiseAttemptRef.current = null;
+  }, [meter.period, meter.effective_limit_usd]);
+
   // Announce ONLY when crossing 80% or 100%, never repeated on every message or refresh.
   useEffect(() => {
     if (thresholdTimerRef.current !== null) {
       window.clearTimeout(thresholdTimerRef.current);
       thresholdTimerRef.current = null;
     }
-    if (!meter.accepted) return;
+    if (!meter.accepted || meter.unavailable) return;
     if (meter.threshold_level !== 'warning_80' && meter.threshold_level !== 'limit_100') return;
     const key = meter.announcement_key;
     const text = meter.announcement_text;
@@ -191,6 +197,8 @@ export function AssistantBudgetMeter({
       if (thresholdHandlerRef.current) {
         thresholdHandlerRef.current(text);
       } else {
+        if (ownErrorTimerRef.current !== null) window.clearTimeout(ownErrorTimerRef.current);
+        setOwnError('');
         setOwnStatus(text);
       }
     }, 20);
@@ -201,7 +209,26 @@ export function AssistantBudgetMeter({
         thresholdTimerRef.current = null;
       }
     };
-  }, [meter.accepted, meter.threshold_level, meter.announcement_key, meter.announcement_text]);
+  }, [
+    meter.accepted,
+    meter.unavailable,
+    meter.threshold_level,
+    meter.announcement_key,
+    meter.announcement_text,
+  ]);
+
+  function unannouncedThresholdFor(
+    candidate: AssistantBudgetMeterData,
+  ): { key: string; text: string } | null {
+    if (!candidate.accepted || candidate.unavailable) return null;
+    if (candidate.threshold_level !== 'warning_80' && candidate.threshold_level !== 'limit_100') {
+      return null;
+    }
+    const key = candidate.announcement_key;
+    const text = candidate.announcement_text;
+    if (!key || !text || hasAnnouncedThreshold(key)) return null;
+    return { key, text };
+  }
 
   const isBusy = busy || localBusy !== null;
 
@@ -209,7 +236,8 @@ export function AssistantBudgetMeter({
     if (busyRef.current || busy) return;
     busyRef.current = true;
     setLocalBusy('refresh');
-    if (!onActionError) announceOwnError('');
+    if (onActionError) onActionError('');
+    else announceOwnError('');
     const controller = new AbortController();
     abortRef.current?.abort();
     abortRef.current = controller;
@@ -218,7 +246,23 @@ export function AssistantBudgetMeter({
     try {
       const fresh = await apiGetAssistantMeter(controller.signal);
       if (!mountedRef.current || requestIdRef.current !== myReq) return;
+      pendingRaiseAttemptRef.current = null;
+      const newThreshold = unannouncedThresholdFor(fresh);
+      if (newThreshold) {
+        markThresholdAnnounced(newThreshold.key);
+      }
       onMeterUpdated?.(fresh);
+      if (onActionError) onActionError('');
+      else announceOwnError('');
+      if (newThreshold) {
+        if (thresholdHandlerRef.current) thresholdHandlerRef.current(newThreshold.text);
+        else if (onActionStatus) onActionStatus(newThreshold.text);
+        else announceOwnStatus(newThreshold.text);
+      } else {
+        const confirmation = `Meter updated: ${fresh.summary_text}.`;
+        if (onActionStatus) onActionStatus(confirmation);
+        else announceOwnStatus(confirmation);
+      }
     } catch (error) {
       if (!mountedRef.current || requestIdRef.current !== myReq) return;
       if (error instanceof DOMException && error.name === 'AbortError') return;
@@ -237,8 +281,25 @@ export function AssistantBudgetMeter({
     if (busyRef.current || busy) return;
     busyRef.current = true;
     setLocalBusy('raise');
-    if (!onActionError) announceOwnError('');
+    if (onActionError) onActionError('');
+    else announceOwnError('');
     const submittedEditSeq = customRaiseEditSeqRef.current;
+    const effectiveReason =
+      reasonText || "Explicit user increase of this month's AI assistant limit";
+    const attemptSignature = JSON.stringify([
+      meter.period,
+      meter.effective_limit_usd,
+      amountUsd.trim(),
+      effectiveReason,
+    ]);
+    const clientRequestId =
+      pendingRaiseAttemptRef.current?.signature === attemptSignature
+        ? pendingRaiseAttemptRef.current.requestId
+        : generateClientRequestId();
+    pendingRaiseAttemptRef.current = {
+      signature: attemptSignature,
+      requestId: clientRequestId,
+    };
     const controller = new AbortController();
     abortRef.current?.abort();
     abortRef.current = controller;
@@ -248,15 +309,25 @@ export function AssistantBudgetMeter({
       const result = await apiRaiseAssistantBudget(
         {
           amount_usd: amountUsd,
-          reason: reasonText || "Explicit user increase of this month's AI assistant limit",
-          request_id: generateClientRequestId(),
+          reason: effectiveReason,
+          request_id: clientRequestId,
+          expected_period: meter.period,
+          expected_limit_usd: meter.effective_limit_usd,
         },
         controller.signal,
       );
       if (!mountedRef.current || requestIdRef.current !== myReq) return;
+      pendingRaiseAttemptRef.current = null;
+      const newThreshold = unannouncedThresholdFor(result.meter);
+      if (newThreshold) {
+        markThresholdAnnounced(newThreshold.key);
+      }
       onMeterUpdated?.(result.meter);
-      if (onActionStatus) onActionStatus(result.message);
-      else announceOwnStatus(result.message);
+      if (onActionError) onActionError('');
+      else announceOwnError('');
+      const statusText = newThreshold ? `${result.message} ${newThreshold.text}` : result.message;
+      if (onActionStatus) onActionStatus(statusText);
+      else announceOwnStatus(statusText);
       if (clearCustomForm && customRaiseEditSeqRef.current === submittedEditSeq) {
         setCustomAmount('');
         setCustomReason('');
@@ -265,6 +336,11 @@ export function AssistantBudgetMeter({
     } catch (error) {
       if (!mountedRef.current || requestIdRef.current !== myReq) return;
       if (error instanceof DOMException && error.name === 'AbortError') return;
+      // Clear pending idempotency key on terminal 4xx rejections; retain it across network/5xx
+      // failures so clicking retry hits server-side idempotency instead of double-raising.
+      if (error instanceof ApiError && error.status >= 400 && error.status < 500) {
+        pendingRaiseAttemptRef.current = null;
+      }
       const msg = error instanceof Error ? error.message : String(error);
       if (onActionError) onActionError(msg);
       else announceOwnError(msg);
@@ -282,6 +358,8 @@ export function AssistantBudgetMeter({
   }
 
   const raises = meter.raises ?? [];
+  const isUnavailable = meter.unavailable === true;
+  const needsOwnStatusRegion = !onThresholdAnnouncement || !onActionStatus;
   const clampedPercent = Math.min(100, Math.max(0, meter.percent_used));
   const nextQuickLimit = formatNextLimitLabel(meter.effective_limit_usd, meter.suggested_raise_usd);
   const quickRaiseLabel = nextQuickLimit
@@ -291,7 +369,7 @@ export function AssistantBudgetMeter({
 
   return (
     <div className="ai-meter-card" data-threshold={meter.threshold_level}>
-      {!onThresholdAnnouncement && (
+      {needsOwnStatusRegion && (
         <div className="visually-hidden" role="status" aria-live="polite" aria-atomic="true">
           {ownStatus}
         </div>
@@ -306,7 +384,16 @@ export function AssistantBudgetMeter({
         <strong>{meter.summary_text}</strong>
       </p>
 
-      {meter.accepted && (
+      {isUnavailable && (
+        <p className="notice review-error ai-meter-unavailable">
+          <strong>Budget ledger unavailable:</strong>{' '}
+          {meter.error ||
+            meter.paused_reason ||
+            'The assistant budget configuration or cost ledger could not be read.'}
+        </p>
+      )}
+
+      {!isUnavailable && meter.accepted && (
         <>
           <progress
             className={`ai-meter-progress ai-meter-progress-${meter.threshold_level}`}
@@ -326,7 +413,7 @@ export function AssistantBudgetMeter({
         </>
       )}
 
-      {meter.accepted && meter.threshold_level === 'warning_80' && (
+      {!isUnavailable && meter.accepted && meter.threshold_level === 'warning_80' && (
         <p className="notice ai-meter-warning">
           <strong>Approaching monthly limit:</strong> You have used {meter.percent_used.toFixed(1)}%
           of this month’s AI assistant budget ({meter.spent_display} of {meter.limit_display}).
@@ -334,32 +421,34 @@ export function AssistantBudgetMeter({
         </p>
       )}
 
-      {meter.accepted && meter.at_limit && meter.paused_reason && (
+      {!isUnavailable && meter.accepted && meter.at_limit && meter.paused_reason && (
         <p className="notice review-error ai-meter-paused">
           <strong>Assistant paused at limit:</strong> {meter.paused_reason}
         </p>
       )}
 
-      {meter.accepted && (meter.uncertain_reservations > 0 || meter.estimated_holds > 0) && (
-        <p className="hint">
-          {meter.uncertain_reservations > 0 && (
-            <>
-              Includes {meter.uncertain_reservations} uncertain{' '}
-              {meter.uncertain_reservations === 1 ? 'reservation' : 'reservations'} retained
-              conservatively after a timeout or interrupted request.{' '}
-            </>
-          )}
-          {meter.estimated_holds > 0 && (
-            <>
-              Includes {meter.estimated_holds} unpriced custom-model flat{' '}
-              {meter.estimated_holds === 1 ? 'hold' : 'holds'} retained as an estimate.
-            </>
-          )}
-        </p>
-      )}
+      {!isUnavailable &&
+        meter.accepted &&
+        (meter.uncertain_reservations > 0 || meter.estimated_holds > 0) && (
+          <p className="hint">
+            {meter.uncertain_reservations > 0 && (
+              <>
+                Includes {meter.uncertain_reservations} uncertain{' '}
+                {meter.uncertain_reservations === 1 ? 'reservation' : 'reservations'} retained
+                conservatively after a timeout or interrupted request.{' '}
+              </>
+            )}
+            {meter.estimated_holds > 0 && (
+              <>
+                Includes {meter.estimated_holds} unpriced custom-model flat{' '}
+                {meter.estimated_holds === 1 ? 'hold' : 'holds'} retained as an estimate.
+              </>
+            )}
+          </p>
+        )}
 
       <div className="ai-button-row">
-        {showRaiseControls && meter.accepted && meter.can_raise && (
+        {showRaiseControls && !isUnavailable && meter.accepted && meter.can_raise && (
           <button
             type="button"
             className={meter.at_limit ? '' : 'secondary'}
@@ -386,7 +475,7 @@ export function AssistantBudgetMeter({
         )}
       </div>
 
-      {showRaiseControls && meter.accepted && meter.can_raise && (
+      {showRaiseControls && !isUnavailable && meter.accepted && meter.can_raise && (
         <details
           className="ai-advanced-disclosure ai-raise-custom"
           open={customOpen}

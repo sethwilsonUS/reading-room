@@ -25,6 +25,7 @@ from book_library.assistant import (
     MAX_TOOL_STEP_CAP,
     MIN_TOOL_STEP_CAP,
     AssistantBudget,
+    AssistantBudgetConflictError,
     AssistantBudgetExceededError,
     AssistantBudgetRequiredError,
     AssistantDisabledError,
@@ -34,8 +35,10 @@ from book_library.assistant import (
     CompletionResponse,
     FakeAssistantProvider,
     MemoryKeychainBackend,
+    OpenAIAdapter,
     ProviderAuthError,
     ProviderContextTooLongError,
+    ProviderContinuationItem,
     ProviderError,
     ProviderInfo,
     ProviderModelUnavailableError,
@@ -55,6 +58,7 @@ from book_library.assistant import (
     complete_assistant_request,
     configure_assistant_model,
     configure_tool_step_cap,
+    delete_provider_key,
     estimate_input_tokens,
     raise_assistant_monthly_limit,
     resolve_request_pricing,
@@ -1119,3 +1123,445 @@ def test_security_symlink_corrupt_ledger_paid_disabled_and_concurrent_reservatio
     assert isinstance(caught[0], AssistantDisabledError)
     assert fake_race.calls == []
     assert Decimal(assistant_budget_meter(lib_race)['spent_or_reserved_usd']) == Decimal('0')
+
+
+def test_conservative_byte_upper_bound_input_estimate_and_long_context(tmp_path, monkeypatch):
+    lib, _kc, _fake = _fresh_enabled_library(tmp_path, monkeypatch, monthly_usd='100')
+    cfg = public_config.read_settings(lib.state)['assistant']
+
+    # Dense punctuation/alphanumerics: 10,400 UTF-8 bytes must reserve >= 10,400 input tokens
+    dense_payload = '!@#1a2b3c4' * 1040
+    assert len(dense_payload.encode('utf-8')) == 10_400
+    dense_req = CompletionRequest(
+        model='gpt-6.2-sol',
+        messages=(ChatMessage(role='user', content=dense_payload),),
+        max_output_tokens=100,
+    )
+    est = estimate_input_tokens(dense_req)
+    assert est >= 10_400
+
+    # Long-context threshold (>272,000 tokens on Careful gpt-6.2-astra) triggers conservatively
+    long_payload = 'x' * 273_000
+    long_req = CompletionRequest(
+        model='gpt-6.2-astra',
+        messages=(ChatMessage(role='user', content=long_payload),),
+        max_output_tokens=100,
+    )
+    pricing = resolve_request_pricing(cfg, {}, long_req)
+    long_est, long_reserve = calculate_reservation_dollars(pricing, long_req)
+    assert long_est > 272_000
+    # Long context applies 2x input ($16/1M) and 1.5x output ($60/1M)
+    expected_long = (
+        Decimal(long_est) * Decimal('16.00') + Decimal(100) * Decimal('60.00')
+    ) / Decimal(1_000_000)
+    assert long_reserve == expected_long
+
+    # Invalid Unicode surrogate raises clean ValueError before reserving
+    bad_req = CompletionRequest(
+        model='gpt-6.2-sol',
+        messages=(ChatMessage(role='user', content='\ud800'),),
+    )
+    with pytest.raises(ValueError, match='invalid Unicode'):
+        estimate_input_tokens(bad_req)
+
+
+def test_raise_conflict_detection_idempotent_retry_and_base_budget_max_cap(tmp_path, monkeypatch):
+    lib, _kc, _fake = _fresh_enabled_library(tmp_path, monkeypatch, timezone='UTC', monthly_usd='10')
+    clock = [datetime(2026, 12, 31, 23, 55, tzinfo=dt_timezone.utc)]
+    budget = AssistantBudget(lib.state, now_fn=lambda: clock[0])
+
+    # 1. Stale expected_limit_usd conflicts cleanly (never double-raises)
+    rec1, _meter1 = budget.raise_monthly_limit(
+        '5',
+        reason='Tab A raise',
+        request_id='raise_tab_a',
+        expected_period='2026-12',
+        expected_limit_usd='10',
+    )
+    assert rec1.new_limit_usd == '15'
+
+    # Retry from Tab A with SAME request_id + original expected_period/limit recovers idempotently!
+    rec1_retry, meter_retry = budget.raise_monthly_limit(
+        '5',
+        reason='Tab A raise',
+        request_id='raise_tab_a',
+        expected_period='2026-12',
+        expected_limit_usd='10',
+    )
+    assert rec1_retry == rec1
+    assert meter_retry['effective_limit_usd'] == '15'
+
+    # Stale Tab B with fresh request_id and old limit $10 gets AssistantBudgetConflictError
+    with pytest.raises(AssistantBudgetConflictError) as conflict_limit:
+        budget.raise_monthly_limit(
+            '5',
+            reason='Tab B stale raise',
+            request_id='raise_tab_b',
+            expected_period='2026-12',
+            expected_limit_usd='10',
+        )
+    assert conflict_limit.value.current_limit_usd == '15'
+    assert budget.effective_limit('2026-12') == Decimal('15')
+
+    # 2. Month rollover: stale tab expecting 2026-12 cannot raise 2027-01
+    clock[0] = datetime(2027, 1, 1, 0, 5, tzinfo=dt_timezone.utc)
+    with pytest.raises(AssistantBudgetConflictError) as conflict_period:
+        budget.raise_monthly_limit(
+            '5',
+            reason='Midnight stale raise',
+            request_id='raise_midnight',
+            expected_period='2026-12',
+            expected_limit_usd='15',
+        )
+    assert conflict_period.value.current_period == '2027-01'
+    assert budget.effective_limit('2027-01') == Decimal('10')
+
+    # Dropped-response retry across midnight with original request_id returns prior record without raising 2027-01
+    rec1_after_rollover, jan_meter = budget.raise_monthly_limit(
+        '5',
+        reason='Tab A raise',
+        request_id='raise_tab_a',
+        expected_period='2026-12',
+        expected_limit_usd='10',
+    )
+    assert rec1_after_rollover == rec1
+    assert jan_meter['period'] == '2027-01'
+    assert jan_meter['effective_limit_usd'] == '10'
+
+    # 3. Editing ongoing base budget validates base + existing raises <= $10,000
+    accept_assistant_budget(lib, monthly_usd='10', timezone='UTC', now_fn=lambda: clock[0])
+    budget.raise_monthly_limit('5', reason='Jan raise', request_id='jan_r1')
+    with pytest.raises(ValueError, match='maximum monthly limit'):
+        accept_assistant_budget(lib, monthly_usd='10000', timezone='UTC', now_fn=lambda: clock[0])
+    assert budget.settings()['monthly_usd'] == '10'
+    # Exactly $9,995 + $5 == $10,000 succeeds cleanly
+    ok_meter = accept_assistant_budget(lib, monthly_usd='9995', timezone='UTC', now_fn=lambda: clock[0])
+    assert ok_meter['effective_limit_usd'] == '10000'
+
+    # 4. Web routes return HTTP 409 on stale expected_limit_usd / expected_period
+    lib_web = Library(tmp_path / 'books_web_conflict')
+    onboarding.initialize(lib_web, 'UTC')
+    accept_assistant_budget(lib_web, monthly_usd='10', timezone='UTC')
+    app = create_app(lib_web, enable_intake_worker=False)
+    with TestClient(app, base_url=LOCAL_BASE) as client:
+        headers = _csrf_headers(client)
+        cur_period = client.get('/api/assistant/meter').json()['period']
+        ok_r = client.post(
+            '/api/assistant/budget/raise',
+            headers=headers,
+            json={
+                'fields': {
+                    'amount_usd': '5',
+                    'request_id': 'web_r1',
+                    'expected_period': cur_period,
+                    'expected_limit_usd': '10',
+                }
+            },
+        )
+        assert ok_r.status_code == 200
+        # Replay with same request_id + original expectations succeeds idempotently (200)
+        replay_r = client.post(
+            '/api/assistant/budget/raise',
+            headers=headers,
+            json={
+                'fields': {
+                    'amount_usd': '5',
+                    'request_id': 'web_r1',
+                    'expected_period': cur_period,
+                    'expected_limit_usd': '10',
+                }
+            },
+        )
+        assert replay_r.status_code == 200
+        assert replay_r.json()['meter']['effective_limit_usd'] == '15'
+        # Stale second tab with new request_id and old expected_limit_usd gets HTTP 409
+        stale_r = client.post(
+            '/api/assistant/budget/raise',
+            headers=headers,
+            json={
+                'fields': {
+                    'amount_usd': '5',
+                    'request_id': 'web_r2',
+                    'expected_period': cur_period,
+                    'expected_limit_usd': '10',
+                }
+            },
+        )
+        assert stale_r.status_code == 409
+        # Stale month gets HTTP 409
+        stale_month = client.post(
+            '/api/assistant/budget/raise',
+            headers=headers,
+            json={
+                'fields': {
+                    'amount_usd': '5',
+                    'request_id': 'web_r3',
+                    'expected_period': '2020-01',
+                    'expected_limit_usd': '15',
+                }
+            },
+        )
+        assert stale_month.status_code == 409
+
+
+def test_streaming_ledger_multi_chunk_line_limit_and_tail_repair(tmp_path, monkeypatch):
+    lib, _kc, _fake = _fresh_enabled_library(tmp_path, monkeypatch, timezone='UTC', monthly_usd='100')
+    ledger_path = lib.state / ASSISTANT_COSTS_FILENAME
+    # Write >140 KiB across many valid records (spanning multiple 64 KiB streaming read chunks)
+    # plus a torn partial trailing record without trailing newline.
+    rows = []
+    for idx in range(600):
+        rows.append(
+            json.dumps(
+                {
+                    'kind': 'reserve',
+                    'request_id': f'asst_hist_{idx}',
+                    'period': '2025-01',
+                    'dollars': '0.01',
+                    'created_at': '2025-01-15T00:00:00+00:00',
+                }
+            )
+            + '\n'
+            + json.dumps(
+                {
+                    'kind': 'settle',
+                    'request_id': f'asst_hist_{idx}',
+                    'period': '2025-01',
+                    'dollars': '0.01',
+                    'cost_basis': 'actual',
+                    'uncertain': False,
+                    'estimated': False,
+                    'tokens': 10,
+                    'usage': None,
+                    'created_at': '2025-01-15T00:00:01+00:00',
+                }
+            )
+            + '\n'
+        )
+    content = ''.join(rows).encode('utf-8')
+    assert len(content) > 140_000
+    ledger_path.write_bytes(content + b'{"kind":"reserve","request_id":"torn_tail')
+
+    budget = AssistantBudget(lib.state)
+    assert budget.spent_or_reserved('2025-01') == Decimal('6.00')
+    # Appending repairs only the torn tail and preserves all 600 historical records
+    rec, _ = budget.raise_monthly_limit('5', reason='Post-stream raise')
+    assert rec.new_limit_usd == '105'
+    assert budget.spent_or_reserved('2025-01') == Decimal('6.00')
+
+    # Single oversized (>64 KiB) ledger line is rejected cleanly
+    lib_oversized = Library(tmp_path / 'oversized_books')
+    onboarding.initialize(lib_oversized, 'UTC')
+    accept_assistant_budget(lib_oversized, monthly_usd='10', timezone='UTC')
+    (lib_oversized.state / ASSISTANT_COSTS_FILENAME).write_bytes(b'{' + b'a' * 70_000 + b'}\n')
+    with pytest.raises(ValueError, match='oversized'):
+        AssistantBudget(lib_oversized.state).meter()
+
+
+def test_corrupt_ledger_fault_isolated_in_settings_view_and_disable_delete_key(tmp_path, monkeypatch):
+    lib, kc, fake = _fresh_enabled_library(tmp_path, monkeypatch, timezone='UTC', monthly_usd='10')
+    lib._assistant_keychain = kc
+    lib._assistant_adapters = {'openai': fake}
+    # Corrupt the ledger file
+    (lib.state / ASSISTANT_COSTS_FILENAME).write_text('not-valid-json\n', encoding='utf-8')
+
+    # 1. Read-only settings view isolates the error and reports unavailable budget
+    view = assistant_settings_view(lib, keychain=kc)
+    assert view['budget']['unavailable'] is True
+    assert view['budget']['can_spend'] is False
+    assert view['budget']['can_raise'] is False
+    assert view['budget']['error']
+
+    # 2. Web GET /settings/ai and GET /api/ui/settings/ai succeed; disable & delete-key stay operable!
+    app = create_app(lib, enable_intake_worker=False)
+    with TestClient(app, base_url=LOCAL_BASE) as client:
+        assert client.get('/settings/ai').status_code == 200
+        ui_resp = client.get('/api/ui/settings/ai')
+        assert ui_resp.status_code == 200
+        assert ui_resp.json()['data']['budget']['unavailable'] is True
+
+        # Fail-closed meter and raise routes still reject corrupt ledger (HTTP 400)
+        assert client.get('/api/assistant/meter').status_code == 400
+        headers = _csrf_headers(client)
+        assert (
+            client.post('/api/assistant/budget/raise', headers=headers, json={'fields': {'amount_usd': '5'}}).status_code
+            == 400
+        )
+
+        # Turning the assistant OFF succeeds even while the ledger is corrupt
+        off_resp = client.post(
+            '/api/ui/settings/ai/consent',
+            headers=headers,
+            json={'fields': {'enabled': 'false'}},
+        )
+        assert off_resp.status_code == 200
+        assert off_resp.json()['data']['assistant']['enabled'] is False
+        assert off_resp.json()['data']['budget']['unavailable'] is True
+
+        # Deleting the saved API key succeeds even while the ledger is corrupt
+        del_resp = client.post(
+            '/api/ui/settings/ai/key/delete',
+            headers=headers,
+            json={'fields': {'provider': 'openai'}},
+        )
+        assert del_resp.status_code == 200
+        assert del_resp.json()['data']['credential']['keychain_present'] is False
+
+    # Python API helpers delete_provider_key / set_assistant_enabled also succeed when corrupt
+    kc2 = MemoryKeychainBackend({'openai': SYNTH_KEY})
+    after_del, removed = delete_provider_key(lib, 'openai', keychain=kc2)
+    assert removed is True
+    assert after_del['budget']['unavailable'] is True
+
+
+def test_pre_dispatch_validation_on_event_failure_zero_priced_pause_and_shortfall_headroom(
+    tmp_path, monkeypatch
+):
+    lib, kc, fake = _fresh_enabled_library(tmp_path, monkeypatch, timezone='UTC', monthly_usd='10')
+
+    # 1. System-only CompletionRequest rejected BEFORE reserving (0 ledger rows, 0 client calls)
+    client_created = []
+    openai_adapter = OpenAIAdapter(client_factory=lambda *a: client_created.append(a))
+    system_only = CompletionRequest(
+        model='gpt-6.2-sol',
+        messages=(ChatMessage(role='system', content='Only system instructions'),),
+    )
+    for adapter_instance in (openai_adapter, fake):
+        with pytest.raises(ValueError, match='non-system message'):
+            complete_assistant_request(lib, system_only, keychain=kc, adapter=adapter_instance)
+    # Assistant message with ONLY foreign-provider continuation items rejected by OpenAIAdapter before reserve
+    foreign_cont_only = CompletionRequest(
+        model='gpt-6.2-sol',
+        messages=(
+            ChatMessage(
+                role='assistant',
+                content='',
+                continuation_items=(ProviderContinuationItem(provider='other', payload={'id': '1'}),),
+            ),
+        ),
+    )
+    with pytest.raises(ValueError, match='non-system message'):
+        complete_assistant_request(lib, foreign_cont_only, keychain=kc, adapter=openai_adapter)
+    assert client_created == []
+    assert fake.calls == []
+    assert not (lib.state / ASSISTANT_COSTS_FILENAME).exists()
+
+    # 2. Failure in pre-dispatch on_budget_event('reserved') releases reservation cleanly
+    valid_req = CompletionRequest(
+        model='gpt-6.2-sol',
+        messages=(ChatMessage(role='user', content='Hello'),),
+        max_output_tokens=200,
+    )
+
+    def _boom_on_reserved(event: dict) -> None:
+        if event.get('event') == 'reserved':
+            raise RuntimeError('Simulated UI observer crash before dispatch')
+
+    with pytest.raises(RuntimeError, match='observer crash'):
+        complete_assistant_request(
+            lib,
+            valid_req,
+            keychain=kc,
+            adapter=fake,
+            on_budget_event=_boom_on_reserved,
+        )
+    assert fake.calls == []
+    meter_after_cb_err = assistant_budget_meter(lib)
+    assert Decimal(meter_after_cb_err['spent_or_reserved_usd']) == Decimal('0')
+    assert meter_after_cb_err['uncertain_reservations'] == 0
+
+    # 3. Zero-priced custom model still honors paused state at $0 limit and when spent >= limit
+    lib_zero, kc_zero, fake_zero = _fresh_enabled_library(
+        tmp_path / 'zero', monkeypatch, timezone='UTC', monthly_usd='0'
+    )
+    fake_zero.available_models = {'custom-free'}
+    configure_assistant_model(
+        lib_zero,
+        use_custom_model=True,
+        custom_model_id='custom-free',
+        custom_pricing_mode='per_million',
+        custom_input_usd_per_million='0',
+        custom_output_usd_per_million='0',
+        keychain=kc_zero,
+    )
+    zero_req = CompletionRequest(
+        model='custom-free',
+        messages=(ChatMessage(role='user', content='Hello'),),
+        max_output_tokens=100,
+    )
+    assert assistant_budget_meter(lib_zero)['at_limit'] is True
+    assert assistant_budget_meter(lib_zero)['can_spend'] is False
+    with pytest.raises(AssistantBudgetExceededError) as exc_zero_limit:
+        complete_assistant_request(lib_zero, zero_req, keychain=kc_zero, adapter=fake_zero)
+    assert 'paused' in str(exc_zero_limit.value).lower()
+    assert fake_zero.calls == []
+
+    # Also test spent >= limit with $0-priced custom model
+    accept_assistant_budget(lib_zero, monthly_usd='0.50', timezone='UTC')
+    fake_zero.available_models = {'custom-free', 'custom-paid'}
+    configure_assistant_model(
+        lib_zero,
+        use_custom_model=True,
+        custom_model_id='custom-paid',
+        custom_pricing_mode='conservative_hold',
+        accept_conservative_hold=True,
+        keychain=kc_zero,
+    )
+    complete_assistant_request(
+        lib_zero,
+        CompletionRequest(model='custom-paid', messages=(ChatMessage(role='user', content='Spend'),)),
+        keychain=kc_zero,
+        adapter=fake_zero,
+    )
+    # Now $0.50 of $0.50 used; switching to $0-priced model MUST remain paused
+    configure_assistant_model(
+        lib_zero,
+        use_custom_model=True,
+        custom_model_id='custom-free',
+        custom_pricing_mode='per_million',
+        custom_input_usd_per_million='0',
+        custom_output_usd_per_million='0',
+        keychain=kc_zero,
+    )
+    with pytest.raises(AssistantBudgetExceededError) as exc_at_limit:
+        complete_assistant_request(lib_zero, zero_req, keychain=kc_zero, adapter=fake_zero)
+    assert 'paused' in str(exc_at_limit.value).lower()
+    assert len(fake_zero.calls) == 1
+
+    # 4. Shortfall > MAX_MONTHLY_USD - effective_limit sets can_raise=False and does not promise raising suffices
+    lib_max, kc_max, fake_max = _fresh_enabled_library(
+        tmp_path / 'max_headroom', monkeypatch, timezone='UTC', monthly_usd='9999'
+    )
+    fake_max.available_models = {'custom-expensive'}
+    configure_assistant_model(
+        lib_max,
+        use_custom_model=True,
+        custom_model_id='custom-expensive',
+        custom_pricing_mode='per_million',
+        custom_input_usd_per_million='1000',
+        custom_output_usd_per_million='1000',
+        keychain=kc_max,
+    )
+    # Spend $9,998 so $1 remains and $1 headroom exists under $10,000, then ask for a $4 reservation ($3 shortfall > $1 headroom)
+    budget_max = AssistantBudget(lib_max.state)
+    cfg_max = public_config.read_settings(lib_max.state)['assistant']
+    small_req = CompletionRequest(
+        model='custom-expensive',
+        messages=(ChatMessage(role='user', content='x'),),
+        max_output_tokens=1,
+    )
+    r_big, p_big = budget_max.reserve(cfg_max, {}, small_req)
+    budget_max.settle(r_big, p_big, TokenUsage(input_tokens=9_998_000, output_tokens=0, total_tokens=9_998_000))
+
+    over_req = CompletionRequest(
+        model='custom-expensive',
+        messages=(ChatMessage(role='user', content='x'),),
+        max_output_tokens=4000,  # >= $4.00 reserve, shortfall >= $3.00 > $1 headroom
+    )
+    with pytest.raises(AssistantBudgetExceededError) as exc_headroom:
+        complete_assistant_request(lib_max, over_req, keychain=kc_max, adapter=fake_max)
+    assert exc_headroom.value.can_raise is False
+    assert exc_headroom.value.suggested_raise_usd == '0'
+    assert 'would not cover this request' in str(exc_headroom.value)
+    assert 'Shorten the prompt' in str(exc_headroom.value)
+    assert fake_max.calls == []

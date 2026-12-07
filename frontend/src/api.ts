@@ -830,6 +830,8 @@ export function parseAssistantBudgetMeter(value: unknown, status = 500): Assista
   const announcementText = optionalString(value.announcement_text);
   const announcementKey = optionalString(value.announcement_key);
   const carefulCostNote = optionalString(value.careful_cost_note);
+  const unavailable = value.unavailable === undefined ? false : value.unavailable;
+  const errorMessage = optionalString(value.error);
   const thresholdLevel = value.threshold_level;
   if (
     typeof value.accepted !== 'boolean' ||
@@ -866,7 +868,9 @@ export function parseAssistantBudgetMeter(value: unknown, status = 500): Assista
     typeof value.suggested_raise_usd !== 'string' ||
     typeof value.can_raise !== 'boolean' ||
     !isFiniteNumber(value.tool_step_cap) ||
-    carefulCostNote === undefined
+    carefulCostNote === undefined ||
+    typeof unavailable !== 'boolean' ||
+    errorMessage === undefined
   ) {
     throw new ApiError('The AI assistant budget meter could not be read.', status);
   }
@@ -904,6 +908,8 @@ export function parseAssistantBudgetMeter(value: unknown, status = 500): Assista
     can_raise: value.can_raise,
     tool_step_cap: value.tool_step_cap,
     careful_cost_note: carefulCostNote,
+    unavailable,
+    error: errorMessage,
   };
 }
 

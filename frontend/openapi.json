@@ -11291,7 +11291,7 @@
             }
           },
           "409": {
-            "description": "Assistant budget must be accepted first",
+            "description": "Assistant budget must be accepted first or the displayed month/limit is out of date",
             "content": {
               "application/json": {
                 "schema": {
@@ -11631,7 +11631,7 @@
             }
           },
           "409": {
-            "description": "Assistant budget must be accepted first",
+            "description": "Assistant budget must be accepted first or the displayed month/limit is out of date",
             "content": {
               "text/html": {
                 "schema": {
@@ -58488,13 +58488,13 @@
                           "$ref": "#/components/schemas/CoursePage"
                         },
                         {
-                          "$ref": "#/components/schemas/SeriesPage"
-                        },
-                        {
                           "$ref": "#/components/schemas/ProjectPage"
                         },
                         {
                           "$ref": "#/components/schemas/QuotationCheckPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/StudioPage"
                         },
                         {
                           "$ref": "#/components/schemas/ScripturePage"
@@ -58541,9 +58541,9 @@
                           "history": "#/components/schemas/HistoryPage",
                           "projects": "#/components/schemas/ProjectsPage",
                           "course": "#/components/schemas/CoursePage",
-                          "series": "#/components/schemas/SeriesPage",
                           "project": "#/components/schemas/ProjectPage",
                           "quotation_check": "#/components/schemas/QuotationCheckPage",
+                          "studio": "#/components/schemas/StudioPage",
                           "scripture": "#/components/schemas/ScripturePage",
                           "ai_settings": "#/components/schemas/AiSettingsPage",
                           "status": "#/components/schemas/StatusPage",
@@ -58730,13 +58730,13 @@
                           "$ref": "#/components/schemas/CoursePage"
                         },
                         {
-                          "$ref": "#/components/schemas/SeriesPage"
-                        },
-                        {
                           "$ref": "#/components/schemas/ProjectPage"
                         },
                         {
                           "$ref": "#/components/schemas/QuotationCheckPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/StudioPage"
                         },
                         {
                           "$ref": "#/components/schemas/ScripturePage"
@@ -58783,9 +58783,9 @@
                           "history": "#/components/schemas/HistoryPage",
                           "projects": "#/components/schemas/ProjectsPage",
                           "course": "#/components/schemas/CoursePage",
-                          "series": "#/components/schemas/SeriesPage",
                           "project": "#/components/schemas/ProjectPage",
                           "quotation_check": "#/components/schemas/QuotationCheckPage",
+                          "studio": "#/components/schemas/StudioPage",
                           "scripture": "#/components/schemas/ScripturePage",
                           "ai_settings": "#/components/schemas/AiSettingsPage",
                           "status": "#/components/schemas/StatusPage",
@@ -58982,13 +58982,13 @@
                           "$ref": "#/components/schemas/CoursePage"
                         },
                         {
-                          "$ref": "#/components/schemas/SeriesPage"
-                        },
-                        {
                           "$ref": "#/components/schemas/ProjectPage"
                         },
                         {
                           "$ref": "#/components/schemas/QuotationCheckPage"
+                        },
+                        {
+                          "$ref": "#/components/schemas/StudioPage"
                         },
                         {
                           "$ref": "#/components/schemas/ScripturePage"
@@ -59035,9 +59035,9 @@
                           "history": "#/components/schemas/HistoryPage",
                           "projects": "#/components/schemas/ProjectsPage",
                           "course": "#/components/schemas/CoursePage",
-                          "series": "#/components/schemas/SeriesPage",
                           "project": "#/components/schemas/ProjectPage",
                           "quotation_check": "#/components/schemas/QuotationCheckPage",
+                          "studio": "#/components/schemas/StudioPage",
                           "scripture": "#/components/schemas/ScripturePage",
                           "ai_settings": "#/components/schemas/AiSettingsPage",
                           "status": "#/components/schemas/StatusPage",
@@ -60698,6 +60698,23 @@
             ],
             "default": null,
             "title": "Careful Cost Note"
+          },
+          "unavailable": {
+            "default": false,
+            "title": "Unavailable",
+            "type": "boolean"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Error"
           }
         },
         "title": "AssistantBudgetMeter",

@@ -817,6 +817,8 @@ class AssistantBudgetMeter(Record):
     can_raise: bool = False
     tool_step_cap: int = 8
     careful_cost_note: str | None = None
+    unavailable: bool = False
+    error: str | None = None
 
 
 class AssistantBudgetRaiseResponse(Record):

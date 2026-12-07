@@ -21,6 +21,7 @@ from starlette.concurrency import run_in_threadpool
 
 from .assistant.budget import (
     DEFAULT_RAISE_USD,
+    AssistantBudgetConflictError,
     accept_assistant_budget,
     assistant_budget_meter,
     configure_tool_step_cap,
@@ -83,7 +84,10 @@ _HTML_KEY_POST_RESPONSES: dict[int | str, dict[str, Any]] = {
 }
 _HTML_RAISE_POST_RESPONSES: dict[int | str, dict[str, Any]] = {
     **_HTML_POST_RESPONSES,
-    409: {'content': {'text/html': {'schema': {'type': 'string'}}}, 'description': 'Assistant budget must be accepted first'},
+    409: {
+        'content': {'text/html': {'schema': {'type': 'string'}}},
+        'description': 'Assistant budget must be accepted first or the displayed month/limit is out of date',
+    },
 }
 _API_METER_RESPONSES: dict[int | str, dict[str, Any]] = {
     400: {'model': UiError, 'description': 'Assistant budget configuration or cost ledger is invalid'},
@@ -91,7 +95,10 @@ _API_METER_RESPONSES: dict[int | str, dict[str, Any]] = {
 _API_RAISE_RESPONSES: dict[int | str, dict[str, Any]] = {
     400: {'model': UiError, 'description': 'Invalid budget raise request'},
     403: {'model': UiError, 'description': 'CSRF or origin check failed'},
-    409: {'model': UiError, 'description': 'Assistant budget must be accepted first'},
+    409: {
+        'model': UiError,
+        'description': 'Assistant budget must be accepted first or the displayed month/limit is out of date',
+    },
     413: {'model': UiError, 'description': 'Request body too large'},
     415: {'model': UiError, 'description': 'Unsupported request content type'},
 }
@@ -167,6 +174,8 @@ def register_assistant_routes(app: Any, library: Any, page: Any, form: Any) -> N
         amount_value: Any = data['amount_usd'].strip() if 'amount_usd' in data else DEFAULT_RAISE_USD
         reason = data.get('reason', '').strip() or "Explicit user increase of this month's AI assistant limit"
         req_id = data.get('request_id', '').strip() or None
+        expected_period = data.get('expected_period', '').strip() or None
+        expected_limit = data.get('expected_limit_usd', '').strip() or None
         try:
             record, meter = await run_in_threadpool(
                 raise_assistant_monthly_limit,
@@ -174,8 +183,10 @@ def register_assistant_routes(app: Any, library: Any, page: Any, form: Any) -> N
                 amount_usd=amount_value,
                 reason=reason,
                 request_id=req_id,
+                expected_period=expected_period,
+                expected_limit_usd=expected_limit,
             )
-        except AssistantBudgetRequiredError as exc:
+        except (AssistantBudgetRequiredError, AssistantBudgetConflictError) as exc:
             raise HTTPException(409, str(exc)) from None
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from None
@@ -348,6 +359,8 @@ def register_assistant_routes(app: Any, library: Any, page: Any, form: Any) -> N
         amount_value: Any = data['amount_usd'].strip() if 'amount_usd' in data else DEFAULT_RAISE_USD
         reason = data.get('reason', '').strip() or "Explicit user increase of this month's AI assistant limit"
         req_id = data.get('request_id', '').strip() or None
+        expected_period = data.get('expected_period', '').strip() or None
+        expected_limit = data.get('expected_limit_usd', '').strip() or None
         try:
             record, _meter = await run_in_threadpool(
                 raise_assistant_monthly_limit,
@@ -355,9 +368,11 @@ def register_assistant_routes(app: Any, library: Any, page: Any, form: Any) -> N
                 amount_usd=amount_value,
                 reason=reason,
                 request_id=req_id,
+                expected_period=expected_period,
+                expected_limit_usd=expected_limit,
             )
             view = await run_in_threadpool(assistant_settings_view, library)
-        except AssistantBudgetRequiredError as exc:
+        except (AssistantBudgetRequiredError, AssistantBudgetConflictError) as exc:
             raise HTTPException(409, str(exc)) from None
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from None

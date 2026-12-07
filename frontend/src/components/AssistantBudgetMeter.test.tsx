@@ -44,8 +44,23 @@ function makeMeter(overrides?: Partial<AssistantBudgetMeterData>): AssistantBudg
     can_raise: true,
     tool_step_cap: 8,
     careful_cost_note: 'about 4× the cost per message',
+    unavailable: false,
+    error: null,
     ...(overrides ?? {}),
   };
+}
+
+function parseFieldsBody(body: BodyInit | null | undefined): Record<string, string> {
+  if (typeof body !== 'string') return {};
+  const parsed: unknown = JSON.parse(body);
+  if (typeof parsed !== 'object' || parsed === null || !('fields' in parsed)) return {};
+  const raw = parsed.fields;
+  if (typeof raw !== 'object' || raw === null) return {};
+  const result: Record<string, string> = {};
+  for (const [key, val] of Object.entries(raw)) {
+    if (typeof val === 'string') result[key] = val;
+  }
+  return result;
 }
 
 function jsonResponse(payload: unknown, status = 200): Response {
@@ -265,6 +280,166 @@ describe('AssistantBudgetMeter', () => {
 
     await user.click(screen.getByRole('button', { name: 'Check current meter' }));
     await waitFor(() => expect(onMeterUpdated).toHaveBeenCalledWith(refreshedMeter));
+    await waitFor(() =>
+      expect(screen.getByRole('status')).toHaveTextContent(
+        'Meter updated: AI assistant this month: $10.42 of $15.',
+      ),
+    );
+  });
+
+  it('reuses request_id across dropped network retries, binds expected month/limit, and clears on 4xx or refresh', async () => {
+    const user = userEvent.setup();
+    const seenPayloads: Array<Record<string, string>> = [];
+    let attempt = 0;
+
+    const raisedMeter = makeMeter({
+      effective_limit_usd: '15',
+      raised_this_month_usd: '5',
+      spent_or_reserved_usd: '10.00',
+      remaining_usd: '5.00',
+      spent_display: '$10.00',
+      limit_display: '$15',
+      remaining_display: '$5.00',
+      percent_used: 66.7,
+      summary_text: 'AI assistant this month: $10.00 of $15',
+    });
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/ui/bootstrap') return jsonResponse({ csrf: 'd'.repeat(64) });
+      if (url === '/api/assistant/budget/raise' && init?.method === 'POST') {
+        attempt += 1;
+        const fields = parseFieldsBody(init.body);
+        seenPayloads.push(fields);
+        if (attempt === 1) {
+          throw new TypeError('Network connection lost');
+        }
+        if (attempt === 2) {
+          return jsonResponse({ error: 'Limit already changed.' }, 409);
+        }
+        return jsonResponse({
+          ok: true,
+          message: "Raised this month's AI assistant limit by $5 to $15.",
+          raise_record: {
+            raise_id: 'asst_raise_retry',
+            period: '2026-12',
+            amount_usd: '5',
+            previous_limit_usd: '10',
+            new_limit_usd: '15',
+            reason: fields.reason ?? '',
+            created_at: '2026-12-07T02:00:00+00:00',
+            request_id: fields.request_id ?? null,
+          },
+          meter: raisedMeter,
+        });
+      }
+      if (url === '/api/assistant/meter') {
+        return jsonResponse(raisedMeter);
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    render(<AssistantBudgetMeter meter={makeMeter()} />);
+    const raiseBtn = screen.getByRole('button', {
+      name: /Raise this month's limit by \$5 \(to \$15\)/i,
+    });
+
+    // Attempt 1 drops on network error; attempt 2 reuses the exact same request_id + expected bindings
+    await user.click(raiseBtn);
+    await waitFor(() =>
+      expect(screen.getByRole('alert')).toHaveTextContent(/Network connection lost/i),
+    );
+    await user.click(raiseBtn);
+    await waitFor(() =>
+      expect(screen.getByRole('alert')).toHaveTextContent(/Limit already changed/i),
+    );
+    expect(seenPayloads).toHaveLength(2);
+    expect(seenPayloads[0].expected_period).toBe('2026-12');
+    expect(seenPayloads[0].expected_limit_usd).toBe('10');
+    expect(seenPayloads[1].request_id).toBe(seenPayloads[0].request_id);
+
+    // Terminal 409 cleared pending request_id -> attempt 3 gets a fresh request_id
+    await user.click(raiseBtn);
+    await waitFor(() =>
+      expect(screen.getByRole('status')).toHaveTextContent(
+        /Raised this month's AI assistant limit/i,
+      ),
+    );
+    expect(seenPayloads).toHaveLength(3);
+    expect(seenPayloads[2].request_id).not.toBe(seenPayloads[0].request_id);
+  });
+
+  it('clears prior alert on refresh, mounts own status when only threshold callback is passed, and renders unavailable ledger state', async () => {
+    const user = userEvent.setup();
+    let callNum = 0;
+    const okMeter = makeMeter({
+      spent_or_reserved_usd: '8.70',
+      remaining_usd: '1.30',
+      spent_display: '$8.70',
+      remaining_display: '$1.30',
+      percent_used: 87.0,
+      threshold_level: 'warning_80',
+      summary_text: 'AI assistant this month: $8.70 of $10',
+      announcement_text:
+        'AI assistant monthly budget has reached 80%: $8.70 of $10 used this month.',
+      announcement_key: '2026-12:10:warning_80',
+    });
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/assistant/meter') {
+        callNum += 1;
+        if (callNum === 1) return jsonResponse({ error: 'Temporary read failure.' }, 500);
+        return jsonResponse(okMeter);
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    const onThreshold = vi.fn();
+    // Pass ONLY onThresholdAnnouncement (without onActionStatus): own role="status" must still be mounted!
+    const { rerender } = render(
+      <AssistantBudgetMeter meter={makeMeter()} onThresholdAnnouncement={onThreshold} />,
+    );
+    expect(screen.getByRole('status')).toBeInTheDocument();
+
+    // First refresh errors into role="alert"
+    await user.click(screen.getByRole('button', { name: 'Check current meter' }));
+    await waitFor(() =>
+      expect(screen.getByRole('alert')).toHaveTextContent(/Temporary read failure/i),
+    );
+
+    // Second refresh crosses 80% -> clears alert and delivers threshold once
+    await user.click(screen.getByRole('button', { name: 'Check current meter' }));
+    await waitFor(() => expect(onThreshold).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent(''));
+
+    // Third refresh still in 80% band -> reports explicit "Meter updated" via own role="status" without repeating 80% warning
+    await user.click(screen.getByRole('button', { name: 'Check current meter' }));
+    await waitFor(() =>
+      expect(screen.getByRole('status')).toHaveTextContent(
+        'Meter updated: AI assistant this month: $8.70 of $10.',
+      ),
+    );
+    expect(onThreshold).toHaveBeenCalledTimes(1);
+
+    // Unavailable ledger renders error notice and hides raise controls
+    rerender(
+      <AssistantBudgetMeter
+        meter={makeMeter({
+          accepted: false,
+          can_spend: false,
+          can_raise: false,
+          unavailable: true,
+          error: 'Assistant cost ledger contains a corrupt record.',
+          summary_text: 'AI assistant monthly budget unavailable',
+        })}
+      />,
+    );
+    expect(screen.getByText(/Budget ledger unavailable:/i)).toBeInTheDocument();
+    expect(
+      screen.getByText(/Assistant cost ledger contains a corrupt record/i),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Raise this month's limit/i })).toBeNull();
   });
 
   it('rejects malformed meter and raise responses at the runtime boundary', () => {
@@ -279,6 +454,17 @@ describe('AssistantBudgetMeter', () => {
 
     const badPercent = { ...valid, percent_used: Number.NaN };
     expect(() => parseAssistantBudgetMeter(badPercent)).toThrow(ApiError);
+
+    const badUnavailable = { ...valid, unavailable: 'yes' };
+    expect(() => parseAssistantBudgetMeter(badUnavailable)).toThrow(ApiError);
+
+    const validUnavailable = parseAssistantBudgetMeter({
+      ...valid,
+      unavailable: true,
+      error: 'Corrupt ledger',
+    });
+    expect(validUnavailable.unavailable).toBe(true);
+    expect(validUnavailable.error).toBe('Corrupt ledger');
 
     const badRaiseResp = {
       ok: true,
