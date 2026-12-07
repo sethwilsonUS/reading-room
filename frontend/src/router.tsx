@@ -28,6 +28,7 @@ const navigation = [
   ['/status', 'Library status'],
   ['/chat', 'Chat'],
   ['/settings/ai', 'AI assistant'],
+  ['/help', 'Help'],
 ] as const;
 
 export function Appearance() {
@@ -159,7 +160,8 @@ function Layout() {
           <span className="library-dedication">A little of Oxford, wherever you’re reading.</span>
         </p>
         <p>
-          Passages are research leads. Read their context and verify exact wording before citing.
+          Passages are research leads. Read their context and verify exact wording before citing.{' '}
+          <Link to="/help">Help and welcome tour</Link>
         </p>
       </footer>
     </>
@@ -333,6 +335,14 @@ export const router = createBrowserRouter([
       {
         path: '/settings/ai',
         lazy: async () => ({ Component: (await import('./pages/AiSettingsPage')).AiSettingsPage }),
+      },
+      {
+        path: '/welcome',
+        lazy: async () => ({ Component: (await import('./pages/WelcomePage')).WelcomePage }),
+      },
+      {
+        path: '/help',
+        lazy: async () => ({ Component: (await import('./pages/HelpPage')).HelpPage }),
       },
       {
         path: '/evaluation',

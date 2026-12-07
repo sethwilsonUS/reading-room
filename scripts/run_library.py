@@ -23,6 +23,7 @@ def environment(checkout: Path, arguments: list[str], source=None) -> dict[str, 
             raise ValueError('The configured library directory is missing. Restore it or use --root PATH; no other library was selected.')
         env['LIBRARY_ROOT'] = root
         env['READING_ROOM_ROOT_SOURCE'] = 'checkout binding'
+        env['READING_ROOM_BINDING_PATH'] = str(binding)
     return env
 
 

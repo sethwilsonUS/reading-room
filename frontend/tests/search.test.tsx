@@ -31,7 +31,16 @@ const empty: UiPage = {
   page: 'search',
   title: 'Find a thread',
   nav: 'search',
-  data: { q: '', selected_focus: '', mode: '', filters: {}, focuses: [], result: null, engine: '' },
+  data: {
+    q: '',
+    selected_focus: '',
+    mode: '',
+    filters: {},
+    focuses: [],
+    result: null,
+    engine: '',
+    welcome_prompt: null,
+  },
 };
 const completed = { ...empty, data: { ...empty.data, q: 'river', result } };
 const json = (value: unknown, status = 200) =>

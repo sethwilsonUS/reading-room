@@ -304,7 +304,9 @@ def create_app(library: Library | None = None, *, enable_intake_worker: bool | N
         # protects a restored page whose tab-session result snapshot is missing.
         # The longstanding /api/search GET contract remains exact-only below;
         # the React interface executes both exact and combined searches by POST.
+        from .welcome import welcome_prompt
         return page(request, "search.html", title="Find a thread", nav="search", q=q, selected_focus=focus, mode=mode, filters={"subject": subject, "form": form, "book": book, "author": author, "text_type": text_type}, focuses=await call("focuses"), result=None, engine="",
+                    welcome_prompt=await run_in_threadpool(welcome_prompt, library),
                     message="Your search is ready. Choose Search to see results." if q else "")
 
     @app.post('/search', response_class=HTMLResponse)
@@ -938,5 +940,7 @@ def create_app(library: Library | None = None, *, enable_intake_worker: bool | N
     register_chat_routes(app, library, page)
     from .finish_submit_web import register_finish_submit_routes
     register_finish_submit_routes(app, library, page, form, call, _identifier)
+    from .welcome_web import register_welcome_routes
+    register_welcome_routes(app, library, page, form, call, _identifier)
     install_ui_routes(app, frontend_dir or HERE / "frontend_dist")
     return app

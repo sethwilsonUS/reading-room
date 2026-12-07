@@ -6,10 +6,13 @@ import { fireEvent, render } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { describe, expect, it, vi } from 'vitest';
 import { FinishSubmitWorkspace } from '../src/pages/FinishSubmitPage';
+import { HelpWorkspace } from '../src/pages/HelpPage';
 import { PreSubmissionCheckSection } from '../src/pages/PreSubmissionCheckSection';
 import { ProofreadingSection } from '../src/pages/ProofreadingSection';
 import { SubmissionSealSection } from '../src/pages/SubmissionSealSection';
+import { WelcomeWorkspace } from '../src/pages/WelcomePage';
 import { WorkRecordSection } from '../src/pages/WorkRecordSection';
+import { WELCOME_STEP_IDS, type WelcomeData } from '../src/welcomeApi';
 
 const FORBIDDEN_EVERYDAY_RE = /\b(fingerprint\w*|bundle\w*|sha-?256|sha|hash\w*|pre-submission)\b/i;
 
@@ -933,5 +936,130 @@ describe('plain-language everyday UI copy hygiene', () => {
       </QueryClientProvider>,
     );
     assertZeroForbiddenEverydayTerms(container, 'FinishSubmitWorkspace');
+  });
+
+  it('has zero forbidden technical jargon across all Welcome tour steps and Help', () => {
+    const sampleWelcome: WelcomeData = {
+      status: 'pending',
+      first_run_settled: false,
+      should_auto_open: true,
+      existing_library: false,
+      is_demo: false,
+      current_step: 'books-folder',
+      step_number: 1,
+      total_steps: 5,
+      completed_steps: [],
+      steps: [
+        {
+          id: 'books-folder',
+          number: 1,
+          title: 'Choose your books folder',
+          short_title: 'Books folder',
+          summary: 'Confirm where your books live on this Mac.',
+          completed: false,
+          current: true,
+        },
+        {
+          id: 'display',
+          number: 2,
+          title: 'Pick a theme and text size',
+          short_title: 'Theme & text size',
+          summary: 'Choose colors and reading text size.',
+          completed: false,
+          current: false,
+        },
+        {
+          id: 'tour',
+          number: 3,
+          title: 'Tour the main places',
+          short_title: 'Main places',
+          summary: 'See the main places in The Reading Room.',
+          completed: false,
+          current: false,
+        },
+        {
+          id: 'demo',
+          number: 4,
+          title: 'Try the demo library',
+          short_title: 'Demo library',
+          summary: 'Try a fictional demonstration book.',
+          completed: false,
+          current: false,
+        },
+        {
+          id: 'ai-assistant',
+          number: 5,
+          title: 'Set up the AI assistant (optional)',
+          short_title: 'AI assistant',
+          summary: 'Keep AI off or open AI assistant settings.',
+          completed: false,
+          current: false,
+        },
+      ],
+      completed_at: null,
+      skipped_at: null,
+      state_unavailable: false,
+      state_error: '',
+      books_folder: {
+        current_path: '/tmp/synthetic-books',
+        chosen_path: '/tmp/synthetic-books',
+        pending_switch: false,
+        exists: true,
+        writable: true,
+        confirmed: false,
+        book_count: 0,
+        root_source: 'default',
+        binding_available: true,
+        env_override_active: false,
+      },
+      assistant: {
+        enabled: false,
+        provider: 'openai',
+        budget_accepted: false,
+        unavailable: false,
+        all_paid_features_off: true,
+        settings_url: '/settings/ai',
+      },
+    };
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    for (const stepId of WELCOME_STEP_IDS) {
+      const { container, unmount } = render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <WelcomeWorkspace
+              initialWelcome={sampleWelcome}
+              reopenRequested={false}
+              requestedStep={stepId}
+            />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+      assertZeroForbiddenEverydayTerms(container, `WelcomeWorkspace:${stepId}`);
+      unmount();
+    }
+
+    const { container: helpContainer } = render(
+      <MemoryRouter>
+        <HelpWorkspace
+          data={{
+            welcome: {
+              ...sampleWelcome,
+              status: 'completed',
+              first_run_settled: true,
+              should_auto_open: false,
+            },
+            books_folder_path: '/tmp/synthetic-books',
+            book_count: 1,
+            assistant_enabled: false,
+            all_paid_features_off: true,
+          }}
+        />
+      </MemoryRouter>,
+    );
+    assertZeroForbiddenEverydayTerms(helpContainer, 'HelpWorkspace');
   });
 });

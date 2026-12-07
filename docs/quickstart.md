@@ -32,6 +32,7 @@ Here is what the installer downloads once you confirm:
 
 When setup finishes, it creates **Reading Room.app** inside your app folder and opens **The Reading Room** automatically.
 
+- **First-launch welcome tour:** on a brand-new library, the app opens a short, skippable **Welcome** tour to confirm or change your books folder, pick a theme and text size, see the five main places (Library, Projects, Chat, Check & Proofread Studio, and Finish and submit), try the read-only demonstration book in-app, and optionally open **AI assistant** settings. No welcome step turns on paid AI features, existing configured libraries are never interrupted, and you can reopen the tour anytime from **Help**.
 - **First-launch permission:** macOS may ask whether **Reading Room** can access files in your **Documents** folder. Choose **Allow** so the app can read your books folder.
 - **Opening the app later:** open Finder, go to `~/Applications/Reading Room`, and double-click **Reading Room.app**. Keep **Reading Room.app** inside that folder; you can drag it onto your Dock for one-click access.
 - **Updating or re-running later:** pasting the same command again updates or repairs the app while preserving your existing books, settings, notes, citations, and work records. Setup never moves or scans your books, never adds login startup, starts new libraries with all paid AI features off, and preserves any existing library permissions and settings.
