@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from ..budget import require_paid_requests_allowed
 from ..public_config import initialize as initialize_public_config, read_settings
@@ -30,11 +30,13 @@ from .catalog import (
 from .keychain import (
     CredentialResolution,
     KeychainBackend,
+    KeychainError,
     default_keychain_backend,
     resolve_provider_credential,
     validate_api_key,
 )
 from .provider import (
+    AssistantBudgetRequiredError,
     AssistantDisabledError,
     CompletionRequest,
     CompletionResponse,
@@ -155,16 +157,33 @@ def validate_assistant_config(raw: Any) -> dict[str, Any]:
     if not isinstance(default_level, str) or default_level not in LEVELS:
         raise ValueError('Default model level must be Everyday or Careful.')
     custom_model = _validate_custom_model_dict(raw.get('custom_model'))
+    consent_recorded_at = _validate_optional_text(
+        raw.get('consent_recorded_at'), 'consent_recorded_at', max_len=64
+    )
+    consent_evidence = _validate_optional_text(
+        raw.get('consent_evidence'), 'consent_evidence', max_len=1000
+    )
+    disabled_at = _validate_optional_text(raw.get('disabled_at'), 'disabled_at', max_len=64)
+    updated_at = _validate_optional_text(raw.get('updated_at'), 'updated_at', max_len=64)
+    if enabled:
+        if not consent_recorded_at or not consent_evidence:
+            raise ValueError(
+                'Enabled library assistant configuration must record consent_recorded_at and consent_evidence.'
+            )
+        if disabled_at is not None:
+            raise ValueError(
+                'Enabled library assistant configuration cannot also record a disabled_at timestamp.'
+            )
     return {
         'version': ASSISTANT_CONFIG_VERSION,
         'enabled': enabled,
-        'consent_recorded_at': _validate_optional_text(raw.get('consent_recorded_at'), 'consent_recorded_at', max_len=64),
-        'consent_evidence': _validate_optional_text(raw.get('consent_evidence'), 'consent_evidence', max_len=1000),
-        'disabled_at': _validate_optional_text(raw.get('disabled_at'), 'disabled_at', max_len=64),
+        'consent_recorded_at': consent_recorded_at,
+        'consent_evidence': consent_evidence,
+        'disabled_at': disabled_at,
         'provider': info.id,
         'default_level': default_level,
         'custom_model': custom_model,
-        'updated_at': _validate_optional_text(raw.get('updated_at'), 'updated_at', max_len=64),
+        'updated_at': updated_at,
     }
 
 
@@ -331,16 +350,37 @@ def set_assistant_enabled(
     if not cleaned_evidence:
         raise ValueError('Provide brief explicit consent evidence (1–1000 characters).')
     backend = _resolve_keychain(lib, keychain)
+    # Resolve credentials before taking writer.lock so turning the assistant off
+    # never blocks behind a slow Keychain lookup.
+    initial_cfg = read_assistant_config(lib.state)
+    checked_provider: str | None = None
+    if enabled:
+        checked_provider = initial_cfg['provider']
+        cred = resolve_provider_credential(checked_provider, lib.state, keychain=backend)
+        if not cred.present:
+            if cred.keychain_error:
+                raise ValueError(
+                    f'{cred.keychain_error} Unlock macOS Keychain before turning the AI assistant on.'
+                )
+            raise ValueError(
+                'Add an OpenAI API key to macOS Keychain (or configure a fallback key) '
+                'before turning the AI assistant on.'
+            )
     with writer(lib.state):
         config = read_settings(lib.state)
         current = validate_assistant_config(config.get('assistant'))
         if enabled:
-            cred = resolve_provider_credential(current['provider'], lib.state, keychain=backend)
-            if not cred.present:
-                raise ValueError(
-                    'Add an OpenAI API key to macOS Keychain (or configure a fallback key) '
-                    'before turning the AI assistant on.'
-                )
+            if current['provider'] != checked_provider:
+                cred = resolve_provider_credential(current['provider'], lib.state, keychain=backend)
+                if not cred.present:
+                    if cred.keychain_error:
+                        raise ValueError(
+                            f'{cred.keychain_error} Unlock macOS Keychain before turning the AI assistant on.'
+                        )
+                    raise ValueError(
+                        'Add an OpenAI API key to macOS Keychain (or configure a fallback key) '
+                        'before turning the AI assistant on.'
+                    )
             timestamp = now()
             updated = {
                 **current,
@@ -435,8 +475,20 @@ def test_assistant_connection(
     backend = _resolve_keychain(lib, keychain)
     cred = resolve_provider_credential(cfg['provider'], lib.state, keychain=backend)
     if not cred.present or not cred.secret_value():
-        detail = cred.fallback_error or cred.keychain_error or ''
-        extra = f' {detail}' if detail else ''
+        provider_name = get_provider_info(cfg['provider']).display_name
+        if cred.keychain_error:
+            msg = (
+                f'Could not read the saved {provider_name} API key from macOS Keychain. '
+                f'{cred.keychain_error} Fallback credentials are not activated automatically '
+                'while macOS Keychain cannot be read.'
+            )
+        else:
+            detail = cred.fallback_error or ''
+            extra = f' {detail}' if detail else ''
+            msg = (
+                f'No {provider_name} API key is configured. '
+                f'Save a key in macOS Keychain or configure an environment fallback first.{extra}'
+            )
         result = ConnectionTestResult(
             ok=False,
             outcome='not_configured',
@@ -444,10 +496,7 @@ def test_assistant_connection(
             model=active['model_id'],
             level=active['level'],
             billable=False,
-            message=(
-                f'No {get_provider_info(cfg["provider"]).display_name} API key is configured. '
-                f'Save a key in macOS Keychain or configure an environment fallback first.{extra}'
-            ),
+            message=msg,
             checked_at=now(),
         )
         return assistant_settings_view(lib, keychain=backend, test_result=result), result
@@ -480,14 +529,38 @@ def require_assistant_allowed(
     require_paid_requests_allowed('In-app AI assistant request')
     backend = _resolve_keychain(lib, keychain)
     cred = resolve_provider_credential(cfg['provider'], lib.state, keychain=backend)
+
+    # Coordinate with settings writes and re-verify recorded consent AFTER
+    # credential lookup so turning the assistant off while Keychain waits can
+    # never allow a provider request to start.
+    with writer(lib.state):
+        fresh_cfg = read_assistant_config(lib.state)
+    if fresh_cfg['enabled'] is not True:
+        raise AssistantDisabledError(
+            'The in-app AI assistant is turned off. Turn it on in AI assistant settings '
+            'before sending assistant requests.'
+        )
+    if fresh_cfg['provider'] != cfg['provider']:
+        cred = resolve_provider_credential(fresh_cfg['provider'], lib.state, keychain=backend)
+        with writer(lib.state):
+            fresh_cfg = read_assistant_config(lib.state)
+        if fresh_cfg['enabled'] is not True:
+            raise AssistantDisabledError(
+                'The in-app AI assistant is turned off. Turn it on in AI assistant settings '
+                'before sending assistant requests.'
+            )
+    require_paid_requests_allowed('In-app AI assistant request')
+
     secret = cred.secret_value()
     if not cred.present or not secret:
+        if cred.keychain_error:
+            raise KeychainError(cred.keychain_error)
         raise ProviderAuthError(
-            f'No {get_provider_info(cfg["provider"]).display_name} API key is configured. '
+            f'No {get_provider_info(fresh_cfg["provider"]).display_name} API key is configured. '
             'Add a key in AI assistant settings before sending assistant requests.',
-            provider=cfg['provider'],
+            provider=fresh_cfg['provider'],
         )
-    return cfg, active_model_selection(cfg), secret
+    return fresh_cfg, active_model_selection(fresh_cfg), secret
 
 
 def complete_assistant_request(
@@ -496,8 +569,33 @@ def complete_assistant_request(
     *,
     keychain: KeychainBackend | None = None,
     adapter: ProviderAdapter | None = None,
+    budget_gate: Callable[
+        [dict[str, Any], dict[str, Any], CompletionRequest, Callable[[], CompletionResponse]],
+        CompletionResponse,
+    ]
+    | None = None,
 ) -> CompletionResponse:
-    """Enforce recorded consent and dispatch one assistant completion turn."""
-    cfg, _active, secret = require_assistant_allowed(lib, keychain=keychain)
+    """Enforce recorded consent and a spend-budget reservation before one completion turn.
+
+    Production billable dispatch fails closed with ``AssistantBudgetRequiredError``
+    until an assistant budget reservation gate reserves spend prior to dispatch.
+    """
+    cfg, active, secret = require_assistant_allowed(lib, keychain=keychain)
+    if budget_gate is None or not callable(budget_gate):
+        raise AssistantBudgetRequiredError(
+            'Billable AI assistant completions require an active assistant budget reservation '
+            'before contacting a paid provider.'
+        )
     provider_adapter = _resolve_adapter(lib, cfg['provider'], adapter)
-    return provider_adapter.complete(request, api_key=secret)
+
+    def _dispatch() -> CompletionResponse:
+        latest_cfg = read_assistant_config(lib.state)
+        if latest_cfg['enabled'] is not True:
+            raise AssistantDisabledError(
+                'The in-app AI assistant is turned off. Turn it on in AI assistant settings '
+                'before sending assistant requests.'
+            )
+        require_paid_requests_allowed('In-app AI assistant request')
+        return provider_adapter.complete(request, api_key=secret)
+
+    return budget_gate(cfg, active, request, _dispatch)

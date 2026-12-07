@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import copy
 from dataclasses import dataclass, field
 import json
 import math
@@ -19,7 +20,7 @@ from typing import Any, Literal, Protocol, Sequence
 from .catalog import get_provider_info, other_curated_level, validate_custom_model_id
 
 MessageRole = Literal['system', 'user', 'assistant', 'tool']
-FinishReason = Literal['stop', 'tool_calls', 'length', 'content_filter', 'unknown']
+FinishReason = Literal['stop', 'tool_calls', 'length', 'content_filter', 'refusal', 'unknown']
 ConnectionOutcome = Literal[
     'ok',
     'key_rejected',
@@ -97,6 +98,12 @@ class AssistantDisabledError(RuntimeError):
     """Raised when an assistant completion is attempted while the assistant is turned off."""
 
     code = 'assistant_disabled'
+
+
+class AssistantBudgetRequiredError(RuntimeError):
+    """Raised when a billable assistant completion is attempted without an active budget reservation."""
+
+    code = 'assistant_budget_required'
 
 
 class ProviderError(RuntimeError):
@@ -191,6 +198,7 @@ class ProviderTimeoutError(ProviderError):
         *,
         provider: str = '',
         model: str = '',
+        uncertain_cost: bool = True,
     ) -> None:
         super().__init__(
             message,
@@ -198,7 +206,7 @@ class ProviderTimeoutError(ProviderError):
             model=model,
             retryable=True,
             http_status=None,
-            uncertain_cost=True,
+            uncertain_cost=uncertain_cost,
         )
 
 
@@ -211,6 +219,7 @@ class ProviderNetworkError(ProviderError):
         *,
         provider: str = '',
         model: str = '',
+        uncertain_cost: bool = False,
     ) -> None:
         super().__init__(
             message,
@@ -218,7 +227,7 @@ class ProviderNetworkError(ProviderError):
             model=model,
             retryable=True,
             http_status=None,
-            uncertain_cost=False,
+            uncertain_cost=uncertain_cost,
         )
 
 
@@ -259,22 +268,53 @@ class ToolCall:
 
 
 @dataclass(frozen=True)
+class ProviderContinuationItem:
+    """Opaque provider continuation item (such as encrypted reasoning) carried across stateless turns."""
+
+    provider: str
+    payload: dict[str, Any]
+    after_tool_call_id: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.provider, str) or not self.provider.strip():
+            raise ValueError('ProviderContinuationItem.provider must be a non-empty string.')
+        if not isinstance(self.payload, dict):
+            raise ValueError('ProviderContinuationItem.payload must be a JSON object.')
+        check_json_depth(self.payload)
+        object.__setattr__(self, 'payload', copy.deepcopy(self.payload))
+        if self.after_tool_call_id is not None and (
+            not isinstance(self.after_tool_call_id, str) or not self.after_tool_call_id.strip()
+        ):
+            raise ValueError('ProviderContinuationItem.after_tool_call_id must be a non-empty string or None.')
+
+
+@dataclass(frozen=True)
 class ChatMessage:
     role: MessageRole
     content: str = ''
     tool_calls: tuple[ToolCall, ...] = ()
     tool_call_id: str | None = None
     tool_name: str | None = None
+    continuation_items: tuple[ProviderContinuationItem, ...] = ()
 
     def __post_init__(self) -> None:
         if self.role not in ('system', 'user', 'assistant', 'tool'):
             raise ValueError(f'Unsupported message role: {self.role!r}.')
         if not isinstance(self.content, str):
             raise ValueError('Message content must be a string.')
+        if not isinstance(self.tool_calls, tuple):
+            object.__setattr__(self, 'tool_calls', tuple(self.tool_calls))
+        if not isinstance(self.continuation_items, tuple):
+            object.__setattr__(self, 'continuation_items', tuple(self.continuation_items))
+        for item in self.continuation_items:
+            if not isinstance(item, ProviderContinuationItem):
+                raise ValueError('Message continuation_items must be ProviderContinuationItem instances.')
         if self.role == 'tool' and (not isinstance(self.tool_call_id, str) or not self.tool_call_id.strip()):
             raise ValueError('Tool result messages require a non-empty tool_call_id.')
         if self.tool_calls and self.role != 'assistant':
             raise ValueError('Only assistant messages may include tool calls.')
+        if self.continuation_items and self.role != 'assistant':
+            raise ValueError('Only assistant messages may include continuation items.')
 
 
 @dataclass(frozen=True)
@@ -369,10 +409,21 @@ class CompletionResponse:
     model: str
     requested_model: str
     text: str = ''
+    refusal: str | None = None
     tool_calls: tuple[ToolCall, ...] = ()
+    continuation_items: tuple[ProviderContinuationItem, ...] = ()
     structured_data: Any = None
     finish_reason: FinishReason = 'stop'
     usage: TokenUsage = field(default_factory=TokenUsage)
+
+    def to_assistant_message(self) -> ChatMessage:
+        """Convert this assistant turn into a ChatMessage preserving tool calls and continuation items."""
+        return ChatMessage(
+            role='assistant',
+            content=self.text,
+            tool_calls=self.tool_calls,
+            continuation_items=self.continuation_items,
+        )
 
 
 @dataclass(frozen=True)

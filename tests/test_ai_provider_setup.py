@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import threading
 from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
@@ -19,6 +20,7 @@ import pytest
 
 from book_library import cli, onboarding, public_config
 from book_library.assistant import (
+    AssistantBudgetRequiredError,
     AssistantDisabledError,
     ChatMessage,
     CompletionRequest,
@@ -30,6 +32,7 @@ from book_library.assistant import (
     OpenAIAdapter,
     ProviderAuthError,
     ProviderContextTooLongError,
+    ProviderContinuationItem,
     ProviderModelUnavailableError,
     ProviderNetworkError,
     ProviderRateLimitError,
@@ -49,6 +52,7 @@ from book_library.assistant import (
     key_last_four,
     load_catalog,
     make_tool_call_response,
+    require_assistant_allowed,
     resolve_provider_credential,
     save_provider_key,
     set_assistant_enabled,
@@ -56,6 +60,7 @@ from book_library.assistant import (
     use_keychain_backend,
     use_provider_adapter,
     validate_api_key,
+    validate_assistant_config,
     validate_custom_model_id,
     validate_price_per_million,
 )
@@ -202,23 +207,47 @@ def test_macos_keychain_disposable_keychain_round_trip(tmp_path):
     kc = tmp_path / 'disposable.keychain-db'
     pw = 'synthetic-disposable-pass'
     subprocess.run(['/usr/bin/security', 'create-keychain', '-p', pw, str(kc)], check=True)
-    subprocess.run(['/usr/bin/security', 'unlock-keychain', '-p', pw, str(kc)], check=True)
+    try:
+        # Disable auto-lock and lock-on-sleep on the disposable test keychain so
+        # /usr/bin/security can never trigger a macOS SecurityAgent GUI prompt.
+        subprocess.run(['/usr/bin/security', 'set-keychain-settings', str(kc)], check=True)
+        subprocess.run(['/usr/bin/security', 'unlock-keychain', '-p', pw, str(kc)], check=True)
 
-    backend = MacOSKeychainBackend(service='com.reading-room.test-probe', keychain_path=kc)
-    assert backend.is_available() is True
-    assert backend.get_key('openai') is None
+        backend = MacOSKeychainBackend(service='com.reading-room.test-probe', keychain_path=kc)
+        assert backend.is_available() is True
+        assert backend.get_key('openai') is None
 
-    secret_special = 'synthetic_"quote\'\\$!#1234'
-    backend.set_key('openai', secret_special)
-    assert backend.get_key('openai') == secret_special
+        secret_special = 'synthetic_"quote\'\\$!#1234'
+        backend.set_key('openai', secret_special)
+        assert backend.get_key('openai') == secret_special
 
-    # Updating overwrites the single entry per provider cleanly.
-    backend.set_key('openai', SYNTH_KEY_B)
-    assert backend.get_key('openai') == SYNTH_KEY_B
+        # Updating overwrites the single entry per provider cleanly.
+        backend.set_key('openai', SYNTH_KEY_B)
+        assert backend.get_key('openai') == SYNTH_KEY_B
 
-    assert backend.delete_key('openai') is True
-    assert backend.get_key('openai') is None
-    assert backend.delete_key('openai') is False
+        assert backend.delete_key('openai') is True
+        assert backend.get_key('openai') is None
+        assert backend.delete_key('openai') is False
+    finally:
+        subprocess.run(['/usr/bin/security', 'delete-keychain', str(kc)], check=False, capture_output=True)
+        kc.unlink(missing_ok=True)
+
+
+def test_macos_keychain_missing_explicit_path_fails_closed_without_invoking_security(tmp_path, monkeypatch):
+    def forbid_security(*args, **kwargs):
+        raise AssertionError('subprocess.run must never be invoked for a missing explicit keychain path')
+
+    monkeypatch.setattr(subprocess, 'run', forbid_security)
+    missing = tmp_path / 'nonexistent.keychain-db'
+    backend = MacOSKeychainBackend(keychain_path=missing)
+    monkeypatch.setattr(backend, 'is_available', lambda: True)
+
+    with pytest.raises(KeychainError, match='not found'):
+        backend.get_key('openai')
+    with pytest.raises(KeychainError, match='not found'):
+        backend.set_key('openai', SYNTH_KEY_A)
+    with pytest.raises(KeychainError, match='not found'):
+        backend.delete_key('openai')
 
 
 def test_credential_resolution_precedence_and_secret_scrubbing(tmp_path, monkeypatch):
@@ -363,16 +392,53 @@ def test_saved_key_is_ready_not_allowed_and_disabling_stops_all_requests(tmp_pat
     assert view['assistant']['state'] == 'ready_on'
     assert view['assistant']['can_send_requests'] is True
 
-    # Now completion runs via fake provider
-    resp = complete_assistant_request(lib, req, keychain=kc, adapter=fake)
+    # Even when enabled, unreserved billable dispatch fails closed with ZERO provider calls
+    with pytest.raises(AssistantBudgetRequiredError):
+        complete_assistant_request(lib, req, keychain=kc, adapter=fake)
+    assert fake.calls == []
+
+    # Production OpenAIAdapter also fails closed before creating any client when unreserved
+    def _forbid_client(*_args):
+        raise AssertionError('OpenAI client must not be constructed without an assistant budget gate')
+
+    with pytest.raises(AssistantBudgetRequiredError):
+        complete_assistant_request(
+            lib,
+            req,
+            keychain=kc,
+            adapter=OpenAIAdapter(client_factory=_forbid_client),
+        )
+
+    # With an explicit budget reservation gate attached, completion runs via fake provider
+    gate_events: list[str] = []
+
+    def _recording_budget_gate(cfg, active, request_obj, dispatch):
+        gate_events.append(f'{cfg["provider"]}:{active["model_id"]}:{request_obj.model}')
+        return dispatch()
+
+    resp = complete_assistant_request(
+        lib,
+        req,
+        keychain=kc,
+        adapter=fake,
+        budget_gate=_recording_budget_gate,
+    )
     assert resp.text == fake.default_reply_text
+    assert gate_events == ['openai:gpt-6.2-sol:gpt-6.2-sol']
     assert len(fake.calls) == 1
     assert SYNTH_KEY_A not in json.dumps(fake.calls)
 
-    # No-paid mode blocks completions even while enabled
+    # No-paid mode blocks completions BEFORE the budget gate or provider runs
     with paid_requests_allowed(False):
         with pytest.raises(PaidRequestsDisabledError):
-            complete_assistant_request(lib, req, keychain=kc, adapter=fake)
+            complete_assistant_request(
+                lib,
+                req,
+                keychain=kc,
+                adapter=fake,
+                budget_gate=_recording_budget_gate,
+            )
+    assert len(gate_events) == 1
     assert len(fake.calls) == 1
 
     # Turning assistant off stops all requests immediately while preserving key
@@ -381,7 +447,14 @@ def test_saved_key_is_ready_not_allowed_and_disabling_stops_all_requests(tmp_pat
     assert view['assistant']['disabled_at'] is not None
     assert view['credential']['present'] is True
     with pytest.raises(AssistantDisabledError):
-        complete_assistant_request(lib, req, keychain=kc, adapter=fake)
+        complete_assistant_request(
+            lib,
+            req,
+            keychain=kc,
+            adapter=fake,
+            budget_gate=_recording_budget_gate,
+        )
+    assert len(gate_events) == 1
     assert len(fake.calls) == 1
 
 
@@ -1064,3 +1137,463 @@ def test_openai_adapter_failed_status_body_and_403_retrieve_map_cleanly():
     with pytest.raises(ProviderModelUnavailableError) as caught:
         OpenAIAdapter(client_factory=lambda *_: client_failed_model).complete(req, api_key=SYNTH_KEY_A)
     assert caught.value.suggested_level == 'careful'
+
+
+def test_keychain_error_fails_closed_without_activating_env_fallback(tmp_path, monkeypatch):
+    _clear_openai_env(monkeypatch)
+    monkeypatch.setenv('OPENAI_API_KEY', SYNTH_ENV_KEY)
+    lib = Library(tmp_path / 'books')
+    onboarding.initialize(lib, 'UTC')
+
+    # 1. MemoryKeychainBackend simulating locked Keychain: fallback stays visible but NOT active
+    locked_kc = MemoryKeychainBackend(fail_on_get='Keychain is locked.')
+    cred = resolve_provider_credential('openai', lib.state, keychain=locked_kc)
+    assert cred.present is False
+    assert cred.active_source == 'none'
+    assert cred.last_four is None
+    assert cred.secret_value() is None
+    assert cred.keychain_error == 'Keychain is locked.'
+    assert cred.fallback_present is True
+    assert cred.fallback_source == 'env'
+    assert cred.fallback_last_four == '5555'
+
+    # Test connection must fail closed without calling provider using env fallback
+    fake = FakeAssistantProvider(valid_keys={SYNTH_ENV_KEY})
+    _, test_res = test_assistant_connection(lib, keychain=locked_kc, adapter=fake)
+    assert test_res.ok is False
+    assert test_res.outcome == 'not_configured'
+    assert 'Keychain is locked.' in test_res.message
+    assert fake.calls == []
+
+    # Enabling must also fail closed while Keychain cannot be read
+    with pytest.raises(ValueError, match='Keychain is locked'):
+        set_assistant_enabled(lib, True, keychain=locked_kc)
+
+    # 2. Mocked /usr/bin/security returning locked status (36) on MacOSKeychainBackend (never live security)
+    def locked_security(cmd, **kwargs):
+        return SimpleNamespace(returncode=36, stdout='', stderr='User interaction is not allowed.')
+
+    monkeypatch.setattr(subprocess, 'run', locked_security)
+    mac_kc = MacOSKeychainBackend(security_bin='/usr/bin/security')
+    monkeypatch.setattr(mac_kc, 'is_available', lambda: True)
+    cred_mac = resolve_provider_credential('openai', lib.state, keychain=mac_kc)
+    assert cred_mac.present is False
+    assert cred_mac.active_source == 'none'
+    assert cred_mac.secret_value() is None
+    assert cred_mac.keychain_error is not None
+    assert cred_mac.fallback_present is True
+
+    # 3. Genuinely absent Keychain entry (returncode 44) DOES activate env fallback
+    def absent_security(cmd, **kwargs):
+        return SimpleNamespace(returncode=44, stdout='', stderr='The specified item could not be found.')
+
+    monkeypatch.setattr(subprocess, 'run', absent_security)
+    cred_absent = resolve_provider_credential('openai', lib.state, keychain=mac_kc)
+    assert cred_absent.present is True
+    assert cred_absent.active_source == 'env'
+    assert cred_absent.secret_value() == SYNTH_ENV_KEY
+    assert cred_absent.keychain_error is None
+
+
+def test_enabled_config_requires_valid_consent_record_and_no_disabled_at(tmp_path):
+    lib = Library(tmp_path / 'books')
+    onboarding.initialize(lib, 'UTC')
+
+    invalid_payloads = [
+        {
+            'version': 1,
+            'enabled': True,
+            'consent_recorded_at': None,
+            'consent_evidence': 'Recorded',
+            'disabled_at': None,
+            'provider': 'openai',
+            'default_level': 'everyday',
+        },
+        {
+            'version': 1,
+            'enabled': True,
+            'consent_recorded_at': '2026-12-06T20:00:00+00:00',
+            'consent_evidence': '   ',
+            'disabled_at': None,
+            'provider': 'openai',
+            'default_level': 'everyday',
+        },
+        {
+            'version': 1,
+            'enabled': True,
+            'consent_recorded_at': '2026-12-06T20:00:00+00:00',
+            'consent_evidence': 'Recorded',
+            'disabled_at': '2026-12-06T21:00:00+00:00',
+            'provider': 'openai',
+            'default_level': 'everyday',
+        },
+    ]
+    for bad in invalid_payloads:
+        with pytest.raises(ValueError):
+            validate_assistant_config(bad)
+        cfg = json.loads((lib.state / 'config.json').read_text(encoding='utf-8'))
+        cfg['assistant'] = bad
+        atomic_json(lib.state / 'config.json', cfg)
+        summary = public_config.settings_status(lib)['assistant']
+        assert summary['enabled'] is False
+        assert summary['unavailable'] is True
+        with pytest.raises(ValueError):
+            require_assistant_allowed(lib, keychain=MemoryKeychainBackend({'openai': SYNTH_KEY_A}))
+
+
+def test_disabling_assistant_during_paused_keychain_lookup_blocks_dispatch(tmp_path, monkeypatch):
+    _clear_openai_env(monkeypatch)
+    lib = Library(tmp_path / 'books')
+    onboarding.initialize(lib, 'UTC')
+    kc = MemoryKeychainBackend({'openai': SYNTH_KEY_A})
+    set_assistant_enabled(lib, True, consent_evidence='Owner enabled', keychain=kc)
+
+    lookup_entered = threading.Event()
+    resume_lookup = threading.Event()
+
+    class _PausingKeychain(MemoryKeychainBackend):
+        def get_key(self, provider: str) -> str | None:
+            lookup_entered.set()
+            assert resume_lookup.wait(timeout=5.0)
+            return super().get_key(provider)
+
+    pausing_kc = _PausingKeychain({'openai': SYNTH_KEY_A})
+    fake = FakeAssistantProvider(valid_keys={SYNTH_KEY_A})
+    gate_called = False
+
+    def _gate(cfg, active, req, dispatch):
+        nonlocal gate_called
+        gate_called = True
+        return dispatch()
+
+    req = CompletionRequest(model='gpt-6.2-sol', messages=(ChatMessage(role='user', content='Hello'),))
+    caught_exc: list[BaseException] = []
+
+    def _worker():
+        try:
+            complete_assistant_request(lib, req, keychain=pausing_kc, adapter=fake, budget_gate=_gate)
+        except BaseException as exc:
+            caught_exc.append(exc)
+
+    thread = threading.Thread(target=_worker)
+    thread.start()
+    try:
+        assert lookup_entered.wait(timeout=5.0)
+        # Disabling while credential resolution waits must succeed immediately without deadlock
+        set_assistant_enabled(lib, False, keychain=kc)
+        resume_lookup.set()
+        thread.join(timeout=5.0)
+        assert not thread.is_alive()
+    finally:
+        resume_lookup.set()
+        thread.join(timeout=5.0)
+
+    assert len(caught_exc) == 1
+    assert isinstance(caught_exc[0], AssistantDisabledError)
+    assert gate_called is False
+    assert fake.calls == []
+
+
+def test_openai_adapter_preserves_encrypted_reasoning_across_stateless_tool_turns():
+    tool = ToolDefinition(
+        name='search_library',
+        description='Search the local library.',
+        parameters={'type': 'object', 'properties': {'query': {'type': 'string'}}, 'required': ['query']},
+    )
+    reasoning_item = {
+        'id': 'rs_synthetic_001',
+        'type': 'reasoning',
+        'summary': [{'type': 'summary_text', 'text': 'Planning a local search.'}],
+        'encrypted_content': 'gAAAA_synthetic_encrypted_reasoning_blob',
+    }
+    client1 = _FakeOpenAIClient(
+        responses_fn=lambda payload: {
+            'id': 'resp_r1',
+            'model': 'gpt-6.2-astra',
+            'status': 'completed',
+            'output': [
+                reasoning_item,
+                {
+                    'type': 'function_call',
+                    'call_id': 'call_r1',
+                    'name': 'search_library',
+                    'arguments': '{"query": "harbor"}',
+                    'status': 'completed',
+                },
+            ],
+            'usage': {'input_tokens': 80, 'output_tokens': 40, 'total_tokens': 120},
+        }
+    )
+    adapter1 = OpenAIAdapter(client_factory=lambda *_: client1)
+    req1 = CompletionRequest(
+        model='gpt-6.2-astra',
+        messages=(ChatMessage(role='user', content='Search harbor.'),),
+        tools=(tool,),
+    )
+    resp1 = adapter1.complete(req1, api_key=SYNTH_KEY_A)
+    assert client1.response_payloads[0]['store'] is False
+    assert client1.response_payloads[0]['include'] == ['reasoning.encrypted_content']
+    assert resp1.finish_reason == 'tool_calls'
+    assert len(resp1.continuation_items) == 1
+    assert resp1.continuation_items[0].provider == 'openai'
+    assert resp1.continuation_items[0].payload == reasoning_item
+
+    # Foreign continuation items are ignored cleanly when building OpenAI payloads
+    assistant_msg = resp1.to_assistant_message()
+    with_foreign = ChatMessage(
+        role='assistant',
+        content=assistant_msg.content,
+        tool_calls=assistant_msg.tool_calls,
+        continuation_items=assistant_msg.continuation_items
+        + (ProviderContinuationItem(provider='other_provider', payload={'type': 'opaque', 'data': 'x'}),),
+    )
+
+    client2 = _FakeOpenAIClient(
+        responses_fn=lambda payload: {
+            'id': 'resp_r2',
+            'model': 'gpt-6.2-astra',
+            'status': 'completed',
+            'output': [{'type': 'message', 'content': [{'type': 'output_text', 'text': 'Done.'}]}],
+            'usage': {'input_tokens': 150, 'output_tokens': 12, 'total_tokens': 162},
+        }
+    )
+    adapter2 = OpenAIAdapter(client_factory=lambda *_: client2)
+    req2 = CompletionRequest(
+        model='gpt-6.2-astra',
+        messages=(
+            ChatMessage(role='user', content='Search harbor.'),
+            with_foreign,
+            ChatMessage(role='tool', tool_call_id='call_r1', tool_name='search_library', content='{"hits": 2}'),
+        ),
+        tools=(tool,),
+    )
+    resp2 = adapter2.complete(req2, api_key=SYNTH_KEY_A)
+    assert resp2.text == 'Done.'
+    sent_input = client2.response_payloads[0]['input']
+    assert sent_input[0] == {'role': 'user', 'content': 'Search harbor.'}
+    assert sent_input[1] == reasoning_item
+    assert sent_input[2]['type'] == 'function_call'
+    assert sent_input[2]['call_id'] == 'call_r1'
+    assert sent_input[3]['type'] == 'function_call_output'
+    assert not any(item.get('type') == 'opaque' for item in sent_input)
+
+
+def test_openai_adapter_withholds_incomplete_tool_calls_and_surfaces_refusals():
+    req = CompletionRequest(model='gpt-6.2-sol', messages=(ChatMessage(role='user', content='hi'),))
+
+    # 1. Incomplete response (max_output_tokens) with incomplete function_call -> length, ZERO executable calls
+    client_trunc = _FakeOpenAIClient(
+        responses_fn=lambda _payload: {
+            'status': 'incomplete',
+            'incomplete_details': {'reason': 'max_output_tokens'},
+            'output': [
+                {
+                    'type': 'function_call',
+                    'call_id': 'call_partial',
+                    'name': 'search_library',
+                    'arguments': '',
+                    'status': 'incomplete',
+                }
+            ],
+            'usage': {'input_tokens': 50, 'output_tokens': 100, 'total_tokens': 150},
+        }
+    )
+    resp_trunc = OpenAIAdapter(client_factory=lambda *_: client_trunc).complete(req, api_key=SYNTH_KEY_A)
+    assert resp_trunc.finish_reason == 'length'
+    assert resp_trunc.tool_calls == ()
+
+    # 2. Incomplete response (content_filter) with a tool call -> content_filter, ZERO executable calls
+    client_cf = _FakeOpenAIClient(
+        responses_fn=lambda _payload: {
+            'status': 'incomplete',
+            'incomplete_details': {'reason': 'content_filter'},
+            'output': [
+                {
+                    'type': 'function_call',
+                    'call_id': 'call_cf',
+                    'name': 'search_library',
+                    'arguments': '{"query": "x"}',
+                    'status': 'completed',
+                }
+            ],
+            'usage': {'input_tokens': 50, 'output_tokens': 10, 'total_tokens': 60},
+        }
+    )
+    resp_cf = OpenAIAdapter(client_factory=lambda *_: client_cf).complete(req, api_key=SYNTH_KEY_A)
+    assert resp_cf.finish_reason == 'content_filter'
+    assert resp_cf.tool_calls == ()
+
+    # 3. Completed response with empty function_call arguments must NOT silently coerce to {}
+    client_empty_args = _FakeOpenAIClient(
+        responses_fn=lambda _payload: {
+            'status': 'completed',
+            'output': [
+                {
+                    'type': 'function_call',
+                    'call_id': 'call_empty',
+                    'name': 'search_library',
+                    'arguments': '',
+                    'status': 'completed',
+                }
+            ],
+        }
+    )
+    with pytest.raises(ProviderResponseError, match='incomplete or empty arguments'):
+        OpenAIAdapter(client_factory=lambda *_: client_empty_args).complete(req, api_key=SYNTH_KEY_A)
+
+    # 4. Refusal content part surfaces explicitly on plain AND structured_output requests
+    schema = StructuredOutputSchema(
+        name='note',
+        schema={'type': 'object', 'properties': {'answer': {'type': 'string'}}, 'required': ['answer']},
+    )
+    req_structured = CompletionRequest(
+        model='gpt-6.2-sol',
+        messages=(ChatMessage(role='user', content='hi'),),
+        structured_output=schema,
+    )
+    client_refusal = _FakeOpenAIClient(
+        responses_fn=lambda _payload: {
+            'status': 'completed',
+            'output': [
+                {
+                    'type': 'message',
+                    'content': [{'type': 'refusal', 'refusal': 'I cannot comply with that request.'}],
+                }
+            ],
+            'usage': {'input_tokens': 20, 'output_tokens': 8, 'total_tokens': 28},
+        }
+    )
+    resp_refusal = OpenAIAdapter(client_factory=lambda *_: client_refusal).complete(
+        req_structured, api_key=SYNTH_KEY_A
+    )
+    assert resp_refusal.finish_reason == 'refusal'
+    assert resp_refusal.refusal == 'I cannot comply with that request.'
+    assert resp_refusal.structured_data is None
+
+
+def test_openai_adapter_distinguishes_pre_connect_and_post_send_uncertain_cost():
+    req = CompletionRequest(model='gpt-6.2-sol', messages=(ChatMessage(role='user', content='hi'),))
+    http_req = httpx.Request('POST', 'https://api.openai.com/v1/responses')
+
+    def _chained(wrapper: Exception, cause: Exception) -> Exception:
+        wrapper.__cause__ = cause
+        return wrapper
+
+    cases = [
+        # Pre-connect failures: guaranteed never transmitted -> uncertain_cost=False
+        (_chained(openai.APIConnectionError(request=http_req), httpx.ConnectError('refused')), ProviderNetworkError, False),
+        (_chained(openai.APITimeoutError(request=http_req), httpx.ConnectTimeout('connect timeout')), ProviderTimeoutError, False),
+        # Post-send or ambiguous failures during billable complete() -> uncertain_cost=True
+        (_chained(openai.APIConnectionError(request=http_req), httpx.ReadError('connection dropped')), ProviderNetworkError, True),
+        (httpx.RemoteProtocolError('peer closed connection mid-response'), ProviderNetworkError, True),
+        (openai.APIConnectionError(request=http_req), ProviderNetworkError, True),
+        (_chained(openai.APITimeoutError(request=http_req), httpx.ReadTimeout('read timeout')), ProviderTimeoutError, True),
+    ]
+    for sdk_exc, expected_cls, expected_uncertain in cases:
+        def _raise(_payload, exc=sdk_exc):
+            raise exc
+
+        client = _FakeOpenAIClient(responses_fn=_raise)
+        adapter = OpenAIAdapter(client_factory=lambda *_, c=client: c)
+        with pytest.raises(expected_cls) as caught:
+            adapter.complete(req, api_key=SYNTH_KEY_A)
+        assert caught.value.uncertain_cost is expected_uncertain
+
+        # Non-billable test_connection mapping is ALWAYS uncertain_cost=False
+        non_billable = adapter._map_exception(sdk_exc, model='gpt-6.2-sol', billable=False)
+        assert non_billable.uncertain_cost is False
+
+
+def test_openai_adapter_retrieve_fallback_preserves_rate_limited_outcome():
+    def _rate_limit_retrieve(_model_id):
+        raise openai.RateLimitError(
+            'Rate limit reached',
+            response=_httpx_response(429, headers={'retry-after': '5'}),
+            body={'error': {'code': 'rate_limit_exceeded'}},
+        )
+
+    client_429 = _FakeOpenAIClient(models_list=['gpt-6.2-astra'], retrieve_fn=_rate_limit_retrieve)
+    res = OpenAIAdapter(client_factory=lambda *_: client_429).test_connection(
+        api_key=SYNTH_KEY_A, model='gpt-6.2-sol', level='everyday'
+    )
+    assert res.ok is False
+    assert res.outcome == 'rate_limited'
+    assert res.billable is False
+
+
+def test_cli_main_handles_keychain_error_and_exits_nonzero_on_failed_test(tmp_path, monkeypatch, capsys):
+    _clear_openai_env(monkeypatch)
+    lib_root = tmp_path / 'books'
+    lib = Library(lib_root)
+    onboarding.initialize(lib, 'UTC')
+
+    # 1. KeychainError on delete-key returns structured JSON error + exit 1 (no traceback)
+    broken_kc = MemoryKeychainBackend(fail_on_delete='Keychain locked for deletion.')
+    monkeypatch.setattr(sys, 'argv', ['library', '--root', str(lib_root), 'assistant', 'delete-key', '--json'])
+    with use_keychain_backend(broken_kc):
+        rc = cli.main()
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert captured.out == ''
+    err_payload = json.loads(captured.err)
+    assert err_payload['code'] == 'keychain_error'
+    assert 'Keychain locked for deletion.' in err_payload['error']
+
+    # 2. Failed `assistant test` prints full structured view AND exits 1
+    good_kc = MemoryKeychainBackend({'openai': SYNTH_KEY_A})
+    bad_fake = FakeAssistantProvider(reject_all_keys=True)
+    monkeypatch.setattr(sys, 'argv', ['library', '--root', str(lib_root), 'assistant', 'test', '--json'])
+    with use_keychain_backend(good_kc), use_provider_adapter('openai', bad_fake):
+        rc_fail = cli.main()
+    captured_fail = capsys.readouterr()
+    assert rc_fail == 1
+    fail_view = json.loads(captured_fail.out)
+    assert fail_view['test_result']['ok'] is False
+    assert fail_view['test_result']['outcome'] == 'key_rejected'
+
+    # 3. Successful `assistant test` prints full structured view AND exits 0
+    ok_fake = FakeAssistantProvider(valid_keys={SYNTH_KEY_A}, available_models={'gpt-6.2-sol'})
+    monkeypatch.setattr(sys, 'argv', ['library', '--root', str(lib_root), 'assistant', 'test', '--json'])
+    with use_keychain_backend(good_kc), use_provider_adapter('openai', ok_fake):
+        rc_ok = cli.main()
+    captured_ok = capsys.readouterr()
+    assert rc_ok == 0
+    ok_view = json.loads(captured_ok.out)
+    assert ok_view['test_result']['ok'] is True
+    assert ok_view['test_result']['outcome'] == 'ok'
+
+
+def test_browser_fixture_script_isolates_host_provider_env_vars():
+    repo_root = Path(__file__).resolve().parents[1]
+    script_code = (
+        'import os, sys, json; '
+        f'sys.path.insert(0, {str(repo_root / "scripts")!r}); '
+        'import test_web_server; '
+        'from fastapi.testclient import TestClient; '
+        'client = TestClient(test_web_server.app, base_url="http://localhost"); '
+        'resp = client.get("/api/ui/settings/ai"); '
+        'assert resp.status_code == 200; '
+        'data = resp.json()["data"]; '
+        'print(json.dumps({"env_key": os.environ.get("OPENAI_API_KEY"), '
+        '"env_file": os.environ.get("LIBRARY_OPENAI_ENV"), '
+        '"present": data["credential"]["present"], '
+        '"raw": resp.text}))'
+    )
+    env = {
+        **dict(subprocess.os.environ),
+        'OPENAI_API_KEY': 'synthetic-host-machine-key-9999',
+        'LIBRARY_OPENAI_ENV': '/nonexistent/host/openai.env',
+    }
+    proc = subprocess.run(
+        [sys.executable, '-c', script_code],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=60,
+    )
+    payload = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert payload['env_key'] is None
+    assert payload['env_file'] is None
+    assert payload['present'] is False
+    assert '9999' not in payload['raw']

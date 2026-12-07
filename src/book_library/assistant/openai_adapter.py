@@ -11,8 +11,10 @@ Security and parity invariants:
 """
 from __future__ import annotations
 
+import copy
 import json
 import logging
+import socket
 from typing import Any, Callable
 
 import httpx
@@ -27,6 +29,7 @@ from .provider import (
     FinishReason,
     ProviderAuthError,
     ProviderContextTooLongError,
+    ProviderContinuationItem,
     ProviderError,
     ProviderModelUnavailableError,
     ProviderNetworkError,
@@ -35,6 +38,7 @@ from .provider import (
     ProviderTimeoutError,
     TokenUsage,
     ToolCall,
+    check_json_depth,
     loads_strict_json,
     suggest_alternative_model,
 )
@@ -192,6 +196,42 @@ def _close_client_safely(client: Any) -> None:
             LOG.warning('OpenAI assistant client cleanup failed (%s).', type(exc).__name__)
 
 
+def _is_confirmed_pre_connect_error(exc: Exception) -> bool:
+    """Return True only when the failure occurred strictly before sending the HTTP request."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(
+            current,
+            (
+                httpx.ConnectError,
+                httpx.ConnectTimeout,
+                httpx.PoolTimeout,
+                httpx.ProxyError,
+                httpx.UnsupportedProtocol,
+                ConnectionRefusedError,
+                socket.gaierror,
+            ),
+        ):
+            return True
+        if isinstance(
+            current,
+            (
+                httpx.ReadError,
+                httpx.WriteError,
+                httpx.CloseError,
+                httpx.ReadTimeout,
+                httpx.WriteTimeout,
+                httpx.RemoteProtocolError,
+                httpx.LocalProtocolError,
+            ),
+        ):
+            return False
+        current = current.__cause__ if current.__cause__ is not None else current.__context__
+    return False
+
+
 class OpenAIAdapter:
     """ProviderAdapter implementation for the OpenAI API."""
 
@@ -214,22 +254,27 @@ class OpenAIAdapter:
         model: str,
         level: str = 'everyday',
         secret: str | None = None,
+        billable: bool = True,
     ) -> ProviderError:
         import openai
 
         if isinstance(exc, ProviderError):
             return exc
         if isinstance(exc, (openai.APITimeoutError, TimeoutError, httpx.TimeoutException)):
+            uncertain = bool(billable) and not _is_confirmed_pre_connect_error(exc)
             return ProviderTimeoutError(
                 'The request to OpenAI timed out before a complete reply arrived.',
                 provider=self.provider_id,
                 model=model,
+                uncertain_cost=uncertain,
             )
         if isinstance(exc, (openai.APIConnectionError, httpx.TransportError, OSError)):
+            uncertain = bool(billable) and not _is_confirmed_pre_connect_error(exc)
             return ProviderNetworkError(
                 'Could not reach OpenAI over the network. Check your internet connection and try again.',
                 provider=self.provider_id,
                 model=model,
+                uncertain_cost=uncertain,
             )
         if isinstance(exc, openai.AuthenticationError):
             return ProviderAuthError(
@@ -315,7 +360,9 @@ class OpenAIAdapter:
             try:
                 page = client.models.list(timeout=timeout_seconds)
             except Exception as exc:
-                mapped = self._map_exception(exc, model=model, level=level, secret=api_key)
+                mapped = self._map_exception(
+                    exc, model=model, level=level, secret=api_key, billable=False
+                )
                 if isinstance(mapped, ProviderAuthError):
                     return ConnectionTestResult(
                         ok=False,
@@ -413,7 +460,9 @@ class OpenAIAdapter:
                             checked_at=checked_at,
                         )
                 except Exception as exc:
-                    mapped = self._map_exception(exc, model=model, level=level, secret=api_key)
+                    mapped = self._map_exception(
+                        exc, model=model, level=level, secret=api_key, billable=False
+                    )
                     # models.list() already succeeded with this key, so a 403 on
                     # models.retrieve(model) indicates per-model access denial rather
                     # than an invalid API key.
@@ -423,6 +472,17 @@ class OpenAIAdapter:
                         return ConnectionTestResult(
                             ok=False,
                             outcome='key_rejected',
+                            provider=self.provider_id,
+                            model=model,
+                            level=level,
+                            billable=False,
+                            message=mapped.user_message,
+                            checked_at=checked_at,
+                        )
+                    elif isinstance(mapped, ProviderRateLimitError):
+                        return ConnectionTestResult(
+                            ok=False,
+                            outcome='rate_limited',
                             provider=self.provider_id,
                             model=model,
                             level=level,
@@ -506,8 +566,19 @@ class OpenAIAdapter:
             elif msg.role == 'user':
                 input_items.append({'role': 'user', 'content': msg.content})
             elif msg.role == 'assistant':
+                own_continuations = [
+                    cont for cont in msg.continuation_items if cont.provider == self.provider_id
+                ]
+                leading = [c for c in own_continuations if c.after_tool_call_id is None]
+                after_map: dict[str, list[ProviderContinuationItem]] = {}
+                for cont in own_continuations:
+                    if cont.after_tool_call_id is not None:
+                        after_map.setdefault(cont.after_tool_call_id, []).append(cont)
+                for cont in leading:
+                    input_items.append(copy.deepcopy(cont.payload))
                 if msg.content:
                     input_items.append({'role': 'assistant', 'content': msg.content})
+                emitted_after_ids: set[str] = set()
                 for tc in msg.tool_calls:
                     args_str = tc.raw_arguments or json.dumps(tc.arguments, ensure_ascii=False)
                     input_items.append({
@@ -516,6 +587,14 @@ class OpenAIAdapter:
                         'name': tc.name,
                         'arguments': args_str,
                     })
+                    if tc.id in after_map:
+                        emitted_after_ids.add(tc.id)
+                        for cont in after_map[tc.id]:
+                            input_items.append(copy.deepcopy(cont.payload))
+                for call_id, items in after_map.items():
+                    if call_id not in emitted_after_ids:
+                        for cont in items:
+                            input_items.append(copy.deepcopy(cont.payload))
             elif msg.role == 'tool':
                 input_items.append({
                     'type': 'function_call_output',
@@ -526,11 +605,14 @@ class OpenAIAdapter:
             raise ValueError('Completion request must include at least one non-system message.')
 
         # Provider-only features (hosted search, file stores, computer use,
-        # server-side stored threads) stay explicitly off.
+        # server-side stored threads) stay explicitly off. Request encrypted
+        # reasoning content so stateless (store=False) multi-turn tool loops
+        # can replay reasoning items faithfully.
         payload: dict[str, Any] = {
             'model': request.model,
             'input': input_items,
             'store': False,
+            'include': ['reasoning.encrypted_content'],
             'truncation': 'disabled',
             'max_output_tokens': request.max_output_tokens,
         }
@@ -584,7 +666,11 @@ class OpenAIAdapter:
                 raw_response = client.responses.create(**payload)
             except Exception as exc:
                 raise self._map_exception(
-                    exc, model=request.model, level=inferred_level, secret=api_key
+                    exc,
+                    model=request.model,
+                    level=inferred_level,
+                    secret=api_key,
+                    billable=True,
                 ) from None
         finally:
             _close_client_safely(client)
@@ -633,25 +719,69 @@ class OpenAIAdapter:
                 model=request.model,
             )
 
+        status = data.get('status')
+        response_is_incomplete = status == 'incomplete'
+        incomplete = data.get('incomplete_details') if isinstance(data.get('incomplete_details'), dict) else {}
+        incomplete_reason = incomplete.get('reason')
+
         output_items = data.get('output')
         if not isinstance(output_items, list):
             output_items = []
 
         text_parts: list[str] = []
+        refusal_parts: list[str] = []
+        saw_refusal = False
         tool_calls: list[ToolCall] = []
+        continuation_items: list[ProviderContinuationItem] = []
+        last_tool_call_id: str | None = None
+        saw_incomplete_tool_call = False
         for item in output_items:
             if not isinstance(item, dict):
                 continue
             item_type = item.get('type')
-            if item_type == 'message':
+            if item_type == 'reasoning':
+                if response_is_incomplete or item.get('status') in {'incomplete', 'in_progress', 'failed'}:
+                    continue
+                encrypted = item.get('encrypted_content')
+                if isinstance(encrypted, str) and encrypted.strip():
+                    try:
+                        check_json_depth(item)
+                        continuation_items.append(
+                            ProviderContinuationItem(
+                                provider=self.provider_id,
+                                payload=item,
+                                after_tool_call_id=last_tool_call_id,
+                            )
+                        )
+                    except ValueError as exc:
+                        raise ProviderResponseError(
+                            'OpenAI returned an overly nested or malformed reasoning item.',
+                            provider=self.provider_id,
+                            model=request.model,
+                        ) from exc
+            elif item_type == 'message':
                 content_list = item.get('content')
                 if isinstance(content_list, list):
                     for part in content_list:
-                        if isinstance(part, dict) and part.get('type') == 'output_text':
+                        if not isinstance(part, dict):
+                            continue
+                        part_type = part.get('type')
+                        if part_type == 'output_text':
                             chunk = part.get('text')
                             if isinstance(chunk, str):
                                 text_parts.append(chunk)
+                        elif part_type == 'refusal':
+                            saw_refusal = True
+                            refusal_chunk = part.get('refusal')
+                            if not isinstance(refusal_chunk, str):
+                                refusal_chunk = part.get('text')
+                            if isinstance(refusal_chunk, str) and refusal_chunk.strip():
+                                refusal_parts.append(refusal_chunk.strip())
             elif item_type == 'function_call':
+                item_status = item.get('status')
+                if response_is_incomplete or item_status in {'incomplete', 'in_progress', 'failed'}:
+                    saw_incomplete_tool_call = True
+                    continue
                 call_id = item.get('call_id') or item.get('id')
                 name = item.get('name')
                 raw_args = item.get('arguments')
@@ -666,8 +796,14 @@ class OpenAIAdapter:
                     raw_args_str = json.dumps(raw_args, ensure_ascii=False)
                 elif isinstance(raw_args, str):
                     raw_args_str = raw_args
+                    if not raw_args.strip():
+                        raise ProviderResponseError(
+                            f'OpenAI returned incomplete or empty arguments for tool {name}.',
+                            provider=self.provider_id,
+                            model=request.model,
+                        )
                     try:
-                        parsed_args = loads_strict_json(raw_args or '{}')
+                        parsed_args = loads_strict_json(raw_args)
                     except ValueError as exc:
                         raise ProviderResponseError(
                             f'OpenAI returned invalid JSON arguments for tool {name}.',
@@ -695,6 +831,7 @@ class OpenAIAdapter:
                             raw_arguments=raw_args_str,
                         )
                     )
+                    last_tool_call_id = call_id
                 except ValueError as exc:
                     raise ProviderResponseError(
                         f'OpenAI returned an invalid tool call ({exc}).',
@@ -703,26 +840,48 @@ class OpenAIAdapter:
                     ) from exc
 
         text = '\n'.join(text_parts)
-        if not text and isinstance(data.get('output_text'), str):
+        refusal_text = '\n'.join(refusal_parts).strip() or (
+            'The provider declined to fulfill this request.' if saw_refusal else None
+        )
+        if not text and refusal_text is None and isinstance(data.get('output_text'), str):
             text = data['output_text']
 
-        status = data.get('status')
-        incomplete = data.get('incomplete_details') if isinstance(data.get('incomplete_details'), dict) else {}
-        incomplete_reason = incomplete.get('reason')
         finish_reason: FinishReason
-        if tool_calls:
+        if response_is_incomplete:
+            # Never expose truncated tool calls or truncated reasoning continuation state.
+            tool_calls = []
+            continuation_items = []
+            if incomplete_reason == 'max_output_tokens':
+                finish_reason = 'length'
+            elif incomplete_reason == 'content_filter':
+                finish_reason = 'content_filter'
+            else:
+                finish_reason = 'unknown'
+        elif saw_incomplete_tool_call:
+            tool_calls = []
+            continuation_items = []
+            if incomplete_reason == 'max_output_tokens':
+                finish_reason = 'length'
+            elif incomplete_reason == 'content_filter':
+                finish_reason = 'content_filter'
+            else:
+                finish_reason = 'unknown'
+        elif tool_calls:
             finish_reason = 'tool_calls'
-        elif status == 'incomplete' and incomplete_reason == 'max_output_tokens':
-            finish_reason = 'length'
-        elif status == 'incomplete' and incomplete_reason == 'content_filter':
-            finish_reason = 'content_filter'
+        elif refusal_text is not None and not text.strip():
+            finish_reason = 'refusal'
         elif status == 'completed':
             finish_reason = 'stop'
         else:
             finish_reason = 'unknown'
 
         structured_data: Any = None
-        if request.structured_output is not None and not tool_calls:
+        if request.structured_output is not None and finish_reason not in (
+            'tool_calls',
+            'refusal',
+            'length',
+            'content_filter',
+        ):
             if not text.strip():
                 raise ProviderResponseError(
                     'OpenAI returned an empty structured response.',
@@ -752,7 +911,9 @@ class OpenAIAdapter:
             model=reported_model,
             requested_model=request.model,
             text=text,
+            refusal=refusal_text,
             tool_calls=tuple(tool_calls),
+            continuation_items=tuple(continuation_items),
             structured_data=structured_data,
             finish_reason=finish_reason,
             usage=usage,

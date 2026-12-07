@@ -3,11 +3,17 @@ from __future__ import annotations
 
 import atexit
 import json
+import os
 from pathlib import Path
 import socket
 import sys
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
+
+# Isolate the disposable browser fixture from any developer provider credentials
+# in the host environment before loading library state or starting the server.
+for _provider_env_var in ("OPENAI_API_KEY", "LIBRARY_OPENAI_ENV"):
+    os.environ.pop(_provider_env_var, None)
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "src"), str(ROOT / "tests")]
@@ -15,8 +21,19 @@ sys.path[:0] = [str(ROOT / "src"), str(ROOT / "tests")]
 from book_library.service import Library
 from book_library.web import create_app
 from book_library import review_ai
-from book_library.assistant import FakeAssistantProvider, MemoryKeychainBackend
+from book_library.assistant import (
+    FakeAssistantProvider,
+    MemoryKeychainBackend,
+    get_provider_info,
+    supported_providers,
+)
 from test_service import docx
+
+for _provider_id in supported_providers():
+    _provider_info = get_provider_info(_provider_id)
+    os.environ.pop(_provider_info.env_var, None)
+    if _provider_info.env_file_var:
+        os.environ.pop(_provider_info.env_file_var, None)
 
 directory = TemporaryDirectory(prefix="reading-room-browser-")
 atexit.register(directory.cleanup)

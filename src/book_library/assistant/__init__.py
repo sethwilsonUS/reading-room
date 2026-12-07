@@ -33,6 +33,7 @@ from .keychain import (
 )
 from .openai_adapter import OpenAIAdapter
 from .provider import (
+    AssistantBudgetRequiredError,
     AssistantDisabledError,
     ChatMessage,
     CompletionRequest,
@@ -41,6 +42,7 @@ from .provider import (
     ProviderAdapter,
     ProviderAuthError,
     ProviderContextTooLongError,
+    ProviderContinuationItem,
     ProviderError,
     ProviderModelUnavailableError,
     ProviderNetworkError,
@@ -95,6 +97,7 @@ __all__ = [
     'ProviderAdapter',
     'ProviderAuthError',
     'ProviderContextTooLongError',
+    'ProviderContinuationItem',
     'ProviderError',
     'ProviderInfo',
     'ProviderModelUnavailableError',
@@ -107,6 +110,7 @@ __all__ = [
     'ToolCall',
     'ToolDefinition',
     'UnavailableKeychainBackend',
+    'AssistantBudgetRequiredError',
     'AssistantDisabledError',
     'active_model_selection',
     'assistant_config_summary',

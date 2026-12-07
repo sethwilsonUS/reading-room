@@ -124,6 +124,15 @@ class MacOSKeychainBackend:
     def _keychain_args(self) -> list[str]:
         return [self.keychain_path] if self.keychain_path is not None else []
 
+    def _ensure_explicit_keychain_exists(self) -> None:
+        # Never invoke /usr/bin/security against a missing explicit keychain path:
+        # macOS security(1) may trigger SecurityAgent GUI prompts or fall back to
+        # the user's login keychain.
+        if self.keychain_path is not None and not Path(self.keychain_path).is_file():
+            raise KeychainError(
+                'Configured macOS Keychain file was not found. Unlock or recreate the keychain and try again.'
+            )
+
     def _quote_interactive(self, value: str) -> str:
         # Strict escaping for /usr/bin/security -i command lines (never used for secrets;
         # secrets are passed as pure lowercase hex via -X).
@@ -134,6 +143,7 @@ class MacOSKeychainBackend:
         account = validate_provider_account(provider)
         if not self.is_available():
             return None
+        self._ensure_explicit_keychain_exists()
         cmd = [
             self.security_bin,
             'find-generic-password',
@@ -176,6 +186,7 @@ class MacOSKeychainBackend:
             raise KeychainError(
                 'macOS Keychain is not available on this platform. Configure an environment variable or credential file fallback instead.'
             )
+        self._ensure_explicit_keychain_exists()
         label = f'The Reading Room AI provider ({account})'
         # Pass the secret strictly via stdin as lowercase hexadecimal (-X) so it
         # NEVER appears in argv or shell-quoting edge cases.
@@ -221,6 +232,7 @@ class MacOSKeychainBackend:
         account = validate_provider_account(provider)
         if not self.is_available():
             raise KeychainError('macOS Keychain is not available on this platform.')
+        self._ensure_explicit_keychain_exists()
         cmd = [
             self.security_bin,
             'delete-generic-password',
@@ -546,9 +558,15 @@ def resolve_provider_credential(
             except ValueError as exc:
                 fallback_error = str(exc)
 
-    if keychain_secret:
-        active_secret: str | None = keychain_secret
-        active_source: CredentialSource = 'keychain'
+    # Fail closed on Keychain read errors: never silently switch to an env/file
+    # fallback (which may belong to a different provider project or billing account).
+    if keychain_error:
+        active_secret: str | None = None
+        active_source: CredentialSource = 'none'
+        active_source_label = 'macOS Keychain unavailable'
+    elif keychain_secret:
+        active_secret = keychain_secret
+        active_source = 'keychain'
         active_source_label = 'macOS Keychain'
     elif fallback_secret:
         active_secret = fallback_secret

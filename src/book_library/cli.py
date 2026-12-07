@@ -980,6 +980,7 @@ def run(args):
 def main():
     from .agent_checkpoint import PolicyRefusalError, PolicyStateError
     from .ai_policy import PolicyConfigurationError
+    from .assistant.keychain import KeychainError
     from .disk_guard import InsufficientDiskSpace
     from .work_record import WorkRecordIntegrityError
     args=parser().parse_args()
@@ -996,6 +997,8 @@ def main():
         print(json.dumps(payload,ensure_ascii=False) if as_json else 'Error: '+str(exc),file=sys.stderr); return 1
     except InsufficientDiskSpace as exc:
         print(json.dumps({'error':str(exc),'code':'insufficient_disk_space','disk':exc.details},ensure_ascii=False) if as_json else 'Error: '+str(exc),file=sys.stderr); return 1
+    except KeychainError as exc:
+        print(json.dumps({'error':str(exc),'code':'keychain_error'},ensure_ascii=False) if as_json else 'Error: '+str(exc),file=sys.stderr); return 1
     except (ValueError,OSError,LookupError,WorkRecordIntegrityError) as exc:
         print(json.dumps({'error':str(exc)},ensure_ascii=False) if as_json else 'Error: '+str(exc),file=sys.stderr); return 1
     if result is None: return 0
@@ -1102,6 +1105,10 @@ def main():
         return 1
     if args.command=='zotero' and args.action=='send' and not result.get('sent'):
         return 1
+    if args.command=='assistant' and args.action=='test':
+        test_res=result.get('test_result') if isinstance(result,dict) else None
+        if not isinstance(test_res,dict) or not test_res.get('ok',False):
+            return 1
     return 0
 
 if __name__=='__main__': raise SystemExit(main())

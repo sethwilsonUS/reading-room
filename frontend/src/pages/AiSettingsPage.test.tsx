@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { pageKey } from '../api';
 import { AiSettingsPage } from './AiSettingsPage';
 
 function makeAiSettingsPage(overrides?: {
@@ -142,9 +143,27 @@ function jsonResponse(payload: unknown, status = 200): Response {
   });
 }
 
+function parseFieldsBody(raw: BodyInit | null | undefined): Record<string, string> {
+  const parsed: unknown = JSON.parse(String(raw ?? '{}'));
+  if (
+    typeof parsed === 'object' &&
+    parsed !== null &&
+    'fields' in parsed &&
+    typeof parsed.fields === 'object' &&
+    parsed.fields !== null
+  ) {
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed.fields)) {
+      out[k] = String(v);
+    }
+    return out;
+  }
+  return {};
+}
+
 function renderPage() {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  return render(
+  const utils = render(
     <QueryClientProvider client={client}>
       <MemoryRouter initialEntries={['/settings/ai']}>
         <Routes>
@@ -153,6 +172,7 @@ function renderPage() {
       </MemoryRouter>
     </QueryClientProvider>,
   );
+  return { ...utils, queryClient: client };
 }
 
 afterEach(() => {
@@ -169,8 +189,8 @@ describe('AiSettingsPage', () => {
       if (url === '/api/ui/bootstrap') return jsonResponse({ csrf: 'a'.repeat(64) });
       if (url === '/api/ui/settings/ai') return jsonResponse(makeAiSettingsPage());
       if (url === '/api/ui/settings/ai/key' && init?.method === 'POST') {
-        const body = JSON.parse(String(init.body)) as { fields: Record<string, string> };
-        if (body.fields.api_key === 'short') {
+        const fields = parseFieldsBody(init.body);
+        if (fields.api_key === 'short') {
           return jsonResponse({ error: 'API keys must be at least 8 characters long.' }, 400);
         }
         return jsonResponse(
@@ -308,9 +328,9 @@ describe('AiSettingsPage', () => {
         );
       }
       if (url === '/api/ui/settings/ai/model' && init?.method === 'POST') {
-        const body = JSON.parse(String(init.body)) as { fields: Record<string, string> };
-        expect(body.fields.default_level).toBe('careful');
-        expect(body.fields.use_custom_model).toBe('false');
+        const fields = parseFieldsBody(init.body);
+        expect(fields.default_level).toBe('careful');
+        expect(fields.use_custom_model).toBe('false');
         return jsonResponse(
           makeAiSettingsPage({
             assistant: { ...savedState.data.assistant, default_level: 'careful' },
@@ -383,5 +403,81 @@ describe('AiSettingsPage', () => {
     });
     expect(screen.queryByRole('button', { name: 'Delete saved Keychain key' })).toBeNull();
     expect(document.activeElement).toBe(screen.getByLabelText('OpenAI API key'));
+  });
+
+  it('refreshes untouched model controls on background refetch while preserving unsaved user edits and Keychain-error fallback notice', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/ui/bootstrap') return jsonResponse({ csrf: 'c'.repeat(64) });
+      if (url === '/api/ui/settings/ai') {
+        return jsonResponse(
+          makeAiSettingsPage({
+            credential: {
+              present: false,
+              active_source: 'none',
+              active_source_label: 'macOS Keychain unavailable',
+              keychain_error: 'Could not read macOS Keychain.',
+              fallback_present: true,
+              fallback_source: 'env',
+              fallback_source_label: 'OPENAI_API_KEY environment variable',
+              fallback_last_four: '5555',
+            },
+          }),
+        );
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    const { queryClient } = renderPage();
+    await screen.findByRole('heading', { level: 1, name: /AI assistant settings/i });
+
+    // Keychain error must NOT claim fallback is active
+    expect(screen.getByText(/does not switch to it automatically/i)).toBeInTheDocument();
+    expect(screen.queryByText(/Using the power-user fallback/i)).toBeNull();
+
+    const everydayRadio = screen.getByRole('radio', { name: /^Everyday/i });
+    const carefulRadio = screen.getByRole('radio', { name: /^Careful/i });
+    expect(everydayRadio).toBeChecked();
+    expect(carefulRadio).not.toBeChecked();
+
+    // Background refetch updates untouched controls when server state changes (e.g. via CLI)
+    act(() => {
+      queryClient.setQueryData(
+        pageKey('/settings/ai'),
+        makeAiSettingsPage({
+          assistant: { default_level: 'careful' },
+        }),
+      );
+    });
+    await waitFor(() => {
+      expect(carefulRadio).toBeChecked();
+    });
+
+    // Once user edits a control, subsequent background refetches preserve the unsaved draft
+    await user.click(everydayRadio);
+    expect(everydayRadio).toBeChecked();
+    act(() => {
+      queryClient.setQueryData(
+        pageKey('/settings/ai'),
+        makeAiSettingsPage({
+          assistant: {
+            default_level: 'careful',
+            custom_model: {
+              model_id: 'gpt-6-luna',
+              pricing_mode: 'conservative_hold',
+              input_usd_per_million: null,
+              output_usd_per_million: null,
+              conservative_hold_accepted: true,
+              conservative_hold_usd: '0.50',
+            },
+          },
+        }),
+      );
+    });
+    await waitFor(() => {
+      expect(everydayRadio).toBeChecked();
+    });
+    expect(carefulRadio).not.toBeChecked();
   });
 });

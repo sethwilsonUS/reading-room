@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { useLocation } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import { ApiError, apiAction, pageKey, usePage, type Fields } from '../api';
@@ -71,6 +71,13 @@ function formatMaskedSuffix(lastFour: string | null | undefined): string {
   return lastFour ? `ending in ••••${lastFour}` : 'present';
 }
 
+function modelConfigSignature(data: AiSettingsDataPayload): string {
+  return JSON.stringify({
+    default_level: data.assistant.default_level,
+    custom_model: data.assistant.custom_model ?? null,
+  });
+}
+
 export function AiSettingsPage() {
   const location = useLocation();
   const address = location.pathname + location.search;
@@ -88,8 +95,9 @@ export function AiSettingsPage() {
   // Consent checkbox state (explicit opt-in required each time turning on)
   const [consentChecked, setConsentChecked] = useState(false);
 
-  // Model form state (hydrated from server once and on explicit model saves)
-  const [modelHydrated, setModelHydrated] = useState(false);
+  // Model form state (tracks unsaved edits so clean controls refresh on background refetches)
+  const [modelFormDirty, setModelFormDirty] = useState(false);
+  const lastSyncedModelRef = useRef<string | null>(null);
   const [selectedLevel, setSelectedLevel] = useState<'everyday' | 'careful'>('everyday');
   const [useCustomModel, setUseCustomModel] = useState(false);
   const [customOpen, setCustomOpen] = useState(false);
@@ -133,7 +141,7 @@ export function AiSettingsPage() {
     };
   }, []);
 
-  function syncModelFormFromData(data: AiSettingsDataPayload) {
+  const syncModelFormFromData = useCallback((data: AiSettingsDataPayload) => {
     const level = data.assistant.default_level === 'careful' ? 'careful' : 'everyday';
     setSelectedLevel(level);
     const custom = data.assistant.custom_model;
@@ -155,14 +163,18 @@ export function AiSettingsPage() {
       setCustomOutputPrice('');
       setAcceptConservativeHold(false);
     }
-  }
+    lastSyncedModelRef.current = modelConfigSignature(data);
+    setModelFormDirty(false);
+  }, []);
+
+  const serverModelSignature = pageData ? modelConfigSignature(pageData) : null;
 
   useEffect(() => {
-    if (pageData && !modelHydrated) {
-      syncModelFormFromData(pageData);
-      setModelHydrated(true);
-    }
-  }, [pageData, modelHydrated]);
+    if (!pageData || serverModelSignature === null) return;
+    if (modelFormDirty) return;
+    if (lastSyncedModelRef.current === serverModelSignature) return;
+    syncModelFormFromData(pageData);
+  }, [pageData, modelFormDirty, serverModelSignature, syncModelFormFromData]);
 
   useEffect(() => {
     if (!pendingFocus) return;
@@ -381,7 +393,9 @@ export function AiSettingsPage() {
 
   const keySummary = credential.present
     ? `${credential.active_source_label} (${formatMaskedSuffix(credential.last_four)})`
-    : 'Not configured';
+    : credential.keychain_error
+      ? credential.active_source_label || 'macOS Keychain unavailable'
+      : 'Not configured';
 
   const activeModelSummary = activeModel.is_custom
     ? `Custom model — ${activeModel.model_id}`
@@ -462,12 +476,22 @@ export function AiSettingsPage() {
               the Keychain key.
             </p>
           )}
-          {!credential.keychain_present && credential.fallback_present && (
+          {credential.keychain_error && credential.fallback_present && (
             <p className="hint">
-              Using the power-user fallback ({credential.fallback_source_label}). Saving a key to
-              macOS Keychain below will become the active source.
+              A fallback ({credential.fallback_source_label},{' '}
+              {formatMaskedSuffix(credential.fallback_last_four)}) is configured, but Reading Room
+              does not switch to it automatically while macOS Keychain cannot be read. Unlock
+              Keychain and retry.
             </p>
           )}
+          {!credential.keychain_present &&
+            !credential.keychain_error &&
+            credential.fallback_present && (
+              <p className="hint">
+                Using the power-user fallback ({credential.fallback_source_label}). Saving a key to
+                macOS Keychain below will become the active source.
+              </p>
+            )}
           {!credential.keychain_available && (
             <p className="notice">
               macOS Keychain is not available on this system. Use the{' '}
@@ -663,6 +687,7 @@ export function AiSettingsPage() {
                     onChange={() => {
                       setSelectedLevel('everyday');
                       setUseCustomModel(false);
+                      setModelFormDirty(true);
                     }}
                   />
                   <span className="ai-level-body">
@@ -691,6 +716,7 @@ export function AiSettingsPage() {
                     onChange={() => {
                       setSelectedLevel('careful');
                       setUseCustomModel(false);
+                      setModelFormDirty(true);
                     }}
                   />
                   <span className="ai-level-body">
@@ -731,7 +757,10 @@ export function AiSettingsPage() {
                   id="ai-use-custom-model"
                   type="checkbox"
                   checked={useCustomModel}
-                  onChange={(event) => setUseCustomModel(event.target.checked)}
+                  onChange={(event) => {
+                    setUseCustomModel(event.target.checked);
+                    setModelFormDirty(true);
+                  }}
                 />
                 <label htmlFor="ai-use-custom-model">
                   Use a custom model identifier instead of the curated level
@@ -746,7 +775,10 @@ export function AiSettingsPage() {
                       id="ai-custom-model-id"
                       type="text"
                       value={customModelId}
-                      onChange={(event) => setCustomModelId(event.target.value)}
+                      onChange={(event) => {
+                        setCustomModelId(event.target.value);
+                        setModelFormDirty(true);
+                      }}
                       placeholder="For example, gpt-6-luna"
                       autoCapitalize="none"
                       autoCorrect="off"
@@ -763,7 +795,10 @@ export function AiSettingsPage() {
                         name="custom_pricing_mode"
                         value="per_million"
                         checked={customPricingMode === 'per_million'}
-                        onChange={() => setCustomPricingMode('per_million')}
+                        onChange={() => {
+                          setCustomPricingMode('per_million');
+                          setModelFormDirty(true);
+                        }}
                       />
                       <label htmlFor="ai-custom-pricing-per-million">
                         Enter input and output prices (USD per 1M tokens)
@@ -781,7 +816,10 @@ export function AiSettingsPage() {
                             type="text"
                             inputMode="decimal"
                             value={customInputPrice}
-                            onChange={(event) => setCustomInputPrice(event.target.value)}
+                            onChange={(event) => {
+                              setCustomInputPrice(event.target.value);
+                              setModelFormDirty(true);
+                            }}
                             placeholder="0.10"
                           />
                         </div>
@@ -794,7 +832,10 @@ export function AiSettingsPage() {
                             type="text"
                             inputMode="decimal"
                             value={customOutputPrice}
-                            onChange={(event) => setCustomOutputPrice(event.target.value)}
+                            onChange={(event) => {
+                              setCustomOutputPrice(event.target.value);
+                              setModelFormDirty(true);
+                            }}
                             placeholder="0.50"
                           />
                         </div>
@@ -808,7 +849,10 @@ export function AiSettingsPage() {
                         name="custom_pricing_mode"
                         value="conservative_hold"
                         checked={customPricingMode === 'conservative_hold'}
-                        onChange={() => setCustomPricingMode('conservative_hold')}
+                        onChange={() => {
+                          setCustomPricingMode('conservative_hold');
+                          setModelFormDirty(true);
+                        }}
                       />
                       <label htmlFor="ai-custom-pricing-hold">
                         Use a conservative ${defaultHoldUsd} per-request budget hold
@@ -821,7 +865,10 @@ export function AiSettingsPage() {
                           id="ai-accept-conservative-hold"
                           type="checkbox"
                           checked={acceptConservativeHold}
-                          onChange={(event) => setAcceptConservativeHold(event.target.checked)}
+                          onChange={(event) => {
+                            setAcceptConservativeHold(event.target.checked);
+                            setModelFormDirty(true);
+                          }}
                         />
                         <label htmlFor="ai-accept-conservative-hold">
                           I accept a conservative ${defaultHoldUsd} per-request hold for this custom
