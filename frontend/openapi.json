@@ -65279,6 +65279,26 @@
             "title": "Acknowledgments Error",
             "type": "string"
           },
+          "footnote_acknowledgments": {
+            "items": {
+              "additionalProperties": {
+                "$ref": "#/components/schemas/JsonValue"
+              },
+              "type": "object"
+            },
+            "title": "Footnote Acknowledgments",
+            "type": "array"
+          },
+          "footnote_acknowledgments_unavailable": {
+            "default": false,
+            "title": "Footnote Acknowledgments Unavailable",
+            "type": "boolean"
+          },
+          "footnote_acknowledgments_error": {
+            "default": "",
+            "title": "Footnote Acknowledgments Error",
+            "type": "string"
+          },
           "draft_snapshots": {
             "items": {
               "additionalProperties": {
@@ -65320,6 +65340,21 @@
             ],
             "default": null,
             "title": "Report"
+          },
+          "footnote_report": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "$ref": "#/components/schemas/JsonValue"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Footnote Report"
           },
           "message": {
             "default": "",
@@ -65470,6 +65505,13 @@
             "type": "object",
             "title": "Report"
           },
+          "footnote_report": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/JsonValue"
+            },
+            "type": "object",
+            "title": "Footnote Report"
+          },
           "acknowledgments": {
             "items": {
               "additionalProperties": {
@@ -65489,13 +65531,34 @@
             "type": "string",
             "title": "Acknowledgments Error",
             "default": ""
+          },
+          "footnote_acknowledgments": {
+            "items": {
+              "additionalProperties": {
+                "$ref": "#/components/schemas/JsonValue"
+              },
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Footnote Acknowledgments"
+          },
+          "footnote_acknowledgments_unavailable": {
+            "type": "boolean",
+            "title": "Footnote Acknowledgments Unavailable",
+            "default": false
+          },
+          "footnote_acknowledgments_error": {
+            "type": "string",
+            "title": "Footnote Acknowledgments Error",
+            "default": ""
           }
         },
         "type": "object",
         "required": [
           "ok",
           "message",
-          "report"
+          "report",
+          "footnote_report"
         ],
         "title": "StudioQuotationCheckResponse"
       },

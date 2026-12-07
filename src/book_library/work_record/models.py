@@ -263,18 +263,25 @@ PRE_SUBMISSION_FINDING_KINDS: tuple[str, ...] = (
     'proofread_incomplete_batch',
     'proofread_missing_snapshot',
     'missing_ai_chat_evidence',
+    'footnote_fact_mismatch',
+    'footnote_match_uncertain',
+    'footnote_not_in_library',
 )
 PRE_SUBMISSION_SEVERITY_ORDER: tuple[str, ...] = (
     'not_in_library',
     'embedded_quotation',
     'locator_mismatch',
+    'footnote_fact_mismatch',
     'proofread_incomplete_batch',
     'proofread_missing_snapshot',
     'wording_drift',
     'proofread_ambiguous_edit',
     'pending_work_note',
+    'footnote_match_uncertain',
     'missing_ai_chat_evidence',
     'quotation_coverage_truncated',
+    'footnote_coverage_truncated',
+    'footnote_not_in_library',
     'proofread_provisional_observation',
 )
 ASSISTIVE_TECHNOLOGY_DISCLOSURE_SENTENCE = (

@@ -4357,7 +4357,8 @@
     gap: 0.5rem 0.75rem;
     margin-bottom: 0.6rem;
   }
-  .quotation-check-item-header h3 {
+  .quotation-check-item-header h3,
+  .quotation-check-item-header h4 {
     margin: 0;
     min-width: 0;
   }
@@ -5241,6 +5242,7 @@
   }
   .studio-selected-draft h3:focus-visible,
   .studio-quotation-section h3:focus-visible,
+  .studio-footnote-section h3:focus-visible,
   .studio-snapshots-section h2:focus-visible {
     outline: 3px solid var(--focus);
     outline-offset: 3px;
@@ -5422,7 +5424,6 @@
       margin-bottom: 0.75rem;
     }
   }
-
   .technical-details {
     margin-top: 0.75rem;
     padding: 0.4rem 0.75rem;
@@ -5441,15 +5442,122 @@
   .technical-details[open] > summary {
     margin-bottom: 0.4rem;
   }
+  .footnote-report-list,
+  .footnote-ack-history {
+    list-style: none;
+    padding: 0;
+    margin: 0;
+    display: grid;
+    gap: 1rem;
+    min-width: 0;
+  }
+  .footnote-check-item--mismatch {
+    border-left-color: var(--focus);
+  }
+  .footnote-check-item--uncertain_match {
+    border-left-color: var(--binding);
+  }
+  .footnote-check-item--not_in_library {
+    border-left-color: var(--line);
+  }
+  .footnote-check-item--matched_verified,
+  .footnote-check-item--matched_unverified,
+  .footnote-check-item--acknowledged {
+    border-left-color: var(--teal);
+  }
+  .footnote-status-badge--mismatch {
+    border-color: var(--focus);
+  }
+  .footnote-status-badge--uncertain_match {
+    border-color: var(--binding);
+  }
+  .footnote-status-badge--matched_verified {
+    border-color: var(--teal);
+  }
+  .footnote-meta-badge--verified {
+    border-color: var(--teal);
+  }
+  .footnote-meta-badge--mixed,
+  .footnote-meta-badge--recorded_unverified {
+    border-color: var(--binding);
+    border-style: dashed;
+  }
+  .footnote-check-summary {
+    margin: 0.35rem 0 0.7rem;
+    font-weight: 600;
+  }
+  .footnote-candidates-box,
+  .footnote-comparisons-panel {
+    margin-top: 0.75rem;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .footnote-candidates-list {
+    margin: 0.35rem 0 0.5rem;
+    padding-left: 1.25rem;
+  }
+  .footnote-field-list {
+    list-style: none;
+    padding: 0;
+    margin: 0.45rem 0 0;
+    display: grid;
+    gap: 0.55rem;
+    min-width: 0;
+  }
+  .footnote-field-list--compact {
+    margin: 0.6rem 0;
+  }
+  .footnote-field-row {
+    padding: 0.6rem 0.75rem;
+    border: 1px solid var(--soft-line);
+    border-left: 4px solid var(--line);
+    background: var(--paper);
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .footnote-field-row--mismatch {
+    border-left-color: var(--focus);
+  }
+  .footnote-field-row--match {
+    border-left-color: var(--teal);
+  }
+  .footnote-field-row--format_only_difference {
+    border-left-color: var(--binding);
+  }
+  .footnote-field-row-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 0.35rem 0.5rem;
+    margin-bottom: 0.25rem;
+  }
+  .footnote-field-message {
+    margin: 0.2rem 0 0;
+  }
+  .footnote-field-values {
+    margin: 0.25rem 0 0;
+  }
+  @media (max-width: 600px) {
+    .footnote-field-row {
+      padding: 0.55rem 0.65rem;
+    }
+  }
   @media screen {
     :root[data-theme='high-contrast'] .technical-details {
       border: 2px solid var(--control-border);
       background: var(--paper-light);
       box-shadow: none;
     }
+    :root[data-theme='high-contrast'] .footnote-field-row,
+    :root[data-theme='high-contrast'] .footnote-meta-badge {
+      border: 2px solid var(--control-border);
+      box-shadow: none;
+    }
   }
   @media (forced-colors: active) {
-    .technical-details {
+    .technical-details,
+    .footnote-field-row,
+    .footnote-meta-badge {
       border: 2px solid ButtonText;
     }
   }
@@ -5459,6 +5567,18 @@
       color: #000000;
       border: 1px solid #000000;
       break-inside: avoid;
+    }
+    .footnote-report-list,
+    .footnote-ack-history,
+    .footnote-field-list {
+      display: block;
+    }
+    .footnote-field-row {
+      background: #ffffff;
+      color: #000000;
+      border: 1.5px solid #000000;
+      break-inside: avoid;
+      margin-bottom: 0.45rem;
     }
   }
 }

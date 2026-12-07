@@ -144,6 +144,24 @@ with library._db() as _db:
         elif "v. 25 we wait" in _ptext:
             library.annotate(_pid, {"field": "text_type", "value": "commentary", "evidence": "Commentary exposition.", "status": "confirmed"})
 library.sync(semantic=False)
+_cedar_work = next(b for b in library.books() if b["title"] == "Cedar Bridge")
+library.annotate(
+    _cedar_work["id"],
+    {
+        "field": "bibliography",
+        "value": {
+            "title": "Cedar Bridge",
+            "authors": [{"given": "Morgan", "family": "Reed"}],
+            "year": "2004",
+            "edition": "2nd edition",
+            "publisher": "Harbor Press",
+            "format": "Bookshare Word edition",
+        },
+        "verified_fields": ["title", "authors", "year", "edition"],
+        "evidence": "Synthetic title page for Cedar Bridge (2nd edition, 2004).",
+        "status": "confirmed",
+    },
+)
 sample_intake = library.intake(source.parent, review_metadata=False)
 from book_library import intake as intake_module
 for _ in range(10):
@@ -197,7 +215,11 @@ os.utime(older_draft, (1_760_000_000, 1_760_000_000))
 latest_draft = test_downloads_dir / "seminar-draft-latest.md"
 latest_draft.write_text(
     'Verified quote: "Silver bells mark the morning." (Jane Doe, sec. "Another chapter").\n\n'
-    'Wording drift: "Copper eagles gather beside the river." (Jane Doe, sec. "A gathering").\n',
+    'Wording drift: "Copper eagles gather beside the river." (Jane Doe, sec. "A gathering").\n\n'
+    'River context.[^1] Cedar ferry note.[^2] External citation.[^3]\n\n'
+    '[^1]: Jane Doe, *The River and the Thread* (Example Press, 2024), 10.\n'
+    '[^2]: Morgan Reed, *Cedar Bridge* (Harbor Press, 1997), 12.\n'
+    '[^3]: External Author, *Unowned Monograph* (Outside Press, 2018), 44.\n',
     encoding="utf-8",
 )
 os.utime(latest_draft, (1_765_000_000, 1_765_000_000))

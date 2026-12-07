@@ -23,6 +23,12 @@ import {
   type StudioLatestDownloadResult,
 } from '../api';
 import {
+  FootnoteAcknowledgmentsList,
+  FootnoteReportSummary,
+  applyFootnoteAckUpdateToReport,
+  filterFootnoteAcknowledgments,
+} from '../components/FootnoteCheckView';
+import {
   LiveRegions,
   MAX_DOCX_BYTES,
   MAX_TEXT_BYTES,
@@ -278,11 +284,15 @@ function StudioContent({
   initialAcknowledgments,
   initialAcksUnavailable,
   initialAcksError,
+  initialFootnoteAcknowledgments,
+  initialFootnoteAcksUnavailable,
+  initialFootnoteAcksError,
   initialDraftSnapshots,
   initialProofreadingPasses,
   docxLimit,
   textLimit,
   initialReport,
+  initialFootnoteReport,
   address,
 }: {
   project: JsonObject;
@@ -293,11 +303,15 @@ function StudioContent({
   initialAcknowledgments: JsonObject[];
   initialAcksUnavailable: boolean;
   initialAcksError: string;
+  initialFootnoteAcknowledgments: JsonObject[];
+  initialFootnoteAcksUnavailable: boolean;
+  initialFootnoteAcksError: string;
   initialDraftSnapshots: JsonObject[];
   initialProofreadingPasses: JsonObject[];
   docxLimit: number;
   textLimit: number;
   initialReport: JsonObject | null;
+  initialFootnoteReport: JsonObject | null;
   address: string;
 }) {
   const projectId = text(project.id);
@@ -338,6 +352,8 @@ function StudioContent({
   const selectedDraftHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const reportHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const acksHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const footnoteReportHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const footnoteAcksHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const snapshotsHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const buttonRefs = useRef<Map<string, HTMLButtonElement | null>>(new Map());
   const pendingFocusTargetRef = useRef<string | null>(null);
@@ -355,9 +371,17 @@ function StudioContent({
   );
   const [snapshotNote, setSnapshotNote] = useState('');
   const [report, setReport] = useState<JsonObject | null>(initialReport);
+  const [footnoteReport, setFootnoteReport] = useState<JsonObject | null>(initialFootnoteReport);
   const [acknowledgments, setAcknowledgments] = useState<JsonObject[]>(initialAcknowledgments);
   const [acksUnavailable, setAcksUnavailable] = useState(initialAcksUnavailable);
   const [acksError, setAcksError] = useState(initialAcksError);
+  const [footnoteAcknowledgments, setFootnoteAcknowledgments] = useState<JsonObject[]>(
+    initialFootnoteAcknowledgments,
+  );
+  const [footnoteAcksUnavailable, setFootnoteAcksUnavailable] = useState(
+    initialFootnoteAcksUnavailable,
+  );
+  const [footnoteAcksError, setFootnoteAcksError] = useState(initialFootnoteAcksError);
   const [draftSnapshots, setDraftSnapshots] = useState<JsonObject[]>(initialDraftSnapshots);
 
   useEffect(() => {
@@ -365,6 +389,12 @@ function StudioContent({
     setAcksUnavailable(initialAcksUnavailable);
     setAcksError(initialAcksError);
   }, [initialAcknowledgments, initialAcksUnavailable, initialAcksError]);
+
+  useEffect(() => {
+    setFootnoteAcknowledgments(initialFootnoteAcknowledgments);
+    setFootnoteAcksUnavailable(initialFootnoteAcksUnavailable);
+    setFootnoteAcksError(initialFootnoteAcksError);
+  }, [initialFootnoteAcknowledgments, initialFootnoteAcksUnavailable, initialFootnoteAcksError]);
 
   useEffect(() => {
     setDraftSnapshots(initialDraftSnapshots);
@@ -375,6 +405,12 @@ function StudioContent({
       setReport(initialReport);
     }
   }, [initialReport]);
+
+  useEffect(() => {
+    if (initialFootnoteReport) {
+      setFootnoteReport(initialFootnoteReport);
+    }
+  }, [initialFootnoteReport]);
 
   function cancelFrames() {
     if (statusFrameRef.current !== null) {
@@ -485,13 +521,28 @@ function StudioContent({
       acksHeadingRef.current?.focus({ preventScroll: false });
       return;
     }
+    if (key === 'fn-acks-heading') {
+      footnoteAcksHeadingRef.current?.focus({ preventScroll: false });
+      return;
+    }
     if (key === 'snapshots-heading') {
       snapshotsHeadingRef.current?.focus({ preventScroll: false });
       return;
     }
-    const target = buttonRefs.current.get(key) ?? reportHeadingRef.current;
+    const fallbackHeading = key.startsWith('fn-')
+      ? footnoteReportHeadingRef.current
+      : reportHeadingRef.current;
+    const target = buttonRefs.current.get(key) ?? fallbackHeading;
     target?.focus({ preventScroll: false });
-  }, [selectedDraft, downloadDiscovery, report, acknowledgments, draftSnapshots]);
+  }, [
+    selectedDraft,
+    downloadDiscovery,
+    report,
+    footnoteReport,
+    acknowledgments,
+    footnoteAcknowledgments,
+    draftSnapshots,
+  ]);
 
   function registerButton(key: string, el: HTMLButtonElement | null) {
     if (el) {
@@ -565,6 +616,7 @@ function StudioContent({
       if (!prepareDraftSwitch()) return;
       snapshotReqIdRef.current = null;
       setReport(null);
+      setFootnoteReport(null);
       setSnapshotNote('');
       setSelectedDraft({
         kind: 'upload',
@@ -577,7 +629,7 @@ function StudioContent({
       });
       const extraNote = extraFiles ? ' Only the first dropped file was loaded.' : '';
       announce(
-        `Loaded “${file.name}” (${formatBytes(bytes.byteLength)}). Ready to check quotations or save a draft snapshot.${extraNote}`,
+        `Loaded “${file.name}” (${formatBytes(bytes.byteLength)}). Ready to check quotations and footnotes or save a draft snapshot.${extraNote}`,
         '',
       );
     } catch {
@@ -711,6 +763,7 @@ function StudioContent({
     snapshotReqIdRef.current = null;
     pendingFocusTargetRef.current = 'selected-draft';
     setReport(null);
+    setFootnoteReport(null);
     setSnapshotNote('');
     setSelectedDraft({
       kind: 'downloads',
@@ -722,7 +775,7 @@ function StudioContent({
     });
     setDownloadDiscovery(null);
     announce(
-      `Selected “${candidate.filename}” from Downloads (modified ${formatDisplayTime(candidate.modified_at)}). Ready to check quotations or save a draft snapshot.`,
+      `Selected “${candidate.filename}” from Downloads (modified ${formatDisplayTime(candidate.modified_at)}). Ready to check quotations and footnotes or save a draft snapshot.`,
       '',
     );
   }
@@ -738,6 +791,7 @@ function StudioContent({
     }
     pendingFocusTargetRef.current = 'file-input';
     setReport(null);
+    setFootnoteReport(null);
     setSelectedDraft(null);
     setSnapshotNote('');
     announce('Cleared the selected draft.', '');
@@ -767,12 +821,15 @@ function StudioContent({
       return;
     }
     if (!selectedDraft) {
-      announce('', 'Bring in a .docx, .md, or .txt draft before checking quotations.');
+      announce(
+        '',
+        'Bring in a .docx, .md, or .txt draft before checking quotations and footnotes.',
+      );
       return;
     }
 
     setBusyState('check');
-    announce(`Checking quotations in “${selectedDraft.filename}”…`, '');
+    announce(`Checking quotations and footnotes in “${selectedDraft.filename}”…`, '');
 
     abortRef.current?.abort();
     const controller = new AbortController();
@@ -793,13 +850,20 @@ function StudioContent({
       );
       if (!stillCurrent()) return;
       setReport(result.report);
+      setFootnoteReport(result.footnote_report);
       setAcknowledgments(result.acknowledgments);
       setAcksUnavailable(result.acknowledgments_unavailable);
       setAcksError(result.acknowledgments_error);
+      setFootnoteAcknowledgments(result.footnote_acknowledgments);
+      setFootnoteAcksUnavailable(result.footnote_acknowledgments_unavailable);
+      setFootnoteAcksError(result.footnote_acknowledgments_error);
       mergeCachedStudioFields({
         acknowledgments: result.acknowledgments,
         acknowledgments_unavailable: result.acknowledgments_unavailable,
         acknowledgments_error: result.acknowledgments_error,
+        footnote_acknowledgments: result.footnote_acknowledgments,
+        footnote_acknowledgments_unavailable: result.footnote_acknowledgments_unavailable,
+        footnote_acknowledgments_error: result.footnote_acknowledgments_error,
       });
       announce(result.message, '');
     } catch (caught) {
@@ -809,7 +873,7 @@ function StudioContent({
         '',
         caught instanceof Error
           ? caught.message
-          : 'The quotation check could not finish. Please try again.',
+          : 'The quotation and footnote check could not finish. Please try again.',
       );
     } finally {
       if (abortRef.current === controller) abortRef.current = null;
@@ -1012,6 +1076,132 @@ function StudioContent({
     }
   }
 
+  async function handleAckFootnote(
+    item: JsonObject,
+    reason: string,
+    clientReqId: string,
+  ): Promise<boolean> {
+    if (busyRef.current) return false;
+    setBusyState('ack');
+    cancelFrames();
+    setStatusMessage('');
+    setErrorMessage('');
+
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const reqId = ++requestIdRef.current;
+    const originNav = navIdentityRef.current;
+    const stillCurrent = () =>
+      mountedRef.current &&
+      !controller.signal.aborted &&
+      navIdentityRef.current === originNav &&
+      requestIdRef.current === reqId;
+
+    const itemId = text(item.item_id);
+    const noteLabel = text(item.note_label, 'Footnote');
+    const statusLabel = text(item.status_label, text(item.status));
+    const fields: Fields = {
+      finding_kind: text(item.finding_kind),
+      target_key: text(item.target_key),
+      target_sha256: text(item.target_sha256),
+      reason,
+      finding_label: `${noteLabel} — ${statusLabel}`,
+      request_id: clientReqId,
+    };
+
+    try {
+      const res = await apiQuotationAck(
+        `/api/projects/${encodeURIComponent(projectId)}/work-record/pre-submission-check/acknowledge`,
+        fields,
+        controller.signal,
+      );
+      if (!stillCurrent()) return false;
+      const fnAcks = filterFootnoteAcknowledgments(res.acknowledgments);
+      pendingFocusTargetRef.current = `fn-reopen:${itemId}`;
+      setFootnoteAcknowledgments(fnAcks);
+      setFootnoteAcksUnavailable(false);
+      setFootnoteAcksError('');
+      setFootnoteReport((prev) => applyFootnoteAckUpdateToReport(prev, fnAcks));
+      mergeCachedStudioFields({
+        footnote_acknowledgments: fnAcks,
+        footnote_acknowledgments_unavailable: false,
+        footnote_acknowledgments_error: '',
+      });
+      announce(res.message, '');
+      return true;
+    } catch (caught) {
+      if (isAbortError(caught, controller.signal)) return false;
+      if (!stillCurrent()) return false;
+      announce(
+        '',
+        caught instanceof Error ? caught.message : 'Could not record footnote acknowledgment.',
+      );
+      return false;
+    } finally {
+      if (abortRef.current === controller) abortRef.current = null;
+      if (requestIdRef.current === reqId) {
+        setBusyState(null);
+      }
+    }
+  }
+
+  async function handleRevokeFootnote(
+    ackId: string,
+    itemId: string,
+    clientReqId: string,
+  ): Promise<void> {
+    if (busyRef.current) return;
+    setBusyState('revoke');
+    cancelFrames();
+    setStatusMessage('');
+    setErrorMessage('');
+
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const reqId = ++requestIdRef.current;
+    const originNav = navIdentityRef.current;
+    const stillCurrent = () =>
+      mountedRef.current &&
+      !controller.signal.aborted &&
+      navIdentityRef.current === originNav &&
+      requestIdRef.current === reqId;
+
+    try {
+      const res = await apiQuotationAck(
+        `/api/projects/${encodeURIComponent(projectId)}/work-record/pre-submission-check/revoke`,
+        {
+          acknowledgment_id: ackId,
+          request_id: clientReqId,
+        },
+        controller.signal,
+      );
+      if (!stillCurrent()) return;
+      const fnAcks = filterFootnoteAcknowledgments(res.acknowledgments);
+      pendingFocusTargetRef.current = itemId ? `fn-ack-open:${itemId}` : 'fn-acks-heading';
+      setFootnoteAcknowledgments(fnAcks);
+      setFootnoteAcksUnavailable(false);
+      setFootnoteAcksError('');
+      setFootnoteReport((prev) => applyFootnoteAckUpdateToReport(prev, fnAcks));
+      mergeCachedStudioFields({
+        footnote_acknowledgments: fnAcks,
+        footnote_acknowledgments_unavailable: false,
+        footnote_acknowledgments_error: '',
+      });
+      announce(res.message, '');
+    } catch (caught) {
+      if (isAbortError(caught, controller.signal)) return;
+      if (!stillCurrent()) return;
+      announce('', caught instanceof Error ? caught.message : 'Could not reopen footnote finding.');
+    } finally {
+      if (abortRef.current === controller) abortRef.current = null;
+      if (requestIdRef.current === reqId) {
+        setBusyState(null);
+      }
+    }
+  }
+
   const isBusy = busyAction !== null;
   const isTampered = !workRecordValid && !workRecordVerificationUnavailable;
   const projectHref = `/projects/${encodeURIComponent(projectId)}`;
@@ -1028,9 +1218,10 @@ function StudioContent({
         <h1>Check &amp; Proofread Studio</h1>
         <p className="lede">
           Bring in an exported <code>.docx</code> or <code>.md</code> draft for{' '}
-          <strong>{projectTitle}</strong> to run a quotation check against your library, save a
-          private draft snapshot to the project work record, and review earlier proofreading passes.
-          Everything here stays on this computer — nothing is sent externally.
+          <strong>{projectTitle}</strong> to run a quotation check and footnote bibliographic-fact
+          check against your library, save a private draft snapshot to the project work record, and
+          review earlier proofreading passes. Everything here stays on this computer — nothing is
+          sent externally.
         </p>
         <div className="studio-intro-badges">
           {archived ? <span className="status-badge">Archived project</span> : null}
@@ -1268,7 +1459,9 @@ function StudioContent({
                   aria-disabled={isBusy || readingFile}
                   onClick={() => void handleRunQuotationCheck()}
                 >
-                  {busyAction === 'check' ? 'Checking quotations…' : 'Check quotations'}
+                  {busyAction === 'check'
+                    ? 'Checking quotations & footnotes…'
+                    : 'Check quotations & footnotes'}
                 </button>
                 <button
                   type="button"
@@ -1351,8 +1544,8 @@ function StudioContent({
           </div>
         ) : (
           <p className="hint">
-            Bring in a draft above and choose <strong>Check quotations</strong> to compare its
-            quotations and citation locators against matched library copies.
+            Bring in a draft above and choose <strong>Check quotations &amp; footnotes</strong> to
+            compare its quotations and citation locators against matched library copies.
           </p>
         )}
 
@@ -1371,6 +1564,60 @@ function StudioContent({
             onRevoke={handleRevoke}
             unavailable={acksUnavailable}
             unavailableError={acksError}
+          />
+        </div>
+      </section>
+
+      <section
+        className="projects-section studio-footnote-section"
+        aria-labelledby="studio-footnote-check-heading"
+      >
+        <h2 id="studio-footnote-check-heading">Footnote bibliographic-fact check</h2>
+        {footnoteReport ? (
+          <div className="footnote-check-report">
+            <h3 id="studio-fn-report-heading" ref={footnoteReportHeadingRef} tabIndex={-1}>
+              Footnote check report — {text(footnoteReport.draft_name, 'Draft')}
+            </h3>
+            <p className="hint">
+              Compares author (keeping editors and contributors distinct), title, year, and edition
+              against the library copy actually quoted or cited. Book format differences alone
+              (hardback, paperback, EPUB, PDF) are never reported as edition errors, and outside
+              sources are reported as “Not checked: not in your library.”
+            </p>
+            <FootnoteReportSummary
+              report={footnoteReport}
+              archived={archived}
+              busy={isBusy}
+              onAcknowledge={handleAckFootnote}
+              onRevoke={handleRevokeFootnote}
+              buttonRef={registerButton}
+              itemHeadingLevel={4}
+            />
+          </div>
+        ) : (
+          <p className="hint">
+            Bring in a draft above and choose <strong>Check quotations &amp; footnotes</strong> to
+            check footnote and endnote authors, titles, years, and editions against your library’s
+            verified and recorded metadata.
+          </p>
+        )}
+
+        <div className="studio-acks-subsection">
+          <h3 id="studio-fn-acks-heading" ref={footnoteAcksHeadingRef} tabIndex={-1}>
+            Project footnote-check acknowledgments
+          </h3>
+          <p className="hint">
+            Acknowledging a footnote finding records your editorial reason without verifying the
+            citation and automatically expires whenever the note text, check status, or recorded
+            library metadata changes. Acknowledgments are shared with the Ready-to-submit check.
+          </p>
+          <FootnoteAcknowledgmentsList
+            acknowledgments={footnoteAcknowledgments}
+            archived={archived}
+            busy={isBusy}
+            onRevoke={handleRevokeFootnote}
+            unavailable={footnoteAcksUnavailable}
+            unavailableError={footnoteAcksError}
           />
         </div>
       </section>
@@ -1737,6 +1984,12 @@ export function StudioPage() {
     data.report && typeof data.report === 'object' && !Array.isArray(data.report)
       ? object(data.report)
       : null;
+  const initialFootnoteReport =
+    data.footnote_report &&
+    typeof data.footnote_report === 'object' &&
+    !Array.isArray(data.footnote_report)
+      ? object(data.footnote_report)
+      : null;
 
   return (
     <StudioContent
@@ -1749,11 +2002,15 @@ export function StudioPage() {
       initialAcknowledgments={records(data.acknowledgments)}
       initialAcksUnavailable={data.acknowledgments_unavailable === true}
       initialAcksError={text(data.acknowledgments_error)}
+      initialFootnoteAcknowledgments={records(data.footnote_acknowledgments)}
+      initialFootnoteAcksUnavailable={data.footnote_acknowledgments_unavailable === true}
+      initialFootnoteAcksError={text(data.footnote_acknowledgments_error)}
       initialDraftSnapshots={records(data.draft_snapshots)}
       initialProofreadingPasses={records(data.proofreading_passes)}
       docxLimit={number(uploadLimits.docx_bytes) || MAX_DOCX_BYTES}
       textLimit={number(uploadLimits.text_bytes) || MAX_TEXT_BYTES}
       initialReport={initialReport}
+      initialFootnoteReport={initialFootnoteReport}
       address={address}
     />
   );

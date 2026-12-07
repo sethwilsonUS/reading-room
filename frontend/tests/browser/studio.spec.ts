@@ -96,13 +96,29 @@ test('Check & Proofread Studio covers all intake paths, permission denial, quota
     page.getByRole('heading', { name: 'Selected draft: seminar-draft-latest.md' }),
   ).toBeVisible();
 
-  // 4. Run quotation check on the confirmed Downloads draft & acknowledge wording drift
-  await page.getByRole('button', { name: 'Check quotations', exact: true }).click();
+  // 4. Run quotation & footnote check on the confirmed Downloads draft & acknowledge findings
+  await page.getByRole('button', { name: 'Check quotations & footnotes', exact: true }).click();
   await expect(page.getByRole('status').first()).toContainText(
-    'Checked 2 quotations in “seminar-draft-latest.md”: 1 open discrepancy.',
+    'Checked 2 quotations (1 open discrepancy) and 3 footnotes (1 bibliographic mismatch, 1 not in library) in “seminar-draft-latest.md”.',
   );
   await expect(page.locator('.quotation-report-list')).toContainText(
     'Replaced source “birds” with draft “eagles”',
+  );
+
+  // Footnote bibliographic-fact check displays verified mismatch, recorded-unverified match, and outside source
+  await expect(
+    page.getByRole('heading', { name: 'Footnote check report — seminar-draft-latest.md' }),
+  ).toBeVisible();
+  const fnMismatchCard = page.locator('.footnote-check-item--mismatch');
+  await expect(fnMismatchCard).toContainText('Verified library metadata');
+  await expect(fnMismatchCard).toContainText(
+    'Note 2 says 1997; the matched library copy is the 2nd edition, 2004 (verified).',
+  );
+  await expect(page.locator('.footnote-check-item--not_in_library')).toContainText(
+    'Not checked: not in your library',
+  );
+  await expect(page.locator('.footnote-check-item--matched_unverified')).toContainText(
+    'Recorded metadata (not yet verified)',
   );
 
   const driftCard = page.locator('.quotation-check-item--wording_drift');
@@ -114,6 +130,19 @@ test('Check & Proofread Studio covers all intake paths, permission denial, quota
   await expect(driftCard.getByText('Acknowledged (not verified)')).toBeVisible();
   await expect(
     driftCard.getByRole('button', { name: 'Reopen discrepancy', exact: true }),
+  ).toBeFocused();
+
+  // Acknowledge the footnote mismatch and confirm focus moves to Reopen footnote finding
+  await fnMismatchCard
+    .getByRole('button', { name: 'Acknowledge footnote finding', exact: true })
+    .click();
+  await fnMismatchCard
+    .getByLabel(/Reason for acknowledging without verifying/i)
+    .fill('Checking 1997 pagination offline.');
+  await fnMismatchCard.getByRole('button', { name: 'Save acknowledgment', exact: true }).click();
+  await expect(fnMismatchCard.getByText('Acknowledged (not verified)')).toBeVisible();
+  await expect(
+    fnMismatchCard.getByRole('button', { name: 'Reopen footnote finding', exact: true }),
   ).toBeFocused();
 
   // 5. Save draft snapshot and verify it persists after reload
@@ -139,9 +168,9 @@ test('Check & Proofread Studio covers all intake paths, permission denial, quota
   await expect(
     page.getByRole('heading', { name: 'Selected draft: picked-draft.md' }),
   ).toBeVisible();
-  await page.getByRole('button', { name: 'Check quotations', exact: true }).click();
+  await page.getByRole('button', { name: 'Check quotations & footnotes', exact: true }).click();
   await expect(page.getByRole('status').first()).toContainText(
-    'Checked 1 quotation in “picked-draft.md”: 0 open discrepancies.',
+    'Checked 1 quotation (0 open discrepancies) and 0 footnotes (0 bibliographic mismatches) in “picked-draft.md”.',
   );
 
   // 7. Test drag-and-drop intake (reject unsupported .pdf, then accept valid .md)
@@ -162,7 +191,11 @@ test('Check & Proofread Studio covers all intake paths, permission denial, quota
     const dtGood = new DataTransfer();
     dtGood.items.add(
       new File(
-        ['Dropped quote: "Silver bells mark the morning." (Jane Doe, sec. "Another chapter").\n'],
+        [
+          'Dropped quote: "Silver bells mark the morning." (Jane Doe, sec. "Another chapter").\n\n' +
+            'Cedar format check.[^1]\n\n' +
+            '[^1]: Morgan Reed, *Cedar Bridge*, 2nd ed., paperback (Harbor Press, 2004), 12.\n',
+        ],
         'dropped-draft.md',
         { type: 'text/markdown' },
       ),
@@ -176,16 +209,26 @@ test('Check & Proofread Studio covers all intake paths, permission denial, quota
   ).toBeVisible();
   await expect(page.locator('.studio-selected-draft')).toContainText('Dropped into Studio');
 
-  // Re-run check so report is visible for print/zoom/axe assertions
-  await page.getByRole('button', { name: 'Check quotations', exact: true }).click();
-  await expect(page.getByRole('status').first()).toContainText(
-    'Checked 1 quotation in “dropped-draft.md”',
-  );
+  // Re-run check so both quotation and footnote reports are visible for print/zoom/axe assertions
+  await page.getByRole('button', { name: 'Check quotations & footnotes', exact: true }).click();
+  await expect(page.getByRole('status').first()).toContainText('Checked 1 quotation');
+  await expect(page.locator('.footnote-report-list .footnote-check-item').first()).toBeVisible();
 
-  // 8. Print media hides intake controls while keeping report, snapshots, and passes visible
+  // Verify heading hierarchy has zero skipped levels (e.g., h2 -> h4)
+  const headingLevels = await page.evaluate(() =>
+    Array.from(document.querySelectorAll('h1, h2, h3, h4, h5, h6')).map((el) =>
+      Number(el.tagName.slice(1)),
+    ),
+  );
+  for (let i = 1; i < headingLevels.length; i += 1) {
+    expect(headingLevels[i]).toBeLessThanOrEqual(headingLevels[i - 1] + 1);
+  }
+
+  // 8. Print media hides intake controls while keeping quotation & footnote reports, snapshots, and passes visible
   await page.emulateMedia({ media: 'print' });
   await expect(page.locator('.studio-intake-grid')).toBeHidden();
   await expect(page.locator('.quotation-report-list .quotation-check-item').first()).toBeVisible();
+  await expect(page.locator('.footnote-report-list .footnote-check-item').first()).toBeVisible();
   await expect(page.locator('.studio-snapshot-list .studio-snapshot-card').first()).toBeVisible();
   await expect(page.locator('.studio-passes-list .studio-pass-card').first()).toBeVisible();
   await page.emulateMedia({ media: 'screen' });

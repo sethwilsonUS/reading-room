@@ -478,6 +478,11 @@ def test_studio_quotation_check_across_intake_paths_and_acknowledgments(
     assert report['total_quotations'] == 3
     assert report['open_discrepancies_count'] == 2
     assert [it['status'] for it in report['items']] == ['not_in_library', 'wording_drift', 'verified']
+    fn_report = body_docx['footnote_report']
+    assert fn_report['total_notes'] == 3
+    assert fn_report['not_in_library_count'] == 1
+    assert body_docx['footnote_acknowledgments'] == []
+    assert body_docx['footnote_acknowledgments_unavailable'] is False
 
     # 2. Acknowledge the wording_drift discrepancy via existing endpoint & verify recording
     drift_item = next(it for it in report['items'] if it['status'] == 'wording_drift')

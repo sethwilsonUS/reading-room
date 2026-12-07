@@ -422,13 +422,15 @@ def test_five_section_report_docx_body_footnotes_proofreading_notes_and_remediat
     assert report['soft_gate'] is True
     assert report['blocks_submission'] is False
 
-    # Report sections + AI disclosure draft cover all 5 pre-submission areas.
+    # Report sections + AI disclosure draft cover all pre-submission areas (including footnotes).
     assert set(report['sections'].keys()) == {
         'quotations',
+        'footnotes',
         'proofreading',
         'work_notes',
         'record_completeness',
     }
+    assert report['counts']['total_footnotes'] == 1
     assert 'disclosure_draft' in report
     # Findings ordered strictly by severity_rank.
     ranks = [f['severity_rank'] for f in report['findings']]

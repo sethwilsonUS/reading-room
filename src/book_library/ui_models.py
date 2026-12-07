@@ -363,10 +363,14 @@ class StudioData(Record):
     acknowledgments: list[dict[str, JsonValue]] = Field(default_factory=list)
     acknowledgments_unavailable: bool = False
     acknowledgments_error: str = ""
+    footnote_acknowledgments: list[dict[str, JsonValue]] = Field(default_factory=list)
+    footnote_acknowledgments_unavailable: bool = False
+    footnote_acknowledgments_error: str = ""
     draft_snapshots: list[dict[str, JsonValue]] = Field(default_factory=list)
     proofreading_passes: list[dict[str, JsonValue]] = Field(default_factory=list)
     upload_limits: dict[str, int] = Field(default_factory=dict)
     report: dict[str, JsonValue] | None = None
+    footnote_report: dict[str, JsonValue] | None = None
     message: str = ""
     error: str = ""
 
@@ -935,9 +939,13 @@ class StudioQuotationCheckResponse(BaseModel):
     ok: bool
     message: str
     report: dict[str, JsonValue]
+    footnote_report: dict[str, JsonValue]
     acknowledgments: list[dict[str, JsonValue]] = Field(default_factory=list)
     acknowledgments_unavailable: bool = False
     acknowledgments_error: str = ""
+    footnote_acknowledgments: list[dict[str, JsonValue]] = Field(default_factory=list)
+    footnote_acknowledgments_unavailable: bool = False
+    footnote_acknowledgments_error: str = ""
 
 
 class StudioSnapshotResponse(BaseModel):

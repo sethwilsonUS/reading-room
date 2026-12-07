@@ -91,10 +91,14 @@ function makeBaseStudioPage(overrides?: Record<string, unknown>): UiPage {
       acknowledgments: [],
       acknowledgments_unavailable: false,
       acknowledgments_error: '',
+      footnote_acknowledgments: [],
+      footnote_acknowledgments_unavailable: false,
+      footnote_acknowledgments_error: '',
       draft_snapshots: [],
       proofreading_passes: [],
       upload_limits: { docx_bytes: 20 * 1024 * 1024, text_bytes: 5 * 1024 * 1024 },
       report: null,
+      footnote_report: null,
       message: '',
       error: '',
       ...overrides,
@@ -205,11 +209,74 @@ describe('StudioPage', () => {
           if (url.endsWith('/studio/check-quotations')) {
             return Response.json({
               ok: true,
-              message: 'Checked 2 quotations in “seminar-latest.docx”: 1 open discrepancy.',
+              message:
+                'Checked 2 quotations (1 open discrepancy) and 1 footnote (1 bibliographic mismatch) in “seminar-latest.docx”.',
               report: sampleReport,
+              footnote_report: {
+                project_id: 'proj_1',
+                draft_name: 'seminar-latest.docx',
+                total_notes: 1,
+                total_notes_found: 1,
+                skipped_non_citation_count: 0,
+                truncated: false,
+                max_footnote_items: 500,
+                receipts_unavailable: false,
+                open_mismatches_count: 1,
+                uncertain_count: 0,
+                not_in_library_count: 0,
+                matched_verified_count: 0,
+                matched_unverified_count: 0,
+                acknowledged_count: 0,
+                expired_acknowledgment_count: 0,
+                items: [
+                  {
+                    item_id: 'fn_1',
+                    index: 1,
+                    note_type: 'footnote',
+                    note_id: '7',
+                    note_label: 'Footnote 7',
+                    short_note_label: 'Note 7',
+                    note_text: 'Jane Doe, The River (Example Press, 1997), 42.',
+                    note_sha256: '1'.repeat(64),
+                    status: 'mismatch',
+                    status_label: 'Bibliographic mismatch',
+                    finding_kind: 'footnote_fact_mismatch',
+                    acknowledgeable: true,
+                    target_key: 'footnote:footnote:7',
+                    target_sha256: '2'.repeat(64),
+                    match_method: 'quotation_receipt',
+                    match_method_label: 'Matched via quotation receipt',
+                    metadata_verification: 'verified',
+                    metadata_verification_label: 'Verified library metadata',
+                    summary:
+                      'Note 7 says 1997; the copy you quoted is the 2nd edition, 2004 (verified).',
+                    field_comparisons: [],
+                    source_match: {
+                      work_id: 'work_1',
+                      work_title: 'The River',
+                      work_author: 'Jane Doe',
+                      work_year: '2004',
+                      work_edition: '2nd edition',
+                      work_formats: ['EPUB'],
+                      book_path: '/books/work_1',
+                      read_path: '/read/pass_1',
+                      cite_path: '/cite/pass_1',
+                      passage_id: 'pass_1',
+                    },
+                    candidates: [],
+                    acknowledged: false,
+                    effective_status: 'mismatch',
+                    acknowledgment: null,
+                    expired_acknowledgment: null,
+                  },
+                ],
+              },
               acknowledgments: [],
               acknowledgments_unavailable: false,
               acknowledgments_error: '',
+              footnote_acknowledgments: [],
+              footnote_acknowledgments_unavailable: false,
+              footnote_acknowledgments_error: '',
             });
           }
           if (url.endsWith('/studio/snapshot')) {
@@ -263,6 +330,25 @@ describe('StudioPage', () => {
               work_record_entry: { entry_id: 'wre_ack_1' },
             });
           }
+          if (url.endsWith('/pre-submission-check/acknowledge')) {
+            const fnAck = {
+              acknowledgment_id: 'psa_fn_1',
+              project_id: 'proj_1',
+              finding_kind: 'footnote_fact_mismatch',
+              target_key: 'footnote:footnote:7',
+              target_sha256: '2'.repeat(64),
+              reason: 'Intentional historical citation.',
+              finding_label: 'Footnote 7 — Bibliographic mismatch',
+              created_at: '2026-12-07T01:00:00Z',
+              active: true,
+            };
+            return Response.json({
+              ok: true,
+              message: 'Acknowledged pre-submission finding.',
+              acknowledgment: fnAck,
+              acknowledgments: [fnAck],
+            });
+          }
           return Response.json({ ok: true });
         },
       },
@@ -278,7 +364,9 @@ describe('StudioPage', () => {
       expect(screen.getByText('seminar-latest.docx')).toBeInTheDocument();
     });
     expect(screen.getByText(/2026-12-06T19:30:00Z/)).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Check quotations' })).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Check quotations & footnotes' }),
+    ).not.toBeInTheDocument();
 
     // 2. Confirm "Use this draft"
     fireEvent.click(screen.getByRole('button', { name: 'Use this draft' }));
@@ -288,14 +376,19 @@ describe('StudioPage', () => {
       ).toBeInTheDocument();
     });
 
-    // 3. Run quotation check via Downloads candidate
-    fireEvent.click(screen.getByRole('button', { name: 'Check quotations' }));
+    // 3. Run quotation & footnote check via Downloads candidate
+    fireEvent.click(screen.getByRole('button', { name: 'Check quotations & footnotes' }));
     await waitFor(() => {
       expect(screen.getByRole('status')).toHaveTextContent(
-        'Checked 2 quotations in “seminar-latest.docx”: 1 open discrepancy.',
+        'Checked 2 quotations (1 open discrepancy) and 1 footnote (1 bibliographic mismatch) in “seminar-latest.docx”.',
       );
     });
     expect(screen.getByText(/Replaced source “birds” with draft “eagles”/)).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        'Note 7 says 1997; the copy you quoted is the 2nd edition, 2004 (verified).',
+      ),
+    ).toBeInTheDocument();
     const qcReq = requests.find((r) => r.path.endsWith('/studio/check-quotations'));
     expect(qcReq?.fields).toMatchObject({
       draft_source: 'downloads',
@@ -317,6 +410,18 @@ describe('StudioPage', () => {
     const reopenBtn = await screen.findByRole('button', { name: 'Reopen discrepancy' });
     expect(reopenBtn).toHaveFocus();
     expect(screen.getAllByText('Acknowledged (not verified)').length).toBeGreaterThanOrEqual(2);
+
+    // 4b. Acknowledge footnote finding and verify focus transfers to Reopen footnote finding button
+    fireEvent.click(screen.getByRole('button', { name: 'Acknowledge footnote finding' }));
+    const fnReasonInput = screen.getByLabelText(
+      /Reason for acknowledging without verifying \(expires automatically if the note/i,
+    );
+    fireEvent.change(fnReasonInput, { target: { value: 'Intentional historical citation.' } });
+    const saveFnAckBtn = screen.getByRole('button', { name: 'Save acknowledgment' });
+    saveFnAckBtn.focus();
+    fireEvent.click(saveFnAckBtn);
+    const reopenFnBtn = await screen.findByRole('button', { name: 'Reopen footnote finding' });
+    expect(reopenFnBtn).toHaveFocus();
 
     // 5. Save draft snapshot with optional note
     fireEvent.change(screen.getByLabelText(/Snapshot note/i), {
@@ -548,6 +653,30 @@ describe('StudioPage', () => {
     await expect(apiStudioSaveSnapshot('proj_1', { draft_source: 'upload' })).rejects.toThrow(
       'Incomplete draft snapshot response',
     );
+
+    // Also reject responses with valid report but missing/invalid footnote_report
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === '/api/ui/bootstrap') return Response.json({ csrf: 'test-token' });
+        return Response.json({
+          ok: true,
+          message: 'Missing footnote_report object',
+          report: { items: [] },
+          footnote_report: null,
+          acknowledgments: [],
+          acknowledgments_unavailable: false,
+          acknowledgments_error: '',
+          footnote_acknowledgments: [],
+          footnote_acknowledgments_unavailable: false,
+          footnote_acknowledgments_error: '',
+        });
+      }),
+    );
+    await expect(apiStudioCheckQuotations('proj_1', { draft_source: 'upload' })).rejects.toThrow(
+      'Incomplete quotation-check response',
+    );
   });
 
   it('cancels an in-flight quotation check when switching to a different draft so stale results never overwrite the new draft', async () => {
@@ -605,7 +734,7 @@ describe('StudioPage', () => {
     fireEvent.change(input, { target: { files: [fileA] } });
     await screen.findByRole('heading', { name: /Selected draft: draft-a\.md/i });
 
-    fireEvent.click(screen.getByRole('button', { name: 'Check quotations' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Check quotations & footnotes' }));
     await waitFor(() => {
       expect(checkStarted).toBe(true);
     });
@@ -629,13 +758,23 @@ describe('StudioPage', () => {
           by_status: {},
           items: [],
         },
+        footnote_report: {
+          project_id: 'proj_1',
+          draft_name: 'draft-a.md',
+          total_notes: 0,
+          items: [],
+        },
         acknowledgments: [],
         acknowledgments_unavailable: false,
         acknowledgments_error: '',
+        footnote_acknowledgments: [],
+        footnote_acknowledgments_unavailable: false,
+        footnote_acknowledgments_error: '',
       }),
     );
     await Promise.resolve();
     expect(screen.queryByText(/Quotation check report — draft-a\.md/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Footnote check report — draft-a\.md/i)).not.toBeInTheDocument();
   });
 
   it('distinguishes producer origin, external snapshot scope, tampered warnings, and whitespace-only edits', () => {
@@ -806,6 +945,43 @@ describe('StudioPage', () => {
             acknowledgments: [projectAck],
             acknowledgments_unavailable: false,
             acknowledgments_error: '',
+            footnote_report: {
+              project_id: 'proj_1',
+              draft_name: 'draft-one.md',
+              total_notes: 1,
+              open_mismatches_count: 0,
+              uncertain_count: 0,
+              not_in_library_count: 1,
+              matched_verified_count: 0,
+              matched_unverified_count: 0,
+              acknowledged_count: 0,
+              items: [
+                {
+                  item_id: 'fn_clear_1',
+                  index: 1,
+                  note_type: 'footnote',
+                  note_id: '1',
+                  note_label: 'Footnote 1',
+                  short_note_label: 'Note 1',
+                  note_text: 'Outside Author, Temporary Book (2020), 12.',
+                  status: 'not_in_library',
+                  status_label: 'Not checked: not in your library',
+                  finding_kind: 'footnote_not_in_library',
+                  acknowledgeable: true,
+                  target_key: 'footnote:footnote:1',
+                  target_sha256: '9'.repeat(64),
+                  metadata_verification: 'not_applicable',
+                  summary: 'Not checked: not in your library.',
+                  field_comparisons: [],
+                  source_match: null,
+                  candidates: [],
+                  acknowledged: false,
+                },
+              ],
+            },
+            footnote_acknowledgments: [],
+            footnote_acknowledgments_unavailable: false,
+            footnote_acknowledgments_error: '',
           });
         }
         return Response.json({ ok: true });
@@ -820,15 +996,18 @@ describe('StudioPage', () => {
     fireEvent.change(input, { target: { files: [draftOne] } });
     await screen.findByRole('heading', { name: /Selected draft: draft-one\.md/i });
 
-    // Type a snapshot note and run a quotation check
+    // Type a snapshot note and run a quotation & footnote check
     const noteInput = screen.getByLabelText(/Snapshot note/i);
     fireEvent.change(noteInput, { target: { value: 'Note for draft one' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Check quotations' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Check quotations & footnotes' }));
     await screen.findByRole('heading', { name: /Quotation check report — draft-one\.md/i });
+    expect(
+      screen.getByRole('heading', { name: /Footnote check report — draft-one\.md/i }),
+    ).toBeInTheDocument();
     expect(screen.getByText(/Draft-one temporary quotation\./)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Acknowledge discrepancy' })).toBeInTheDocument();
 
-    // Clear draft: report, acknowledgment controls, and selected draft must vanish, while project acknowledgments remain
+    // Clear draft: BOTH quotation and footnote reports must vanish, while project acknowledgments remain
     const clearBtn = screen.getByRole('button', { name: 'Clear draft' });
     clearBtn.focus();
     fireEvent.click(clearBtn);
@@ -837,6 +1016,9 @@ describe('StudioPage', () => {
         screen.queryByRole('heading', { name: /Quotation check report — draft-one\.md/i }),
       ).not.toBeInTheDocument();
     });
+    expect(
+      screen.queryByRole('heading', { name: /Footnote check report — draft-one\.md/i }),
+    ).not.toBeInTheDocument();
     expect(
       screen.queryByRole('heading', { name: /Selected draft: draft-one\.md/i }),
     ).not.toBeInTheDocument();
