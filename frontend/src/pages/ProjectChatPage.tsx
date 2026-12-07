@@ -345,13 +345,23 @@ export function ProjectChatPage() {
     }
   }, [activeChat, workspace]);
 
-  const scheduleFocus = useCallback((fn: () => void) => {
-    if (focusTimerRef.current !== null) window.clearTimeout(focusTimerRef.current);
-    focusTimerRef.current = window.setTimeout(() => {
+  const cancelScheduledFocus = useCallback(() => {
+    if (focusTimerRef.current !== null) {
+      window.clearTimeout(focusTimerRef.current);
       focusTimerRef.current = null;
-      if (mountedRef.current) fn();
-    }, 10);
+    }
   }, []);
+
+  const scheduleFocus = useCallback(
+    (fn: () => void) => {
+      cancelScheduledFocus();
+      focusTimerRef.current = window.setTimeout(() => {
+        focusTimerRef.current = null;
+        if (mountedRef.current) fn();
+      }, 10);
+    },
+    [cancelScheduledFocus],
+  );
 
   const loadWorkspaceAndChat = useCallback(
     async (targetProjectId: string, targetChatId: string | undefined) => {
@@ -2140,7 +2150,9 @@ export function ProjectChatPage() {
                                 rows={3}
                                 value={editDraftText}
                                 disabled={isSending}
+                                onFocus={cancelScheduledFocus}
                                 onChange={(event) => {
+                                  cancelScheduledFocus();
                                   setEditDraftText(event.target.value);
                                   if (
                                     outgoingPrompt?.kind === 'send' &&
@@ -2373,7 +2385,9 @@ export function ProjectChatPage() {
                     rows={4}
                     value={draftMessage}
                     disabled={isSending || !isRouteChatReady || Boolean(project?.archived)}
+                    onFocus={cancelScheduledFocus}
                     onChange={(event) => {
+                      cancelScheduledFocus();
                       const nextValue = event.target.value;
                       setDraftMessage(nextValue);
                       retryRequestRef.current = null;

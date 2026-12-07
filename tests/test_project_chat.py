@@ -1996,3 +1996,192 @@ def test_case_insensitive_forbidden_outgoing_check_keys_rejected():
                 ],
             },
         )
+
+
+def test_journal_preserved_when_work_record_unreadable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import sqlite3
+
+    import book_library.assistant.project_chat as pc
+    from book_library.assistant.chat import PrivateChatStorageError
+    from book_library.work_record.models import WorkRecordIntegrityError
+    from book_library.work_record.store import WorkRecordStore
+
+    lib, keychain, adapter = _setup_library(tmp_path, with_restricted_book=False)
+    proj = _create_project(lib, title='Unreadable Record Journal Project', work_record_enabled=True)
+    chat = create_project_chat(lib, proj['id'], title='Preserve Journal Chat')
+    orig_upsert = pc._upsert_chat_turn_sqlite
+    journal_dir = lib.state / pc.PROJECT_CHAT_JOURNAL_DIRNAME
+
+    def _fail_user_sqlite(conn, rec):
+        if rec.get('role') == 'user':
+            raise sqlite3.OperationalError('simulated sqlite failure after work-record commit')
+        return orig_upsert(conn, rec)
+
+    monkeypatch.setattr(pc, '_upsert_chat_turn_sqlite', _fail_user_sqlite)
+    with pytest.raises(PrivateChatStorageError):
+        send_project_chat_message(
+            lib,
+            proj['id'],
+            chat['id'],
+            'Committed prompt awaiting SQLite recovery.',
+            request_id='req_preserve_journal_1',
+            keychain=keychain,
+            adapter=adapter,
+        )
+    monkeypatch.setattr(pc, '_upsert_chat_turn_sqlite', orig_upsert)
+    turn_journals = list(journal_dir.glob('turn_*.json'))
+    assert len(turn_journals) == 1
+
+    # Simulate transient OSError AND WorkRecordIntegrityError reading work-record entries:
+    # recovery MUST keep the journal intact on disk instead of treating the record as empty and deleting it!
+    orig_entries = WorkRecordStore.entries
+    for err in (OSError('simulated disk read failure'), WorkRecordIntegrityError('simulated integrity failure')):
+        def _boom(self, record_id, _err=err):
+            raise _err
+
+        monkeypatch.setattr(WorkRecordStore, 'entries', _boom)
+        assert pc.reconcile_project_chat_journal(lib, proj['id']) == 0
+        assert turn_journals[0].exists(), f'Turn journal was wrongly deleted on {type(err).__name__}!'
+
+    # Once the work record is readable again, recovery succeeds cleanly and removes the journal!
+    monkeypatch.setattr(WorkRecordStore, 'entries', orig_entries)
+    assert pc.reconcile_project_chat_journal(lib, proj['id']) == 1
+    assert not turn_journals[0].exists()
+    recovered = get_project_chat(lib, proj['id'], chat['id'])
+    assert len(recovered['all_turns']) == 1
+    assert recovered['all_turns'][0]['content'] == 'Committed prompt awaiting SQLite recovery.'
+    assert recovered['all_turns'][0]['work_record_recorded'] is True
+
+
+def test_corrupt_chat_sqlite_does_not_block_work_record_verify_export_or_attempt_recovery(tmp_path: Path):
+    import book_library.assistant.project_chat as pc
+    from book_library.assistant.chat import PRIVATE_CHAT_DB_FILENAME
+    from book_library.work_records import (
+        _work_records_writer,
+        get_project_work_record,
+        project_work_record_generation_locked,
+    )
+
+    lib, keychain, _ = _setup_library(tmp_path, with_restricted_book=False)
+    adapter = FakeAssistantProvider(
+        provider_id='openai',
+        available_models={'gpt-6.2-sol'},
+        default_reply_text='Initial reply before chat SQLite corruption.',
+    )
+    proj = _create_project(lib, title='Corrupt SQLite Export Project', work_record_enabled=True)
+    chat = create_project_chat(lib, proj['id'], title='Resilient Export Chat')
+    base = send_project_chat_message(
+        lib,
+        proj['id'],
+        chat['id'],
+        'Prompt saved before SQLite corruption.',
+        keychain=keychain,
+        adapter=adapter,
+    )
+    orig_user_id = base['user_turn']['id']
+    orig_asst_id = base['assistant_turn']['id']
+
+    with _work_records_writer(lib):
+        gen = project_work_record_generation_locked(lib, proj['id'])
+
+    crash_req_id = 'req_corrupt_sqlite_regen_1'
+    crash_asst_id = f'turn_{"deadbeef" * 2}4321'
+    attempt_path = pc._journal_attempt_path(lib.state, proj['id'], chat['id'], crash_req_id)
+    pc._write_journal_atomic(
+        lib.state,
+        attempt_path,
+        {
+            'version': 1,
+            'kind': 'pending_attempt',
+            'attempt_kind': 'regenerate',
+            'project_id': proj['id'],
+            'chat_id': chat['id'],
+            'chat_title': chat['title'],
+            'assistant_turn_id': crash_asst_id,
+            'parent_user_turn_id': orig_user_id,
+            'regenerates_turn_id': orig_asst_id,
+            'provider': 'openai',
+            'requested_model': 'gpt-6.2-sol',
+            'level': 'everyday',
+            'instruction_version': pc.PROJECT_BASE_INSTRUCTIONS_VERSION,
+            'request_id': crash_req_id,
+            'request_fingerprint': 'fp_corrupt_sqlite_regen_1',
+            'outgoing_meta': None,
+            'history_provider_updates': None,
+            'new_restore_map': None,
+            'pinned_record_in_work_record': True,
+            'pinned_work_record_generation': gen,
+            'created_at': '2026-12-07T09:20:00Z',
+        },
+    )
+
+    # Corrupt the chat SQLite database on disk (backing up the valid bytes first).
+    db_path = lib.state / PRIVATE_CHAT_DB_FILENAME
+    valid_db_bytes = db_path.read_bytes()
+    db_path.write_bytes(b'corrupt-not-a-sqlite-database-header')
+
+    # Direct work-record verify, export, bundle export, and get MUST succeed even with corrupt chat SQLite,
+    # recovering the crashed regeneration into the work record AND preserving a turn journal for SQLite!
+    exported_md = export_project_work_record(lib, proj['id'], fmt='markdown')['content']
+    assert crash_asst_id in exported_md
+    assert 'interrupted' in exported_md.lower()
+
+    ver = verify_project_work_record(lib, proj['id'])
+    assert ver['valid'] is True
+
+    pkt = export_project_submission_bundle(lib, proj['id'], fmt='dir')
+    assert crash_asst_id in pkt['files']['index.md'].decode('utf-8')
+    assert get_project_work_record(lib, proj['id'])['project_id'] == proj['id']
+
+    # The work-record-committed turn journal MUST stay intact on disk while SQLite is corrupt!
+    turn_journal = pc._journal_turn_path(lib.state, proj['id'], crash_asst_id)
+    assert turn_journal.exists()
+    assert not attempt_path.exists()
+
+    # Also confirm that an abandoned attempt journal whose turn already exists in the work record
+    # stays intact on disk while SQLite is corrupt (never deleted before SQLite reconciles).
+    pc._write_journal_atomic(
+        lib.state,
+        attempt_path,
+        {
+            'version': 1,
+            'kind': 'pending_attempt',
+            'attempt_kind': 'regenerate',
+            'project_id': proj['id'],
+            'chat_id': chat['id'],
+            'chat_title': chat['title'],
+            'assistant_turn_id': crash_asst_id,
+            'parent_user_turn_id': orig_user_id,
+            'regenerates_turn_id': orig_asst_id,
+            'provider': 'openai',
+            'requested_model': 'gpt-6.2-sol',
+            'level': 'everyday',
+            'instruction_version': pc.PROJECT_BASE_INSTRUCTIONS_VERSION,
+            'request_id': crash_req_id,
+            'request_fingerprint': 'fp_corrupt_sqlite_regen_1',
+            'outgoing_meta': None,
+            'history_provider_updates': None,
+            'new_restore_map': None,
+            'pinned_record_in_work_record': True,
+            'pinned_work_record_generation': gen,
+            'created_at': '2026-12-07T09:20:00Z',
+        },
+    )
+    assert verify_project_work_record(lib, proj['id'])['valid'] is True
+    assert attempt_path.exists()
+
+    # Restore valid SQLite database -> reopening chat workspace reconciles SQLite cleanly and clears journals!
+    db_path.write_bytes(valid_db_bytes)
+    ws = project_chat_workspace_view(lib, proj['id'], chat_id=chat['id'], keychain=keychain)
+    assert ws['chats_unavailable'] is False
+    assert not turn_journal.exists()
+    assert not attempt_path.exists()
+    turns = ws['active_chat']['all_turns']
+    assert len(turns) == 3
+    recovered = turns[-1]
+    assert recovered['id'] == crash_asst_id
+    assert recovered['status'] == 'interrupted'
+    assert recovered['reply_received'] is False
+    assert recovered['regenerates_turn_id'] == orig_asst_id
+    assert recovered['work_record_recorded'] is True
+    assert verify_project_work_record(lib, proj['id'])['valid'] is True

@@ -1818,6 +1818,8 @@ def _append_assistant_turn_under_writer_locked(
     pinned_work_record_generation: int | None = None,
     assistant_turn_id: str | None = None,
     attempt_journal_path: Path | None = None,
+    fallback_turn_index: int | None = None,
+    fallback_wr_chat_title: str | None = None,
 ) -> sqlite3.Row:
     """Append an assistant turn to work record AND SQLite while caller already holds ``_work_records_writer(lib)``."""
     from ..work_records import (
@@ -1877,21 +1879,27 @@ def _append_assistant_turn_under_writer_locked(
         except (ValueError, KeyError):
             should_record = False
 
-    with _chat_store_lock(state_dir):
-        with _open_chat_db_rw(state_dir) as conn:
-            chat_row = conn.execute(
-                "SELECT id, title, title_custom FROM chats WHERE id = ? AND home_kind = 'project' AND project_id = ?",
-                (chat_id, project_id),
-            ).fetchone()
-            if chat_row is None:
-                raise PrivateChatNotFoundError('That project chat was removed before the reply finished.')
-            live_title = str(chat_row['title'] or chat_title or DEFAULT_PROJECT_CHAT_TITLE)
-            wr_chat_title = _recorded_work_record_title(live_title, bool(chat_row['title_custom']))
-            max_row = conn.execute(
-                'SELECT COALESCE(MAX(turn_index), 0) AS max_idx FROM chat_turns WHERE chat_id = ?',
-                (chat_id,),
-            ).fetchone()
-            next_turn_index = (int(max_row['max_idx']) if max_row is not None else 0) + 1
+    try:
+        with _chat_store_lock(state_dir):
+            with _open_chat_db_rw(state_dir) as conn:
+                chat_row = conn.execute(
+                    "SELECT id, title, title_custom FROM chats WHERE id = ? AND home_kind = 'project' AND project_id = ?",
+                    (chat_id, project_id),
+                ).fetchone()
+                if chat_row is None:
+                    raise PrivateChatNotFoundError('That project chat was removed before the reply finished.')
+                live_title = str(chat_row['title'] or chat_title or DEFAULT_PROJECT_CHAT_TITLE)
+                wr_chat_title = _recorded_work_record_title(live_title, bool(chat_row['title_custom']))
+                max_row = conn.execute(
+                    'SELECT COALESCE(MAX(turn_index), 0) AS max_idx FROM chat_turns WHERE chat_id = ?',
+                    (chat_id,),
+                ).fetchone()
+                next_turn_index = (int(max_row['max_idx']) if max_row is not None else 0) + 1
+    except (sqlite3.Error, PrivateChatStorageError):
+        if fallback_turn_index is None or not should_record:
+            raise
+        wr_chat_title = fallback_wr_chat_title or _recorded_work_record_title(chat_title, False)
+        next_turn_index = fallback_turn_index
 
     usage_json = json.dumps(usage, ensure_ascii=False) if usage is not None else None
     asst_og_json = json.dumps(assistant_outgoing_meta, ensure_ascii=False) if assistant_outgoing_meta is not None else None
@@ -2146,14 +2154,15 @@ def _reconcile_project_chat_journal_locked(
         return 0
 
     recovered = 0
-    wr_entries_cache: dict[str, list[Any]] = {}
+    wr_entries_cache: dict[str, list[Any] | None] = {}
 
-    def _entries_for(pid: str) -> list[Any]:
+    def _entries_for(pid: str) -> list[Any] | None:
         if pid not in wr_entries_cache:
             try:
                 wr_entries_cache[pid] = list(wr_store.entries(pid))
             except (OSError, ValueError, KeyError, WorkRecordIntegrityError):
-                wr_entries_cache[pid] = []
+                # Never treat an unreadable or failed work record as empty; preserve journals intact.
+                wr_entries_cache[pid] = None
         return wr_entries_cache[pid]
 
     # Phase 1: Reconcile dual-store turn writes (work record committed, SQLite write failed or crashed).
@@ -2176,7 +2185,11 @@ def _reconcile_project_chat_journal_locked(
         expected_eid = rec.get('expected_work_record_entry_id')
         matched_entry = None
         if should_record:
-            for entry in _entries_for(pid):
+            wr_entries = _entries_for(pid)
+            if wr_entries is None:
+                # Work record could not be read/verified: keep recovery journal intact on disk.
+                continue
+            for entry in wr_entries:
                 if entry.entry_type not in ('assistant_chat_user_turn', 'assistant_chat_assistant_turn'):
                     continue
                 if entry.details.get('turn_id') == tid or (expected_eid and entry.entry_id == expected_eid):
@@ -2250,31 +2263,39 @@ def _reconcile_project_chat_journal_locked(
         if has_active_chat_request(cid, state_dir=state_dir):
             continue
 
+        sqlite_available = True
         already_in_sqlite = False
         chat_exists = False
         parent_exists = False
-        with _chat_store_lock(state_dir):
-            if _db_exists_for_update(state_dir):
-                with _open_chat_db_rw(state_dir) as conn:
-                    chat_row = conn.execute(
-                        "SELECT id FROM chats WHERE id = ? AND home_kind = 'project' AND project_id = ?",
-                        (cid, pid),
-                    ).fetchone()
-                    chat_exists = chat_row is not None
-                    if chat_exists:
-                        parent_row = conn.execute(
-                            'SELECT id FROM chat_turns WHERE id = ? AND chat_id = ?',
-                            (parent_user_tid, cid),
+        try:
+            with _chat_store_lock(state_dir):
+                if _db_exists_for_update(state_dir):
+                    with _open_chat_db_rw(state_dir) as conn:
+                        chat_row = conn.execute(
+                            "SELECT id FROM chats WHERE id = ? AND home_kind = 'project' AND project_id = ?",
+                            (cid, pid),
                         ).fetchone()
-                        parent_exists = parent_row is not None
-                        asst_row = conn.execute(
-                            "SELECT id FROM chat_turns WHERE chat_id = ? AND role = 'assistant' "
-                            'AND (id = ? OR request_id = ?)',
-                            (cid, asst_tid, req_id),
-                        ).fetchone()
-                        already_in_sqlite = asst_row is not None
+                        chat_exists = chat_row is not None
+                        if chat_exists:
+                            parent_row = conn.execute(
+                                'SELECT id FROM chat_turns WHERE id = ? AND chat_id = ?',
+                                (parent_user_tid, cid),
+                            ).fetchone()
+                            parent_exists = parent_row is not None
+                            asst_row = conn.execute(
+                                "SELECT id FROM chat_turns WHERE chat_id = ? AND role = 'assistant' "
+                                'AND (id = ? OR request_id = ?)',
+                                (cid, asst_tid, req_id),
+                            ).fetchone()
+                            already_in_sqlite = asst_row is not None
+        except (sqlite3.Error, PrivateChatStorageError) as exc:
+            if not tolerate_sqlite_error:
+                if isinstance(exc, PrivateChatStorageError):
+                    raise
+                raise PrivateChatStorageError(f'Project chat journal recovery failed: {exc}') from None
+            sqlite_available = False
 
-        if already_in_sqlite or not chat_exists or not parent_exists:
+        if sqlite_available and (already_in_sqlite or not chat_exists or not parent_exists):
             _delete_journal_file(path)
             continue
 
@@ -2287,9 +2308,14 @@ def _reconcile_project_chat_journal_locked(
                 continue
 
         # Check if work record already committed an assistant turn for this attempt (without a turn journal).
+        wr_entries: list[Any] | None = None
         existing_wr_asst = None
         if pinned_record is not False:
-            for entry in _entries_for(pid):
+            wr_entries = _entries_for(pid)
+            if wr_entries is None:
+                # Work record unreadable/unverified: preserve attempt journal intact on disk.
+                continue
+            for entry in wr_entries:
                 if entry.entry_type != 'assistant_chat_assistant_turn':
                     continue
                 if entry.details.get('turn_id') == asst_tid or (
@@ -2298,6 +2324,9 @@ def _reconcile_project_chat_journal_locked(
                     existing_wr_asst = entry
                     break
         if existing_wr_asst is not None:
+            if not sqlite_available:
+                # Keep journal intact on disk until SQLite is healthy and can be reconciled.
+                continue
             d = existing_wr_asst.details
             reconstructed: dict[str, Any] = {
                 'turn_id': str(d.get('turn_id') or asst_tid),
@@ -2334,12 +2363,54 @@ def _reconcile_project_chat_journal_locked(
                 'work_record_recorded': True,
                 'created_at': str(existing_wr_asst.timestamp),
             }
-            with _chat_store_lock(state_dir):
-                with _open_chat_db_rw(state_dir) as conn:
-                    _upsert_chat_turn_sqlite(conn, reconstructed)
+            try:
+                with _chat_store_lock(state_dir):
+                    with _open_chat_db_rw(state_dir) as conn:
+                        _upsert_chat_turn_sqlite(conn, reconstructed)
+            except (sqlite3.Error, PrivateChatStorageError) as exc:
+                if tolerate_sqlite_error:
+                    # Keep journal intact until SQLite is writable again.
+                    continue
+                if isinstance(exc, PrivateChatStorageError):
+                    raise
+                raise PrivateChatStorageError(f'Project chat journal recovery failed: {exc}') from None
             _delete_journal_file(path)
             recovered += 1
             continue
+
+        fallback_turn_index: int | None = None
+        fallback_wr_chat_title: str | None = None
+        if not sqlite_available:
+            if pinned_record is not True or wr_entries is None:
+                # Unrecorded attempt or unreadable work record while SQLite is down: keep journal intact.
+                continue
+            wr_chat_turns = [
+                e
+                for e in wr_entries
+                if e.entry_type in ('assistant_chat_user_turn', 'assistant_chat_assistant_turn')
+                and e.details.get('chat_id') == cid
+            ]
+            parent_in_wr = any(
+                e.entry_type == 'assistant_chat_user_turn' and e.details.get('turn_id') == parent_user_tid
+                for e in wr_chat_turns
+            )
+            regen_tid = rec.get('regenerates_turn_id')
+            regen_in_wr = (
+                True
+                if not regen_tid
+                else any(
+                    e.entry_type == 'assistant_chat_assistant_turn' and e.details.get('turn_id') == regen_tid
+                    for e in wr_chat_turns
+                )
+            )
+            if not parent_in_wr or not regen_in_wr:
+                # Cannot verify parent/target turn while SQLite is unavailable: keep journal intact.
+                continue
+            fallback_turn_index = max((int(e.details.get('turn_index') or 0) for e in wr_chat_turns), default=0) + 1
+            fallback_wr_chat_title = str(
+                wr_chat_turns[-1].details.get('chat_title')
+                or _recorded_work_record_title(str(rec.get('chat_title') or DEFAULT_PROJECT_CHAT_TITLE), False)
+            )
 
         # Unfinished attempt after abrupt crash/quit: record honest interrupted outcome in both stores.
         attempt_kind = str(rec.get('attempt_kind') or 'send')
@@ -2382,11 +2453,15 @@ def _reconcile_project_chat_journal_locked(
                 pinned_work_record_generation=pinned_gen if isinstance(pinned_gen, int) else None,
                 assistant_turn_id=asst_tid,
                 attempt_journal_path=path,
+                fallback_turn_index=fallback_turn_index,
+                fallback_wr_chat_title=fallback_wr_chat_title,
             )
-        except (sqlite3.Error, PrivateChatStorageError):
+        except (sqlite3.Error, PrivateChatStorageError) as exc:
             if not tolerate_sqlite_error:
                 raise
             wr_entries_cache.pop(pid, None)
+            if getattr(exc, 'work_record_committed', False):
+                recovered += 1
             continue
         wr_entries_cache.pop(pid, None)
         recovered += 1

@@ -694,8 +694,15 @@ describe('ProjectChatPage', () => {
 
     // Trigger prompt again, then modify editDraftText -> stale outgoing prompt clears automatically!
     await user.click(screen.getByRole('button', { name: 'Send edited branch' }));
-    await screen.findByRole('heading', { level: 2, name: /Local only text detected/i });
+    const secondPromptHeading = await screen.findByRole('heading', {
+      level: 2,
+      name: /Local only text detected/i,
+    });
+    await waitFor(() => {
+      expect(document.activeElement).toBe(secondPromptHeading);
+    });
     await user.type(editBox, ' revised');
+    expect(editBox).toHaveValue('Edited prompt with restricted quote revised');
     expect(
       screen.queryByRole('heading', { level: 2, name: /Local only text detected/i }),
     ).not.toBeInTheDocument();
