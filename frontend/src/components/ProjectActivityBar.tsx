@@ -33,9 +33,7 @@ export function projectOptionLabel(
   const context =
     parentType === 'course'
       ? `Course: ${parentTitle}${parentTerm ? ` (${parentTerm})` : ''}`
-      : parentType === 'series'
-        ? `Series: ${parentTitle}`
-        : 'Standalone project';
+      : 'Standalone project';
   if (options?.includeWorkRecordState === false) {
     return `${text(project.title)} — ${context}`;
   }
@@ -455,9 +453,8 @@ export function ProjectActivityBar({
             )
           ) : (
             <>
-              No active projects yet.{' '}
-              <Link to="/projects">Create a course, series, or project</Link> to keep a Project work
-              record.
+              No active projects yet. <Link to="/projects">Create a course or project</Link> to keep
+              a Project work record.
             </>
           )}
         </p>

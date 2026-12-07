@@ -434,7 +434,7 @@ function QuotationCheckContent({
   return (
     <div className="quotation-check-page">
       <p className="breadcrumb">
-        <Link to="/projects">Courses, series, and projects</Link> /{' '}
+        <Link to="/projects">Courses and projects</Link> /{' '}
         <Link to={`/projects/${encodeURIComponent(projectId)}`}>{text(project.title)}</Link> /
         Quotation check
       </p>

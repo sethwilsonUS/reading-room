@@ -2517,7 +2517,7 @@ def test_usage_target_verification_pending_io_safety_and_transition_recovery(tmp
     assert recovered_after_pause['work_record_entry']['entry_id'] == entries_after_pause[-2]['entry_id']
     assert lib.project_work_record(proj['id'])['verification']['entry_count'] == count_after_pause
 
-    # 5. archive_project and update_series(work_record_enabled=False) both flush committed pending activities.
+    # 5. archive_project and update_project(work_record_enabled=False) both flush committed pending activities.
     fault_arch, wrapped_arch = fail_append_once()
     monkeypatch.setattr(WorkRecordStore, 'append', wrapped_arch)
     with pytest.raises(OSError, match='Simulated work-record append error'):
@@ -2537,30 +2537,29 @@ def test_usage_target_verification_pending_io_safety_and_transition_recovery(tmp
         for e in lib.project_work_record(proj2['id'])['entries']
     )
 
-    series = lib.create_series(title='Study Series', work_record_enabled=True)
-    series_proj = lib.create_project(title='Series Essay', series_id=series['id'])
-    pending_file_series = work_records.pending_activities_path(lib, series_proj['id'])
-    fault_ser, wrapped_ser = fail_append_once()
-    monkeypatch.setattr(WorkRecordStore, 'append', wrapped_ser)
+    standalone_proj = lib.create_project(title='Standalone Essay', work_record_enabled=True)
+    pending_file_standalone = work_records.pending_activities_path(lib, standalone_proj['id'])
+    fault_toggle, wrapped_toggle = fail_append_once()
+    monkeypatch.setattr(WorkRecordStore, 'append', wrapped_toggle)
     with pytest.raises(OSError, match='Simulated work-record append error'):
         lib.annotate(
             work_id,
-            {'field': 'notes', 'value': 'Note before series toggle.', 'status': 'confirmed', 'evidence': 'Checked.'},
-            project_id=series_proj['id'],
+            {'field': 'notes', 'value': 'Note before project pause.', 'status': 'confirmed', 'evidence': 'Checked.'},
+            project_id=standalone_proj['id'],
         )
-    assert fault_ser['fired'] is True
-    assert pending_file_series.exists()
+    assert fault_toggle['fired'] is True
+    assert pending_file_standalone.exists()
     monkeypatch.setattr(WorkRecordStore, 'append', real_append)
 
-    lib.update_series(series['id'], work_record_enabled=False)
-    assert not pending_file_series.exists()
+    lib.update_project(standalone_proj['id'], work_record_enabled=False)
+    assert not pending_file_standalone.exists()
     assert any(
-        e['details'].get('note') == 'Note before series toggle.'
-        for e in lib.project_work_record(series_proj['id'])['entries']
+        e['details'].get('note') == 'Note before project pause.'
+        for e in lib.project_work_record(standalone_proj['id'])['entries']
     )
     assert lib.verify_work_record(proj['id'])['valid'] is True
     assert lib.verify_work_record(proj2['id'])['valid'] is True
-    assert lib.verify_work_record(series_proj['id'])['valid'] is True
+    assert lib.verify_work_record(standalone_proj['id'])['valid'] is True
 
 
 def test_per_project_pending_isolation_and_fsync_durability(tmp_path, monkeypatch):
@@ -3512,11 +3511,11 @@ def test_durability_barriers_jsonl_corruption_selection_ops_and_replay_edge_case
     assert not work_records.pending_activities_path(lib, proj['id']).exists()
     assert lib.project_work_record(proj['id'])['verification']['entry_count'] == count_before_dir_fault + 1
 
-    # 4a. Same-value Series save never touches child governance, tampered logs, or unreadable child journals.
+    # 4a. Course rename never touches child governance, tampered logs, or unreadable child journals.
     import os as _os
-    series_rename = lib.create_series(title='Original Series Title', work_record_enabled=True)
+    course_rename = lib.create_course(term='Spring 2027', title='Original Course Title')
     child_rename_override = lib.create_project(
-        title='Overridden Child Rename', series_id=series_rename['id'], work_record_enabled=True
+        title='Overridden Child Rename', course_id=course_rename['id'], work_record_enabled=True
     )
     bad_rename_pending = work_records.pending_activities_path(lib, child_rename_override['id'])
     bad_rename_pending.parent.mkdir(parents=True, exist_ok=True)
@@ -3536,31 +3535,29 @@ def test_durability_barriers_jsonl_corruption_selection_ops_and_replay_edge_case
     child_log = lib.state / WORK_RECORDS_DIRNAME / child_rename_override['id'] / 'entries.jsonl'
     tampered_child_log = child_log.read_bytes() + b'{"tampered":true}\n'
     child_log.write_bytes(tampered_child_log)
-    renamed_series = lib.update_series(series_rename['id'], title='Renamed Series Title', work_record_enabled=True)
-    assert renamed_series['title'] == 'Renamed Series Title'
-    # Verify persisted Series title and untouched broken child governance/log/journal from disk.
-    assert lib.series(series_rename['id'])['title'] == 'Renamed Series Title'
+    renamed_course = lib.update_course(course_rename['id'], title='Renamed Course Title')
+    assert renamed_course['title'] == 'Renamed Course Title'
+    # Verify persisted Course title and untouched broken child governance/log/journal from disk.
+    assert lib.course(course_rename['id'])['title'] == 'Renamed Course Title'
     persisted_rename_store = json.loads(store_path.read_text(encoding='utf-8'))
-    assert persisted_rename_store['series'][series_rename['id']]['title'] == 'Renamed Series Title'
+    assert persisted_rename_store['courses'][course_rename['id']]['title'] == 'Renamed Course Title'
     assert persisted_rename_store['projects'][child_rename_override['id']]['work_record_pending_event'] == stuck_governance
     assert child_log.read_bytes() == tampered_child_log
     assert bad_rename_pending.read_text(encoding='utf-8') == '{corrupt\n'
 
-    # 4b. Actual Series toggle uses an independent fixture: flushes inheriting children while leaving
-    #     an overridden child and its corrupt pending activity journal untouched on disk.
-    series_toggle = lib.create_series(title='Toggle Series', work_record_enabled=True)
-    child_toggle_override = lib.create_project(
-        title='Overridden Child Toggle', series_id=series_toggle['id'], work_record_enabled=True
+    # 4b. Toggling one project leaves an unrelated sibling project and its corrupt pending journal untouched on disk.
+    course_toggle = lib.create_course(term='Spring 2027', title='Toggle Course')
+    sibling_corrupt = lib.create_project(
+        title='Corrupt Sibling Toggle', course_id=course_toggle['id'], work_record_enabled=True
     )
-    child_toggle_inherit = lib.create_project(title='Inheriting Child Toggle', series_id=series_toggle['id'])
-    bad_toggle_pending = work_records.pending_activities_path(lib, child_toggle_override['id'])
+    target_toggle = lib.create_project(title='Target Project Toggle', course_id=course_toggle['id'])
+    bad_toggle_pending = work_records.pending_activities_path(lib, sibling_corrupt['id'])
     bad_toggle_pending.parent.mkdir(parents=True, exist_ok=True)
     bad_toggle_pending.write_text('{corrupt\n', encoding='utf-8')
-    toggled_series = lib.update_series(series_toggle['id'], work_record_enabled=False)
-    assert toggled_series['work_record_enabled'] is False
-    assert lib.series(series_toggle['id'])['work_record_enabled'] is False
-    assert lib.project(child_toggle_inherit['id'])['work_record_enabled'] is False
-    assert lib.project(child_toggle_override['id'])['work_record_enabled'] is True
+    toggled_project = lib.update_project(target_toggle['id'], work_record_enabled=False)
+    assert toggled_project['work_record_enabled'] is False
+    assert lib.project(target_toggle['id'])['work_record_enabled'] is False
+    assert lib.project(sibling_corrupt['id'])['work_record_enabled'] is True
     assert bad_toggle_pending.read_text(encoding='utf-8') == '{corrupt\n'
     bad_toggle_pending.unlink()
     bad_rename_pending.unlink()

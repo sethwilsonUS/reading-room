@@ -286,7 +286,7 @@ def run(args):
     if args.command=='assistant':
         from . import assistant_cli
         return assistant_cli.run(lib,args)
-    if args.command in {'course','series','project'}:
+    if args.command in {'course','project'}:
         from . import project_cli
         return project_cli.run(lib,args)
     if args.command=='work-record':

@@ -42,18 +42,16 @@ function renderPage(
 
 afterEach(() => vi.unstubAllGlobals());
 
-describe('Courses, Series, and Projects pages', () => {
+describe('Courses and Projects pages', () => {
   it('mounts polite and assertive live regions upfront, creates a Course, and keeps inputs on error', async () => {
     const emptyPage: UiPage = {
       page: 'projects',
-      title: 'Courses, series, and projects',
+      title: 'Courses and projects',
       nav: 'projects',
       data: {
         courses: [],
-        series: [],
         projects: [],
         active_courses: [],
-        active_series: [],
         show_archived: false,
         message: '',
         error: '',
@@ -139,14 +137,12 @@ describe('Courses, Series, and Projects pages', () => {
     };
     const initial: UiPage = {
       page: 'projects',
-      title: 'Courses, series, and projects',
+      title: 'Courses and projects',
       nav: 'projects',
       data: {
         courses: [course],
-        series: [],
         projects: [],
         active_courses: [course],
-        active_series: [],
         show_archived: false,
         message: '',
         error: '',
@@ -187,16 +183,22 @@ describe('Courses, Series, and Projects pages', () => {
     });
 
     fireEvent.click(screen.getByRole('button', { name: 'Create a project' }));
-    const parentSelect = screen.getByLabelText('Course or Series (optional)');
+    const parentSelect = screen.getByLabelText('Course (optional)');
+    const workRecordCheckbox = screen.getByRole('checkbox', {
+      name: 'Keep a work record for this project?',
+    });
+    expect(workRecordCheckbox).not.toBeChecked();
     fireEvent.change(parentSelect, { target: { value: 'course:course_1' } });
     expect(parentSelect).toHaveValue('course:course_1');
+    expect(workRecordCheckbox).toBeChecked();
 
-    // Archiving the selected course removes it from active_courses; select and submit fall back cleanly.
+    // Archiving the selected course removes it from active_courses; select and checkbox fall back cleanly.
     fireEvent.click(screen.getByRole('button', { name: 'Archive Ethics' }));
     await waitFor(() =>
       expect(screen.getByRole('status')).toHaveTextContent('Archived course “Ethics”.'),
     );
     expect(parentSelect).toHaveValue('standalone');
+    expect(workRecordCheckbox).not.toBeChecked();
 
     fireEvent.change(screen.getByLabelText('Project title'), {
       target: { value: 'Standalone Draft' },
@@ -204,6 +206,7 @@ describe('Courses, Series, and Projects pages', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Create project' }));
     await waitFor(() => expect(requests).toHaveLength(2));
     expect(requests[1].fields.parent).toBe('standalone');
+    expect(requests[1].fields.work_record_enabled).toBe('default');
   });
 
   it('keeps keyboard focus on the submit button via aria-disabled during in-flight and failed detail saves', async () => {
@@ -295,25 +298,149 @@ describe('Courses, Series, and Projects pages', () => {
     expect(screen.getByRole('button', { name: 'Try again' })).toBeInTheDocument();
   });
 
+  it('asks whether to keep a work record on project creation with plain-language explanation and live announcements', async () => {
+    const course = {
+      id: 'course_1',
+      term: 'Spring 2027',
+      title: 'Ethics',
+      ai_policy: '',
+      reading_count: 0,
+      project_count: 0,
+      archived: false,
+    };
+    const initial: UiPage = {
+      page: 'projects',
+      title: 'Courses and projects',
+      nav: 'projects',
+      data: {
+        courses: [course],
+        projects: [],
+        active_courses: [course],
+        show_archived: false,
+        message: '',
+        error: '',
+      },
+    };
+    const { container, requests } = renderPage(
+      <ProjectsIndexPage />,
+      initial,
+      '/projects',
+      (_path, fields) =>
+        Response.json({
+          ...initial,
+          data: {
+            ...initial.data,
+            projects: [
+              {
+                id: 'project_new',
+                title: String(fields.title),
+                parent_type: fields.parent === 'course:course_1' ? 'course' : null,
+                parent_id: fields.parent === 'course:course_1' ? 'course_1' : null,
+                parent_title: fields.parent === 'course:course_1' ? 'Ethics' : '',
+                parent_term: fields.parent === 'course:course_1' ? 'Spring 2027' : '',
+                work_record_enabled:
+                  fields.work_record_enabled === 'true' ||
+                  (fields.parent === 'course:course_1' && fields.work_record_enabled !== 'false'),
+                archived: false,
+              },
+            ],
+            message: `Created project “${String(fields.title)}” (work record ${
+              fields.work_record_enabled === 'true' ? 'on' : 'off'
+            }).`,
+          },
+        }),
+    );
+
+    expect(screen.queryByRole('button', { name: /series/i })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Create a project' }));
+
+    const checkbox = screen.getByRole('checkbox', {
+      name: 'Keep a work record for this project?',
+    });
+    expect(checkbox).not.toBeChecked();
+    const describedById = checkbox.getAttribute('aria-describedby');
+    expect(describedById).toBeTruthy();
+    const hint = describedById ? document.getElementById(describedById) : null;
+    expect(hint?.textContent).toMatch(/dated record of your reading, notes, and AI assistance/i);
+
+    const promptLiveRegion = container.querySelector(
+      '.project-work-record-prompt [aria-live="polite"]',
+    );
+    expect(promptLiveRegion).not.toBeNull();
+
+    // Toggling on updates checkbox state and announces the change politely.
+    fireEvent.click(checkbox);
+    expect(checkbox).toBeChecked();
+    await waitFor(() =>
+      expect(promptLiveRegion).toHaveTextContent('Work record will be kept for this project.'),
+    );
+
+    // Submitting a standalone project with checkbox checked sends explicit 'true'.
+    fireEvent.change(screen.getByLabelText('Project title'), {
+      target: { value: 'Tracked Essay' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Create project' }));
+    await waitFor(() =>
+      expect(screen.getByRole('status')).toHaveTextContent(
+        'Created project “Tracked Essay” (work record on).',
+      ),
+    );
+    expect(requests[0].fields).toMatchObject({
+      title: 'Tracked Essay',
+      parent: 'standalone',
+      work_record_enabled: 'true',
+    });
+
+    // After submit, panel closes cleanly; reopening resets back to standalone default (off).
+    fireEvent.click(screen.getByRole('button', { name: 'Create a project' }));
+    expect(checkbox).not.toBeChecked();
+
+    // Selecting a Course defaults the checkbox ON and announces the course default.
+    fireEvent.change(screen.getByLabelText('Course (optional)'), {
+      target: { value: 'course:course_1' },
+    });
+    expect(checkbox).toBeChecked();
+    await waitFor(() =>
+      expect(promptLiveRegion).toHaveTextContent(
+        'Course project selected. Work record is on by default.',
+      ),
+    );
+
+    // Turning it off explicitly on a Course project sends 'false'.
+    fireEvent.click(checkbox);
+    expect(checkbox).not.toBeChecked();
+    fireEvent.change(screen.getByLabelText('Project title'), {
+      target: { value: 'Paused Course Draft' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Create project' }));
+    await waitFor(() => expect(requests).toHaveLength(2));
+    expect(requests[1].fields).toMatchObject({
+      title: 'Paused Course Draft',
+      parent: 'course:course_1',
+      work_record_enabled: 'false',
+    });
+  });
+
   it('supports inline rename and archiving with announced status and escaped content', async () => {
     const initial: UiPage = {
       page: 'projects',
-      title: 'Courses, series, and projects',
+      title: 'Courses and projects',
       nav: 'projects',
       data: {
         courses: [],
-        series: [
+        projects: [
           {
-            id: 'series_1',
+            id: 'project_1',
             title: 'Study <script>x</script>',
-            description: 'Recurring meetings',
-            project_count: 0,
+            description: 'Formerly in series: Weekly Study',
+            parent_type: null,
+            parent_id: null,
+            parent_title: '',
+            parent_term: '',
             archived: false,
           },
         ],
-        projects: [],
         active_courses: [],
-        active_series: [{ id: 'series_1', title: 'Study <script>x</script>' }],
         show_archived: false,
         message: '',
         error: '',
@@ -329,16 +456,19 @@ describe('Courses, Series, and Projects pages', () => {
             ...initial,
             data: {
               ...initial.data,
-              series: [
+              projects: [
                 {
-                  id: 'series_1',
+                  id: 'project_1',
                   title: String(fields.title),
-                  description: 'Recurring meetings',
-                  project_count: 0,
+                  description: 'Formerly in series: Weekly Study',
+                  parent_type: null,
+                  parent_id: null,
+                  parent_title: '',
+                  parent_term: '',
                   archived: false,
                 },
               ],
-              message: `Renamed series to “${String(fields.title)}”.`,
+              message: `Renamed project to “${String(fields.title)}”.`,
             },
           });
         }
@@ -346,30 +476,30 @@ describe('Courses, Series, and Projects pages', () => {
           ...initial,
           data: {
             ...initial.data,
-            series: [],
-            active_series: [],
-            message: 'Archived series “Weekly Study”.',
+            projects: [],
+            message: 'Archived project “Weekly Study”.',
           },
         });
       },
     );
 
     expect(container.querySelector('script')).toBeNull();
+    expect(screen.getByText('Formerly in series: Weekly Study')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Rename Study <script>x</script>' }));
     const renameInput = screen.getByLabelText('New title for Study <script>x</script>');
     fireEvent.change(renameInput, { target: { value: 'Weekly Study' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save name' }));
     await waitFor(() =>
-      expect(screen.getByRole('status')).toHaveTextContent('Renamed series to “Weekly Study”.'),
+      expect(screen.getByRole('status')).toHaveTextContent('Renamed project to “Weekly Study”.'),
     );
 
     fireEvent.click(screen.getByRole('button', { name: 'Archive Weekly Study' }));
     await waitFor(() =>
-      expect(screen.getByRole('status')).toHaveTextContent('Archived series “Weekly Study”.'),
+      expect(screen.getByRole('status')).toHaveTextContent('Archived project “Weekly Study”.'),
     );
     expect(requests.map((r) => r.path)).toEqual([
-      '/api/ui/series/series_1/update',
-      '/api/ui/series/series_1/archive',
+      '/api/ui/projects/project_1/update',
+      '/api/ui/projects/project_1/archive',
     ]);
   });
 
@@ -483,6 +613,36 @@ describe('Courses, Series, and Projects pages', () => {
       'href',
       '/courses/course_1',
     );
+  });
+
+  it('displays Formerly in series note visibly on a migrated standalone Project page', () => {
+    const migratedPage: UiPage = {
+      page: 'project',
+      title: 'Session One',
+      nav: 'projects',
+      data: {
+        project: {
+          id: 'project_2',
+          title: 'Session One',
+          description: 'Original outline.\n\nFormerly in series: Evening Study',
+          parent_type: null,
+          parent_id: null,
+          parent_title: '',
+          parent_term: '',
+          course_ai_policy: '',
+          ai_policy: '',
+          archived: false,
+        },
+        usage_entries: [],
+        pre_submission_report: null,
+        produced_fingerprint: null,
+        fingerprint_verification: null,
+        message: '',
+        error: '',
+      },
+    };
+    renderPage(<ProjectDetailPage />, migratedPage, '/projects/project_2');
+    expect(screen.getByText('Formerly in series: Evening Study')).toBeInTheDocument();
   });
 
   it('renders Project identity in ResearchForm and displays both Project-linked and legacy History entries', () => {

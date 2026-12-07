@@ -40,7 +40,6 @@ library focus list --json
 library focus show FOCUS_ID --json
 library course list --json
 library course show COURSE_ID --with-holdings --json
-library series list --json
 library project list --json
 library project ai-policy PROJECT_ID --json
 library work-record show PROJECT_ID --json
@@ -173,8 +172,7 @@ library agent context --project "$LIBRARY_PROJECT" --agent-name "$LIBRARY_AGENT_
   mutations and attestations with `code: "policy_refused"`
   (`rule: "author_only_governance"`, `override_allowed: false`):
   `agent policy configure`, all `course` mutations (everything except `list` and
-  `show`), all `series` mutations (everything except `list` and `show`), all
-  `project` mutations (everything except `list`, `show`, and `ai-policy`),
+  `show`), all `project` mutations (everything except `list`, `show`, and `ai-policy`),
   `work-record` author-only mutations and export (`enable`, `disable`, `default`,
   `mark-read`, `verify-quotation`, `confirm-note`, `edit-note`, `dismiss-note`,
   `attach-evidence`, `unlink-evidence`, `add-manual`, `add-entry`,
@@ -441,9 +439,9 @@ library usage record --project PROJECT_ID --agent-name HOST_NAME --event '{"kind
 library usage record --project PROJECT_ID --agent-name HOST_NAME --event '{"kind":"inspected","target_scope":"unit","target_id":"UNIT_ID","evidence":"/absolute/path/to/research-note.md"}' --json
 ```
 
-## Courses, Series, and Projects
+## Courses and Projects
 
-Courses, Series, and Projects live in the library's private `.library` state. A Course holds a term, title, pasted syllabus Project AI policy text, optional machine-readable AI policy restrictions, and a required/recommended reading list (expectations, not holdings evidence). A Series holds recurring work without a syllabus. A Project is a single piece of work—optionally inside a Course or Series—that research-use events reference by stable `project_id`. Course-to-Project AI policy inheritance is strictly narrowing (boolean OR; numeric `min()`), and a source's `local_only` AI processing permission always takes precedence over Project AI policy and author overrides.
+Courses and Projects live in the library's private `.library` state. A Course holds a term, title, pasted syllabus Project AI policy text, optional machine-readable AI policy restrictions, and a required/recommended reading list (expectations, not holdings evidence). A Project is a single piece of work—either inside a Course or standing alone—that research-use events reference by stable `project_id`. Course-to-Project AI policy inheritance is strictly narrowing (boolean OR; numeric `min()`), and a source's `local_only` AI processing permission always takes precedence over Project AI policy and author overrides.
 
 Supported `--ai-restrictions` / `--ai-restrictions-file` keys are boolean flags (`forbid_all_ai`, `forbid_search`, `forbid_semantic_search`, `forbid_reading`, `forbid_contents`, `forbid_citation_drafting`, `forbid_record_use`, `require_local_only`) and numeric caps (`max_excerpt_chars` 100–4000, `max_excerpt_blocks` 1–10).
 
@@ -456,9 +454,6 @@ library course reading-add COURSE_ID --title 'Moral Foundations' --author 'A. Sc
 library course reading-update COURSE_ID --reading-id READING_ID --requirement recommended --json
 library course reading-remove COURSE_ID --reading-id READING_ID --json
 library course archive COURSE_ID --json
-library series create --title 'Weekly Study' --json
-library series rename SERIES_ID --title 'Sunday Study' --json
-library series archive SERIES_ID --json
 library course create --term 'Spring 2027' --title 'Moral Theology' --retain-until 2027-06-30 --json
 library course update COURSE_ID --clear-retain-until --json
 library project create --title 'Midterm Essay' --course COURSE_ID --json
@@ -471,11 +466,11 @@ library project rename PROJECT_ID --title 'Final Ethics Essay' --json
 library project archive PROJECT_ID --json
 ```
 
-`course show COURSE_ID --with-holdings --json` compares the Course's reading list against current local holdings strictly read-only by normalized ISBN or title+author and reports matched work formats, printed-page presence (`has_printed_pages`), `bookshare_id`, and `ai_processing_permission`—with zero re-acquisition queue or DASS exporter. All `course`, `series`, and `project` mutations (`create`, `rename`, `update` including `--retain-until`/`--clear-retain-until`, `archive`, `unarchive`, `reading-*`, `override-add`, and `override-revoke`) are author-only and fail closed with `code: "policy_refused"` when `LIBRARY_AGENT_NAME` is set. `course list|show`, `series list|show`, `project list|show`, and `project ai-policy` remain readable in agent mode (`project show` bounds embedded usage and work-record excerpts).
+`course show COURSE_ID --with-holdings --json` compares the Course's reading list against current local holdings strictly read-only by normalized ISBN or title+author and reports matched work formats, printed-page presence (`has_printed_pages`), `bookshare_id`, and `ai_processing_permission`—with zero re-acquisition queue or DASS exporter. All `course` and `project` mutations (`create`, `rename`, `update` including `--retain-until`/`--clear-retain-until`, `archive`, `unarchive`, `reading-*`, `override-add`, and `override-revoke`) are author-only and fail closed with `code: "policy_refused"` when `LIBRARY_AGENT_NAME` is set. `course list|show`, `project list|show`, and `project ai-policy` remain readable in agent mode (`project show` bounds embedded usage and work-record excerpts).
 
 ## Project work records
 
-Project work records live under private `.library/work-records/` state, are on by default for Course projects, and can be enabled for any Project or Series (`--work-record` / `--no-work-record` on `series` and `project`, or author-only `work-record enable|disable|default`). Entries are append-only, SHA-256 hash-chained, and never deleted automatically. Projects without the record enabled record nothing and create no work-record files. Courses and Projects accept an optional `--retain-until YYYY-MM-DD` retention end date (clearable with `--clear-retain-until`).
+Project work records live under private `.library/work-records/` state, are on by default for Course projects, and are optional (off by default, prompted interactively) for standalone Projects (`--work-record` / `--no-work-record` on `project`, or author-only `work-record enable|disable|default`). Entries are append-only, SHA-256 hash-chained, and never deleted automatically. Projects without the record enabled record nothing and create no work-record files. Courses and Projects accept an optional `--retain-until YYYY-MM-DD` retention end date (clearable with `--clear-retain-until`).
 
 Author reading is never inferred from passive `read`, `read-unit`, `cite`, or page views: use explicit `work-record mark-read` scoped strictly to one `--unit` or `--passage` (never a whole book). Passing `--project PROJECT_ID` (without an agent name) to `create-selection`, `annotate`, `correction apply`, `usage record`, or a verified `cite` / `cite-unit` / `cite-selection --locator '{"verified":true,...}'` routes through the same shared recording function and records an author-attributed entry when the project's work record is enabled. `work-record add-note` records `reading`, `drafting`, `research`, or `discussion` Work notes: direct author calls attribute `attested by author`, whereas Agent CLI calls (`--agent-name` / `LIBRARY_AGENT_NAME`) record `recorded by agent, pending author confirmation` under `ai_assistance` until the author confirms, edits, or dismisses the note. In Agent CLI mode (`--project` / `LIBRARY_PROJECT` with `--agent-name` / `LIBRARY_AGENT_NAME`), library commands (`search`, `read`, `contents`, `read-unit`, `cite`, `cite-unit`, `cite-selection`, `create-selection`, `selection`, `selection resolve`, `annotate`, `usage record`, and `work-record add-note`) automatically log attributed `ai_assistance` entries (and checkpoint `agent_policy_refusal` entries) whenever the project's work record is enabled; policy-checked inspection commands (`status`, `books`, `browse`, `book`, `project show`, `work-record show`, `work-record list-conversations`, `work-record list-evidence`, `usage list`, and `correction show|preview|set|evidence`) enforce policy and excerpt bounds without appending allowed timeline entries.
 
@@ -532,7 +527,7 @@ library usage migrate-apply --plan PLAN_PATH --confirm --json
 library usage migrate-rollback --json
 ```
 
-Prefer stable `project_id` references (via `--project PROJECT_ID` or `"project_id"` inside `--event`) for new research-use events rather than free-text `project` labels. Legacy free-text labels remain readable until migrated. To migrate historical free-text labels into Series and Projects, start with `library usage migrate-propose` (optionally `--rules RULES.json`, `--out NAME.json`, or `--include-unassigned`), which writes a private review plan and Markdown summary inside `.library/usage-migrations/` without modifying library state. Nothing changes until the user reviews the plan and explicitly confirms `library usage migrate-apply --plan PLAN_PATH --confirm` (optionally `--confirmed-by` and `--note`). Every event maps to a verified `project_id` or is explicitly marked `unassigned`, original legacy labels are preserved alongside, re-running apply with the same confirmed plan is a no-op, and `library usage migrate-rollback` (optionally `--backup BACKUP_ID` or `--force`) restores the verified pre-migration snapshot. All five usage migration commands (`migrate-status`, `migrate-propose`, `migrate-validate`, `migrate-apply`, `migrate-rollback`) are author-only and fail closed with `code: "policy_refused"` when `LIBRARY_AGENT_NAME` (or `--agent-name`) is set. Only record events that actually occurred. Prefer stable source IDs and exact
+Prefer stable `project_id` references (via `--project PROJECT_ID` or `"project_id"` inside `--event`) for new research-use events rather than free-text `project` labels. Legacy free-text labels remain readable until migrated. To migrate historical free-text labels into Projects, start with `library usage migrate-propose` (optionally `--rules RULES.json`, `--out NAME.json`, or `--include-unassigned`), which writes a private review plan and Markdown summary inside `.library/usage-migrations/` without modifying library state. Nothing changes until the user reviews the plan and explicitly confirms `library usage migrate-apply --plan PLAN_PATH --confirm` (optionally `--confirmed-by` and `--note`). Every event maps to a verified `project_id` or is explicitly marked `unassigned`, original legacy labels are preserved alongside, re-running apply with the same confirmed plan is a no-op, and `library usage migrate-rollback` (optionally `--backup BACKUP_ID` or `--force`) restores the verified pre-migration snapshot. All five usage migration commands (`migrate-status`, `migrate-propose`, `migrate-validate`, `migrate-apply`, `migrate-rollback`) are author-only and fail closed with `code: "policy_refused"` when `LIBRARY_AGENT_NAME` (or `--agent-name`) is set. Only record events that actually occurred. Prefer stable source IDs and exact
 evidence links. Historical imports use `library usage import PATH --json` with
 the supported lesson or supplement source, preserving ambiguous matches and
 deduplicating repeated imports. Do not import entire personal-writing text

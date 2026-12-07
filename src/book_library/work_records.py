@@ -36,14 +36,16 @@ from .projects import (
     _build_project_record_locked,
     _clean_id,
     _decorate_project,
+    _migrate_series_store_in_memory,
     _require_project,
     _save_store,
+    _store_has_legacy_series,
     get_project,
     list_projects,
     load_store,
 )
 from . import storage as _storage
-from .storage import jsonl, stable, uid, writer
+from .storage import jsonl, now, stable, uid, writer
 from .work_record import (
     Actor,
     ExportContext,
@@ -130,8 +132,6 @@ def _parent_label(project: dict[str, Any]) -> str:
     parent_term = str(project.get('parent_term') or '').strip()
     if parent_type == 'course':
         return f'Course: {parent_title} ({parent_term})' if parent_term else f'Course: {parent_title}'
-    if parent_type == 'series':
-        return f'Series: {parent_title}'
     return 'Standalone project'
 
 
@@ -1409,7 +1409,6 @@ def create_project_with_work_record(
     *,
     title: str,
     course_id: str | None = None,
-    series_id: str | None = None,
     description: str = '',
     ai_policy: str = '',
     ai_policy_restrictions: dict[str, Any] | None = None,
@@ -1422,11 +1421,12 @@ def create_project_with_work_record(
     wr_store = work_record_store(lib)
     with _work_records_writer(lib):
         store = load_store(lib)
+        if _store_has_legacy_series(store):
+            _migrate_series_store_in_memory(store, stamp=now())
         record, decorated = _build_project_record_locked(
             store,
             title=title,
             course_id=course_id,
-            series_id=series_id,
             description=description,
             ai_policy=ai_policy,
             ai_policy_restrictions=ai_policy_restrictions,
@@ -1460,7 +1460,6 @@ def _toggle_and_update_project_locked(
     ai_policy: Any = _UNSET,
     ai_policy_restrictions: Any = _UNSET,
     course_id: Any = _UNSET,
-    series_id: Any = _UNSET,
     enabled: Any = _UNSET,
     include_assistive_technology_disclosure: Any = _UNSET,
     retain_until: Any = _UNSET,
@@ -1482,6 +1481,8 @@ def _toggle_and_update_project_locked(
         if project.get('work_record_pending_delete') or project.get('work_record_pending_event'):
             _flush_pending_governance_locked(lib, store, project, wr_store)
         _flush_pending_activities_locked(lib, wr_store, project_id=cleaned_id)
+        if _store_has_legacy_series(store):
+            _migrate_series_store_in_memory(store, stamp=now())
 
         before_decorated = _decorate_project(store, project)
         effective_before = bool(before_decorated['work_record_enabled'])
@@ -1496,7 +1497,6 @@ def _toggle_and_update_project_locked(
             ai_policy=ai_policy,
             ai_policy_restrictions=ai_policy_restrictions,
             course_id=course_id,
-            series_id=series_id,
             work_record_enabled=enabled,
             include_assistive_technology_disclosure=include_assistive_technology_disclosure,
             retain_until=retain_until,
@@ -1534,9 +1534,8 @@ def _toggle_and_update_project_locked(
             target_updates['ai_policy'] = candidate_project['ai_policy']
         if ai_policy_restrictions is not _UNSET:
             target_updates['ai_policy_restrictions'] = candidate_project['ai_policy_restrictions']
-        if course_id is not _UNSET or series_id is not _UNSET:
+        if course_id is not _UNSET:
             target_updates['course_id'] = candidate_project['course_id']
-            target_updates['series_id'] = candidate_project['series_id']
         if enabled is not _UNSET:
             target_updates['work_record_enabled'] = candidate_project['work_record_enabled']
         if include_assistive_technology_disclosure is not _UNSET:
@@ -1758,7 +1757,6 @@ def update_project_with_work_record(
     ai_policy: Any = _UNSET,
     ai_policy_restrictions: Any = _UNSET,
     course_id: Any = _UNSET,
-    series_id: Any = _UNSET,
     work_record_enabled: Any = _UNSET,
     include_assistive_technology_disclosure: Any = _UNSET,
     retain_until: Any = _UNSET,
@@ -1773,7 +1771,6 @@ def update_project_with_work_record(
         ai_policy=ai_policy,
         ai_policy_restrictions=ai_policy_restrictions,
         course_id=course_id,
-        series_id=series_id,
         enabled=work_record_enabled,
         include_assistive_technology_disclosure=include_assistive_technology_disclosure,
         retain_until=retain_until,

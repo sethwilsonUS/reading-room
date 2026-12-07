@@ -39,16 +39,13 @@ def _csrf_headers(client: TestClient) -> dict[str, str]:
     }
 
 
-def test_default_enablement_for_courses_series_and_standalone_projects(tmp_path):
+def test_default_enablement_for_courses_and_standalone_projects(tmp_path):
     lib = Library(tmp_path / 'books')
     course = lib.create_course(term='Spring 2027', title='Moral Theology', ai_policy='Keep work records.')
-    series_off = lib.create_series(title='Reading Group')
-    series_on = lib.create_series(title='Published Essays', work_record_enabled=True)
 
     course_project = lib.create_project(title='Midterm Paper', course_id=course['id'])
     standalone = lib.create_project(title='Personal Reflection')
-    series_project_off = lib.create_project(title='Session 1', series_id=series_off['id'])
-    series_project_on = lib.create_project(title='Essay 1', series_id=series_on['id'])
+    standalone_on = lib.create_project(title='Published Essay', work_record_enabled=True)
 
     # Course project is ON by default and initialized with a valid genesis entry.
     assert course_project['work_record_enabled'] is True
@@ -70,17 +67,12 @@ def test_default_enablement_for_courses_series_and_standalone_projects(tmp_path)
             description='Should be blocked while disabled.',
         )
 
-    # Series with work_record_enabled=False leaves projects OFF; turning Series ON enables them.
-    assert series_project_off['work_record_enabled'] is False
-    assert series_project_on['work_record_enabled'] is True
-    assert series_project_on['work_record_source'] == 'series_default'
+    # Standalone project explicitly opting in starts ON with a valid genesis entry.
+    assert standalone_on['work_record_enabled'] is True
+    assert standalone_on['work_record_source'] == 'project'
+    assert lib.project_work_record(standalone_on['id'])['verification']['entry_count'] == 1
 
-    lib.update_series(series_off['id'], work_record_enabled=True)
-    refreshed = lib.project(series_project_off['id'])
-    assert refreshed['work_record_enabled'] is True
-    assert refreshed['work_record_source'] == 'series_default'
-
-    # Explicit per-project toggle overrides Series default, and pausing retains entries.
+    # Explicit per-project toggle works on standalone projects, and pausing retains entries.
     lib.set_project_work_record(standalone['id'], enabled=True)
     lib.add_manual_ai_entry(
         standalone['id'],
@@ -254,8 +246,7 @@ def test_cli_work_record_lifecycle_verify_exit_codes_and_exports(tmp_path, monke
 
 def test_web_work_record_routes_csrf_export_and_tamper_response(tmp_path):
     lib = Library(tmp_path / 'books')
-    series = lib.create_series(title='Community Study')
-    project = lib.create_project(title='Lesson 1', series_id=series['id'])
+    project = lib.create_project(title='Lesson 1')
     app = create_app(lib, enable_intake_worker=False)
 
     with TestClient(app, base_url='http://localhost') as client:
@@ -285,21 +276,21 @@ def test_web_work_record_routes_csrf_export_and_tamper_response(tmp_path):
             )
             assert bad_origin.status_code == 403, f'Cross-origin should return 403 on {path}'
 
-        # Series update enables work record by default for its projects.
-        upd = client.post(
-            f'/api/ui/series/{series["id"]}/update',
+        # Enabling the project work record turns recording on explicitly.
+        toggle = client.post(
+            f'/api/ui/projects/{project["id"]}/work-record/toggle',
             headers=headers,
-            json={'fields': {'title': 'Community Study', 'work_record_enabled': 'true', 'return_to': 'detail'}},
+            json={'fields': {'enabled': 'true'}},
         )
-        assert upd.status_code == 200
-        assert upd.json()['data']['series']['work_record_enabled'] is True
+        assert toggle.status_code == 200
+        assert toggle.json()['data']['work_record']['enabled'] is True
 
-        # Project page data reflects Series default ON.
+        # Project page data reflects explicit Project work record ON.
         page_resp = client.get(f'/api/ui/projects/{project["id"]}')
         assert page_resp.status_code == 200
         page_data = page_resp.json()['data']
         assert page_data['work_record']['enabled'] is True
-        assert page_data['work_record']['source'] == 'series_default'
+        assert page_data['work_record']['source'] == 'project'
 
         # Add a Manual AI entry over the protected UI action endpoint.
         add_resp = client.post(
@@ -440,13 +431,7 @@ def test_update_project_routes_work_record_toggle_and_preserves_quiet_metadata_u
     assert renamed['title'] == 'Renamed Essay'
     assert lib.project_work_record(project['id'])['verification']['entry_count'] == 0
 
-    # Parent change that does NOT alter effective recording state (standalone OFF -> Series OFF) emits ZERO events.
-    series_off = lib.create_series(title='Quiet Reading Group', work_record_enabled=False)
-    moved_off = lib.update_project(project['id'], series_id=series_off['id'])
-    assert moved_off['work_record_enabled'] is False
-    assert lib.project_work_record(project['id'])['verification']['entry_count'] == 0
-
-    # Parent change that flips effective recording state (Series OFF -> Course ON) appends work_record_enabled atomically.
+    # Parent change that flips effective recording state (standalone OFF -> Course ON) appends work_record_enabled atomically.
     course = lib.create_course(term='Spring 2027', title='Ethics Seminar')
     moved_to_course = lib.update_project(project['id'], course_id=course['id'])
     assert moved_to_course['work_record_enabled'] is True
@@ -454,6 +439,12 @@ def test_update_project_routes_work_record_toggle_and_preserves_quiet_metadata_u
     wr_course = lib.project_work_record(project['id'])
     assert wr_course['verification']['valid'] is True
     assert [e['entry_type'] for e in wr_course['entries']] == ['work_record_enabled']
+
+    # Parent change that keeps effective recording state unchanged (Course ON -> another Course ON) emits ZERO extra events.
+    course_two = lib.create_course(term='Spring 2027', title='Church History')
+    moved_course_two = lib.update_project(project['id'], course_id=course_two['id'])
+    assert moved_course_two['work_record_enabled'] is True
+    assert lib.project_work_record(project['id'])['verification']['entry_count'] == 1
 
     # Parent change back to standalone (Course ON -> standalone OFF) appends work_record_disabled atomically.
     moved_standalone = lib.update_project(project['id'], course_id=None)
@@ -723,14 +714,14 @@ def test_toggle_governance_recovery_across_append_and_post_append_failures(tmp_p
     ]
 
 
-def test_metadata_archive_and_series_updates_flush_pending_governance_and_isolate_snapshot_value_errors(
+def test_metadata_and_archive_updates_flush_pending_governance_and_isolate_snapshot_value_errors(
     tmp_path,
     monkeypatch,
 ):
-    """Metadata-only updates, archive, and update_series flush pending governance; snapshot ValueError is isolated."""
+    """Metadata-only updates and archive flush pending governance; snapshot ValueError is isolated."""
     lib = Library(tmp_path / 'books')
-    series = lib.create_series(title='Study Series', work_record_enabled=True)
-    proj = lib.create_project(title='Series Paper', series_id=series['id'])
+    course = lib.create_course(term='Spring 2027', title='Study Seminar')
+    proj = lib.create_project(title='Seminar Paper', course_id=course['id'])
     pid = proj['id']
     real_append = WorkRecordStore.append
 
@@ -748,17 +739,17 @@ def test_metadata_archive_and_series_updates_flush_pending_governance_and_isolat
         lib.set_project_work_record(pid, enabled=False)
     assert lib.project(pid)['work_record_enabled'] is True
 
-    renamed = lib.update_project(pid, title='Renamed Series Paper')
-    assert renamed['title'] == 'Renamed Series Paper'
+    renamed = lib.update_project(pid, title='Renamed Seminar Paper')
+    assert renamed['title'] == 'Renamed Seminar Paper'
     assert renamed['work_record_enabled'] is False
     assert [e['entry_type'] for e in lib.project_work_record(pid)['entries']] == [
         'work_record_enabled',
         'work_record_disabled',
     ]
 
-    # 2. Stage a failed re-enable, then call update_series(work_record_enabled=False):
-    #    - If recovery fails, update_series rejects WITHOUT changing Series default.
-    #    - Once recovery succeeds, child pending event flushes before Series default saves.
+    # 2. Stage a failed re-enable, then call update_project(description=...):
+    #    - If recovery fails, update_project rejects WITHOUT saving the description.
+    #    - Once recovery succeeds, pending event flushes before the description saves.
     def always_fail_append(self, *args, **kwargs):
         raise OSError('Persistent disk error')
 
@@ -766,13 +757,13 @@ def test_metadata_archive_and_series_updates_flush_pending_governance_and_isolat
     with pytest.raises(OSError, match='Persistent disk error'):
         lib.set_project_work_record(pid, enabled=True)
     with pytest.raises(OSError, match='Persistent disk error'):
-        lib.update_series(series['id'], work_record_enabled=False)
-    assert lib.series(series['id'])['work_record_enabled'] is True
+        lib.update_project(pid, description='Updated after recovery')
+    assert lib.project(pid)['description'] == ''
 
     monkeypatch.setattr(WorkRecordStore, 'append', real_append)
-    updated_series = lib.update_series(series['id'], work_record_enabled=False)
-    assert updated_series['work_record_enabled'] is False
-    assert lib.project(pid)['work_record_enabled'] is True
+    updated_proj = lib.update_project(pid, description='Updated after recovery')
+    assert updated_proj['description'] == 'Updated after recovery'
+    assert updated_proj['work_record_enabled'] is True
     assert [e['entry_type'] for e in lib.project_work_record(pid)['entries']] == [
         'work_record_enabled',
         'work_record_disabled',

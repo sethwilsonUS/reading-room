@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
 
-test('courses, series, projects lifecycle, reading list, project-linked usage, and accessibility', async ({
+test('courses and projects lifecycle, work-record prompt, reading list, project-linked usage, and accessibility', async ({
   page,
   request,
 }) => {
@@ -12,7 +12,16 @@ test('courses, series, projects lifecycle, reading list, project-linked usage, a
   // Navigate to Courses & projects via the primary navigation.
   await page.goto('/');
   await page.getByRole('link', { name: 'Courses & projects', exact: true }).click();
-  await expect(page.getByRole('heading', { name: 'Courses, series, and projects.' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Courses and projects.' })).toBeVisible();
+  await expect(page.getByRole('button', { name: /series/i })).toHaveCount(0);
+
+  // Removed Series routes return 404 on API and NotFound on page navigation.
+  const seriesApiResp = await request.get('/api/series');
+  expect(seriesApiResp.status()).toBe(404);
+  await page.goto('/series/series_1');
+  await expect(page.locator('main')).toContainText(/not found|could not find|doesn’t exist/i);
+  await page.goto('/projects');
+  await expect(page.getByRole('heading', { name: 'Courses and projects.' })).toBeVisible();
 
   // Keyboard-operable Course creation with syllabus AI policy and announced result.
   const createCourseToggle = page.getByRole('button', { name: 'Create a course', exact: true });
@@ -65,17 +74,62 @@ test('courses, series, projects lifecycle, reading list, project-linked usage, a
     ).toEqual([]);
   }
 
-  // Return to index, create a Series, inline-rename it, and check archive/restore.
+  // Return to index, create a standalone Project using the keyboard-operable work-record prompt,
+  // inline-rename it, and check archive/restore.
   await page.getByRole('link', { name: 'Courses & projects', exact: true }).click();
-  await page.getByRole('button', { name: 'Create a series', exact: true }).click();
-  await page.getByLabel('Series title', { exact: true }).fill('Weekly Study');
-  await page.getByRole('button', { name: 'Create series', exact: true }).click();
-  await expect(page.getByRole('status').first()).toContainText('Created series “Weekly Study”.');
+  await page.getByRole('button', { name: 'Create a project', exact: true }).click();
+  const workRecordCheckbox = page.getByRole('checkbox', {
+    name: 'Keep a work record for this project?',
+    exact: true,
+  });
+  await expect(workRecordCheckbox).not.toBeChecked();
+  const describedBy = await workRecordCheckbox.getAttribute('aria-describedby');
+  expect(describedBy).toBeTruthy();
+  await expect(page.locator(`#${describedBy}`)).toContainText(
+    /dated record of your reading, notes, and AI assistance/i,
+  );
+
+  // Keyboard focus & Space toggle work with visible focus ring and announced live status.
+  await page.getByLabel('Project title', { exact: true }).fill('Weekly Study');
+  await page.getByLabel('Course (optional)', { exact: true }).focus();
+  await page.keyboard.press('Tab');
+  await expect(workRecordCheckbox).toBeFocused();
+  const focusOutline = await workRecordCheckbox.evaluate((el) => {
+    const cs = window.getComputedStyle(el);
+    return { style: cs.outlineStyle, width: cs.outlineWidth };
+  });
+  expect(focusOutline.style).not.toBe('none');
+  expect(focusOutline.width).not.toBe('0px');
+  await page.keyboard.press('Space');
+  await expect(workRecordCheckbox).toBeChecked();
+  await expect(page.locator('.project-work-record-prompt [aria-live="polite"]')).toContainText(
+    'Work record will be kept for this project.',
+  );
+
+  // Verify 200% zoom reflow while the create-project panel and work-record prompt are open.
+  await page.setViewportSize({ width: 320, height: 800 });
+  await page.evaluate(() => {
+    document.documentElement.style.fontSize = '200%';
+  });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(
+    true,
+  );
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.evaluate(() => {
+    document.documentElement.style.fontSize = '';
+  });
+
+  await page.getByRole('button', { name: 'Create project', exact: true }).click();
+  await expect(page.getByRole('status').first()).toContainText(
+    'Created project “Weekly Study” (work record on).',
+  );
 
   await page.getByRole('button', { name: 'Rename Weekly Study', exact: true }).click();
   await page.getByLabel('New title for Weekly Study', { exact: true }).fill('Sunday Study');
   await page.getByRole('button', { name: 'Save name', exact: true }).click();
-  await expect(page.getByRole('status').first()).toContainText('Renamed series to “Sunday Study”.');
+  await expect(page.getByRole('status').first()).toContainText(
+    'Renamed project to “Sunday Study”.',
+  );
 
   // Record research use referencing the Project identity.
   await page.goto(`/read/${state.hit.id}`);
@@ -115,16 +169,16 @@ test('courses, series, projects lifecycle, reading list, project-linked usage, a
   await page.getByRole('link', { name: 'History', exact: true }).click();
   await expect(page.locator('main')).toContainText('Final Ethics Essay');
 
-  // Archive and restore the Series from the index page.
+  // Archive and restore the standalone Project from the index page.
   await page.getByRole('link', { name: 'Courses & projects', exact: true }).click();
   await page.getByRole('button', { name: 'Archive Sunday Study', exact: true }).click();
-  await expect(page.getByRole('status').first()).toContainText('Archived series “Sunday Study”.');
+  await expect(page.getByRole('status').first()).toContainText('Archived project “Sunday Study”.');
   await expect(page.getByRole('link', { name: 'Sunday Study', exact: true })).toHaveCount(0);
   await page.getByRole('link', { name: 'Show archived items', exact: true }).click();
   await expect(page.getByRole('link', { name: 'Sunday Study', exact: true })).toBeVisible();
   const restoreButton = page.getByRole('button', { name: 'Restore Sunday Study', exact: true });
   await restoreButton.click();
-  await expect(page.getByRole('status').first()).toContainText('Restored series “Sunday Study”.');
+  await expect(page.getByRole('status').first()).toContainText('Restored project “Sunday Study”.');
   await expect(
     page.getByRole('button', { name: 'Archive Sunday Study', exact: true }),
   ).toBeFocused();

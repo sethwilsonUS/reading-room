@@ -1,4 +1,4 @@
-"""Reviewable, reversible migration of legacy research-use labels into Series and Projects.
+"""Reviewable, reversible migration of legacy research-use labels into Courses and Projects.
 
 Workflow:
 1. `propose_usage_migration` scans `usage.jsonl` (read-only on `usage.jsonl` and
@@ -10,10 +10,10 @@ Workflow:
    modifying any library state.
 3. `apply_usage_migration(..., confirm=True)` validates the reviewed plan strictly,
    records an automatic verified backup snapshot of `usage.jsonl` and `projects.json`,
-   creates or reuses target Series and Projects, attaches verified `project_id` links
-   (or explicit `unassigned` status) while preserving all original legacy labels and
-   fields untouched, and records a durable confirmation receipt in `history.jsonl`.
-   Re-applying the same confirmed plan is a clean no-op.
+   creates or reuses target Projects (mapping any legacy `series` parent to `standalone`),
+   attaches verified `project_id` links (or explicit `unassigned` status) while preserving
+   all original legacy labels and fields untouched, and records a durable confirmation
+   receipt in `history.jsonl`. Re-applying the same confirmed plan is a clean no-op.
 4. `rollback_usage_migration` verifies backup integrity and atomically restores the
    pre-migration `usage.jsonl` and `projects.json` snapshots.
 """
@@ -45,6 +45,8 @@ from .projects import (
     _clean_id,
     _clean_line,
     _empty_store as _empty_projects_store,
+    _migrate_series_store_in_memory,
+    _store_has_legacy_series,
     validate_store_data as validate_projects_store_data,
 )
 from .storage import now, uid, writer
@@ -78,7 +80,8 @@ MAX_ALTERNATE_LABELS = 10
 
 VALID_PLAN_STATUSES = frozenset({'proposed', 'confirmed'})
 VALID_MAPPING_ACTIONS = frozenset({'map', 'unassigned'})
-VALID_PARENT_TYPES = frozenset({'series', 'course', 'standalone'})
+VALID_PARENT_TYPES = frozenset({'course', 'standalone'})
+LEGACY_PARENT_TYPES = frozenset({'series'})
 VALID_CONFIDENCES = frozenset({'high', 'proposed', 'needs_review'})
 
 ALLOWED_PLAN_KEYS = frozenset({
@@ -1253,7 +1256,7 @@ def _parse_single_label(label: str, *, rules: dict[str, Any]) -> dict[str, Any]:
             'shape': 'ambiguous',
             'raw_title': _sanitize_for_title(sanitized)[0],
             'needs_review': True,
-            'review_note': 'URL-shaped label requires manual review to assign a Series/Project or leave unassigned.',
+            'review_note': 'URL-shaped label requires manual review to assign a Project or leave unassigned.',
         }
 
     if _looks_like_path(sanitized):
@@ -1330,7 +1333,7 @@ def _parse_single_label(label: str, *, rules: dict[str, Any]) -> dict[str, Any]:
             'shape': 'date_only',
             'date': date_iso,
             'needs_review': True,
-            'review_note': 'Label contains only a date without a series or project name.',
+            'review_note': 'Label contains only a date without a project name.',
         }
 
     note_parts = []
@@ -1386,20 +1389,12 @@ def _resolve_existing_candidate(
     )
 
 
-def _choose_series_title(
+def _choose_stem_title(
     stem: str,
     surface_forms: list[str],
     *,
     rules: dict[str, Any],
-    existing_series_by_slug: dict[str, list[dict[str, Any]]],
 ) -> str:
-    existing_candidates = existing_series_by_slug.get(stem, [])
-    if len(existing_candidates) == 1:
-        return existing_candidates[0]['title']
-    if len(existing_candidates) > 1:
-        resolved, _ = _resolve_existing_candidate(existing_candidates, surface_forms, entity_label='Series')
-        if resolved is not None:
-            return resolved['title']
     canonical_aliases = rules.get('canonical_alias_titles', {})
     if stem in canonical_aliases:
         return canonical_aliases[stem]
@@ -1418,7 +1413,7 @@ def _choose_series_title(
 
 
 def _match_prefix_stem(raw_slug: str, established_stems: list[str]) -> tuple[str, str] | None:
-    """Match the longest established series stem on a hyphen boundary (`stem-rest`)."""
+    """Match the longest established label stem on a hyphen boundary (`stem-rest`)."""
     for stem in established_stems:
         if raw_slug == stem:
             return stem, ''
@@ -1435,19 +1430,7 @@ def _build_proposed_mappings(
     store: dict[str, Any],
     rules: dict[str, Any],
 ) -> list[dict[str, Any]]:
-    # Lookup tables for existing active (and archived for notes) entities in projects.json.
-    active_series_by_slug: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    archived_series_by_slug: dict[str, dict[str, Any]] = {}
-    for item in sorted(store['series'].values(), key=lambda rec: str(rec.get('id', ''))):
-        slug = _slugify(item.get('title', ''))
-        if not slug:
-            continue
-        if item.get('archived'):
-            archived_series_by_slug.setdefault(slug, item)
-        else:
-            active_series_by_slug[slug].append(item)
-
-    active_projects_by_key: dict[tuple[str, str | None, str], list[dict[str, Any]]] = defaultdict(list)
+    # Lookup tables for existing active (and archived for notes) Projects in projects.json.
     active_standalone_by_slug: dict[str, list[dict[str, Any]]] = defaultdict(list)
     archived_projects_by_slug: dict[str, dict[str, Any]] = {}
     for item in sorted(store['projects'].values(), key=lambda rec: str(rec.get('id', ''))):
@@ -1457,12 +1440,7 @@ def _build_proposed_mappings(
         if item.get('archived'):
             archived_projects_by_slug.setdefault(slug, item)
             continue
-        if item.get('course_id'):
-            active_projects_by_key[('course', item['course_id'], slug)].append(item)
-        elif item.get('series_id'):
-            active_projects_by_key[('series', item['series_id'], slug)].append(item)
-        else:
-            active_projects_by_key[('standalone', None, slug)].append(item)
+        if not item.get('course_id'):
             active_standalone_by_slug[slug].append(item)
 
     # Pass 1: parse each distinct label independently.
@@ -1470,7 +1448,7 @@ def _build_proposed_mappings(
     for label in sorted(label_buckets):
         parsed_by_label[label] = _parse_single_label(label, rules=rules)
 
-    # Pass 2: discover established Series stems across the whole library.
+    # Pass 2: discover recurring label stems across the library for consistent standalone Project titles.
     alias_canonical_slug: dict[str, str] = {
         alias_slug: _slugify(title) or alias_slug
         for alias_slug, title in rules['series_aliases'].items()
@@ -1484,9 +1462,7 @@ def _build_proposed_mappings(
     established: set[str] = set()
     stem_surface_forms: dict[str, list[str]] = defaultdict(list)
 
-    # Existing active series and rule aliases are immediately known stems.
-    for slug in active_series_by_slug:
-        established.add(slug)
+    # Rule aliases are immediately known stems.
     for alias_slug, canonical_title in rules['series_aliases'].items():
         canon = _canon_stem(alias_slug)
         if canon:
@@ -1525,12 +1501,12 @@ def _build_proposed_mappings(
                 bare_slugs.add(slug)
                 stem_surface_forms[slug].append(info['raw_text'])
 
-    # A stem appearing with dates 2+ times OR paired with a bare label of the same stem is a Series.
+    # A stem appearing with dates 2+ times OR paired with a bare label of the same stem is an established prefix.
     for stem, count in dated_stem_counts.items():
         if count >= 2 or stem in bare_slugs:
             established.add(stem)
 
-    # A bare label `S` (len >= 2) whose delimited children `S-...` also exist establishes Series `S`.
+    # A bare label `S` (len >= 2) whose delimited children `S-...` also exist establishes prefix `S`.
     all_bare_raw_slugs = [
         info['raw_slug']
         for label, info in parsed_by_label.items()
@@ -1544,7 +1520,7 @@ def _build_proposed_mappings(
         if any(other.startswith(candidate + '-') for other in all_bare_raw_slugs if other != candidate):
             established.add(candidate)
 
-    # For path shapes whose ancestors include a known non-path series stem, prefer the known stem!
+    # For path shapes whose ancestors include a known non-path stem, prefer the known stem.
     for info in parsed_by_label.values():
         if info['shape'] in ('path_date', 'path_sub') and info.get('ancestor_slugs'):
             for anc_slug in reversed(info['ancestor_slugs']):
@@ -1556,37 +1532,21 @@ def _build_proposed_mappings(
 
     matchable_stems = sorted(established | set(rules['series_aliases'].keys()), key=lambda s: (-len(s), s))
 
-    def _series_target(stem: str, raw_candidates: list[str] | None = None) -> tuple[str | None, str, str | None, bool]:
+    def _stem_title(stem: str, raw_candidates: list[str] | None = None) -> tuple[str, bool]:
         surface = list(raw_candidates or []) + list(stem_surface_forms.get(stem, []))
-        title = _choose_series_title(
-            stem,
-            surface,
-            rules=rules,
-            existing_series_by_slug=active_series_by_slug,
-        )
+        title = _choose_stem_title(stem, surface, rules=rules)
         has_alias = stem in rules.get('canonical_alias_titles', {}) or stem in rules['series_aliases']
-        series_truncated = (
+        stem_truncated = (
             not has_alias
             and (
                 _slugify(title) != stem
                 or any(len(_collapse_title_chars(cand)) > MAX_TITLE for cand in surface if cand)
             )
         )
-        if series_truncated:
-            candidates = active_series_by_slug.get(stem, [])
-        else:
-            candidates = active_series_by_slug.get(stem) or active_series_by_slug.get(_slugify(title)) or []
-        match_titles = list(raw_candidates) if raw_candidates else [title]
-        existing, ambig_note = _resolve_existing_candidate(candidates, match_titles, entity_label='Series')
-        if existing is not None:
-            return existing['id'], existing['title'], None, False
-        return None, title, ambig_note, series_truncated
+        return title, stem_truncated
 
     def _project_target(
         *,
-        parent_type: str,
-        series_id: str | None,
-        series_title: str | None,
         project_title: str,
         project_date: str | None = None,
         raw_project_titles: list[str] | None = None,
@@ -1600,22 +1560,13 @@ def _build_proposed_mappings(
         ambig_note: str | None = None
         if not truncated:
             match_titles = list(raw_project_titles) if raw_project_titles else [clean_title]
-            if parent_type == 'series' and series_id:
-                candidates = active_projects_by_key.get(('series', series_id, proj_slug), [])
-                existing, ambig_note = _resolve_existing_candidate(candidates, match_titles, entity_label='Project')
-                if existing is not None:
-                    project_id = existing['id']
-                    clean_title = existing['title']
-            elif parent_type == 'standalone':
-                candidates = active_standalone_by_slug.get(proj_slug, [])
-                existing, ambig_note = _resolve_existing_candidate(candidates, match_titles, entity_label='Project')
-                if existing is not None:
-                    project_id = existing['id']
-                    clean_title = existing['title']
+            candidates = active_standalone_by_slug.get(proj_slug, [])
+            existing, ambig_note = _resolve_existing_candidate(candidates, match_titles, entity_label='Project')
+            if existing is not None:
+                project_id = existing['id']
+                clean_title = existing['title']
         return {
-            'parent_type': parent_type,
-            'series_id': series_id if parent_type == 'series' else None,
-            'series_title': series_title if parent_type == 'series' else None,
+            'parent_type': 'standalone',
             'course_id': None,
             'project_id': project_id,
             'project_title': clean_title,
@@ -1625,8 +1576,6 @@ def _build_proposed_mappings(
     # Build final mapping entries.
     mappings: list[dict[str, Any]] = []
     truncated_project_labels: set[str] = set()
-    truncated_series_stems: set[str] = set()
-    series_stem_by_label: dict[str, str] = {}
     full_project_identity_by_label: dict[str, tuple[str, str | None]] = {}
     for label in sorted(label_buckets, key=lambda s: (s == '', s.casefold(), s)):
         bucket = label_buckets[label]
@@ -1665,9 +1614,6 @@ def _build_proposed_mappings(
             if title:
                 full_project_id = (full_title.casefold(), None)
                 target, p_ambig, entry_truncated = _project_target(
-                    parent_type='standalone',
-                    series_id=None,
-                    series_title=None,
                     project_title=title,
                     raw_project_titles=[label],
                     was_truncated=title_trunc,
@@ -1683,33 +1629,24 @@ def _build_proposed_mappings(
         elif info['shape'] in ('colon_date', 'path_date'):
             stem = _canon_stem(info.get('series_stem'))
             date_iso = info['date']
-            full_project_id = (date_iso, date_iso)
             if stem:
-                series_id, series_title, s_ambig, s_trunc = _series_target(
+                group_title, stem_trunc = _stem_title(
                     stem,
                     [info['series_raw']] if info.get('series_raw') else None,
                 )
-                series_stem_by_label[label] = stem
-                if s_trunc:
-                    truncated_series_stems.add(stem)
-                project_title, _prefix_trunc, suffix_trunc = _compose_titled_pair(series_title, date_iso)
+                full_project_id = (f'{stem}:{date_iso}', date_iso)
+                project_title, prefix_trunc, suffix_trunc = _compose_titled_pair(group_title, date_iso)
                 target, p_ambig, entry_truncated = _project_target(
-                    parent_type='series',
-                    series_id=series_id,
-                    series_title=series_title,
                     project_title=project_title,
                     project_date=date_iso,
-                    was_truncated=suffix_trunc,
+                    was_truncated=stem_trunc or prefix_trunc or suffix_trunc,
                 )
-                for ambig in (s_ambig, p_ambig):
-                    if ambig:
-                        notes.append(ambig)
-                confidence = 'needs_review' if (info.get('needs_review') or s_ambig or p_ambig) else 'high'
+                if p_ambig:
+                    notes.append(p_ambig)
+                confidence = 'needs_review' if (info.get('needs_review') or p_ambig) else 'high'
             else:
+                full_project_id = (date_iso, date_iso)
                 target, p_ambig, entry_truncated = _project_target(
-                    parent_type='standalone',
-                    series_id=None,
-                    series_title=None,
                     project_title=date_iso,
                     project_date=date_iso,
                 )
@@ -1720,28 +1657,21 @@ def _build_proposed_mappings(
             stem = _canon_stem(info.get('series_stem'))
             sub_title, full_sub, sub_trunc = _humanize_title_full(info['sub_raw'])
             if stem and sub_title:
-                series_id, series_title, s_ambig, s_trunc = _series_target(
+                group_title, stem_trunc = _stem_title(
                     stem,
                     [info['series_raw']] if info.get('series_raw') else None,
                 )
-                series_stem_by_label[label] = stem
-                if s_trunc:
-                    truncated_series_stems.add(stem)
-                full_project_id = (full_sub.casefold(), None)
-                project_title, _prefix_trunc, suffix_trunc = _compose_titled_pair(series_title, sub_title)
-                raw_sub_title = f"{series_title} — {info['sub_raw']}" if info.get('sub_raw') else project_title
+                full_project_id = (f'{stem}:{full_sub.casefold()}', None)
+                project_title, prefix_trunc, suffix_trunc = _compose_titled_pair(group_title, sub_title)
+                raw_sub_title = f"{group_title} — {info['sub_raw']}" if info.get('sub_raw') else project_title
                 target, p_ambig, entry_truncated = _project_target(
-                    parent_type='series',
-                    series_id=series_id,
-                    series_title=series_title,
                     project_title=project_title,
                     raw_project_titles=[raw_sub_title],
-                    was_truncated=sub_trunc or suffix_trunc,
+                    was_truncated=stem_trunc or prefix_trunc or sub_trunc or suffix_trunc,
                 )
-                for ambig in (s_ambig, p_ambig):
-                    if ambig:
-                        notes.append(ambig)
-                confidence = 'needs_review' if (info.get('needs_review') or s_ambig or p_ambig) else 'high'
+                if p_ambig:
+                    notes.append(p_ambig)
+                confidence = 'needs_review' if (info.get('needs_review') or p_ambig) else 'high'
             else:
                 action = 'unassigned'
                 reason = 'Could not derive a clean sub-project title; assign manually or leave unassigned.'
@@ -1760,27 +1690,20 @@ def _build_proposed_mappings(
                 if prefix_hit is not None:
                     matched_stem = _canon_stem(prefix_hit[0])
             if matched_stem is not None:
-                series_id, series_title, s_ambig, s_trunc = _series_target(
+                group_title, stem_trunc = _stem_title(
                     matched_stem,
                     [info['series_raw']] if info.get('series_raw') else None,
                 )
-                series_stem_by_label[label] = matched_stem
-                if s_trunc:
-                    truncated_series_stems.add(matched_stem)
-                full_project_id = (date_iso, date_iso)
-                project_title, _prefix_trunc, suffix_trunc = _compose_titled_pair(series_title, date_iso)
+                full_project_id = (f'{matched_stem}:{date_iso}', date_iso)
+                project_title, prefix_trunc, suffix_trunc = _compose_titled_pair(group_title, date_iso)
                 target, p_ambig, entry_truncated = _project_target(
-                    parent_type='series',
-                    series_id=series_id,
-                    series_title=series_title,
                     project_title=project_title,
                     project_date=date_iso,
-                    was_truncated=suffix_trunc,
+                    was_truncated=stem_trunc or prefix_trunc or suffix_trunc,
                 )
-                for ambig in (s_ambig, p_ambig):
-                    if ambig:
-                        notes.append(ambig)
-                confidence = 'needs_review' if (info.get('needs_review') or s_ambig or p_ambig) else 'high'
+                if p_ambig:
+                    notes.append(p_ambig)
+                confidence = 'needs_review' if (info.get('needs_review') or p_ambig) else 'high'
             else:
                 base_title, full_base, base_trunc = _humanize_title_full(info.get('series_raw') or label)
                 if base_title:
@@ -1791,9 +1714,6 @@ def _build_proposed_mappings(
                     full_project_id = (date_iso, date_iso)
                     project_title, pair_trunc = date_iso, False
                 target, p_ambig, entry_truncated = _project_target(
-                    parent_type='standalone',
-                    series_id=None,
-                    series_title=None,
                     project_title=project_title,
                     project_date=date_iso,
                     raw_project_titles=[label],
@@ -1816,27 +1736,20 @@ def _build_proposed_mappings(
                 if prefix_hit is not None:
                     matched_stem = _canon_stem(prefix_hit[0])
             if matched_stem is not None:
-                series_id, series_title, s_ambig, s_trunc = _series_target(
+                group_title, stem_trunc = _stem_title(
                     matched_stem,
                     [info['candidate_raw']] if info.get('candidate_raw') else None,
                 )
-                series_stem_by_label[label] = matched_stem
-                if s_trunc:
-                    truncated_series_stems.add(matched_stem)
-                full_project_id = (date_iso, date_iso)
-                project_title, _prefix_trunc, suffix_trunc = _compose_titled_pair(series_title, date_iso)
+                full_project_id = (f'{matched_stem}:{date_iso}', date_iso)
+                project_title, prefix_trunc, suffix_trunc = _compose_titled_pair(group_title, date_iso)
                 target, p_ambig, entry_truncated = _project_target(
-                    parent_type='series',
-                    series_id=series_id,
-                    series_title=series_title,
                     project_title=project_title,
                     project_date=date_iso,
-                    was_truncated=suffix_trunc,
+                    was_truncated=stem_trunc or prefix_trunc or suffix_trunc,
                 )
-                for ambig in (s_ambig, p_ambig):
-                    if ambig:
-                        notes.append(ambig)
-                confidence = 'needs_review' if (info.get('needs_review') or s_ambig or p_ambig) else 'high'
+                if p_ambig:
+                    notes.append(p_ambig)
+                confidence = 'needs_review' if (info.get('needs_review') or p_ambig) else 'high'
             else:
                 suffix_title, full_suffix, suf_trunc = _humanize_title_full(info['candidate_raw'])
                 if suffix_title:
@@ -1848,9 +1761,6 @@ def _build_proposed_mappings(
                     full_project_id = (date_iso, date_iso)
                     project_title, pair_trunc = date_iso, False
                 target, p_ambig, entry_truncated = _project_target(
-                    parent_type='standalone',
-                    series_id=None,
-                    series_title=None,
                     project_title=project_title,
                     project_date=date_iso,
                     raw_project_titles=[label],
@@ -1863,9 +1773,6 @@ def _build_proposed_mappings(
             date_iso = info['date']
             full_project_id = (date_iso, date_iso)
             target, p_ambig, entry_truncated = _project_target(
-                parent_type='standalone',
-                series_id=None,
-                series_title=None,
                 project_title=date_iso,
                 project_date=date_iso,
             )
@@ -1877,9 +1784,6 @@ def _build_proposed_mappings(
             if leaf_title:
                 full_project_id = (full_leaf.casefold(), None)
                 target, p_ambig, entry_truncated = _project_target(
-                    parent_type='standalone',
-                    series_id=None,
-                    series_title=None,
                     project_title=leaf_title,
                     raw_project_titles=[info['sub_raw']],
                     was_truncated=leaf_trunc,
@@ -1900,48 +1804,38 @@ def _build_proposed_mappings(
             if matched is not None:
                 hit_stem, remainder = matched
                 stem = _canon_stem(hit_stem) or hit_stem
-                series_id, series_title, s_ambig, s_trunc = _series_target(stem, [info['raw_text']])
-                series_stem_by_label[label] = stem
-                if s_trunc:
-                    truncated_series_stems.add(stem)
+                group_title, stem_trunc = _stem_title(stem, [info['raw_text']])
                 sub_title, full_sub, sub_trunc = _humanize_title_full(remainder) if remainder else ('', '', False)
                 if not sub_title:
-                    full_project_id = ('(general)', None)
-                    project_title, _prefix_trunc, suffix_trunc = _compose_titled_pair(
-                        series_title,
+                    full_project_id = (f'{stem}:(general)', None)
+                    project_title, prefix_trunc, suffix_trunc = _compose_titled_pair(
+                        group_title,
                         '(general)',
                         sep=' ',
                     )
                     confidence = 'needs_review'
-                    match_rule = 'bare_series'
+                    match_rule = 'bare_group'
                     notes.append(
-                        'Bare series label without a specific date or sub-project; review whether to keep '
-                        'as a general project in this series, merge into a dated project, or leave unassigned.'
+                        'Bare recurring label without a specific date or sub-project; review whether to keep '
+                        'as a general standalone project, merge into a dated project, or leave unassigned.'
                     )
                 else:
-                    full_project_id = (full_sub.casefold(), None)
-                    project_title, _prefix_trunc, suffix_trunc = _compose_titled_pair(series_title, sub_title)
+                    full_project_id = (f'{stem}:{full_sub.casefold()}', None)
+                    project_title, prefix_trunc, suffix_trunc = _compose_titled_pair(group_title, sub_title)
                     confidence = 'needs_review' if info.get('needs_review') else 'proposed'
-                    match_rule = 'prefixed_series_variant'
+                    match_rule = 'prefixed_group_variant'
                 target, p_ambig, entry_truncated = _project_target(
-                    parent_type='series',
-                    series_id=series_id,
-                    series_title=series_title,
                     project_title=project_title,
-                    was_truncated=sub_trunc or suffix_trunc,
+                    was_truncated=stem_trunc or prefix_trunc or sub_trunc or suffix_trunc,
                 )
-                for ambig in (s_ambig, p_ambig):
-                    if ambig:
-                        notes.append(ambig)
-                        confidence = 'needs_review'
+                if p_ambig:
+                    notes.append(p_ambig)
+                    confidence = 'needs_review'
             else:
                 standalone_title, full_standalone, standalone_trunc = _humanize_title_full(info['raw_text'])
                 if standalone_title:
                     full_project_id = (full_standalone.casefold(), None)
                     target, p_ambig, entry_truncated = _project_target(
-                        parent_type='standalone',
-                        series_id=None,
-                        series_title=None,
                         project_title=standalone_title,
                         raw_project_titles=[info['raw_text'], label],
                         was_truncated=standalone_trunc,
@@ -1960,24 +1854,15 @@ def _build_proposed_mappings(
         if full_project_id is not None:
             full_project_identity_by_label[label] = full_project_id
 
-        # Note if a proposed new entity collides with an archived entity in projects.json.
-        if target is not None:
-            if target['parent_type'] == 'series' and target['series_id'] is None and target['series_title']:
-                archived_s = archived_series_by_slug.get(_slugify(target['series_title']))
-                if archived_s is not None:
-                    confidence = 'needs_review'
-                    notes.append(
-                        f"An archived Series with a matching title exists ({archived_s['id']}); "
-                        'restore it first to reuse it, or keep this entry to create a new active Series.'
-                    )
-            if target['project_id'] is None and target['project_title']:
-                archived_p = archived_projects_by_slug.get(_slugify(target['project_title']))
-                if archived_p is not None:
-                    confidence = 'needs_review'
-                    notes.append(
-                        f"An archived Project with a matching title exists ({archived_p['id']}); "
-                        'restore it first to reuse it, or keep this entry to create a new active Project.'
-                    )
+        # Note if a proposed new Project collides with an archived Project in projects.json.
+        if target is not None and target['project_id'] is None and target['project_title']:
+            archived_p = archived_projects_by_slug.get(_slugify(target['project_title']))
+            if archived_p is not None:
+                confidence = 'needs_review'
+                notes.append(
+                    f"An archived Project with a matching title exists ({archived_p['id']}); "
+                    'restore it first to reuse it, or keep this entry to create a new active Project.'
+                )
 
         mappings.append({
             'legacy_label': label,
@@ -1994,13 +1879,11 @@ def _build_proposed_mappings(
             'review_note': ' '.join(notes).strip(),
         })
 
-    _canonicalize_proposed_titles(mappings, store)
+    _canonicalize_proposed_titles(mappings)
     _resolve_truncation_collisions(
         mappings,
         store,
         truncated_project_labels=truncated_project_labels,
-        truncated_series_stems=truncated_series_stems,
-        series_stem_by_label=series_stem_by_label,
         full_project_identity_by_label=full_project_identity_by_label,
     )
     return mappings
@@ -2030,71 +1913,21 @@ def _resolve_truncation_collisions(
     store: dict[str, Any],
     *,
     truncated_project_labels: set[str],
-    truncated_series_stems: set[str],
-    series_stem_by_label: dict[str, str],
     full_project_identity_by_label: dict[str, tuple[str, str | None]],
 ) -> None:
-    """Prevent truncated long titles from silently merging distinct Series or Project groups."""
+    """Prevent truncated long titles from silently merging distinct Project groups."""
     def _append_note(entry: dict[str, Any], text: str) -> None:
         existing = (entry.get('review_note') or '').strip()
         if text not in existing:
             entry['review_note'] = f'{existing} {text}'.strip() if existing else text
 
-    # 1. Detect truncated new Series titles colliding with an existing active Series or another Series stem.
-    series_by_title: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    existing_series_keys: set[str] = {
-        item['title'].casefold()
-        for item in store['series'].values()
-        if not item.get('archived')
-    }
-    used_series_keys: set[str] = set(existing_series_keys)
-    for entry in mappings:
-        if entry['action'] != 'map' or not entry['target']:
-            continue
-        target = entry['target']
-        if target['parent_type'] == 'series' and target['series_id'] is None and target['series_title']:
-            s_cf = target['series_title'].casefold()
-            series_by_title[s_cf].append(entry)
-            used_series_keys.add(s_cf)
-
-    for s_cf, group in series_by_title.items():
-        stems = {series_stem_by_label.get(e['legacy_label'], '') for e in group} - {''}
-        truncated_in_group = {s for s in stems if s in truncated_series_stems}
-        collides_existing = bool(truncated_in_group) and s_cf in existing_series_keys
-        if not collides_existing and (len(stems) <= 1 or not truncated_in_group):
-            continue
-        stems_to_rename = (
-            truncated_in_group
-            if (len(stems) == 1 and collides_existing)
-            or (len(stems) > 1 and truncated_in_group and len(stems - truncated_in_group) == 1 and not collides_existing)
-            else stems
-        )
-        stem_titles: dict[str, str] = {}
-        for stem in sorted(stems_to_rename):
-            base = group[0]['target']['series_title']
-            stem_titles[stem] = _disambiguate_truncated_title(base, f'series:{stem}', used_series_keys)
-        for entry in group:
-            stem = series_stem_by_label.get(entry['legacy_label'], '')
-            if stem in stem_titles:
-                entry['target']['series_title'] = stem_titles[stem]
-                entry['confidence'] = 'needs_review'
-                _append_note(
-                    entry,
-                    f'Long Series title exceeded {MAX_TITLE} characters and collided with an existing or '
-                    'proposed Series; assigned a distinct placeholder title for review before applying.',
-                )
-
-    # 2. Detect truncated Project titles colliding with an existing active Project or another distinct Project.
-    active_series_id_by_title = _unique_active_series_by_title(store)
     proj_groups: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
     existing_proj_by_parent: dict[tuple[str, str], set[str]] = defaultdict(set)
-    for pid, item in store['projects'].items():
+    for item in store['projects'].values():
         if item.get('archived'):
             continue
         if item.get('course_id'):
             p_scope = ('course', item['course_id'])
-        elif item.get('series_id'):
-            p_scope = ('series', item['series_id'])
         else:
             p_scope = ('standalone', '')
         existing_proj_by_parent[p_scope].add(item['title'].casefold())
@@ -2108,22 +1941,14 @@ def _resolve_truncation_collisions(
         target = entry['target']
         if not target.get('project_title'):
             continue
-        parent_type = target['parent_type'] or 'standalone'
-        if parent_type == 'course':
-            parent_identity = target['course_id'] or ''
-        elif parent_type == 'series':
-            s_title = target['series_title'] or ''
-            effective_sid = target['series_id'] or active_series_id_by_title.get(s_title.casefold())
-            parent_identity = effective_sid or ('new:' + s_title.casefold())
-        else:
-            parent_identity = ''
+        parent_type = 'course' if target.get('parent_type') == 'course' else 'standalone'
+        parent_identity = (target.get('course_id') or '') if parent_type == 'course' else ''
         proj_cf = target['project_title'].casefold()
         proj_groups[(parent_type, parent_identity, proj_cf)].append(entry)
         used_proj_by_parent.setdefault((parent_type, parent_identity), set()).add(proj_cf)
 
     for (parent_type, parent_identity, proj_cf), group in proj_groups.items():
-        # Group by full untruncated canonical identity so equivalent long labels (e.g. colon vs path
-        # spellings of the same Series + subtitle) stay unified as one Project instead of self-colliding.
+        # Group by full untruncated canonical identity so equivalent long labels stay unified as one Project.
         entries_by_full_id: dict[tuple[str, str | None], list[dict[str, Any]]] = defaultdict(list)
         for entry in group:
             full_id = full_project_identity_by_label.get(
@@ -2201,15 +2026,6 @@ def _pick_canonical_title(counts: Counter[str]) -> str:
     return sorted(counts, key=_rank)[0]
 
 
-def _unique_active_series_by_title(store: dict[str, Any]) -> dict[str, str]:
-    """Return casefolded title -> series_id only when strictly one active Series has that title."""
-    grouped: dict[str, list[str]] = defaultdict(list)
-    for sid, item in store['series'].items():
-        if not item.get('archived'):
-            grouped[item['title'].casefold()].append(sid)
-    return {title_cf: sids[0] for title_cf, sids in grouped.items() if len(sids) == 1}
-
-
 def _unique_active_projects_by_key(store: dict[str, Any]) -> dict[tuple[str, str | None, str], str]:
     """Return (parent_type, parent_id, casefolded title) -> project_id only when strictly one active Project matches."""
     grouped: dict[tuple[str, str | None, str], list[str]] = defaultdict(list)
@@ -2218,37 +2034,14 @@ def _unique_active_projects_by_key(store: dict[str, Any]) -> dict[tuple[str, str
             continue
         if item.get('course_id'):
             key: tuple[str, str | None, str] = ('course', item['course_id'], item['title'].casefold())
-        elif item.get('series_id'):
-            key = ('series', item['series_id'], item['title'].casefold())
         else:
             key = ('standalone', None, item['title'].casefold())
         grouped[key].append(pid)
     return {proj_key: pids[0] for proj_key, pids in grouped.items() if len(pids) == 1}
 
 
-def _canonicalize_proposed_titles(mappings: list[dict[str, Any]], store: dict[str, Any]) -> None:
-    """Unify case-only collisions across proposed new Series and Project titles."""
-    active_series_id_by_title = _unique_active_series_by_title(store)
-
-    # First unify any case-only collisions on proposed new Series titles.
-    series_groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    series_counts: dict[str, Counter[str]] = defaultdict(Counter)
-    for entry in mappings:
-        if entry['action'] != 'map' or not entry['target']:
-            continue
-        target = entry['target']
-        if target['parent_type'] == 'series' and target['series_id'] is None and target['series_title']:
-            key = target['series_title'].casefold()
-            series_groups[key].append(entry)
-            series_counts[key][target['series_title']] += entry['event_count']
-
-    for key, group in series_groups.items():
-        if len(series_counts[key]) > 1:
-            winner = _pick_canonical_title(series_counts[key])
-            for entry in group:
-                entry['target']['series_title'] = winner
-
-    # Next unify case-only collisions on proposed new Project titles sharing the same parent.
+def _canonicalize_proposed_titles(mappings: list[dict[str, Any]]) -> None:
+    """Unify case-only collisions across proposed new Project titles sharing the same parent."""
     project_groups: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
     project_counts: dict[tuple[str, str, str], Counter[str]] = defaultdict(Counter)
     for entry in mappings:
@@ -2257,15 +2050,8 @@ def _canonicalize_proposed_titles(mappings: list[dict[str, Any]], store: dict[st
         target = entry['target']
         if target['project_id'] is not None or not target['project_title']:
             continue
-        parent_type = target['parent_type'] or 'standalone'
-        if parent_type == 'course':
-            parent_identity = target['course_id'] or ''
-        elif parent_type == 'series':
-            s_title = target['series_title'] or ''
-            effective_sid = target['series_id'] or active_series_id_by_title.get(s_title.casefold())
-            parent_identity = effective_sid or ('new:' + s_title.casefold())
-        else:
-            parent_identity = ''
+        parent_type = 'course' if target.get('parent_type') == 'course' else 'standalone'
+        parent_identity = (target.get('course_id') or '') if parent_type == 'course' else ''
         proj_key = (parent_type, parent_identity, target['project_title'].casefold())
         project_groups[proj_key].append(entry)
         project_counts[proj_key][target['project_title']] += entry['event_count']
@@ -2278,8 +2064,6 @@ def _canonicalize_proposed_titles(mappings: list[dict[str, Any]], store: dict[st
 
 
 def _summarize_mappings(mappings: list[dict[str, Any]]) -> dict[str, int]:
-    new_series: set[str] = set()
-    existing_series: set[str] = set()
     new_projects: set[tuple[str, str, str]] = set()
     existing_projects: set[str] = set()
     mapped_labels = 0
@@ -2299,19 +2083,8 @@ def _summarize_mappings(mappings: list[dict[str, Any]]) -> dict[str, int]:
         mapped_labels += 1
         mapped_events += count
         target = entry['target']
-        parent_type = target.get('parent_type') or 'standalone'
-        if parent_type == 'series':
-            if target.get('series_id'):
-                existing_series.add(target['series_id'])
-                parent_key = target['series_id']
-            else:
-                s_title = (target.get('series_title') or '').strip()
-                new_series.add(s_title.casefold())
-                parent_key = 'new:' + s_title.casefold()
-        elif parent_type == 'course':
-            parent_key = target.get('course_id') or ''
-        else:
-            parent_key = ''
+        parent_type = 'course' if target.get('parent_type') == 'course' else 'standalone'
+        parent_key = (target.get('course_id') or '') if parent_type == 'course' else ''
         if target.get('project_id'):
             existing_projects.add(target['project_id'])
         else:
@@ -2324,8 +2097,6 @@ def _summarize_mappings(mappings: list[dict[str, Any]]) -> dict[str, int]:
         'unassigned_labels': unassigned_labels,
         'unassigned_events': unassigned_events,
         'needs_review_labels': needs_review_labels,
-        'proposed_new_series': len(new_series),
-        'reused_existing_series': len(existing_series),
         'proposed_new_projects': len(new_projects),
         'reused_existing_projects': len(existing_projects),
     }
@@ -2359,7 +2130,7 @@ def _render_review_markdown(plan: dict[str, Any], plan_rel_path: str) -> str:
         '',
         f"- Generated: {_md_inline_code(plan['created_at'])}",
         f"- Editable plan file: {_md_inline_code(plan_rel_path)}",
-        '- Status: **Dry-run proposal only** — no Series, Projects, or research-use events were modified.',
+        '- Status: **Dry-run proposal only** — no Courses, Projects, or research-use events were modified.',
         '',
         '## Summary',
         '',
@@ -2372,8 +2143,6 @@ def _render_review_markdown(plan: dict[str, Any], plan_rel_path: str) -> str:
         f"| Distinct legacy labels targeted | {snap['target_labels']} |",
         f"| Labels mapped to a Project | {summary['mapped_labels']} ({summary['mapped_events']} events) |",
         f"| Labels marked unassigned | {summary['unassigned_labels']} ({summary['unassigned_events']} events) |",
-        f"| Proposed new Series | {summary['proposed_new_series']} |",
-        f"| Reused existing Series | {summary['reused_existing_series']} |",
         f"| Proposed new Projects | {summary['proposed_new_projects']} |",
         f"| Reused existing Projects | {summary['reused_existing_projects']} |",
         f"| Entries flagged for review | {summary['needs_review_labels']} |",
@@ -2389,9 +2158,7 @@ def _render_review_markdown(plan: dict[str, Any], plan_rel_path: str) -> str:
                 dest = f"unassigned ({_md_escape_inline(entry.get('reason') or 'no reason given')})"
             else:
                 t = entry['target']
-                if t['parent_type'] == 'series':
-                    dest = f"Series *{_md_escape_inline(t['series_title'])}* -> Project *{_md_escape_inline(t['project_title'])}*"
-                elif t['parent_type'] == 'course':
+                if t.get('parent_type') == 'course':
                     dest = f"Course {_md_inline_code(t['course_id'])} -> Project *{_md_escape_inline(t['project_title'])}*"
                 else:
                     dest = f"Standalone Project *{_md_escape_inline(t['project_title'])}*"
@@ -2399,8 +2166,8 @@ def _render_review_markdown(plan: dict[str, Any], plan_rel_path: str) -> str:
             lines.append(f"- {label_display} ({entry['event_count']} events) -> {dest}{note}")
         lines.append('')
 
-    # Group mapped entries by Series -> Project, Course -> Project, Standalone -> Project.
-    series_groups: dict[str, dict[str, list[dict[str, Any]]]] = defaultdict(lambda: defaultdict(list))
+    # Group mapped entries by Course -> Project and Standalone -> Project.
+    course_groups: dict[str, dict[str, list[dict[str, Any]]]] = defaultdict(lambda: defaultdict(list))
     standalone_groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
     unassigned_entries: list[dict[str, Any]] = []
 
@@ -2409,21 +2176,21 @@ def _render_review_markdown(plan: dict[str, Any], plan_rel_path: str) -> str:
             unassigned_entries.append(entry)
             continue
         t = entry['target']
-        if t['parent_type'] == 'series':
-            series_key = t['series_title'] or t['series_id'] or '(series)'
+        if t.get('parent_type') == 'course':
+            course_key = t.get('course_id') or '(course)'
             proj_key = t['project_title'] or t['project_id'] or '(project)'
-            series_groups[series_key][proj_key].append(entry)
+            course_groups[course_key][proj_key].append(entry)
         else:
             proj_key = t['project_title'] or t['project_id'] or '(project)'
             standalone_groups[proj_key].append(entry)
 
-    if series_groups:
-        lines.extend(['## Proposed Series and Projects', ''])
-        for series_name in sorted(series_groups, key=str.casefold):
-            lines.append(f'### Series: {_md_escape_inline(series_name)}')
+    if course_groups:
+        lines.extend(['## Proposed Course Projects', ''])
+        for course_key in sorted(course_groups, key=str.casefold):
+            lines.append(f'### Course: {_md_inline_code(course_key)}')
             lines.append('')
-            for proj_name in sorted(series_groups[series_name], key=str.casefold):
-                group = series_groups[series_name][proj_name]
+            for proj_name in sorted(course_groups[course_key], key=str.casefold):
+                group = course_groups[course_key][proj_name]
                 total = sum(item['event_count'] for item in group)
                 labels_joined = ', '.join(f"{_md_inline_code(item['legacy_label'])} ({item['event_count']})" for item in group)
                 lines.append(f'- **{_md_escape_inline(proj_name)}** ({total} events): {labels_joined}')
@@ -2574,10 +2341,15 @@ def _validate_history_entry(item: Any, *, label: str) -> dict[str, Any]:
         except ValueError:
             raise ValueError(f'{label} prior_active_backup_id is invalid.') from None
     if action == 'apply':
-        for field in ('created_series_ids', 'reused_series_ids', 'created_project_ids', 'reused_project_ids'):
+        for field in ('created_project_ids', 'reused_project_ids'):
             values = item.get(field)
             if not isinstance(values, list) or not all(isinstance(elem, str) and bool(elem) for elem in values):
                 raise ValueError(f'{label} field {field!r} must be a list of non-empty strings.')
+        for legacy_field in ('created_series_ids', 'reused_series_ids'):
+            if legacy_field in item:
+                values = item[legacy_field]
+                if not isinstance(values, list) or not all(isinstance(elem, str) and bool(elem) for elem in values):
+                    raise ValueError(f'{label} field {legacy_field!r} must be a list of non-empty strings.')
         if 'applied_events_sha256' in item and item['applied_events_sha256'] is not None:
             applied_sha = item['applied_events_sha256']
             if not isinstance(applied_sha, str) or not _SHA256_RE.fullmatch(applied_sha):
@@ -2701,12 +2473,6 @@ def _active_already_applied_receipt(
         + list(active_receipt['reused_project_ids'])
     )
     if any(pid not in store['projects'] for pid in receipt_projects):
-        return None
-    receipt_series = (
-        list(active_receipt['created_series_ids'])
-        + list(active_receipt['reused_series_ids'])
-    )
-    if any(sid not in store['series'] for sid in receipt_series):
         return None
     live_assigned, live_unassigned, live_applied_fp = _applied_events_fingerprint(events, plan_sha256)
     counts = active_receipt.get('counts')
@@ -3280,9 +3046,7 @@ def _validate_plan_document(
         raise ValueError('Migration plan mappings must be a JSON list.')
 
     validated_mappings: dict[str, dict[str, Any]] = {}
-    new_series_casing: dict[str, str] = {}
     new_project_casing: dict[tuple[str, str, str], str] = {}
-    active_series_id_by_title = _unique_active_series_by_title(store)
 
     for idx, entry in enumerate(raw_mappings):
         if not isinstance(entry, dict):
@@ -3360,14 +3124,19 @@ def _validate_plan_document(
             )
 
         raw_parent_type = raw_target.get('parent_type')
+        legacy_series_parent = False
         if raw_parent_type is None:
             parent_type: str | None = None
         elif isinstance(raw_parent_type, str) and raw_parent_type in VALID_PARENT_TYPES:
             parent_type = raw_parent_type
+        elif isinstance(raw_parent_type, str) and raw_parent_type in LEGACY_PARENT_TYPES:
+            # Legacy plans using `series` map cleanly to `standalone`.
+            parent_type = 'standalone'
+            legacy_series_parent = True
         else:
             raise ValueError(
                 f"Mapping target for {normalized_label!r} has invalid parent_type {raw_parent_type!r}; "
-                f"must be 'series', 'course', 'standalone', or null."
+                f"must be 'course', 'standalone', or null."
             )
 
         def _opt_str(field: str) -> str | None:
@@ -3393,7 +3162,7 @@ def _validate_plan_document(
         if project_date is not None:
             project_date = _parse_iso_date(project_date, f'project_date for {normalized_label!r}')
 
-        if course_id and (series_id or series_title):
+        if course_id and (legacy_series_parent or series_id or series_title):
             raise ValueError(
                 f'Mapping target for {normalized_label!r} cannot specify both a course and a series.'
             )
@@ -3422,8 +3191,6 @@ def _validate_plan_document(
         # Resolve and validate against existing store records.
         resolved_parent_type: str
         resolved_course_id: str | None = None
-        resolved_series_id: str | None = None
-        resolved_series_title: str | None = None
         resolved_project_id: str | None = None
         resolved_project_title: str | None = None
 
@@ -3446,11 +3213,7 @@ def _validate_plan_document(
                 )
             resolved_project_id = project_id
             resolved_project_title = existing_proj['title']
-            existing_parent_type = (
-                'course' if existing_proj.get('course_id')
-                else 'series' if existing_proj.get('series_id')
-                else 'standalone'
-            )
+            existing_parent_type = 'course' if existing_proj.get('course_id') else 'standalone'
             if parent_type is not None and parent_type != existing_parent_type:
                 raise ValueError(
                     f'Mapping target for {normalized_label!r} specifies parent_type {parent_type!r}, '
@@ -3460,26 +3223,12 @@ def _validate_plan_document(
                 raise ValueError(
                     f'Mapping target for {normalized_label!r} course_id does not match existing project {project_id!r}.'
                 )
-            if series_id is not None and series_id != existing_proj.get('series_id'):
+            if (series_id or series_title) and existing_parent_type == 'course':
                 raise ValueError(
-                    f'Mapping target for {normalized_label!r} series_id does not match existing project {project_id!r}.'
+                    f'Mapping target for {normalized_label!r} sets series fields on course project {project_id!r}.'
                 )
-            if series_title is not None:
-                if existing_parent_type != 'series':
-                    raise ValueError(
-                        f'Mapping target for {normalized_label!r} sets series_title on non-series project {project_id!r}.'
-                    )
-                existing_s = store['series'].get(existing_proj['series_id'])
-                if existing_s and series_title != existing_s['title']:
-                    raise ValueError(
-                        f'Mapping target for {normalized_label!r} sets series_title {series_title!r}, '
-                        f"which conflicts with project {project_id!r}'s series {existing_s['title']!r}."
-                    )
             resolved_parent_type = existing_parent_type
             resolved_course_id = existing_proj.get('course_id')
-            resolved_series_id = existing_proj.get('series_id')
-            if resolved_series_id and resolved_series_id in store['series']:
-                resolved_series_title = store['series'][resolved_series_id]['title']
         else:
             if project_title is None:
                 raise ValueError(
@@ -3487,12 +3236,7 @@ def _validate_plan_document(
                 )
             resolved_project_title = project_title
             if parent_type is None:
-                if course_id:
-                    resolved_parent_type = 'course'
-                elif series_id or series_title:
-                    resolved_parent_type = 'series'
-                else:
-                    resolved_parent_type = 'standalone'
+                resolved_parent_type = 'course' if course_id else 'standalone'
             else:
                 resolved_parent_type = parent_type
 
@@ -3516,58 +3260,17 @@ def _validate_plan_document(
                         'restore the course first.'
                     )
                 resolved_course_id = course_id
-            elif resolved_parent_type == 'series':
+            else:
                 if course_id:
                     raise ValueError(
-                        f'Mapping target for {normalized_label!r} has parent_type series and cannot set course_id.'
+                        f'Mapping target for {normalized_label!r} with parent_type standalone cannot set course_id.'
                     )
-                if series_id is not None:
-                    existing_series = store['series'].get(series_id)
-                    if existing_series is None:
-                        raise ValueError(
-                            f'Mapping target for {normalized_label!r} references unknown series_id {series_id!r}.'
-                        )
-                    if existing_series.get('archived'):
-                        raise ValueError(
-                            f'Mapping target for {normalized_label!r} references archived series {series_id!r}; '
-                            'restore the series first.'
-                        )
-                    if series_title is not None and series_title != existing_series['title']:
-                        raise ValueError(
-                            f"Mapping target for {normalized_label!r} sets series_id {series_id!r} "
-                            f"with mismatched series_title {series_title!r} (existing title is {existing_series['title']!r}). "
-                            'Set series_id to null to create a new series, or rename the series separately.'
-                        )
-                    resolved_series_id = series_id
-                    resolved_series_title = existing_series['title']
-                else:
-                    if not series_title:
-                        raise ValueError(
-                            f'Mapping target for {normalized_label!r} with parent_type series requires series_id or series_title.'
-                        )
-                    key = series_title.casefold()
-                    prev = new_series_casing.get(key)
-                    if prev is not None and prev != series_title:
-                        raise ValueError(
-                            f'Conflicting capitalization for new series title: {prev!r} vs {series_title!r}.'
-                        )
-                    new_series_casing[key] = series_title
-                    resolved_series_title = series_title
-            else:
-                if course_id or series_id or series_title:
+                if not legacy_series_parent and raw_parent_type == 'standalone' and (series_id or series_title):
                     raise ValueError(
-                        f'Mapping target for {normalized_label!r} with parent_type standalone cannot set course or series fields.'
+                        f'Mapping target for {normalized_label!r} with parent_type standalone cannot set series fields.'
                     )
 
-            if resolved_parent_type == 'course':
-                parent_identity = resolved_course_id or ''
-            elif resolved_parent_type == 'series':
-                effective_sid = resolved_series_id or active_series_id_by_title.get(
-                    (resolved_series_title or '').casefold()
-                )
-                parent_identity = effective_sid or ('new:' + (resolved_series_title or '').casefold())
-            else:
-                parent_identity = ''
+            parent_identity = (resolved_course_id or '') if resolved_parent_type == 'course' else ''
             proj_key = (resolved_parent_type, parent_identity, resolved_project_title.casefold())
             prev_proj = new_project_casing.get(proj_key)
             if prev_proj is not None and prev_proj != resolved_project_title:
@@ -3583,8 +3286,6 @@ def _validate_plan_document(
             'target': {
                 'parent_type': resolved_parent_type,
                 'course_id': resolved_course_id,
-                'series_id': resolved_series_id,
-                'series_title': resolved_series_title,
                 'project_id': resolved_project_id,
                 'project_title': resolved_project_title,
                 'project_date': project_date,
@@ -3989,21 +3690,21 @@ def apply_usage_migration(
         migration_id = validated['migration_id']
 
         # Build the complete updated projects store in memory first.
-        # Only auto-reuse a pre-existing active Series or Project by casefolded title when strictly one
-        # pre-existing active record matches that key; when multiple pre-existing active records collide
-        # and the plan leaves series_id/project_id unset, create one new record and reuse it within this apply.
+        # Migrate any legacy Series records in the store so migrated stores never write Series records.
         new_store = copy.deepcopy(store)
-        active_series_by_title = _unique_active_series_by_title(new_store)
+        migrated_legacy_series = False
+        if _store_has_legacy_series(new_store):
+            _migrate_series_store_in_memory(new_store, stamp=stamp)
+            migrated_legacy_series = True
+        new_store.pop('series', None)
         active_project_by_key = _unique_active_projects_by_key(new_store)
 
-        created_series_ids: list[str] = []
-        reused_series_ids: list[str] = []
         created_project_ids: list[str] = []
         reused_project_ids: list[str] = []
         work_record_init_projects: list[dict[str, Any]] = []
         resolved_label_targets: dict[str, dict[str, Any]] = {}
 
-        # Only materialize series/projects for labels that actually have target events in usage.jsonl.
+        # Only materialize projects for labels that actually have target events in usage.jsonl.
         live_labels = set(validated['live_label_counts'])
         for label in sorted(live_labels):
             spec = validated['mappings'][label]
@@ -4012,46 +3713,17 @@ def apply_usage_migration(
                 continue
 
             target = spec['target']
-            parent_type = target['parent_type']
-            series_id: str | None = target['series_id']
+            parent_type = 'course' if target['parent_type'] == 'course' else 'standalone'
             course_id: str | None = target['course_id']
             project_id: str | None = target['project_id']
 
             if project_id is not None:
                 if project_id not in reused_project_ids:
                     reused_project_ids.append(project_id)
-                if series_id and series_id not in reused_series_ids:
-                    reused_series_ids.append(series_id)
                 resolved_label_targets[label] = {'action': 'map', 'project_id': project_id}
                 continue
 
-            if parent_type == 'series':
-                if series_id is not None:
-                    if series_id not in reused_series_ids:
-                        reused_series_ids.append(series_id)
-                else:
-                    s_title = target['series_title']
-                    existing_sid = active_series_by_title.get(s_title.casefold())
-                    if existing_sid is not None:
-                        series_id = existing_sid
-                        if series_id not in created_series_ids and series_id not in reused_series_ids:
-                            reused_series_ids.append(series_id)
-                    else:
-                        series_id = uid('series')
-                        new_store['series'][series_id] = {
-                            'id': series_id,
-                            'title': s_title,
-                            'description': '',
-                            'work_record_enabled': False,
-                            'archived': False,
-                            'archived_at': None,
-                            'created_at': stamp,
-                            'updated_at': stamp,
-                        }
-                        active_series_by_title[s_title.casefold()] = series_id
-                        created_series_ids.append(series_id)
-
-            parent_ref = course_id if parent_type == 'course' else series_id if parent_type == 'series' else None
+            parent_ref = course_id if parent_type == 'course' else None
             p_title = target['project_title']
             proj_key = (parent_type, parent_ref, p_title.casefold())
             existing_pid = active_project_by_key.get(proj_key)
@@ -4064,7 +3736,6 @@ def apply_usage_migration(
                     new_store,
                     title=p_title,
                     course_id=course_id if parent_type == 'course' else None,
-                    series_id=series_id if parent_type == 'series' else None,
                 )
                 project_id = record['id']
                 new_store['projects'][project_id] = record
@@ -4166,8 +3837,9 @@ def apply_usage_migration(
         _atomic_bytes_no_clobber(backup_dir / 'confirmed-plan.json', raw_bytes, label='Backup confirmed-plan.json')
 
         # Pre-serialize target live payloads and stage full recovery metadata BEFORE mutating live files.
-        projects_changed = bool(created_series_ids or created_project_ids)
+        projects_changed = bool(created_project_ids or migrated_legacy_series)
         if projects_changed:
+            new_store.pop('series', None)
             new_store['schema_version'] = PROJECTS_SCHEMA_VERSION
             new_store['updated_at'] = stamp
             projects_after_bytes: bytes | None = (
@@ -4198,8 +3870,6 @@ def apply_usage_migration(
             'confirmed_at': stamp,
             'confirmed_by': cleaned_by,
             'confirmation_note': cleaned_note,
-            'created_series_ids': created_series_ids,
-            'reused_series_ids': reused_series_ids,
             'created_project_ids': created_project_ids,
             'reused_project_ids': reused_project_ids,
             'counts': {
@@ -4208,7 +3878,6 @@ def apply_usage_migration(
                 'already_unassigned': already_unassigned,
                 'migrated_to_project': migrated_to_project,
                 'marked_unassigned': marked_unassigned,
-                'created_series': len(created_series_ids),
                 'created_projects': len(created_project_ids),
             },
             'files_before': files_before,
@@ -4249,9 +3918,8 @@ def apply_usage_migration(
                     pass
             raise
 
-        # Initialize opening work-record governance entries for newly created projects that inherit
-        # work_record_enabled=True (Course projects or enabled Series) BEFORE publishing projects.json,
-        # strictly honoring writer(lib.state) -> WorkRecordStore lock order.
+        # Initialize opening work-record governance entries for newly created Course projects
+        # BEFORE publishing projects.json, strictly honoring writer(lib.state) -> WorkRecordStore lock order.
         projects_written = False
         try:
             if work_record_init_projects:

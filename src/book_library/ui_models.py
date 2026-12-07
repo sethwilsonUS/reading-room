@@ -319,10 +319,8 @@ class HistoryData(Record):
 
 class ProjectsData(Record):
     courses: list[dict[str, JsonValue]] = Field(default_factory=list)
-    series: list[dict[str, JsonValue]] = Field(default_factory=list)
     projects: list[dict[str, JsonValue]] = Field(default_factory=list)
     active_courses: list[dict[str, JsonValue]] = Field(default_factory=list)
-    active_series: list[dict[str, JsonValue]] = Field(default_factory=list)
     show_archived: bool = False
     message: str = ""
     error: str = ""
@@ -330,13 +328,6 @@ class ProjectsData(Record):
 
 class CourseData(Record):
     course: dict[str, JsonValue]
-    projects: list[dict[str, JsonValue]] = Field(default_factory=list)
-    message: str = ""
-    error: str = ""
-
-
-class SeriesData(Record):
-    series: dict[str, JsonValue]
     projects: list[dict[str, JsonValue]] = Field(default_factory=list)
     message: str = ""
     error: str = ""
@@ -532,11 +523,6 @@ class ProjectsPage(Page):
 class CoursePage(Page):
     page: Literal["course"]
     data: CourseData
-
-
-class SeriesPage(Page):
-    page: Literal["series"]
-    data: SeriesData
 
 
 class ProjectPage(Page):
@@ -827,7 +813,7 @@ UiPage = Annotated[Union[
     CitationPage, UnitCitationPage, BibliographyPage, ReviewPage,
     IntakeListPage, IntakeDetailPage, TaxonomyPage, TaxonomyBooksPage,
     TaxonomyTermPage, FocusesPage, FocusPage, FocusBooksPage, MetadataPage,
-    HistoryPage, ProjectsPage, CoursePage, SeriesPage, ProjectPage,
+    HistoryPage, ProjectsPage, CoursePage, ProjectPage,
     QuotationCheckPage, StudioPage, ScripturePage, AiSettingsPage,
     StatusPage, EvaluationPage, IllustrationPage, ErrorPage,
 ], Field(discriminator="page")]
