@@ -887,4 +887,90 @@ describe('WelcomePage, HelpPage, and SearchPage first-run flows', () => {
     expect(router2.state.location.pathname).toBe('/');
     expect(router2.state.location.hash).toBe('#main');
   });
+
+  it('saves completion for a pending books-folder switch even when the current library is already settled', async () => {
+    let completeCalls = 0;
+    const settledPending = makeWelcomeData({
+      status: 'completed',
+      first_run_settled: true,
+      should_auto_open: false,
+      current_step: 'ai-assistant',
+      step_number: 5,
+      completed_steps: ['books-folder', 'display', 'tour', 'demo', 'ai-assistant'],
+      completed_at: '2026-12-07T00:00:00Z',
+      books_folder: {
+        current_path: '/tmp/books-settled-a',
+        chosen_path: '/tmp/books-fresh-b',
+        pending_switch: true,
+        exists: true,
+        writable: true,
+        confirmed: true,
+        book_count: 1,
+        root_source: 'checkout binding',
+        binding_available: true,
+        env_override_active: false,
+      },
+    });
+    const settledNoSwitch = makeWelcomeData({
+      ...settledPending,
+      books_folder: {
+        ...settledPending.books_folder,
+        chosen_path: '/tmp/books-settled-a',
+        pending_switch: false,
+      },
+    });
+
+    let activeWelcome = settledPending;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/ui/bootstrap') return jsonResponse({ csrf: 'e'.repeat(64) });
+        if (url === '/api/ui/welcome') {
+          return jsonResponse({
+            page: 'welcome',
+            title: 'Welcome to The Reading Room',
+            nav: 'help',
+            data: activeWelcome,
+          });
+        }
+        if (url === '/api/ui/help') {
+          return jsonResponse({
+            page: 'help',
+            title: 'Help',
+            nav: 'help',
+            data: makeHelpData(activeWelcome),
+          });
+        }
+        if (url === '/api/welcome/complete' && init?.method === 'POST') {
+          completeCalls += 1;
+          return jsonResponse({
+            ok: true,
+            message: 'Welcome tour complete.',
+            welcome: activeWelcome,
+          });
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      }),
+    );
+
+    const user = userEvent.setup();
+
+    // Pending switch on an already-settled library -> Done MUST call POST /api/welcome/complete.
+    const view1 = renderApp(['/welcome?reopen=1&step=ai-assistant']);
+    await screen.findByRole('heading', { level: 2, name: /Step 5 of 5/i });
+    await user.click(screen.getByRole('button', { name: 'Done with welcome' }));
+    await screen.findByRole('heading', { level: 2, name: 'Welcome tour' });
+    expect(completeCalls).toBe(1);
+    view1.unmount();
+
+    // No pending switch on an already-settled library -> Done returns to Help without extra POST.
+    activeWelcome = settledNoSwitch;
+    const view2 = renderApp(['/welcome?reopen=1&step=ai-assistant']);
+    await screen.findByRole('heading', { level: 2, name: /Step 5 of 5/i });
+    await user.click(screen.getByRole('button', { name: 'Done with welcome' }));
+    await screen.findByRole('heading', { level: 2, name: 'Welcome tour' });
+    expect(completeCalls).toBe(1);
+    view2.unmount();
+  });
 });

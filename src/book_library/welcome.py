@@ -964,17 +964,21 @@ def _save_checkout_binding(binding_path: Path, target_root: Path) -> None:
     atomic_json(binding_path, existing)
 
 
-def _rollback_welcome_record(state: Path, prev_record: dict[str, Any] | None, *, prev_exists: bool) -> None:
-    """Best-effort rollback of `welcome.json` if a final binding commit fails."""
+def _restore_welcome_record_locked(
+    state: Path,
+    prev_record: dict[str, Any] | None,
+    *,
+    prev_exists: bool,
+) -> None:
+    """Best-effort rollback of `welcome.json` while the caller holds `writer(state)`."""
     try:
-        with writer(state):
-            target = state / WELCOME_FILENAME
-            if prev_record is not None:
-                _write_welcome_record(state, prev_record)
-            elif not prev_exists:
-                st = _lstat_or_none(target)
-                if st is not None and stat.S_ISREG(st.st_mode):
-                    target.unlink()
+        target = state / WELCOME_FILENAME
+        if prev_record is not None:
+            _write_welcome_record(state, prev_record)
+        elif not prev_exists:
+            st = _lstat_or_none(target)
+            if st is not None and stat.S_ISREG(st.st_mode):
+                target.unlink()
     except (OSError, ValueError):
         return
 
@@ -1079,9 +1083,6 @@ def confirm_or_change_books_folder(
 
     if same_as_current:
         current_existing = is_existing_configured_library(lib)
-        prev_record: dict[str, Any] | None = None
-        prev_err: str | None = None
-        prev_exists = False
         try:
             if not lib.root.exists():
                 lib.root.mkdir(parents=True, exist_ok=True)
@@ -1101,20 +1102,19 @@ def confirm_or_change_books_folder(
                     if record['current_step'] == 'books-folder':
                         record['current_step'] = 'display'
                 _write_welcome_record(lib.state, record)
+                if binding_path is not None:
+                    try:
+                        _save_checkout_binding(binding_path, lib.root)
+                    except (OSError, ValueError) as exc:
+                        if prev_err is None:
+                            _restore_welcome_record_locked(lib.state, prev_record, prev_exists=prev_exists)
+                        if isinstance(exc, ValueError):
+                            raise
+                        raise ValueError(
+                            f'Could not save the books folder setting ({exc.strerror or "filesystem error"}).'
+                        ) from None
         except OSError as exc:
             raise ValueError(f'Could not save the books folder setting ({exc.strerror or "filesystem error"}).') from None
-
-        if binding_path is not None:
-            try:
-                _save_checkout_binding(binding_path, lib.root)
-            except (OSError, ValueError) as exc:
-                if prev_err is None:
-                    _rollback_welcome_record(lib.state, prev_record, prev_exists=prev_exists)
-                if isinstance(exc, ValueError):
-                    raise
-                raise ValueError(
-                    f'Could not save the books folder setting ({exc.strerror or "filesystem error"}).'
-                ) from None
 
         paid_phrase = _paid_ai_status_phrase(lib.state, existing_library=current_existing)
         return {
@@ -1127,10 +1127,8 @@ def confirm_or_change_books_folder(
     # without clobbering any existing library settings, books, or permissions.
     from .service import Library
 
-    prev_record = None
-    prev_err = None
-    prev_exists = False
     saved_record: dict[str, Any] | None = None
+    binding_saved = False
     try:
         candidate.mkdir(parents=True, exist_ok=True)
         resolved_candidate = candidate.resolve()
@@ -1154,34 +1152,29 @@ def confirm_or_change_books_folder(
                 if record['current_step'] == 'books-folder':
                     record['current_step'] = 'display'
             _write_welcome_record(lib.state, record)
+            if binding_path is not None:
+                try:
+                    _save_checkout_binding(binding_path, resolved_candidate)
+                    binding_saved = True
+                except (OSError, ValueError) as exc:
+                    if prev_err is None:
+                        _restore_welcome_record_locked(lib.state, prev_record, prev_exists=prev_exists)
+                    if isinstance(exc, ValueError):
+                        raise
+                    raise ValueError(
+                        f'Could not save the books folder setting ({exc.strerror or "filesystem error"}).'
+                    ) from None
             saved_record = dict(record)
     except OSError as exc:
         raise ValueError(f'Could not prepare that books folder ({exc.strerror or "filesystem error"}).') from None
 
-    created_target_welcome = False
     if saved_record is not None and not saved_record['first_run_settled'] and not target_was_existing:
-        created_target_welcome = _propagate_progress_to_chosen_folder(
+        _propagate_progress_to_chosen_folder(
             lib,
             chosen_folder=str(resolved_candidate),
             source_record=saved_record,
             create_if_missing=True,
         )
-
-    binding_saved = False
-    if binding_path is not None:
-        try:
-            _save_checkout_binding(binding_path, resolved_candidate)
-            binding_saved = True
-        except (OSError, ValueError) as exc:
-            if prev_err is None:
-                _rollback_welcome_record(lib.state, prev_record, prev_exists=prev_exists)
-            if created_target_welcome:
-                _rollback_welcome_record(target_lib.state, None, prev_exists=False)
-            if isinstance(exc, ValueError):
-                raise
-            raise ValueError(
-                f'Could not save the books folder setting ({exc.strerror or "filesystem error"}).'
-            ) from None
 
     paid_phrase = _paid_ai_status_phrase(target_lib.state, existing_library=target_was_existing)
     if binding_saved:
@@ -1201,8 +1194,19 @@ def confirm_or_change_books_folder(
     }
 
 
-def _propagate_settlement_to_chosen_folder(lib: Any, *, chosen_folder: str | None, target_status: str, timestamp: str) -> None:
-    """When the user switched folders during welcome, record settlement in the new folder too."""
+def _propagate_settlement_to_chosen_folder(
+    lib: Any,
+    *,
+    chosen_folder: str | None,
+    source_record: dict[str, Any],
+    target_status: str,
+    timestamp: str,
+) -> None:
+    """When the user switched folders during welcome, record settlement in the new folder too.
+
+    Never touches an existing configured library or overwrites a pre-existing
+    welcome record belonging to an independent tour session.
+    """
     if not chosen_folder:
         return
     try:
@@ -1227,9 +1231,16 @@ def _propagate_settlement_to_chosen_folder(lib: Any, *, chosen_folder: str | Non
             existing, err = _read_welcome_record(target_lib.state)
             if err is not None:
                 return
-            if existing is not None and (existing['first_run_settled'] or existing['status'] in ('completed', 'skipped')):
-                return
-            record = existing or _default_record(False)
+            if existing is not None:
+                if existing['first_run_settled'] or existing['status'] in ('completed', 'skipped'):
+                    return
+                if not source_record.get('started_at') or existing.get('started_at') != source_record.get('started_at'):
+                    return
+                record = dict(existing)
+            else:
+                record = _default_record(False)
+                if source_record.get('started_at'):
+                    record['started_at'] = source_record['started_at']
             record['status'] = target_status
             record['first_run_settled'] = True
             record['books_folder_confirmed'] = True
@@ -1253,6 +1264,7 @@ def complete_welcome(lib: Any) -> dict[str, Any]:
         raise ValueError('This disposable demo is read-only. Start your own library to save welcome progress.')
     ts = now()
     chosen_folder: str | None = None
+    saved_record: dict[str, Any] | None = None
     try:
         with writer(lib.state):
             record = _load_or_init_record_locked(lib)
@@ -1267,10 +1279,18 @@ def complete_welcome(lib: Any) -> dict[str, Any]:
                 record['completed_at'] = ts
             chosen_folder = record.get('chosen_books_folder')
             _write_welcome_record(lib.state, record)
+            saved_record = dict(record)
     except OSError as exc:
         raise ValueError(f'Could not save welcome completion ({exc.strerror or "filesystem error"}).') from None
 
-    _propagate_settlement_to_chosen_folder(lib, chosen_folder=chosen_folder, target_status='completed', timestamp=ts)
+    if saved_record is not None:
+        _propagate_settlement_to_chosen_folder(
+            lib,
+            chosen_folder=chosen_folder,
+            source_record=saved_record,
+            target_status='completed',
+            timestamp=ts,
+        )
     return {
         'ok': True,
         'message': 'Welcome tour complete. You can reopen it anytime from Help.',
@@ -1284,6 +1304,7 @@ def skip_welcome(lib: Any) -> dict[str, Any]:
         raise ValueError('This disposable demo is read-only. Start your own library to save welcome progress.')
     ts = now()
     chosen_folder: str | None = None
+    saved_record: dict[str, Any] | None = None
     try:
         with writer(lib.state):
             record = _load_or_init_record_locked(lib)
@@ -1294,10 +1315,18 @@ def skip_welcome(lib: Any) -> dict[str, Any]:
                 record['skipped_at'] = ts
             chosen_folder = record.get('chosen_books_folder')
             _write_welcome_record(lib.state, record)
+            saved_record = dict(record)
     except OSError as exc:
         raise ValueError(f'Could not save skipping the welcome tour ({exc.strerror or "filesystem error"}).') from None
 
-    _propagate_settlement_to_chosen_folder(lib, chosen_folder=chosen_folder, target_status='skipped', timestamp=ts)
+    if saved_record is not None:
+        _propagate_settlement_to_chosen_folder(
+            lib,
+            chosen_folder=chosen_folder,
+            source_record=saved_record,
+            target_status='skipped',
+            timestamp=ts,
+        )
     return {
         'ok': True,
         'message': 'Welcome tour skipped. You can reopen it anytime from Help.',

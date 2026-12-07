@@ -510,7 +510,7 @@ export function WelcomeWorkspace({
     if (destination === '/settings/ai' && welcome.books_folder.pending_switch) {
       return;
     }
-    if (welcome.is_demo || isSettled) {
+    if (welcome.is_demo || (isSettled && !welcome.books_folder.pending_switch)) {
       navigate(destination, {
         replace: destination === '/',
         state: destination === '/' ? { readingRoomSkipWelcomeAutoOpen: true } : undefined,

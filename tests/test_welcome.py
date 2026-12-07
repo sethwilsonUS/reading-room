@@ -10,6 +10,8 @@ import importlib.util
 import json
 from pathlib import Path
 import subprocess
+import threading
+import time
 
 from fastapi.testclient import TestClient
 import pytest
@@ -862,3 +864,164 @@ def test_books_folder_messages_describe_paid_ai_accurately(tmp_path: Path) -> No
     bad_confirm = confirm_or_change_books_folder(lib_target, folder_path=str(target_paid))
     assert 'not changed' in bad_confirm['message']
     assert 'stay off' not in bad_confirm['message'].lower()
+
+
+def test_concurrent_books_folder_saves_serialize_welcome_and_binding_and_prevent_stale_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_checkout = tmp_path / 'checkout'
+    (fake_checkout / '.reading-room').mkdir(parents=True)
+    binding = fake_checkout / '.reading-room' / 'local.json'
+    folder_a = tmp_path / 'books-a'
+    folder_a.mkdir()
+    binding.write_text(json.dumps({'schema_version': 1, 'library_root': str(folder_a)}))
+
+    lib_a = Library(folder_a)
+    lib_a._binding_path = binding
+    lib_a._checkout_path = fake_checkout
+    onboarding.initialize(lib_a, timezone='UTC')
+
+    folder_b = tmp_path / 'books-b'
+    folder_c = tmp_path / 'books-c'
+
+    # Case 1: two concurrent folder saves serialize welcome.json + local.json under one lock.
+    orig_save = welcome_mod._save_checkout_binding
+    events: list[str] = []
+    events_lock = threading.Lock()
+    first_entered = threading.Event()
+
+    def slow_save(path: Path, target_root: Path) -> None:
+        with events_lock:
+            events.append('enter')
+        first_entered.set()
+        time.sleep(0.05)
+        orig_save(path, target_root)
+        with events_lock:
+            events.append('exit')
+
+    monkeypatch.setattr(welcome_mod, '_save_checkout_binding', slow_save)
+    errors: list[Exception] = []
+
+    def run_switch(target: Path) -> None:
+        try:
+            confirm_or_change_books_folder(lib_a, folder_path=str(target))
+        except Exception as exc:  # pragma: no cover - asserted empty below
+            errors.append(exc)
+
+    t1 = threading.Thread(target=run_switch, args=(folder_b,))
+    t2 = threading.Thread(target=run_switch, args=(folder_c,))
+    t1.start()
+    assert first_entered.wait(timeout=5.0)
+    t2.start()
+    t1.join(timeout=10.0)
+    t2.join(timeout=10.0)
+
+    assert not errors
+    assert events == ['enter', 'exit', 'enter', 'exit']
+    assert welcome_state(lib_a)['books_folder']['chosen_path'] == json.loads(binding.read_text())['library_root']
+
+    # Case 2: a failing binding write rolls back inside the shared lock without clobbering a concurrent save.
+    folder_d = tmp_path / 'books-d'
+    folder_e = tmp_path / 'books-e'
+    fail_entered = threading.Event()
+    t_fail_errors: list[Exception] = []
+    t_ok_errors: list[Exception] = []
+
+    def fail_for_d_only(path: Path, target_root: Path) -> None:
+        if target_root == folder_d.resolve():
+            fail_entered.set()
+            time.sleep(0.05)
+            raise OSError(errno.EIO, 'transient binding error')
+        orig_save(path, target_root)
+
+    monkeypatch.setattr(welcome_mod, '_save_checkout_binding', fail_for_d_only)
+
+    def run_fail() -> None:
+        try:
+            confirm_or_change_books_folder(lib_a, folder_path=str(folder_d))
+        except Exception as exc:
+            t_fail_errors.append(exc)
+
+    def run_ok() -> None:
+        try:
+            confirm_or_change_books_folder(lib_a, folder_path=str(folder_e))
+        except Exception as exc:  # pragma: no cover - asserted empty below
+            t_ok_errors.append(exc)
+
+    tf = threading.Thread(target=run_fail)
+    tok = threading.Thread(target=run_ok)
+    tf.start()
+    assert fail_entered.wait(timeout=5.0)
+    tok.start()
+    tf.join(timeout=10.0)
+    tok.join(timeout=10.0)
+
+    assert len(t_fail_errors) == 1
+    assert isinstance(t_fail_errors[0], ValueError)
+    assert not t_ok_errors
+    assert welcome_state(lib_a)['books_folder']['chosen_path'] == str(folder_e.resolve())
+    assert json.loads(binding.read_text())['library_root'] == str(folder_e.resolve())
+
+
+def test_settlement_mirroring_preserves_independent_target_tour_and_settles_reopened_fresh_switch(
+    tmp_path: Path,
+) -> None:
+    # Case 1: independent unfinished welcome.json in target folder C must NOT be overwritten on complete or skip.
+    folder_a = tmp_path / 'src-a'
+    folder_a.mkdir()
+    lib_a = Library(folder_a)
+    onboarding.initialize(lib_a, timezone='UTC')
+
+    folder_c = tmp_path / 'independent-c'
+    folder_c.mkdir()
+    lib_c = Library(folder_c)
+    onboarding.initialize(lib_c, timezone='UTC')
+    independent_record = {
+        'schema_version': 1,
+        'status': 'in_progress',
+        'current_step': 'demo',
+        'completed_steps': ['books-folder', 'display', 'tour'],
+        'first_run_settled': False,
+        'books_folder_confirmed': True,
+        'chosen_books_folder': str(folder_c.resolve()),
+        'started_at': '2026-01-01T00:00:00Z',
+        'updated_at': '2026-01-01T00:05:00Z',
+        'completed_at': None,
+        'skipped_at': None,
+    }
+    (lib_c.state / WELCOME_FILENAME).write_text(json.dumps(independent_record))
+
+    confirm_or_change_books_folder(lib_a, folder_path=str(folder_c))
+    skip_welcome(lib_a)
+    state_c_after_skip = welcome_state(lib_c)
+    assert state_c_after_skip['status'] == 'in_progress'
+    assert state_c_after_skip['first_run_settled'] is False
+    assert state_c_after_skip['should_auto_open'] is True
+    assert state_c_after_skip['current_step'] == 'demo'
+    assert state_c_after_skip['completed_steps'] == ['books-folder', 'display', 'tour']
+
+    complete_welcome(lib_a)
+    state_c_after_complete = welcome_state(lib_c)
+    assert state_c_after_complete['status'] == 'in_progress'
+    assert state_c_after_complete['first_run_settled'] is False
+    assert state_c_after_complete['current_step'] == 'demo'
+
+    # Case 2: reopening Welcome on an already-settled library, switching to a brand-new fresh folder B,
+    # and completing Welcome settles folder B so relaunching in B does not reopen the finished tour.
+    settled_a = tmp_path / 'settled-a'
+    settled_a.mkdir()
+    lib_settled = Library(settled_a)
+    onboarding.initialize(lib_settled, timezone='UTC')
+    complete_welcome(lib_settled)
+
+    fresh_b = tmp_path / 'fresh-b'
+    switched = confirm_or_change_books_folder(lib_settled, folder_path=str(fresh_b))
+    assert switched['welcome']['first_run_settled'] is True
+    assert switched['welcome']['books_folder']['pending_switch'] is True
+    assert not (fresh_b / '.library' / WELCOME_FILENAME).exists()
+
+    complete_welcome(lib_settled)
+    state_b = welcome_state(Library(fresh_b))
+    assert state_b['status'] == 'completed'
+    assert state_b['first_run_settled'] is True
+    assert state_b['should_auto_open'] is False
