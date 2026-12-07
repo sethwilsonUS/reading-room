@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -11,6 +11,7 @@ import {
   type ProjectChatTurn,
   type ProjectChatWorkspaceData,
 } from '../chatApi';
+import { updateChatPreferences } from '../chatPreferences';
 import { ProjectChatPage } from './ProjectChatPage';
 
 const FORBIDDEN_EVERYDAY_RE = /\b(fingerprint\w*|bundle\w*|sha-?256|sha|hash\w*|pre-submission)\b/i;
@@ -315,6 +316,7 @@ function renderProjectChat(route = '/projects/proj_seminar_01/chat/chat_11112222
 describe('ProjectChatPage', () => {
   beforeEach(() => {
     window.localStorage.clear();
+    updateChatPreferences({ replyDelivery: 'all-at-once' });
   });
 
   afterEach(() => {
@@ -987,6 +989,11 @@ describe('ProjectChatPage', () => {
     });
     expect(within(unavailableBanner).getByText('Enforced in code')).toBeInTheDocument();
     expect(within(unavailableBanner).getByText('forbid_all_ai')).toBeInTheDocument();
+    expect(
+      within(unavailableBanner).getByText(
+        /blocked in code while .*starting new project chats is disabled here/i,
+      ),
+    ).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'New project chat' })).toBeDisabled();
     expect(screen.getByLabelText('Message')).toBeDisabled();
     expect(screen.getByRole('button', { name: /^Send$/ })).toBeDisabled();
@@ -1032,6 +1039,119 @@ describe('ProjectChatPage', () => {
     });
     expect(screen.getByLabelText('Message')).toBeDisabled();
     expect(screen.getByRole('button', { name: 'New project chat' })).toBeDisabled();
+  });
+
+  it('clears step-1 streaming preview on stage=declining so step-2 reply is not concatenated', async () => {
+    const user = userEvent.setup();
+    const detail = makeChatDetail({ turns: [], all_turns: [] });
+    const ws = makeWorkspace({ active_chat: detail, chats: [detail] });
+    vi.spyOn(chatApi, 'apiGetProjectChatWorkspace').mockResolvedValue(ws);
+    vi.spyOn(chatApi, 'apiGetProjectChat').mockResolvedValue(detail);
+
+    let emitEvent: ((ev: chatApi.ProjectChatStreamEvent) => void) | null = null;
+    let resolveStream: (() => void) | null = null;
+    vi.spyOn(chatApi, 'apiStreamProjectChatMessage').mockImplementation(
+      async (_pid, _cid, _payload, onEvent) => {
+        emitEvent = onEvent;
+        await new Promise<void>((resolve) => {
+          resolveStream = resolve;
+        });
+      },
+    );
+
+    renderProjectChat(`/projects/proj_seminar_01/chat/${detail.id}`);
+    await screen.findByRole('heading', { name: 'Chat activity rules' });
+
+    await user.selectOptions(screen.getByLabelText('Reply delivery'), 'stream');
+    await user.type(screen.getByLabelText('Message'), 'Write an outline for my essay.');
+    await user.click(screen.getByRole('button', { name: /^Send$/ }));
+
+    await waitFor(() => expect(emitEvent).not.toBeNull());
+    act(() => {
+      emitEvent?.({ type: 'status', stage: 'receiving', message: 'Receiving reply…' });
+      emitEvent?.({ type: 'delta', text: 'Step-1 preamble text' });
+    });
+    expect(await screen.findByText('Step-1 preamble text')).toBeInTheDocument();
+
+    act(() => {
+      emitEvent?.({
+        type: 'status',
+        stage: 'declining',
+        message: 'Recording activity-rule decline and preparing reply…',
+      });
+    });
+    await waitFor(() => {
+      expect(screen.queryByText('Step-1 preamble text')).not.toBeInTheDocument();
+    });
+
+    act(() => {
+      emitEvent?.({ type: 'status', stage: 'receiving', message: 'Receiving reply…' });
+      emitEvent?.({ type: 'delta', text: 'Calm step-2 decline reply.' });
+    });
+    expect(await screen.findByText('Calm step-2 decline reply.')).toBeInTheDocument();
+    expect(screen.queryByText(/Step-1 preamble text/)).not.toBeInTheDocument();
+
+    act(() => {
+      resolveStream?.();
+    });
+  });
+
+  it('preserves unsaved Edit-and-resend draft when forbid_all_ai activates mid-session', async () => {
+    const user = userEvent.setup();
+    const t1 = makeTurn({
+      id: 'turn_keep_edit_1',
+      turn_index: 1,
+      role: 'user',
+      content: 'Original question.',
+      work_record_seq: 1,
+    });
+    const t2 = makeTurn({
+      id: 'turn_keep_edit_2',
+      turn_index: 2,
+      role: 'assistant',
+      parent_turn_id: t1.id,
+      content: 'Original reply.',
+      work_record_seq: 2,
+    });
+    const detail = makeChatDetail({ turns: [t1, t2], all_turns: [t1, t2] });
+    const ws = makeWorkspace({ active_chat: detail, chats: [detail] });
+    vi.spyOn(chatApi, 'apiGetProjectChatWorkspace').mockResolvedValue(ws);
+    vi.spyOn(chatApi, 'apiGetProjectChat').mockResolvedValue(detail);
+
+    const tightenedPolicy = makePolicy({ forbid_all_ai: true });
+    vi.spyOn(chatApi, 'apiSendProjectChatMessage').mockRejectedValue(
+      new ChatApiError(
+        tightenedPolicy.forbid_all_ai_reason ?? 'Blocked under forbid_all_ai.',
+        409,
+        'ai_policy_forbidden',
+        undefined,
+        undefined,
+        null,
+        null,
+        null,
+        false,
+        null,
+        null,
+        null,
+        tightenedPolicy,
+      ),
+    );
+
+    renderProjectChat(`/projects/proj_seminar_01/chat/${detail.id}`);
+    await screen.findByText('Original reply.');
+
+    await user.click(screen.getByRole('button', { name: /^Edit and resend:/i }));
+    const editBox = screen.getByLabelText(/Edit prompt/i);
+    await user.clear(editBox);
+    await user.type(editBox, 'My carefully revised prompt text');
+    await user.click(screen.getByRole('button', { name: 'Send edited branch' }));
+
+    await screen.findByRole('heading', {
+      name: /Assistant chat unavailable — No AI assistance permitted/i,
+    });
+    // Edit textarea remains open with the author's unsaved text intact, while submission is disabled.
+    expect(screen.getByLabelText(/Edit prompt/i)).toHaveValue('My carefully revised prompt text');
+    expect(screen.getByRole('button', { name: 'Send edited branch' })).toBeDisabled();
   });
 
   it('rejects malformed or missing policy payloads at the chatApi boundary', () => {

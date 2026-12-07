@@ -715,8 +715,6 @@ export function ProjectChatPage() {
 
   function applyPolicyUpdate(nextPolicy: ProjectChatPolicyInfo) {
     if (nextPolicy.forbid_all_ai) {
-      setEditingTurnId(null);
-      setEditDraftText('');
       setOutgoingPrompt(null);
     }
     setWorkspace((prev) => {
@@ -1084,7 +1082,10 @@ export function ProjectChatPage() {
             if (!isCurrentSendTarget()) return;
             if (ev.type === 'status') {
               setProgressText(ev.message || `Waiting for Assistant (${levelLabel})…`);
-              if (ev.stage === 'receiving' && !receivedReceivingAnnouncement) {
+              if (ev.stage === 'declining') {
+                setStreamingPreview('');
+                receivedReceivingAnnouncement = false;
+              } else if (ev.stage === 'receiving' && !receivedReceivingAnnouncement) {
                 receivedReceivingAnnouncement = true;
                 announceStatus('Receiving reply…');
               }
@@ -1377,7 +1378,10 @@ export function ProjectChatPage() {
             if (!isCurrentTarget()) return;
             if (ev.type === 'status') {
               setProgressText(ev.message || `Regenerating reply with Assistant (${levelLabel})…`);
-              if (ev.stage === 'receiving' && !receivedReceivingAnnouncement) {
+              if (ev.stage === 'declining') {
+                setStreamingPreview('');
+                receivedReceivingAnnouncement = false;
+              } else if (ev.stage === 'receiving' && !receivedReceivingAnnouncement) {
                 receivedReceivingAnnouncement = true;
                 announceStatus('Receiving regenerated reply…');
               }
@@ -1874,10 +1878,10 @@ export function ProjectChatPage() {
                     'Assistant chat is unavailable because this scope sets forbid_all_ai.'}
                 </p>
                 <p className="hint">
-                  Sending messages, editing prompts, regenerating replies, and starting new project
-                  chats are disabled in code while <code>forbid_all_ai</code> is active (source:{' '}
-                  {policy.forbid_all_ai_source_label}). Existing conversation history stays readable
-                  below.
+                  Sending messages, editing prompts, and regenerating replies are blocked in code
+                  while <code>forbid_all_ai</code> is active (source:{' '}
+                  {policy.forbid_all_ai_source_label}); starting new project chats is disabled here.
+                  Existing conversation history stays readable below.
                 </p>
               </>
             ) : (

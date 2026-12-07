@@ -6,12 +6,15 @@ from decimal import Decimal
 import io
 import json
 from pathlib import Path
+import threading
 from typing import Any
 import zipfile
 
 from fastapi.testclient import TestClient
+import httpx
 import pytest
 
+from book_library import ai_permissions
 from book_library.ai_policy import (
     ACTIVITY_RULE_ENFORCEMENT_LABEL,
     ACTIVITY_RULE_KEYS,
@@ -24,17 +27,24 @@ from book_library.assistant import (
     set_assistant_enabled,
 )
 from book_library.assistant.budget import AssistantBudget, AssistantBudgetExceededError
-from book_library.assistant.chat import PrivateChatConflictError
+from book_library.assistant.chat import (
+    ChatRequestCancelledError,
+    PrivateChatConflictError,
+    PrivateChatNotFoundError,
+)
 from book_library.assistant.chat_policy import (
     DECLINE_ACTIVITY_TOOL_NAME,
     assert_chat_scope_allows_ai,
     build_activity_decline_tool,
     build_scoped_chat_instructions,
+    reply_quotes_syllabus_statement,
     resolve_chat_policy_for_course,
     resolve_chat_policy_for_project,
     validate_activity_decline_tool_call,
 )
+from book_library.assistant.claude_adapter import ClaudeAdapter
 from book_library.assistant.fake_provider import FakeAssistantProvider
+from book_library.assistant.gemini_adapter import GeminiAdapter
 from book_library.assistant.instructions import (
     BASE_INSTRUCTIONS_VERSION,
     PROJECT_BASE_INSTRUCTIONS_TEXT,
@@ -44,6 +54,7 @@ from book_library.assistant.instructions import (
     get_base_instructions,
 )
 from book_library.assistant.keychain import MemoryKeychainBackend
+from book_library.assistant.openai_adapter import OpenAIAdapter
 from book_library.assistant.project_chat import (
     create_project_chat,
     get_project_chat,
@@ -54,8 +65,10 @@ from book_library.assistant.project_chat import (
     stream_project_chat_regenerate,
 )
 from book_library.assistant.provider import (
+    ChatMessage,
     CompletionRequest,
     CompletionResponse,
+    ProviderResponseError,
     TokenUsage,
     ToolCall,
 )
@@ -76,12 +89,55 @@ from book_library.work_records import (
     verify_project_work_record,
     work_record_store,
 )
+from test_service import docx
 
 
-def _setup_library(tmp_path: Path, *, budget_usd: str = '10') -> tuple[Library, MemoryKeychainBackend]:
+RESTRICTED_POLICY_QUOTE = (
+    'Amber streetlamps shimmer quietly over the northern timber harbor before midnight fog settles.'
+)
+
+
+def _setup_library(
+    tmp_path: Path,
+    *,
+    budget_usd: str = '10',
+    with_restricted_book: bool = False,
+) -> tuple[Library, MemoryKeychainBackend]:
     books_dir = tmp_path / 'books'
     books_dir.mkdir(parents=True, exist_ok=True)
+    if with_restricted_book:
+        book_path = docx(
+            books_dir / 'Harbor Ledger Notes' / 'Harbor.docx',
+            [
+                ('Heading1', 'Chapter One'),
+                RESTRICTED_POLICY_QUOTE,
+            ],
+        )
+        (books_dir / '.catalog').mkdir(exist_ok=True)
+        (books_dir / '.catalog' / 'library.json').write_text(
+            json.dumps({
+                'books': [
+                    {
+                        'title': 'Harbor Ledger Notes',
+                        'author': 'Nora Lin',
+                        'folder': str(book_path.parent),
+                        'files': [{'path': str(book_path), 'name': book_path.name, 'format': 'docx'}],
+                    }
+                ]
+            }),
+            encoding='utf-8',
+        )
     lib = Library(books_dir)
+    if with_restricted_book:
+        lib.sync(semantic=False)
+        work = next(b for b in lib.books() if b['title'] == 'Harbor Ledger Notes')
+        ai_permissions.set_work_permission(
+            lib,
+            work['id'],
+            permission='local_only',
+            origin='institutional_license',
+            reason='Synthetic local-only fixture for policy-text outgoing check.',
+        )
     keychain = MemoryKeychainBackend()
     lib._assistant_keychain = keychain
     save_provider_key(
@@ -328,18 +384,20 @@ def test_structured_decline_recorded_for_each_of_the_four_activity_rules(tmp_pat
     assert result['status'] == 'completed'
     assert len(provider.recorded_requests) == 2
 
-    # Call 1 carried scoped system prompt and decline tool restricted strictly to [rule_key].
+    # Call 1 carried scoped system prompt (naming the Course, not Standalone) and decline tool restricted strictly to [rule_key].
     req1 = provider.recorded_requests[0]
     assert req1.system_prompt is not None
     assert req1.system_prompt.startswith(PROJECT_BASE_INSTRUCTIONS_TEXT)
+    assert 'THEO 502' in req1.system_prompt
+    assert 'Standalone project' not in req1.system_prompt
     assert f'> {syllabus_text}' in req1.system_prompt
     assert len(req1.tools) == 1
     assert req1.tools[0].name == DECLINE_ACTIVITY_TOOL_NAME
     assert req1.tools[0].parameters['properties']['rule']['enum'] == [rule_key]
 
-    # Call 2 carried the tool result (including exact syllabus_ai_statement) and tools=() to prevent loops.
+    # Call 2 preserves tools definition (required by Claude Messages API for tool_use/tool_result) and carries tool result.
     req2 = provider.recorded_requests[1]
-    assert req2.tools == ()
+    assert req2.tools == req1.tools
     tool_msgs = [m for m in req2.messages if m.role == 'tool']
     assert len(tool_msgs) == 1
     tool_payload = json.loads(tool_msgs[0].content)
@@ -980,3 +1038,790 @@ def test_http_api_exposes_policy_declines_and_forbid_all_ai_blocks(tmp_path: Pat
     assert blocked_regen.status_code == 409
     assert blocked_regen.json()['code'] == 'ai_policy_forbidden'
     assert blocked_regen.json()['policy']['forbid_all_ai'] is True
+
+
+def test_outgoing_check_blocks_and_sanitizes_restricted_policy_texts_on_send_and_regenerate(tmp_path: Path):
+    lib, keychain = _setup_library(tmp_path, with_restricted_book=True)
+    course = create_course(
+        lib,
+        title='HIST 420',
+        term='Fall 2026',
+        syllabus_ai_statement=f'No AI outlines. Sample restricted line: {RESTRICTED_POLICY_QUOTE}',
+    )
+    proj = create_project(
+        lib,
+        title='Policy Outgoing Check Project',
+        course_id=course['id'],
+        ai_policy=f'Project note echoing restricted line: {RESTRICTED_POLICY_QUOTE}',
+        work_record_enabled=True,
+    )
+    chat = create_project_chat(lib, proj['id'], title='Policy text check')
+
+    # 1. Ordinary prompt with NO restricted text still triggers outgoing_check_required because policy texts match.
+    provider = _ScriptedDeclineProvider([_reply_response('Should not be called before decision.')])
+    blocked = send_project_chat_message(
+        lib,
+        proj['id'],
+        chat['id'],
+        'Help me brainstorm two research questions.',
+        keychain=keychain,
+        adapter=provider,
+    )
+    assert blocked['status'] == 'outgoing_check_required'
+    assert blocked['allow_send_anyway'] is False
+    assert blocked['outgoing_check']['match_count'] >= 2
+    match_ids = [m['match_id'] for m in blocked['outgoing_check']['matches']]
+    assert any(mid.startswith('pol_syl_') for mid in match_ids)
+    assert any(mid.startswith('pol_note_') for mid in match_ids)
+    assert len(provider.recorded_requests) == 0
+    assert AssistantBudget(lib.state).meter()['spent_or_reserved_usd'] == '0'
+    for entry in work_record_store(lib).entries(proj['id']):
+        assert RESTRICTED_POLICY_QUOTE not in json.dumps(entry.to_dict(), ensure_ascii=False)
+
+    # 2. Choosing withhold sends ONLY placeholders in system_prompt and tool_result, restores locally, never leaks to record/exports.
+    decline_provider = _ScriptedDeclineProvider([
+        _decline_tool_response(
+            rule='outlining',
+            reason='Outlining is disallowed by the course policy.',
+            quoted_syllabus_statement=True,
+        ),
+        _reply_response(
+            'I cannot create an outline. Course syllabus states: '
+            '"No AI outlines. Sample restricted line: [Quotation 1, kept on this computer]"'
+        ),
+    ])
+    sent = send_project_chat_message(
+        lib,
+        proj['id'],
+        chat['id'],
+        'Build an outline for my essay.',
+        outgoing_decision='withhold',
+        keychain=keychain,
+        adapter=decline_provider,
+    )
+    assert sent['status'] == 'completed'
+    assert len(decline_provider.recorded_requests) == 2
+    req1, req2 = decline_provider.recorded_requests
+    assert RESTRICTED_POLICY_QUOTE not in (req1.system_prompt or '')
+    assert '[Quotation 1, kept on this computer]' in (req1.system_prompt or '')
+    assert '[Quotation 2, kept on this computer]' in (req1.system_prompt or '')
+    assert RESTRICTED_POLICY_QUOTE not in (req2.system_prompt or '')
+    tool_msg = next(m for m in req2.messages if m.role == 'tool')
+    tool_data = json.loads(tool_msg.content)
+    assert RESTRICTED_POLICY_QUOTE not in tool_data['syllabus_ai_statement']
+    assert '[Quotation 1, kept on this computer]' in tool_data['syllabus_ai_statement']
+
+    # Local display restores the withheld syllabus quotation; work record entries and exported chat section stay placeholder-only!
+    assert RESTRICTED_POLICY_QUOTE in sent['assistant_turn']['content']
+    assert sent['assistant_turn']['policy_declines'][0]['syllabus_statement_quoted'] is True
+    for entry in work_record_store(lib).entries(proj['id']):
+        assert RESTRICTED_POLICY_QUOTE not in json.dumps(entry.to_dict(), ensure_ascii=False)
+    md_out = export_project_work_record(lib, proj['id'], fmt='markdown')['content']
+    assert '## Project assistant chats (complete record, all branches)' in md_out
+    chat_md_section = md_out.split('## Project assistant chats (complete record, all branches)', 1)[1]
+    assert 'Quotation 1, kept on this computer' in chat_md_section
+    assert RESTRICTED_POLICY_QUOTE not in chat_md_section
+
+    # 3. Regenerating without outgoing_decision also blocks on policy text; removing clears restricted text cleanly.
+    regen_provider = _ScriptedDeclineProvider([_reply_response('Regenerated brainstorming reply.')])
+    regen_blocked = regenerate_project_chat_reply(
+        lib,
+        proj['id'],
+        chat['id'],
+        sent['assistant_turn']['id'],
+        keychain=keychain,
+        adapter=regen_provider,
+    )
+    assert regen_blocked['status'] == 'outgoing_check_required'
+    assert regen_blocked['allow_send_anyway'] is False
+    assert len(regen_provider.recorded_requests) == 0
+
+    regen_removed = regenerate_project_chat_reply(
+        lib,
+        proj['id'],
+        chat['id'],
+        sent['assistant_turn']['id'],
+        outgoing_decision='remove',
+        keychain=keychain,
+        adapter=regen_provider,
+    )
+    assert regen_removed['status'] == 'completed'
+    assert len(regen_provider.recorded_requests) == 1
+    assert RESTRICTED_POLICY_QUOTE not in (regen_provider.recorded_requests[0].system_prompt or '')
+
+
+def test_decline_followup_adapter_payload_conformance_and_step2_tool_guard(tmp_path: Path):
+    lib, keychain = _setup_library(tmp_path)
+    syllabus = 'No AI outlines permitted for this assignment.'
+    course = create_course(lib, title='PHIL 330', term='Fall 2026', syllabus_ai_statement=syllabus)
+    proj = create_project(lib, title='Adapter Payload Conformance', course_id=course['id'], work_record_enabled=True)
+    chat = create_project_chat(lib, proj['id'], title='Conformance chat')
+
+    # 1. Capture real Call 1 and Call 2 CompletionRequests from a decline turn and validate all 3 adapter payloads!
+    provider = _ScriptedDeclineProvider([
+        _decline_tool_response(rule='outlining', reason='Outlining is disallowed.', call_id='call_conform_1'),
+        _reply_response(f'Cannot outline. Syllabus: "{syllabus}"'),
+    ])
+    res = send_project_chat_message(
+        lib, proj['id'], chat['id'], 'Outline my paper.', keychain=keychain, adapter=provider
+    )
+    assert res['status'] == 'completed'
+    req1, req2 = provider.recorded_requests
+
+    openai_adapter = OpenAIAdapter()
+    claude_adapter = ClaudeAdapter()
+    gemini_adapter = GeminiAdapter()
+
+    for step_idx, req in enumerate((req1, req2), start=1):
+        oa_req = CompletionRequest(
+            model='gpt-6.2-sol',
+            messages=req.messages,
+            system_prompt=req.system_prompt,
+            tools=req.tools,
+            max_output_tokens=req.max_output_tokens,
+        )
+        oa_payload = openai_adapter._build_responses_payload(oa_req)
+        assert oa_payload['tools'] and oa_payload['tools'][0]['name'] == DECLINE_ACTIVITY_TOOL_NAME
+        if step_idx == 2:
+            item_types = [it.get('type') for it in oa_payload['input'] if isinstance(it, dict)]
+            assert 'function_call' in item_types
+            assert 'function_call_output' in item_types
+
+        cl_req = CompletionRequest(
+            model='claude-sonnet-4-6',
+            messages=req.messages,
+            system_prompt=req.system_prompt,
+            tools=req.tools,
+            max_output_tokens=req.max_output_tokens,
+        )
+        cl_payload = claude_adapter._build_messages_payload(cl_req)
+        # Crucial for Claude Messages API: tools MUST stay defined whenever tool_use/tool_result appear.
+        assert cl_payload.get('tools') and cl_payload['tools'][0]['name'] == DECLINE_ACTIVITY_TOOL_NAME
+        if step_idx == 2:
+            block_types = [
+                b.get('type')
+                for msg in cl_payload['messages']
+                if isinstance(msg.get('content'), list)
+                for b in msg['content']
+                if isinstance(b, dict)
+            ]
+            assert 'tool_use' in block_types
+            assert 'tool_result' in block_types
+
+        gm_req = CompletionRequest(
+            model='gemini-2.5-flash',
+            messages=req.messages,
+            system_prompt=req.system_prompt,
+            tools=req.tools,
+            max_output_tokens=req.max_output_tokens,
+        )
+        gm_payload = gemini_adapter._build_generate_content_payload(gm_req)
+        assert gm_payload.get('tools') and gm_payload['tools'][0]['functionDeclarations'][0]['name'] == DECLINE_ACTIVITY_TOOL_NAME
+        if step_idx == 2:
+            part_keys = {
+                k
+                for content in gm_payload['contents']
+                for part in content.get('parts', [])
+                if isinstance(part, dict)
+                for k in part.keys()
+            }
+            assert 'functionCall' in part_keys
+            assert 'functionResponse' in part_keys
+
+    # 2. Step-2 extra tool call with empty text is bounded (never makes a 3rd call) and returns honest fallback decline reply.
+    loop_guard_provider = _ScriptedDeclineProvider([
+        _decline_tool_response(
+            rule='writing_paper_text',
+            reason='Paper writing is disallowed by course policy.',
+            offered_alternative='Brainstorming research questions.',
+            call_id='call_step1',
+        ),
+        _decline_tool_response(
+            rule='writing_paper_text',
+            reason='Redundant step-2 tool call.',
+            call_id='call_step2_extra',
+        ),
+        _reply_response('Should never make a 3rd call.'),
+    ])
+    res_guard = send_project_chat_message(
+        lib, proj['id'], chat['id'], 'Write my paper introduction.', keychain=keychain, adapter=loop_guard_provider
+    )
+    assert res_guard['status'] == 'completed'
+    assert len(loop_guard_provider.recorded_requests) == 2
+    assert syllabus in res_guard['assistant_turn']['content']
+    assert res_guard['assistant_turn']['policy_declines'][0]['rule'] == 'writing_paper_text'
+    assert res_guard['assistant_turn']['policy_declines'][0]['syllabus_statement_quoted'] is True
+
+
+def test_syllabus_statement_quoted_verified_from_actual_reply_and_false_on_missing_or_failed_reply(tmp_path: Path):
+    lib, keychain = _setup_library(tmp_path)
+    syllabus = 'No AI outlines or drafted prose are allowed in this seminar.'
+    course = create_course(lib, title='HIST 301', term='Fall 2026', syllabus_ai_statement=syllabus)
+    proj = create_project(lib, title='Quote Verification Project', course_id=course['id'], work_record_enabled=True)
+    chat = create_project_chat(lib, proj['id'], title='Quote check chat')
+
+    # Case A: Step 1 claims quoted_syllabus_statement=True, but Step 2 omits syllabus -> persisted False!
+    p_omitted = _ScriptedDeclineProvider([
+        _decline_tool_response(rule='outlining', reason='Outlining disallowed.', quoted_syllabus_statement=True),
+        _reply_response('I cannot create an outline under the course rules, but we can brainstorm ideas instead.'),
+    ])
+    res_omitted = send_project_chat_message(
+        lib, proj['id'], chat['id'], 'Make an outline.', keychain=keychain, adapter=p_omitted
+    )
+    assert res_omitted['assistant_turn']['policy_declines'][0]['syllabus_statement_present'] is True
+    assert res_omitted['assistant_turn']['policy_declines'][0]['syllabus_statement_quoted'] is False
+    refusal_a = [e for e in work_record_store(lib).entries(proj['id']) if e.entry_type == 'agent_policy_refusal'][-1]
+    assert refusal_a.details['syllabus_statement_quoted'] is False
+
+    # Case B: Step 1 claims quoted_syllabus_statement=True, but Step 2 fails with reply_received=False -> persisted False!
+    class _FailStep2Provider(_ScriptedDeclineProvider):
+        def complete(self, request: CompletionRequest, *, api_key: str) -> CompletionResponse:
+            self.recorded_requests.append(request)
+            if len(self.recorded_requests) == 1:
+                return _decline_tool_response(
+                    rule='writing_paper_text',
+                    reason='Writing prose disallowed.',
+                    quoted_syllabus_statement=True,
+                )
+            raise ProviderResponseError('Simulated step-2 failure.', provider='openai', model=request.model, uncertain_cost=False)
+
+    with pytest.raises(ProviderResponseError) as exc_fail:
+        send_project_chat_message(
+            lib, proj['id'], chat['id'], 'Write paragraph one.', keychain=keychain, adapter=_FailStep2Provider([])
+        )
+    failed_turn = getattr(exc_fail.value, 'recorded_assistant_turn')
+    assert failed_turn['reply_received'] is False
+    assert failed_turn['policy_declines'][0]['syllabus_statement_quoted'] is False
+    refusal_b = [e for e in work_record_store(lib).entries(proj['id']) if e.entry_type == 'agent_policy_refusal'][-1]
+    assert refusal_b.details['syllabus_statement_quoted'] is False
+
+    # Case C: Step 1 sets quoted_syllabus_statement=False, but Step 2 verbatim-quotes syllabus in blockquote -> persisted True!
+    p_actual = _ScriptedDeclineProvider([
+        _decline_tool_response(rule='outlining', reason='Outlining disallowed.', quoted_syllabus_statement=False),
+        _reply_response(f'I cannot outline this paper. As the syllabus says:\n\n> “{syllabus}”'),
+    ])
+    res_actual = send_project_chat_message(
+        lib, proj['id'], chat['id'], 'Give me a section outline.', keychain=keychain, adapter=p_actual
+    )
+    assert res_actual['assistant_turn']['policy_declines'][0]['syllabus_statement_quoted'] is True
+    refusal_c = [e for e in work_record_store(lib).entries(proj['id']) if e.entry_type == 'agent_policy_refusal'][-1]
+    assert refusal_c.details['syllabus_statement_quoted'] is True
+    assert reply_quotes_syllabus_statement(f'> {syllabus}', syllabus) is True
+    assert reply_quotes_syllabus_statement('Outlines are not allowed.', syllabus) is False
+
+
+@pytest.mark.parametrize('provider_id', ['openai', 'claude', 'gemini'])
+def test_production_adapters_stream_complete_with_decline_tool_and_cancellation(provider_id: str):
+    decline_tool = build_activity_decline_tool({
+        'forbid_all_ai': False,
+        'disallowed_activity_rules': ['outlining'],
+        'syllabus_ai_statement': 'No AI outlines.',
+    })
+    assert decline_tool is not None
+
+    model_by_provider = {
+        'openai': 'gpt-6.2-sol',
+        'claude': 'claude-sonnet-4-6',
+        'gemini': 'gemini-2.5-flash',
+    }
+    req = CompletionRequest(
+        model=model_by_provider[provider_id],
+        system_prompt='Test system instructions.',
+        messages=(ChatMessage(role='user', content='Hello'),),
+        tools=(decline_tool,),
+        max_output_tokens=256,
+    )
+
+    def _sse_bytes(events: list[tuple[str | None, dict[str, Any]]]) -> bytes:
+        chunks: list[str] = []
+        for ev_name, payload in events:
+            if ev_name:
+                chunks.append(f'event: {ev_name}\n')
+            chunks.append(f'data: {json.dumps(payload)}\n\n')
+        return ''.join(chunks).encode('utf-8')
+
+    if provider_id == 'openai':
+        allowed_sse = _sse_bytes([
+            ('response.output_text.delta', {'type': 'response.output_text.delta', 'delta': 'Hello '}),
+            ('response.output_text.delta', {'type': 'response.output_text.delta', 'delta': 'world!'}),
+            ('response.completed', {
+                'type': 'response.completed',
+                'response': {
+                    'id': 'resp_1',
+                    'model': 'gpt-6.2-sol',
+                    'status': 'completed',
+                    'output': [{'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': 'Hello world!'}]}],
+                    'usage': {'input_tokens': 10, 'output_tokens': 5, 'total_tokens': 15},
+                },
+            }),
+        ])
+        tool_args = json.dumps({'rule': 'outlining', 'reason': 'Outlining is disallowed.'})
+        tool_sse = _sse_bytes([
+            ('response.output_item.done', {
+                'type': 'response.output_item.done',
+                'item': {'type': 'function_call', 'call_id': 'call_oa_1', 'name': DECLINE_ACTIVITY_TOOL_NAME, 'arguments': tool_args},
+            }),
+            ('response.completed', {
+                'type': 'response.completed',
+                'response': {
+                    'id': 'resp_2',
+                    'model': 'gpt-6.2-sol',
+                    'status': 'completed',
+                    'output': [{'type': 'function_call', 'call_id': 'call_oa_1', 'name': DECLINE_ACTIVITY_TOOL_NAME, 'arguments': tool_args}],
+                    'usage': {'input_tokens': 12, 'output_tokens': 8, 'total_tokens': 20},
+                },
+            }),
+        ])
+        make_adapter = lambda tr: OpenAIAdapter(transport=tr)
+    elif provider_id == 'claude':
+        allowed_sse = _sse_bytes([
+            ('message_start', {'type': 'message_start', 'message': {'id': 'msg_1', 'model': 'claude-sonnet-4-6', 'usage': {'input_tokens': 10}}}),
+            ('content_block_start', {'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'text', 'text': ''}}),
+            ('content_block_delta', {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'text_delta', 'text': 'Hello '}}),
+            ('content_block_delta', {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'text_delta', 'text': 'world!'}}),
+            ('content_block_stop', {'type': 'content_block_stop', 'index': 0}),
+            ('message_delta', {'type': 'message_delta', 'delta': {'stop_reason': 'end_turn'}, 'usage': {'output_tokens': 5}}),
+            ('message_stop', {'type': 'message_stop'}),
+        ])
+        tool_sse = _sse_bytes([
+            ('message_start', {'type': 'message_start', 'message': {'id': 'msg_2', 'model': 'claude-sonnet-4-6', 'usage': {'input_tokens': 12}}}),
+            ('content_block_start', {'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'tool_use', 'id': 'toolu_1', 'name': DECLINE_ACTIVITY_TOOL_NAME, 'input': {}}}),
+            ('content_block_delta', {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'input_json_delta', 'partial_json': '{"rule":"outlining",'}}),
+            ('content_block_delta', {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'input_json_delta', 'partial_json': '"reason":"Outlining is disallowed."}'}}),
+            ('content_block_stop', {'type': 'content_block_stop', 'index': 0}),
+            ('message_delta', {'type': 'message_delta', 'delta': {'stop_reason': 'tool_use'}, 'usage': {'output_tokens': 8}}),
+            ('message_stop', {'type': 'message_stop'}),
+        ])
+        make_adapter = lambda tr: ClaudeAdapter(transport=tr)
+    else:
+        allowed_sse = _sse_bytes([
+            (None, {'modelVersion': 'gemini-2.5-flash', 'candidates': [{'content': {'role': 'model', 'parts': [{'text': 'Hello '}]}}]}),
+            (None, {'modelVersion': 'gemini-2.5-flash', 'candidates': [{'content': {'role': 'model', 'parts': [{'text': 'world!'}]}, 'finishReason': 'STOP'}], 'usageMetadata': {'promptTokenCount': 10, 'candidatesTokenCount': 5, 'totalTokenCount': 15}}),
+        ])
+        tool_sse = _sse_bytes([
+            (None, {'modelVersion': 'gemini-2.5-flash', 'candidates': [{'content': {'role': 'model', 'parts': [{'functionCall': {'name': DECLINE_ACTIVITY_TOOL_NAME, 'args': {'rule': 'outlining', 'reason': 'Outlining is disallowed.'}}}]}, 'finishReason': 'STOP'}], 'usageMetadata': {'promptTokenCount': 12, 'candidatesTokenCount': 8, 'totalTokenCount': 20}}),
+        ])
+        make_adapter = lambda tr: GeminiAdapter(transport=tr)
+
+    # A. Allowed streamed reply with decline tool defined -> streams deltas AND registers close hook!
+    seen_payloads: list[dict[str, Any]] = []
+    def _allowed_handler(http_req: httpx.Request) -> httpx.Response:
+        seen_payloads.append(json.loads(http_req.content.decode('utf-8')))
+        return httpx.Response(200, headers={'content-type': 'text/event-stream'}, content=allowed_sse)
+
+    deltas: list[str] = []
+    close_hooks: list[Any] = []
+    adapter_a = make_adapter(httpx.MockTransport(_allowed_handler))
+    resp_a = adapter_a.stream_complete(
+        req,
+        api_key='sk-test-stream-key',
+        on_delta=deltas.append,
+        register_close_hook=close_hooks.append,
+    )
+    assert deltas == ['Hello ', 'world!']
+    assert resp_a.text == 'Hello world!'
+    assert resp_a.tool_calls == ()
+    assert len(close_hooks) >= 1
+    if provider_id in ('openai', 'claude'):
+        assert seen_payloads[0].get('stream') is True
+
+    # B. Cancellation mid-stream works even when request.tools is non-empty!
+    cancel_evt = threading.Event()
+    deltas_c: list[str] = []
+    def _cancel_on_first(chunk: str) -> None:
+        deltas_c.append(chunk)
+        cancel_evt.set()
+
+    with pytest.raises(ChatRequestCancelledError) as exc_c:
+        make_adapter(httpx.MockTransport(_allowed_handler)).stream_complete(
+            req,
+            api_key='sk-test-stream-key',
+            on_delta=_cancel_on_first,
+            cancel_event=cancel_evt,
+        )
+    assert exc_c.value.dispatched is True
+    assert deltas_c == ['Hello ']
+
+    # C. Streamed decline tool call parses ToolCall cleanly with finish_reason='tool_calls'!
+    def _tool_handler(_http_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={'content-type': 'text/event-stream'}, content=tool_sse)
+
+    resp_t = make_adapter(httpx.MockTransport(_tool_handler)).stream_complete(
+        req,
+        api_key='sk-test-stream-key',
+        on_delta=lambda _d: None,
+    )
+    assert resp_t.finish_reason == 'tool_calls'
+    assert len(resp_t.tool_calls) == 1
+    assert resp_t.tool_calls[0].name == DECLINE_ACTIVITY_TOOL_NAME
+    assert resp_t.tool_calls[0].arguments == {'rule': 'outlining', 'reason': 'Outlining is disallowed.'}
+
+
+def test_end_to_end_streaming_allowed_and_decline_via_production_openai_adapter(tmp_path: Path):
+    lib, keychain = _setup_library(tmp_path)
+    syllabus = 'No AI outlines permitted.'
+    course = create_course(lib, title='HIST 430', term='Fall 2026', syllabus_ai_statement=syllabus)
+    proj = create_project(lib, title='End-to-End Stream Adapter', course_id=course['id'], work_record_enabled=True)
+    chat = create_project_chat(lib, proj['id'], title='Live SSE adapter chat')
+
+    def _sse(events: list[tuple[str, dict[str, Any]]]) -> bytes:
+        return ''.join(f'event: {ev}\ndata: {json.dumps(data)}\n\n' for ev, data in events).encode('utf-8')
+
+    tool_args = json.dumps({'rule': 'outlining', 'reason': 'Outlining is disallowed by course policy.'})
+    call_idx = {'n': 0}
+    seen_bodies: list[dict[str, Any]] = []
+
+    def _handler(http_req: httpx.Request) -> httpx.Response:
+        seen_bodies.append(json.loads(http_req.content.decode('utf-8')))
+        call_idx['n'] += 1
+        if call_idx['n'] == 1:
+            # Allowed brainstorming streaming reply with decline tool still attached!
+            body = _sse([
+                ('response.output_text.delta', {'type': 'response.output_text.delta', 'delta': 'Try comparing '}),
+                ('response.output_text.delta', {'type': 'response.output_text.delta', 'delta': 'primary charters.'}),
+                ('response.completed', {
+                    'type': 'response.completed',
+                    'response': {
+                        'id': 'resp_allow',
+                        'model': 'gpt-6.2-sol',
+                        'status': 'completed',
+                        'output': [{'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': 'Try comparing primary charters.'}]}],
+                        'usage': {'input_tokens': 20, 'output_tokens': 10, 'total_tokens': 30},
+                    },
+                }),
+            ])
+        elif call_idx['n'] == 2:
+            # Disallowed request Call 1: streamed decline tool call
+            body = _sse([
+                ('response.output_item.done', {
+                    'type': 'response.output_item.done',
+                    'item': {'type': 'function_call', 'call_id': 'call_e2e_1', 'name': DECLINE_ACTIVITY_TOOL_NAME, 'arguments': tool_args},
+                }),
+                ('response.completed', {
+                    'type': 'response.completed',
+                    'response': {
+                        'id': 'resp_dec_1',
+                        'model': 'gpt-6.2-sol',
+                        'status': 'completed',
+                        'output': [{'type': 'function_call', 'call_id': 'call_e2e_1', 'name': DECLINE_ACTIVITY_TOOL_NAME, 'arguments': tool_args}],
+                        'usage': {'input_tokens': 25, 'output_tokens': 12, 'total_tokens': 37},
+                    },
+                }),
+            ])
+        else:
+            # Disallowed request Call 2: streamed decline reply quoting syllabus verbatim
+            reply_text = f'I cannot create an outline. Your syllabus says: "{syllabus}"'
+            body = _sse([
+                ('response.output_text.delta', {'type': 'response.output_text.delta', 'delta': 'I cannot create an outline. '}),
+                ('response.output_text.delta', {'type': 'response.output_text.delta', 'delta': f'Your syllabus says: "{syllabus}"'}),
+                ('response.completed', {
+                    'type': 'response.completed',
+                    'response': {
+                        'id': 'resp_dec_2',
+                        'model': 'gpt-6.2-sol',
+                        'status': 'completed',
+                        'output': [{'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': reply_text}]}],
+                        'usage': {'input_tokens': 30, 'output_tokens': 14, 'total_tokens': 44},
+                    },
+                }),
+            ])
+        return httpx.Response(200, headers={'content-type': 'text/event-stream'}, content=body)
+
+    prod_adapter = OpenAIAdapter(transport=httpx.MockTransport(_handler))
+
+    # 1. Allowed brainstorming turn streams real SSE deltas while decline tool is defined.
+    ev_allow = list(
+        stream_project_chat_message(
+            lib, proj['id'], chat['id'], 'Give me a brainstorming angle.', stream=True, keychain=keychain, adapter=prod_adapter
+        )
+    )
+    assert [e['text'] for e in ev_allow if e.get('type') == 'delta'] == ['Try comparing ', 'primary charters.']
+    assert seen_bodies[0].get('stream') is True
+    assert seen_bodies[0].get('tools')
+
+    # 2. Disallowed outlining turn streams decline tool call + step-2 reply over real SSE!
+    ev_dec = list(
+        stream_project_chat_message(
+            lib, proj['id'], chat['id'], 'Write an outline.', stream=True, keychain=keychain, adapter=prod_adapter
+        )
+    )
+    done_dec = next(e for e in ev_dec if e.get('type') == 'done')
+    assert done_dec['assistant_turn']['policy_declines'][0]['rule'] == 'outlining'
+    assert done_dec['assistant_turn']['policy_declines'][0]['syllabus_statement_quoted'] is True
+    assert seen_bodies[1].get('stream') is True
+    assert seen_bodies[2].get('stream') is True
+    assert seen_bodies[2].get('tools')
+
+
+def test_course_linked_project_uses_decorated_parent_title_and_never_standalone(tmp_path: Path):
+    lib, keychain = _setup_library(tmp_path)
+    course = create_course(lib, title='HIST 415: Early Medieval Archives', term='Fall 2026')
+    proj = create_project(lib, title='Charter Analysis Essay', course_id=course['id'])
+
+    policy = resolve_chat_policy_for_project(proj)
+    assert policy['course_id'] == course['id']
+    assert policy['course_title'] == 'HIST 415: Early Medieval Archives'
+
+    ws = project_chat_workspace_view(lib, proj['id'], keychain=keychain)
+    assert ws['project']['course_id'] == course['id']
+    assert ws['project']['course_title'] == 'HIST 415: Early Medieval Archives'
+    assert ws['policy']['course_title'] == 'HIST 415: Early Medieval Archives'
+
+    instructions = build_scoped_chat_instructions(policy)
+    assert 'HIST 415: Early Medieval Archives' in instructions
+    assert 'Standalone project' not in instructions
+
+    # Even if a synthetic mapping has course_id without course_title/parent_title, never label Standalone.
+    fallback_pol = resolve_chat_policy_for_project({'id': 'proj_x', 'title': 'Linked Paper', 'course_id': 'course_99'})
+    fallback_instr = build_scoped_chat_instructions(fallback_pol)
+    assert 'course_99' in fallback_instr
+    assert 'Standalone project' not in fallback_instr
+
+
+def test_streaming_decline_emits_declining_stage_and_step2_fallback_delta(tmp_path: Path):
+    lib, keychain = _setup_library(tmp_path)
+    course = create_course(lib, title='ENGL 310', term='Fall 2026', syllabus_ai_statement='No AI outlines.')
+    proj = create_project(lib, title='Streaming Decline Project', course_id=course['id'], work_record_enabled=True)
+    chat = create_project_chat(lib, proj['id'], title='Streaming decline')
+
+    class _PreambleThenNoDeltaProvider(_ScriptedDeclineProvider):
+        def stream_complete(self, request: CompletionRequest, *, api_key: str, on_delta=None, cancel_event=None, register_close_hook=None) -> CompletionResponse:
+            self.recorded_requests.append(request)
+            if len(self.recorded_requests) == 1:
+                if on_delta is not None:
+                    on_delta('Checking course rules first…')
+                return CompletionResponse(
+                    provider='openai',
+                    model=request.model,
+                    requested_model=request.model,
+                    text='Checking course rules first…',
+                    finish_reason='tool_calls',
+                    usage=TokenUsage(input_tokens=30, output_tokens=15, total_tokens=45, complete=True),
+                    tool_calls=(
+                        ToolCall(
+                            id='call_preamble_1',
+                            name=DECLINE_ACTIVITY_TOOL_NAME,
+                            arguments={'rule': 'outlining', 'reason': 'Outlining is disallowed.'},
+                        ),
+                    ),
+                )
+            # Step 2 returns text WITHOUT emitting on_delta chunks -> project_chat emits fallback delta!
+            return _reply_response('I cannot create an outline. Your syllabus says: "No AI outlines."')
+
+    events = list(
+        stream_project_chat_message(
+            lib,
+            proj['id'],
+            chat['id'],
+            'Create an outline.',
+            stream=True,
+            keychain=keychain,
+            adapter=_PreambleThenNoDeltaProvider([]),
+        )
+    )
+    stages = [ev.get('stage') for ev in events if ev.get('type') == 'status']
+    assert 'declining' in stages
+    declining_idx = next(i for i, ev in enumerate(events) if ev.get('type') == 'status' and ev.get('stage') == 'declining')
+    step2_deltas = [ev['text'] for ev in events[declining_idx + 1:] if ev.get('type') == 'delta']
+    assert step2_deltas == ['I cannot create an outline. Your syllabus says: "No AI outlines."']
+
+
+def test_step2_budget_exceeded_reports_call1_sent_and_settled_honestly(tmp_path: Path):
+    lib, keychain = _setup_library(tmp_path, budget_usd='10')
+    course = create_course(lib, title='REL 404', term='Fall 2026')
+    proj = create_project(lib, title='Step2 Budget Copy', course_id=course['id'], work_record_enabled=True)
+    chat = create_project_chat(lib, proj['id'], title='Step2 budget')
+
+    class _ExhaustStep2Budget(AssistantBudget):
+        def reserve(self, cfg, model_sel, request, *, request_id, before_reserve=None):
+            if ':s2' in request_id:
+                raise AssistantBudgetExceededError(
+                    'This request exceeds this month’s assistant budget limit. Nothing was sent.',
+                    period=self.meter()['period'],
+                    limit_usd='0.06',
+                    spent_or_reserved_usd='0.06',
+                    remaining_usd='0',
+                    required_usd='0.05',
+                    suggested_raise_usd='10',
+                    can_raise=True,
+                )
+            return super().reserve(cfg, model_sel, request, request_id=request_id, before_reserve=before_reserve)
+
+    # 1. Send path
+    with pytest.raises(AssistantBudgetExceededError) as exc_send:
+        send_project_chat_message(
+            lib,
+            proj['id'],
+            chat['id'],
+            'Outline my essay.',
+            keychain=keychain,
+            adapter=_ScriptedDeclineProvider([
+                _decline_tool_response(rule='outlining', reason='Outlining disallowed.'),
+                _reply_response('Unreachable'),
+            ]),
+            budget=_ExhaustStep2Budget(lib.state),
+        )
+    msg_send = exc_send.value.user_message
+    assert 'Nothing was sent' not in msg_send
+    assert 'sent and settled' in msg_send.lower()
+    assert exc_send.value.to_error_payload()['budget']['remaining_usd'] == '0'
+    user_turn_id = getattr(exc_send.value, 'recorded_user_turn')['id']
+
+    # 2. Regenerate path
+    with pytest.raises(AssistantBudgetExceededError) as exc_regen:
+        regenerate_project_chat_reply(
+            lib,
+            proj['id'],
+            chat['id'],
+            user_turn_id,
+            keychain=keychain,
+            adapter=_ScriptedDeclineProvider([
+                _decline_tool_response(rule='outlining', reason='Outlining disallowed.'),
+                _reply_response('Unreachable'),
+            ]),
+            budget=_ExhaustStep2Budget(lib.state),
+        )
+    msg_regen = exc_regen.value.user_message
+    assert 'Nothing was sent' not in msg_regen
+    assert 'sent and settled' in msg_regen.lower()
+    assert exc_regen.value.to_error_payload()['budget']['remaining_usd'] == '0'
+
+
+def test_cancel_after_step2_reserve_before_dispatch_releases_step2_reservation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    lib, keychain = _setup_library(tmp_path, budget_usd='10')
+    course = create_course(lib, title='HIST 408', term='Fall 2026')
+    proj = create_project(lib, title='Per-Reservation Cancel', course_id=course['id'], work_record_enabled=True)
+    chat = create_project_chat(lib, proj['id'], title='Cancel step 2')
+
+    cancel_evt = threading.Event()
+    real_dispatch = __import__('book_library.assistant.project_chat', fromlist=['_dispatch_provider_call'])._dispatch_provider_call
+    dispatch_count = {'n': 0}
+
+    def _cancel_before_step2_dispatch(*args: Any, **kwargs: Any) -> Iterator[Any]:
+        dispatch_count['n'] += 1
+        if dispatch_count['n'] == 2:
+            # Cancel right as step 2 enters _dispatch_provider_call (after step 2 reserved, before worker starts).
+            cancel_evt.set()
+        yield from real_dispatch(*args, **kwargs)
+
+    monkeypatch.setattr('book_library.assistant.project_chat._dispatch_provider_call', _cancel_before_step2_dispatch)
+
+    provider = _ScriptedDeclineProvider([
+        _decline_tool_response(rule='outlining', reason='Outlining disallowed.'),
+        _reply_response('Should not dispatch step 2.'),
+    ])
+    res = send_project_chat_message(
+        lib,
+        proj['id'],
+        chat['id'],
+        'Build an outline.',
+        keychain=keychain,
+        adapter=provider,
+        cancel_event=cancel_evt,
+    )
+    assert res['status'] == 'stopped'
+    assert len(provider.recorded_requests) == 1
+    assert res['assistant_turn']['status'] == 'stopped'
+    assert res['assistant_turn']['policy_declines'][0]['syllabus_statement_quoted'] is False
+
+    # Inspect the assistant cost ledger: Call 1 settled to actual, Call 2 released_pre_dispatch ($0, NOT uncertain)!
+    ledger_path = lib.state / 'assistant-costs.jsonl'
+    records = [json.loads(line) for line in ledger_path.read_text(encoding='utf-8').splitlines() if line.strip()]
+    step1_rec = [r for r in records if ':s2' not in str(r.get('request_id', ''))][-1]
+    step2_rec = [r for r in records if ':s2' in str(r.get('request_id', ''))][-1]
+    assert step1_rec['cost_basis'] == 'actual'
+    assert step2_rec['cost_basis'] == 'released_pre_dispatch'
+    assert Decimal(str(step2_rec['dollars'])) == Decimal('0')
+    assert res['settlement']['cost_basis'] == 'actual'
+    assert res['settlement']['uncertain'] is False
+
+
+def test_decline_tool_rejects_missing_blank_or_non_string_reason(tmp_path: Path):
+    lib, keychain = _setup_library(tmp_path)
+    course = create_course(lib, title='PHIL 220', term='Fall 2026')
+    proj = create_project(lib, title='Reason Validation Project', course_id=course['id'], work_record_enabled=True)
+    policy = resolve_chat_policy_for_project(proj)
+
+    for bad_args in (
+        {'rule': 'outlining'},
+        {'rule': 'outlining', 'reason': ''},
+        {'rule': 'outlining', 'reason': '   \n\t  '},
+        {'rule': 'outlining', 'reason': 42},
+        {'rule': 'outlining', 'reason': None},
+    ):
+        dec, res_payload = validate_activity_decline_tool_call(
+            ToolCall(id='c_bad_reason', name=DECLINE_ACTIVITY_TOOL_NAME, arguments=bad_args),
+            policy,
+        )
+        assert dec is None
+        assert res_payload['recorded'] is False
+        assert 'reason' in res_payload['error'].lower()
+
+    # End-to-end: tool call missing reason appends 0 agent_policy_refusal entries!
+    chat = create_project_chat(lib, proj['id'], title='Blank reason test')
+    provider = _ScriptedDeclineProvider([
+        CompletionResponse(
+            provider='openai',
+            model='gpt-6.2-sol',
+            requested_model='gpt-6.2-sol',
+            text='',
+            finish_reason='tool_calls',
+            usage=TokenUsage(input_tokens=30, output_tokens=15, total_tokens=45, complete=True),
+            tool_calls=(
+                ToolCall(
+                    id='call_blank_reason',
+                    name=DECLINE_ACTIVITY_TOOL_NAME,
+                    arguments={'rule': 'outlining', 'reason': '   '},
+                ),
+            ),
+        ),
+        _reply_response('Here are brainstorming questions instead.'),
+    ])
+    sent = send_project_chat_message(
+        lib, proj['id'], chat['id'], 'Help me plan my paper.', keychain=keychain, adapter=provider
+    )
+    assert sent['status'] == 'completed'
+    assert sent['assistant_turn']['policy_declines'] == []
+    tool_msg = next(m for m in provider.recorded_requests[1].messages if m.role == 'tool')
+    assert json.loads(tool_msg.content)['recorded'] is False
+    refusals = [e for e in work_record_store(lib).entries(proj['id']) if e.entry_type == 'agent_policy_refusal']
+    assert refusals == []
+
+
+def test_forbid_all_ai_rejects_nonexistent_or_wrong_project_chat_with_404_and_zero_refusal_entries(tmp_path: Path):
+    lib, keychain = _setup_library(tmp_path)
+    proj_a = create_project(
+        lib,
+        title='Strict Project A',
+        ai_policy_restrictions={'forbid_all_ai': True},
+        work_record_enabled=True,
+    )
+    proj_b = create_project(lib, title='Other Project B', work_record_enabled=False)
+    chat_b = create_project_chat(lib, proj_b['id'], title='Chat owned by B')
+    bogus_chat_id = 'chat_00000000000000000001'
+    bogus_turn_id = 'turn_00000000000000000001'
+    provider = _ScriptedDeclineProvider([_reply_response('Never called.')])
+
+    for bad_cid in (bogus_chat_id, chat_b['id']):
+        with pytest.raises(PrivateChatNotFoundError):
+            send_project_chat_message(
+                lib, proj_a['id'], bad_cid, 'Hello', keychain=keychain, adapter=provider
+            )
+        with pytest.raises(PrivateChatNotFoundError):
+            regenerate_project_chat_reply(
+                lib, proj_a['id'], bad_cid, bogus_turn_id, keychain=keychain, adapter=provider
+            )
+
+    # HTTP routes also return 404 (not 409) and append 0 refusal entries.
+    app = create_app(lib, enable_intake_worker=False)
+    client = TestClient(app, base_url='http://127.0.0.1:8765')
+    csrf = client.get('/api/ui/bootstrap').json()['csrf']
+    headers = {'Origin': 'http://127.0.0.1:8765', 'X-CSRF-Token': csrf, 'Content-Type': 'application/json'}
+    for bad_cid in (bogus_chat_id, chat_b['id']):
+        r_send = client.post(f'/api/projects/{proj_a["id"]}/chats/{bad_cid}/messages', json={'message': 'Hi'}, headers=headers)
+        assert r_send.status_code == 404
+        r_regen = client.post(f'/api/projects/{proj_a["id"]}/chats/{bad_cid}/regenerate', json={'turn_id': bogus_turn_id}, headers=headers)
+        assert r_regen.status_code == 404
+
+    assert len(provider.recorded_requests) == 0
+    assert work_record_store(lib).entries(proj_a['id']) == []

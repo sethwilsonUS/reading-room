@@ -12,9 +12,10 @@ chats (ADR 0019):
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import hashlib
 import json
+import re
 from typing import Any, Literal
 
 from ..ai_policy import (
@@ -126,7 +127,11 @@ def _canonical_policy_source(raw: Any, default: str) -> str:
 
 def resolve_chat_policy_for_project(project: Mapping[str, Any]) -> dict[str, Any]:
     """Build the normalized effective chat policy snapshot for a decorated Project record."""
-    has_course = bool(project.get('course_id'))
+    course_id = str(project['course_id']).strip() if project.get('course_id') else None
+    course_title = (
+        str(project.get('course_title') or project.get('parent_title') or '').strip() or None
+    )
+    has_course = bool(course_id)
     raw_restrictions = project.get('effective_ai_policy_restrictions')
     if isinstance(raw_restrictions, Mapping):
         restrictions = validate_restrictions(dict(raw_restrictions), allow_none=False)
@@ -243,8 +248,8 @@ def resolve_chat_policy_for_project(project: Mapping[str, Any]) -> dict[str, Any
         'scope_kind': 'project',
         'scope_id': str(project.get('id') or ''),
         'scope_title': str(project.get('title') or project.get('id') or ''),
-        'course_id': str(project['course_id']) if project.get('course_id') else None,
-        'course_title': str(project.get('course_title') or '') or None,
+        'course_id': course_id,
+        'course_title': course_title,
         'forbid_all_ai': forbid_all_ai,
         'forbid_all_ai_source': forbid_all_ai_source,
         'forbid_all_ai_source_label': policy_source_display_label(forbid_all_ai_source),
@@ -398,13 +403,15 @@ def build_scoped_chat_instructions(
     base = PROJECT_BASE_INSTRUCTIONS_TEXT if base_text is None else base_text
     scope_kind = str(policy.get('scope_kind') or 'project')
     scope_title = _normalize_single_line_text(policy.get('scope_title') or 'Project', maximum=200)
+    course_id = _normalize_single_line_text(policy.get('course_id') or '', maximum=200)
     course_title = _normalize_single_line_text(policy.get('course_title') or '', maximum=200)
 
     lines: list[str] = [base.rstrip(), '', 'Effective scope policy for this turn:']
     if scope_kind == 'course':
         lines.append(f'- Chat scope: Course “{scope_title}”.')
-    elif course_title:
-        lines.append(f'- Chat scope: Project “{scope_title}” (in Course “{course_title}”).')
+    elif course_id or course_title:
+        course_label = course_title or course_id
+        lines.append(f'- Chat scope: Project “{scope_title}” (in Course “{course_label}”).')
     else:
         lines.append(f'- Chat scope: Standalone project “{scope_title}”.')
 
@@ -580,9 +587,16 @@ def validate_activity_decline_tool_call(
             ),
         }
 
-    reason = _normalize_single_line_text(args.get('reason'), maximum=MAX_DECLINE_REASON_CHARS)
+    raw_reason = args.get('reason')
+    reason = _normalize_single_line_text(raw_reason, maximum=MAX_DECLINE_REASON_CHARS) if isinstance(raw_reason, str) else ''
     if not reason:
-        reason = f'Declined under {meta["label"]} ({rule}).'
+        return None, {
+            'recorded': False,
+            'error': (
+                f'A non-empty plain-language string "reason" is required when calling '
+                f'{DECLINE_ACTIVITY_TOOL_NAME}.'
+            ),
+        }
     offered_alternative = _normalize_single_line_text(
         args.get('offered_alternative'),
         maximum=MAX_DECLINE_ALTERNATIVE_CHARS,
@@ -597,8 +611,6 @@ def validate_activity_decline_tool_call(
 
     syllabus_text = _normalize_multiline_policy_text(policy.get('syllabus_ai_statement'))
     syllabus_present = bool(syllabus_text)
-    raw_quoted = args.get('quoted_syllabus_statement')
-    syllabus_quoted = bool(raw_quoted is True and syllabus_present)
 
     allowed_alt_labels = [
         ACTIVITY_RULE_METADATA[k]['label']
@@ -616,7 +628,8 @@ def validate_activity_decline_tool_call(
         'reason': reason,
         'offered_alternative': offered_alternative,
         'syllabus_statement_present': syllabus_present,
-        'syllabus_statement_quoted': syllabus_quoted,
+        # Verified against the actual received reply right before persisting.
+        'syllabus_statement_quoted': False,
         'tool_call_id': tool_call.id,
         'work_record_entry_id': None,
         'work_record_seq': None,
@@ -636,13 +649,132 @@ def validate_activity_decline_tool_call(
     if syllabus_present:
         tool_result['syllabus_ai_statement'] = syllabus_text
         tool_result['reply_guidance'] = (
-            'Now write your calm plain-language decline reply to the author: state the rule, '
-            'quote the syllabus AI statement verbatim, and offer an allowed alternative without providing disallowed output.'
+            'Do not call any further tools. Now write your calm plain-language decline reply directly to the author: '
+            'state the rule, quote the syllabus AI statement verbatim, and offer an allowed alternative without providing disallowed output.'
         )
     else:
         tool_result['reply_guidance'] = (
-            'Now write your calm plain-language decline reply to the author: state the rule '
-            'and offer an allowed alternative without providing disallowed output. No syllabus AI statement is recorded.'
+            'Do not call any further tools. Now write your calm plain-language decline reply directly to the author: '
+            'state the rule and offer an allowed alternative without providing disallowed output. No syllabus AI statement is recorded.'
         )
 
     return decline_record, tool_result
+
+
+_QUOTE_TRANSLATION = str.maketrans({
+    '\u2018': "'",
+    '\u2019': "'",
+    '\u201c': '"',
+    '\u201d': '"',
+    '\u2013': '-',
+    '\u2014': '-',
+    '\u00a0': ' ',
+})
+_SENTENCE_SPLIT_RE = re.compile(r'(?<=[.!?])\s+|\n+')
+
+
+def _normalize_quote_match_text(raw: str) -> str:
+    if not isinstance(raw, str) or not raw:
+        return ''
+    normalized = raw.replace('\r\n', '\n').replace('\r', '\n').translate(_QUOTE_TRANSLATION)
+    stripped_lines: list[str] = []
+    for line in normalized.split('\n'):
+        stripped = line.lstrip()
+        while stripped.startswith('>'):
+            stripped = stripped[1:].lstrip()
+        if stripped:
+            stripped_lines.append(stripped)
+    return ' '.join(' '.join(stripped_lines).split()).strip().casefold()
+
+
+def reply_quotes_syllabus_statement(reply_text: str, syllabus_statement: str) -> bool:
+    """Return True only when ``reply_text`` verbatim-quotes ``syllabus_statement`` (or a full sentence from a multi-sentence statement)."""
+    norm_syllabus = _normalize_quote_match_text(syllabus_statement)
+    norm_reply = _normalize_quote_match_text(reply_text)
+    if not norm_syllabus or not norm_reply:
+        return False
+    if norm_syllabus in norm_reply:
+        return True
+    segments = [seg.strip() for seg in _SENTENCE_SPLIT_RE.split(syllabus_statement) if seg.strip()]
+    if len(segments) > 1:
+        for seg in segments:
+            norm_seg = _normalize_quote_match_text(seg)
+            if len(norm_seg) >= 30 and len(norm_seg.split()) >= 6 and norm_seg in norm_reply:
+                return True
+    return False
+
+
+def finalize_decline_syllabus_quoting(
+    declines: Sequence[Mapping[str, Any]],
+    *,
+    reply_text: str,
+    reply_received: bool,
+    syllabus_statement: str,
+) -> list[dict[str, Any]]:
+    """Compute honest ``syllabus_statement_quoted`` from the actual received reply right before persisting."""
+    norm_syllabus = _normalize_multiline_policy_text(syllabus_statement)
+    has_syllabus = bool(norm_syllabus)
+    quoted = bool(
+        reply_received
+        and has_syllabus
+        and reply_quotes_syllabus_statement(reply_text, norm_syllabus)
+    )
+    finalized: list[dict[str, Any]] = []
+    for item in declines:
+        rec = dict(item)
+        rec['syllabus_statement_present'] = has_syllabus
+        rec['syllabus_statement_quoted'] = quoted
+        finalized.append(rec)
+    return finalized
+
+
+def build_fallback_decline_reply(
+    declines: Sequence[Mapping[str, Any]],
+    policy: Mapping[str, Any],
+) -> str:
+    """Construct a bounded plain-language decline reply when a step-2 follow-up emits another tool call without prose."""
+    labels: list[str] = []
+    reasons: list[str] = []
+    offered_alts: list[str] = []
+    for item in declines:
+        label = _normalize_single_line_text(item.get('rule_label') or item.get('rule'), maximum=120)
+        if label and label not in labels:
+            labels.append(label)
+        reason = _normalize_single_line_text(item.get('reason'), maximum=MAX_DECLINE_REASON_CHARS)
+        if reason and reason not in reasons:
+            reasons.append(reason)
+        alt = _normalize_single_line_text(
+            item.get('offered_alternative'),
+            maximum=MAX_DECLINE_ALTERNATIVE_CHARS,
+        )
+        if alt and alt not in offered_alts:
+            offered_alts.append(alt)
+
+    rule_phrase = ', '.join(labels) if labels else 'the active chat-activity rules'
+    parts: list[str] = [
+        f'I cannot fulfill that request because {rule_phrase} is marked Not allowed for this chat.'
+    ]
+    if reasons:
+        parts.append(' '.join(reasons))
+
+    syllabus_text = _normalize_multiline_policy_text(policy.get('syllabus_ai_statement'))
+    if syllabus_text:
+        parts.append(f'Course syllabus AI statement:\n{_blockquote_lines(syllabus_text)}')
+
+    if offered_alts:
+        parts.append(f'Instead, I can help with: {" ".join(offered_alts)}')
+    else:
+        allowed_labels = [
+            ACTIVITY_RULE_METADATA[k]['label']
+            for k in (policy.get('allowed_activity_rules') or [])
+            if isinstance(k, str) and k in ACTIVITY_RULE_METADATA
+        ]
+        if allowed_labels:
+            parts.append(f'Allowed alternatives in this chat include: {", ".join(allowed_labels)}.')
+        else:
+            parts.append(
+                'None of the four chat activities are currently allowed for this scope; '
+                'review the AI policy settings on the project or course page if you want to adjust them.'
+            )
+
+    return '\n\n'.join(parts)

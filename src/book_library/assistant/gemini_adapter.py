@@ -919,6 +919,27 @@ class GeminiAdapter:
                 usage=usage,
             )
 
+        return self._parse_candidate_parts(
+            request,
+            parts_list,
+            reported_model=reported_model,
+            usage=usage,
+            finish_upper=finish_upper,
+        )
+
+    def _parse_candidate_parts(
+        self,
+        request: CompletionRequest,
+        parts_list: list[Any],
+        *,
+        reported_model: str,
+        usage: TokenUsage,
+        finish_upper: str,
+        streamed_text: str | None = None,
+    ) -> CompletionResponse:
+        is_truncated = finish_upper == 'MAX_TOKENS'
+        is_filtered = finish_upper in _FILTERED_FINISH_REASONS
+
         text_parts: list[str] = []
         tool_calls: list[ToolCall] = []
         raw_replay_parts: list[dict[str, Any]] = []
@@ -1044,7 +1065,7 @@ class GeminiAdapter:
                     usage=usage,
                 ) from exc
 
-        text = '\n'.join(text_parts)
+        text = streamed_text if streamed_text is not None else '\n'.join(text_parts)
         refusal_text: str | None = None
         finish_reason: FinishReason
 
@@ -1117,8 +1138,8 @@ class GeminiAdapter:
         cancel_event: threading.Event | None = None,
         register_close_hook: Callable[[Callable[[], None]], None] | None = None,
     ) -> CompletionResponse:
-        """Stream one plain-conversation turn via Gemini streamGenerateContent SSE."""
-        if request.tools or request.structured_output is not None:
+        """Stream one conversation turn (with or without function tools) via Gemini streamGenerateContent SSE."""
+        if request.structured_output is not None:
             return self.complete(request, api_key=api_key)
         model_slug = _normalize_model_slug(request.model)
         payload = self._build_generate_content_payload(request)
@@ -1128,6 +1149,7 @@ class GeminiAdapter:
         client = self._open_client(request.timeout_seconds)
         headers = {**self._headers(api_key), 'Accept': 'text/event-stream'}
         text_parts: list[str] = []
+        collected_parts: list[dict[str, Any]] = []
         reported_model = request.model
         last_usage_meta: dict[str, Any] | None = None
         last_finish_upper = ''
@@ -1208,7 +1230,10 @@ class GeminiAdapter:
                         raw_parts = content_obj.get('parts') if isinstance(content_obj, dict) else []
                         if isinstance(raw_parts, list):
                             for part in raw_parts:
-                                if not isinstance(part, dict) or part.get('thought') is True:
+                                if not isinstance(part, dict):
+                                    continue
+                                collected_parts.append(part)
+                                if part.get('thought') is True:
                                     continue
                                 chunk = part.get('text')
                                 if isinstance(chunk, str) and chunk:
@@ -1274,33 +1299,15 @@ class GeminiAdapter:
                 uncertain_cost=True,
             )
 
-        is_truncated = last_finish_upper == 'MAX_TOKENS'
         is_filtered = last_finish_upper in _FILTERED_FINISH_REASONS
         usage = _extract_usage(last_usage_meta)
         if is_filtered and not usage.complete:
             usage = _extract_usage(last_usage_meta, allow_zero_candidates=True)
-        text = ''.join(text_parts)
-        refusal_text: str | None = None
-        finish_reason: FinishReason
-        if is_truncated:
-            finish_reason = 'length'
-        elif is_filtered:
-            finish_reason = 'content_filter'
-            refusal_text = text.strip() or f'Gemini filtered this response ({last_finish_upper}).'
-        elif last_finish_upper == 'STOP':
-            finish_reason = 'stop'
-        else:
-            finish_reason = 'unknown'
-
-        return CompletionResponse(
-            provider=self.provider_id,
-            model=reported_model,
-            requested_model=request.model,
-            text=text,
-            refusal=refusal_text,
-            tool_calls=(),
-            continuation_items=(),
-            structured_data=None,
-            finish_reason=finish_reason,
+        return self._parse_candidate_parts(
+            request,
+            collected_parts,
+            reported_model=reported_model,
             usage=usage,
+            finish_upper=last_finish_upper,
+            streamed_text=''.join(text_parts),
         )

@@ -783,6 +783,22 @@ class ClaudeAdapter:
         )
         usage = _extract_usage(data.get('usage'))
 
+        return self._parse_messages_body(
+            request,
+            data,
+            reported_model=reported_model,
+            usage=usage,
+        )
+
+    def _parse_messages_body(
+        self,
+        request: CompletionRequest,
+        data: dict[str, Any],
+        *,
+        reported_model: str,
+        usage: TokenUsage,
+        fallback_text: str = '',
+    ) -> CompletionResponse:
         stop_reason = data.get('stop_reason')
         is_truncated = stop_reason in ('max_tokens', 'model_context_window_exceeded')
         is_refusal = stop_reason == 'refusal'
@@ -901,7 +917,7 @@ class ClaudeAdapter:
                     usage=usage,
                 ) from exc
 
-        text = '\n'.join(text_parts)
+        text = '\n'.join(text_parts) if text_parts else fallback_text
         refusal_text: str | None = None
         finish_reason: FinishReason
 
@@ -989,8 +1005,8 @@ class ClaudeAdapter:
         cancel_event: threading.Event | None = None,
         register_close_hook: Callable[[Callable[[], None]], None] | None = None,
     ) -> CompletionResponse:
-        """Stream one plain-conversation turn via Anthropic Messages SSE."""
-        if request.tools or request.structured_output is not None:
+        """Stream one conversation turn (with or without function tools) via Anthropic Messages SSE."""
+        if request.structured_output is not None:
             return self.complete(request, api_key=api_key)
         payload = self._build_messages_payload(request)
         payload['stream'] = True
@@ -999,9 +1015,12 @@ class ClaudeAdapter:
         client = self._open_client(request.timeout_seconds)
         headers = {**self._headers(api_key), 'Accept': 'text/event-stream'}
         text_parts: list[str] = []
+        blocks_by_index: dict[int, dict[str, Any]] = {}
+        tool_json_buffers: dict[int, list[str]] = {}
         reported_model = request.model
         raw_usage: dict[str, Any] = {}
         stop_reason: str | None = None
+        stop_details: dict[str, Any] | None = None
         saw_message_stop = False
         try:
             try:
@@ -1050,17 +1069,96 @@ class ClaudeAdapter:
                                 reported_model = msg['model'].strip()
                             if isinstance(msg.get('usage'), dict):
                                 raw_usage.update(msg['usage'])
+                    elif ev_type == 'content_block_start':
+                        raw_idx = obj.get('index')
+                        cb = obj.get('content_block')
+                        if isinstance(raw_idx, int) and not isinstance(raw_idx, bool) and isinstance(cb, dict):
+                            copied_block = copy.deepcopy(cb)
+                            blocks_by_index[raw_idx] = copied_block
+                            if copied_block.get('type') == 'tool_use':
+                                tool_json_buffers[raw_idx] = []
+                            elif copied_block.get('type') == 'text':
+                                init_txt = copied_block.get('text')
+                                if isinstance(init_txt, str) and init_txt:
+                                    text_parts.append(init_txt)
+                                    on_delta(init_txt)
                     elif ev_type == 'content_block_delta':
+                        raw_idx = obj.get('index')
                         delta = obj.get('delta')
-                        if isinstance(delta, dict) and delta.get('type') == 'text_delta':
-                            chunk = delta.get('text')
-                            if isinstance(chunk, str) and chunk:
-                                text_parts.append(chunk)
-                                on_delta(chunk)
+                        if isinstance(delta, dict):
+                            d_type = delta.get('type')
+                            if d_type == 'text_delta':
+                                chunk = delta.get('text')
+                                if isinstance(chunk, str) and chunk:
+                                    text_parts.append(chunk)
+                                    on_delta(chunk)
+                                    if (
+                                        isinstance(raw_idx, int)
+                                        and not isinstance(raw_idx, bool)
+                                        and raw_idx in blocks_by_index
+                                        and blocks_by_index[raw_idx].get('type') == 'text'
+                                    ):
+                                        prev_txt = str(blocks_by_index[raw_idx].get('text') or '')
+                                        blocks_by_index[raw_idx]['text'] = prev_txt + chunk
+                            elif d_type == 'input_json_delta':
+                                part_json = delta.get('partial_json')
+                                if (
+                                    isinstance(raw_idx, int)
+                                    and not isinstance(raw_idx, bool)
+                                    and isinstance(part_json, str)
+                                    and raw_idx in tool_json_buffers
+                                ):
+                                    tool_json_buffers[raw_idx].append(part_json)
+                            elif d_type == 'thinking_delta':
+                                t_chunk = delta.get('thinking')
+                                if (
+                                    isinstance(raw_idx, int)
+                                    and not isinstance(raw_idx, bool)
+                                    and isinstance(t_chunk, str)
+                                    and raw_idx in blocks_by_index
+                                    and blocks_by_index[raw_idx].get('type') == 'thinking'
+                                ):
+                                    prev_t = str(blocks_by_index[raw_idx].get('thinking') or '')
+                                    blocks_by_index[raw_idx]['thinking'] = prev_t + t_chunk
+                            elif d_type == 'signature_delta':
+                                s_chunk = delta.get('signature')
+                                if (
+                                    isinstance(raw_idx, int)
+                                    and not isinstance(raw_idx, bool)
+                                    and isinstance(s_chunk, str)
+                                    and raw_idx in blocks_by_index
+                                    and blocks_by_index[raw_idx].get('type') == 'thinking'
+                                ):
+                                    prev_s = str(blocks_by_index[raw_idx].get('signature') or '')
+                                    blocks_by_index[raw_idx]['signature'] = prev_s + s_chunk
+                    elif ev_type == 'content_block_stop':
+                        raw_idx = obj.get('index')
+                        if (
+                            isinstance(raw_idx, int)
+                            and not isinstance(raw_idx, bool)
+                            and raw_idx in tool_json_buffers
+                            and raw_idx in blocks_by_index
+                        ):
+                            raw_buf = ''.join(tool_json_buffers[raw_idx])
+                            if raw_buf.strip():
+                                try:
+                                    parsed_inp = loads_strict_json(raw_buf)
+                                except ValueError as exc:
+                                    raise ProviderResponseError(
+                                        'Claude returned malformed JSON arguments in a streaming tool call.',
+                                        provider=self.provider_id,
+                                        model=request.model,
+                                        usage=_extract_usage(raw_usage) if raw_usage else None,
+                                        uncertain_cost=not bool(raw_usage),
+                                    ) from exc
+                                blocks_by_index[raw_idx]['input'] = parsed_inp
                     elif ev_type == 'message_delta':
                         delta = obj.get('delta')
-                        if isinstance(delta, dict) and isinstance(delta.get('stop_reason'), str):
-                            stop_reason = delta['stop_reason']
+                        if isinstance(delta, dict):
+                            if isinstance(delta.get('stop_reason'), str):
+                                stop_reason = delta['stop_reason']
+                            if isinstance(delta.get('stop_details'), dict):
+                                stop_details = delta['stop_details']
                         if isinstance(obj.get('usage'), dict):
                             for uk, uv in obj['usage'].items():
                                 if uv is not None:
@@ -1115,29 +1213,18 @@ class ClaudeAdapter:
             )
 
         usage = _extract_usage(raw_usage)
-        text = ''.join(text_parts)
-        is_truncated = stop_reason in ('max_tokens', 'model_context_window_exceeded')
-        is_refusal = stop_reason == 'refusal'
-        refusal_text: str | None = (text.strip() or 'Claude refused this request.') if is_refusal else None
-        finish_reason: FinishReason
-        if is_truncated:
-            finish_reason = 'length'
-        elif is_refusal:
-            finish_reason = 'refusal'
-        elif stop_reason in ('end_turn', 'stop_sequence'):
-            finish_reason = 'stop'
-        else:
-            finish_reason = 'unknown'
-
-        return CompletionResponse(
-            provider=self.provider_id,
-            model=reported_model,
-            requested_model=request.model,
-            text=text,
-            refusal=refusal_text,
-            tool_calls=(),
-            continuation_items=(),
-            structured_data=None,
-            finish_reason=finish_reason,
+        ordered_blocks = [blocks_by_index[i] for i in sorted(blocks_by_index)]
+        synthetic_data: dict[str, Any] = {
+            'model': reported_model,
+            'content': ordered_blocks,
+            'stop_reason': stop_reason,
+            'stop_details': stop_details,
+            'usage': raw_usage,
+        }
+        return self._parse_messages_body(
+            request,
+            synthetic_data,
+            reported_model=reported_model,
             usage=usage,
+            fallback_text=''.join(text_parts),
         )

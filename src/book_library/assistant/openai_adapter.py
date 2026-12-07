@@ -736,6 +736,23 @@ class OpenAIAdapter:
                 uncertain_cost=not usage.complete,
             )
 
+        return self._parse_responses_body(
+            request,
+            data,
+            reported_model=reported_model,
+            usage=usage,
+        )
+
+    def _parse_responses_body(
+        self,
+        request: CompletionRequest,
+        data: dict[str, Any],
+        *,
+        reported_model: str,
+        usage: TokenUsage,
+        streamed_text: str = '',
+        streamed_refusal: str = '',
+    ) -> CompletionResponse:
         status = data.get('status')
         response_is_incomplete = status == 'incomplete'
         incomplete = data.get('incomplete_details') if isinstance(data.get('incomplete_details'), dict) else {}
@@ -863,9 +880,13 @@ class OpenAIAdapter:
                         usage=usage,
                     ) from exc
 
-        text = '\n'.join(text_parts)
-        refusal_text = '\n'.join(refusal_parts).strip() or (
-            'The provider declined to fulfill this request.' if saw_refusal else None
+        text = streamed_text if streamed_text else '\n'.join(text_parts)
+        if not text and text_parts:
+            text = '\n'.join(text_parts)
+        refusal_text = (
+            streamed_refusal.strip()
+            or '\n'.join(refusal_parts).strip()
+            or ('The provider declined to fulfill this request.' if saw_refusal else None)
         )
         if not text and refusal_text is None and isinstance(data.get('output_text'), str):
             text = data['output_text']
@@ -1029,8 +1050,8 @@ class OpenAIAdapter:
         cancel_event: threading.Event | None = None,
         register_close_hook: Callable[[Callable[[], None]], None] | None = None,
     ) -> CompletionResponse:
-        """Stream one plain-conversation turn via OpenAI Responses SSE."""
-        if request.tools or request.structured_output is not None:
+        """Stream one conversation turn (with or without function tools) via OpenAI Responses SSE."""
+        if request.structured_output is not None:
             return self.complete(request, api_key=api_key)
         payload = self._build_responses_payload(request)
         payload['stream'] = True
@@ -1049,6 +1070,7 @@ class OpenAIAdapter:
         }
         text_parts: list[str] = []
         refusal_parts: list[str] = []
+        streamed_output_items: list[dict[str, Any]] = []
         reported_model = request.model
         final_response_obj: dict[str, Any] | None = None
         try:
@@ -1099,6 +1121,10 @@ class OpenAIAdapter:
                         delta = obj.get('delta')
                         if isinstance(delta, str) and delta:
                             refusal_parts.append(delta)
+                    elif ev_type == 'response.output_item.done':
+                        out_item = obj.get('item')
+                        if isinstance(out_item, dict):
+                            streamed_output_items.append(out_item)
                     elif ev_type in ('response.created', 'response.in_progress'):
                         resp_obj = obj.get('response')
                         if isinstance(resp_obj, dict) and isinstance(resp_obj.get('model'), str) and resp_obj['model'].strip():
@@ -1192,47 +1218,16 @@ class OpenAIAdapter:
             )
 
         usage = _extract_usage(final_response_obj.get('usage'))
-        status = final_response_obj.get('status')
-        incomplete = (
-            final_response_obj.get('incomplete_details')
-            if isinstance(final_response_obj.get('incomplete_details'), dict)
-            else {}
-        )
-        incomplete_reason = incomplete.get('reason')
-        text = ''.join(text_parts)
-        if not text and isinstance(final_response_obj.get('output'), list):
-            fallback_parts: list[str] = []
-            for out_item in final_response_obj['output']:
-                if isinstance(out_item, dict) and out_item.get('type') == 'message':
-                    for part in out_item.get('content') or []:
-                        if isinstance(part, dict) and part.get('type') == 'output_text' and isinstance(part.get('text'), str):
-                            fallback_parts.append(part['text'])
-            text = '\n'.join(fallback_parts)
-        refusal_text = ''.join(refusal_parts).strip() or None
-        finish_reason: FinishReason
-        if status == 'incomplete':
-            if incomplete_reason == 'max_output_tokens':
-                finish_reason = 'length'
-            elif incomplete_reason == 'content_filter':
-                finish_reason = 'content_filter'
-            else:
-                finish_reason = 'unknown'
-        elif refusal_text is not None and not text.strip():
-            finish_reason = 'refusal'
-        elif status == 'completed':
-            finish_reason = 'stop'
-        else:
-            finish_reason = 'unknown'
-
-        return CompletionResponse(
-            provider=self.provider_id,
-            model=reported_model,
-            requested_model=request.model,
-            text=text,
-            refusal=refusal_text,
-            tool_calls=(),
-            continuation_items=(),
-            structured_data=None,
-            finish_reason=finish_reason,
+        parsed_obj = final_response_obj
+        if (
+            not isinstance(parsed_obj.get('output'), list) or not parsed_obj.get('output')
+        ) and streamed_output_items:
+            parsed_obj = {**parsed_obj, 'output': streamed_output_items}
+        return self._parse_responses_body(
+            request,
+            parsed_obj,
+            reported_model=reported_model,
             usage=usage,
+            streamed_text=''.join(text_parts),
+            streamed_refusal=''.join(refusal_parts),
         )
