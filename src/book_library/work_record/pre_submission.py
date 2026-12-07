@@ -209,11 +209,23 @@ def compute_target_sha256(payload: dict[str, Any]) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+_IN_APP_ASSISTANT_PRODUCER = 'in_app_assistant'
+_IN_APP_TOOL_ACTION_ENTRY_TYPES: frozenset[str] = _AGENT_CLI_ACTION_ENTRY_TYPES | {'selection_suggested'}
+
+
 def compute_ai_activity_tallies(entries: Sequence[WorkRecordEntry]) -> dict[str, Any]:
     """Summarize genuine AI assistance and author work separately from assistive technology."""
     agent_cli_entries = [
         e for e in entries
-        if e.category == 'ai_assistance' and e.entry_type in _AGENT_CLI_ACTION_ENTRY_TYPES
+        if e.category == 'ai_assistance'
+        and e.entry_type in _AGENT_CLI_ACTION_ENTRY_TYPES
+        and e.producer != _IN_APP_ASSISTANT_PRODUCER
+    ]
+    in_app_tool_entries = [
+        e for e in entries
+        if e.category == 'ai_assistance'
+        and e.entry_type in _IN_APP_TOOL_ACTION_ENTRY_TYPES
+        and e.producer == _IN_APP_ASSISTANT_PRODUCER
     ]
     manual_ai_entries = [
         e for e in entries
@@ -265,8 +277,20 @@ def compute_ai_activity_tallies(entries: Sequence[WorkRecordEntry]) -> dict[str,
         'citation': sum(1 for e in agent_cli_entries if e.entry_type == 'agent_citation'),
         'action': sum(1 for e in agent_cli_entries if e.entry_type == 'agent_action'),
     }
+    in_app_tool_breakdown = {
+        'search': sum(1 for e in in_app_tool_entries if e.entry_type == 'agent_search'),
+        'read': sum(1 for e in in_app_tool_entries if e.entry_type == 'agent_read'),
+        'citation': sum(1 for e in in_app_tool_entries if e.entry_type == 'agent_citation'),
+        'selection_suggested': sum(1 for e in in_app_tool_entries if e.entry_type == 'selection_suggested'),
+        'other': sum(
+            1
+            for e in in_app_tool_entries
+            if e.entry_type not in ('agent_search', 'agent_read', 'agent_citation', 'selection_suggested')
+        ),
+    }
 
     agent_cli_action_count = len(agent_cli_entries)
+    in_app_tool_action_count = len(in_app_tool_entries)
     proofread_pass_count = len(passes)
     manual_ai_count = len(manual_ai_entries)
     linked_conversation_count = len(linked_conversations)
@@ -277,6 +301,7 @@ def compute_ai_activity_tallies(entries: Sequence[WorkRecordEntry]) -> dict[str,
 
     has_ai_assistance = bool(
         agent_cli_action_count > 0
+        or in_app_tool_action_count > 0
         or proofread_pass_count > 0
         or manual_ai_count > 0
         or linked_conversation_count > 0
@@ -287,6 +312,8 @@ def compute_ai_activity_tallies(entries: Sequence[WorkRecordEntry]) -> dict[str,
     return {
         'agent_cli_action_count': agent_cli_action_count,
         'agent_cli_breakdown': breakdown,
+        'in_app_tool_action_count': in_app_tool_action_count,
+        'in_app_tool_breakdown': in_app_tool_breakdown,
         'agent_policy_refusal_count': len(policy_refusal_entries),
         'proofread_pass_count': proofread_pass_count,
         'proofread_pass_ids': [str(p.get('pass_id') or '') for p in passes if p.get('pass_id')],
@@ -349,6 +376,7 @@ def build_ai_disclosure_draft(
     """Generate an editable 2-4 sentence AI disclosure draft grounded in recorded activity and policy."""
     has_ai = bool(tallies.get('has_ai_assistance', False))
     agent_cli_count = int(tallies.get('agent_cli_action_count', 0))
+    in_app_tool_count = int(tallies.get('in_app_tool_action_count', 0))
     proofread_count = int(tallies.get('proofread_pass_count', 0))
     manual_ai_count = int(tallies.get('manual_ai_count', 0))
     assistant_chat_count = int(tallies.get('assistant_chat_count', 0))
@@ -402,10 +430,18 @@ def build_ai_disclosure_draft(
                 if assistant_chat_linked_count > 0
                 else ''
             )
+            tool_suffix = (
+                f', {in_app_tool_count} library tool {"call" if in_app_tool_count == 1 else "calls"}'
+                if in_app_tool_count > 0
+                else ''
+            )
             clauses.append(
                 f'{assistant_chat_count} recorded assistant {chat_word} '
-                f'({assistant_chat_turn_count} {turn_word}{linked_suffix})'
+                f'({assistant_chat_turn_count} {turn_word}{linked_suffix}{tool_suffix})'
             )
+        elif in_app_tool_count > 0:
+            tool_word = 'call' if in_app_tool_count == 1 else 'calls'
+            clauses.append(f'{in_app_tool_count} in-app assistant library tool {tool_word}')
         if conv_count > 0:
             conv_word = 'conversation' if conv_count == 1 else 'conversations'
             clauses.append(f'{conv_count} linked agent {conv_word}')

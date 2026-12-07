@@ -4273,7 +4273,6 @@ def attach_work_record_evidence(
     archived_at: str | None = None,
     timestamp: str | None = None,
     max_bytes: int | None = None,
-    display_source_path: str | None = None,
 ) -> dict[str, Any]:
     """Archive an external evidence file byte-identically and link it to an enabled work record."""
     wr_store = work_record_store(lib)
@@ -4291,7 +4290,6 @@ def attach_work_record_evidence(
             archived_at=archived_at,
             timestamp=timestamp,
             max_bytes=max_bytes,
-            display_source_path=display_source_path,
         )
         return {
             **result,
@@ -4433,7 +4431,6 @@ def import_work_record_conversation(
     producer: str = 'reading_room',
     imported_at: str | None = None,
     timestamp: str | None = None,
-    display_source_path: str | None = None,
 ) -> dict[str, Any]:
     """Import a whole Antigravity or Codex conversation and optionally link it to one or more projects."""
     cleaned_producer = validate_producer(producer)
@@ -4454,7 +4451,6 @@ def import_work_record_conversation(
             fmt=cleaned_fmt,
             title=cleaned_title,
             imported_at=imported_at,
-            display_source_path=display_source_path,
         )
         return {
             'conversation': imported['conversation'],
@@ -4483,7 +4479,6 @@ def import_work_record_conversation(
             fmt=cleaned_fmt,
             title=cleaned_title,
             imported_at=imported_at,
-            display_source_path=display_source_path,
         )
         linked = wr_store.link_conversation(
             imported['conversation']['conversation_id'],
@@ -5474,7 +5469,6 @@ def capture_proofread_draft_snapshot(
     draft_path: Path | str,
     agent_name: str | None = None,
     producer: str = 'reading_room',
-    display_source_path: str | None = None,
 ) -> dict[str, Any]:
     """Check policy, archive a baseline draft snapshot before agent work, and record capture provenance."""
     from .agent_checkpoint import resolve_agent_cli_checkpoint
@@ -5525,7 +5519,7 @@ def capture_proofread_draft_snapshot(
                 command_name='snapshot-draft',
                 producer=cleaned_producer,
             )
-        archived = wr_store.archive_draft_snapshot(draft_path, display_source_path=display_source_path)
+        archived = wr_store.archive_draft_snapshot(draft_path)
         if archived['snapshot']['content_sha256'] != pre_sha256:
             raise ValueError('Draft file changed while archiving its snapshot; retry snapshot-draft.')
         capture = wr_store.record_draft_capture(project['id'], archived['snapshot'])

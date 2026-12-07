@@ -104,7 +104,15 @@ def summarize_entries(entries: list[WorkRecordEntry]) -> dict[str, Any]:
     agent_cli_action_entries = [
         e
         for e in ai_entries
-        if e.entry_type
+        if e.producer != 'in_app_assistant'
+        and e.entry_type
+        in ('agent_search', 'agent_read', 'agent_selection', 'agent_citation', 'agent_action')
+    ]
+    in_app_tool_action_entries = [
+        e
+        for e in ai_entries
+        if e.producer == 'in_app_assistant'
+        and e.entry_type
         in ('agent_search', 'agent_read', 'agent_selection', 'agent_citation', 'agent_action', 'selection_suggested')
     ]
     proofread_pass_ids = {
@@ -144,6 +152,7 @@ def summarize_entries(entries: list[WorkRecordEntry]) -> dict[str, Any]:
         'manual_ai_count': len(manual_ai_entries),
         'agent_action_count': len(agent_entries),
         'agent_cli_action_count': len(agent_cli_action_entries),
+        'in_app_tool_action_count': len(in_app_tool_action_entries),
         'read_aloud_count': author_type_counts.get('read_aloud', 0),
         'assistant_chat_count': assistant_chats_state['chat_count'],
         'assistant_chat_linked_count': assistant_chats_state['linked_chat_count'],
@@ -1072,19 +1081,25 @@ def _project_cli_activity_summary(
             warning_count = details.get('warning_count')
             if is_strict_int(warning_count):
                 ready_str = 'yes' if details.get('ready') is True else 'no'
-                return _project_collapsed_template_parts(
-                    summary_text,
-                    [
-                        (None, 'CLI drafted citation for ', None),
-                        ('target_scope', target_scope, 40),
-                        (None, ' ', None),
-                        ('target_id', target_id, 160),
-                        (None, f' (ready: {ready_str}, warnings: {warning_count}).', None),
-                    ],
-                    summary_limit=900,
-                    entry_id=entry.entry_id,
-                    entry_map=entry_map,
-                )
+                for cite_prefix in (
+                    'CLI drafted citation for ',
+                    'Assistant drafted Chicago 18 citation for ',
+                ):
+                    matched = _project_collapsed_template_parts(
+                        summary_text,
+                        [
+                            (None, cite_prefix, None),
+                            ('target_scope', target_scope, 40),
+                            (None, ' ', None),
+                            ('target_id', target_id, 160),
+                            (None, f' (ready: {ready_str}, warnings: {warning_count}).', None),
+                        ],
+                        summary_limit=900,
+                        entry_id=entry.entry_id,
+                        entry_map=entry_map,
+                    )
+                    if matched is not None:
+                        return matched
             return None
 
         if cli_command in ('create-selection', 'selection') and entry.entry_type in (
@@ -1220,6 +1235,39 @@ def _project_cli_activity_summary(
                         entry_map=entry_map,
                     )
             return None
+
+    if entry.entry_type == 'selection_suggested':
+        suggestion_id = str(details.get('suggestion_id') or '')
+        raw_work_title = str(details.get('work_title') or '')
+        work_id = str(details.get('work_id') or '')
+        work_title = raw_work_title or work_id
+        loc_text = str(details.get('location') or '')
+        if suggestion_id and work_title:
+            wt_key: str | tuple[str, ...] = (
+                ('work_title', 'work_id') if not raw_work_title and work_id else 'work_title'
+            )
+            parts: list[tuple[str | tuple[str, ...] | None, str, int | None]] = [
+                (None, 'Assistant suggested selection ', None),
+                ('suggestion_id', suggestion_id, 160),
+                (None, ' from "', None),
+                (wt_key, work_title, 160),
+                (None, '"', None),
+            ]
+            if loc_text:
+                parts.extend([
+                    (None, ' (', None),
+                    ('location', loc_text, 160),
+                    (None, ')', None),
+                ])
+            parts.append((None, ' (awaiting author confirmation).', None))
+            return _project_collapsed_template_parts(
+                summary_text,
+                parts,
+                summary_limit=900,
+                entry_id=entry.entry_id,
+                entry_map=entry_map,
+            )
+        return None
 
     if entry.entry_type == 'agent_policy_refusal':
         refusal_kind = str(details.get('refusal_kind') or '')
@@ -3199,6 +3247,10 @@ _POINTER_SENSITIVE_DETAIL_FIELDS: frozenset[str] = frozenset({
     'details.work_title',
     'details.source_title',
     'details.reference',
+    'details.target_id',
+    'details.segment_id',
+    'details.pointer_handle',
+    'details.suggestion_id',
     'details.passage_pointers',
 })
 
@@ -4081,7 +4133,15 @@ def render_markdown(
     agent_cli_action_entries = [
         e
         for e in ai_entries
-        if e.entry_type
+        if e.producer != 'in_app_assistant'
+        and e.entry_type
+        in ('agent_search', 'agent_read', 'agent_selection', 'agent_citation', 'agent_action')
+    ]
+    in_app_tool_action_entries = [
+        e
+        for e in ai_entries
+        if e.producer == 'in_app_assistant'
+        and e.entry_type
         in ('agent_search', 'agent_read', 'agent_selection', 'agent_citation', 'agent_action', 'selection_suggested')
     ]
     redacted_manual_tools = (
@@ -6004,7 +6064,15 @@ def render_html(
     agent_cli_action_entries = [
         e
         for e in ai_entries
-        if e.entry_type
+        if e.producer != 'in_app_assistant'
+        and e.entry_type
+        in ('agent_search', 'agent_read', 'agent_selection', 'agent_citation', 'agent_action')
+    ]
+    in_app_tool_action_entries = [
+        e
+        for e in ai_entries
+        if e.producer == 'in_app_assistant'
+        and e.entry_type
         in ('agent_search', 'agent_read', 'agent_selection', 'agent_citation', 'agent_action', 'selection_suggested')
     ]
     redacted_manual_tools = (

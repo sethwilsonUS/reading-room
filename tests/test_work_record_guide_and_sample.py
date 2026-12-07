@@ -17,13 +17,21 @@ import pytest
 
 from book_library.cli import main as cli_main, parser as cli_parser
 from book_library.work_record import (
+    Actor,
     BUNDLE_HOW_TO_CHECK_FILENAME,
     BUNDLE_HTML_FILENAME,
     BUNDLE_MANIFEST_FILENAME,
     BUNDLE_MARKDOWN_FILENAME,
     DISCLOSURE_REFERENCE_PREFIX,
+    ExportContext,
     FIXED_BUNDLE_LIMITATIONS_STATEMENT,
     REDACTED_BUNDLE_NOTICE,
+    WorkRecordStore,
+    build_guided_disclosure_template,
+    compute_ai_activity_tallies,
+    render_html,
+    render_markdown,
+    summarize_entries,
     verify_bundle_directory,
     verify_bundle_zip,
 )
@@ -133,7 +141,10 @@ def test_guide_structure_accessibility_privacy_glossary_and_cli_examples() -> No
 
     # Privacy, assistive technology, two-minute instructor path, verdicts, and causes.
     lower = guide_text.lower()
-    assert 'stays in private storage on your own computer' in lower
+    assert 'stored **project work record** and any exported **record packets** stay in private storage on your own computer' in lower
+    assert 'optional cloud ai feature' in lower
+    assert '--export-scope all' in students_part
+    assert 'select that matching export scope before exporting' in lower
     assert "stays on the student's own computer" in lower
     assert 'opaque record tag' in lower
     assert REDACTED_BUNDLE_NOTICE in guide_text
@@ -234,6 +245,11 @@ def test_checked_in_synthetic_sample_packet_contents_safety_and_verification(tmp
     assert '(Direct match, Local only — Passage pointer)' in index_md
     assert 'Assistant drafted Chicago 18 citation' in index_md
     assert 'Assistant suggested selection' in index_md
+    assert '**Agent CLI source lookups & actions:** 1 (search: 1, read: 0, selection: 0, citation: 0, action: 0)' in index_md
+    assert '**In-app assistant library tools:** 4 (search: 2, read: 0, citation: 1, suggested selection: 1)' in index_md
+    assert '1 Agent CLI action' in index_md
+    assert '4 library tool calls' in index_md
+    assert 'Agent CLI citation drafting' not in index_md
 
     # Zero host filesystem paths, synthetic keys, or redacted personal details anywhere in checked-in sample.
     for file_path in SAMPLE_PACKET_DIR.rglob('*'):
@@ -575,7 +591,28 @@ def test_sample_packet_cli_generation_tampering_guards_isolation_and_aliases(
         assert not first_path.exists()
         assert not second_path.exists()
 
-    if sys.platform == 'darwin':
+    # Non-.zip --output path is rejected upfront before writing anything.
+    bad_zip_path = tmp_path / 'sample.packet'
+    code_bad_zip, _out_bad_zip, err_bad_zip = _cli_main(
+        monkeypatch,
+        capsys,
+        'work-record',
+        'sample-packet',
+        '--output',
+        str(bad_zip_path),
+        '--json',
+    )
+    assert code_bad_zip == 1
+    assert '.zip' in err_bad_zip
+    assert not bad_zip_path.exists()
+
+    # Volume-aware case-insensitivity check: probe actual tmp_path filesystem behavior rather than sys.platform.
+    probe_lower = tmp_path / 'case_probe_marker'
+    probe_upper = tmp_path / 'CASE_PROBE_MARKER'
+    probe_lower.write_text('probe', encoding='utf-8')
+    is_case_insensitive_fs = probe_upper.exists() and os.path.samefile(probe_lower, probe_upper)
+    probe_lower.unlink()
+    if is_case_insensitive_fs:
         case_a = tmp_path / 'CasePacket'
         case_b = tmp_path / 'casepacket' / 'tampered'
         code_case, _out_case, err_case = _cli_main(
@@ -592,6 +629,26 @@ def test_sample_packet_cli_generation_tampering_guards_isolation_and_aliases(
         assert code_case == 1
         assert 'nested' in err_case
         assert not case_a.exists()
+
+    # Symlinked TMPDIR resolves cleanly without tripping the attachment symlink guard.
+    real_tmpdir = tmp_path / 'real-tmp'
+    real_tmpdir.mkdir()
+    sym_tmpdir = tmp_path / 'sym-tmp'
+    sym_tmpdir.symlink_to(real_tmpdir)
+    monkeypatch.setenv('TMPDIR', str(sym_tmpdir))
+    sym_tmp_out = tmp_path / 'sample-from-sym-tmpdir'
+    code_sym_tmp, out_sym_tmp, err_sym_tmp = _cli_main(
+        monkeypatch,
+        capsys,
+        'work-record',
+        'sample-packet',
+        '--output-dir',
+        str(sym_tmp_out),
+        '--json',
+    )
+    monkeypatch.delenv('TMPDIR', raising=False)
+    assert code_sym_tmp == 0, err_sym_tmp
+    assert json.loads(out_sym_tmp)['verification']['valid'] is True
 
     # Pre-check rejects if ANY destination already exists before creating sibling outputs.
     partial_new = tmp_path / 'partial-new'
@@ -681,3 +738,309 @@ def test_sample_packet_cli_generation_tampering_guards_isolation_and_aliases(
         for obj in vars(mod).values():
             if getattr(obj, '__module__', '') == mod_name and callable(obj) and not isinstance(obj, type):
                 typing.get_type_hints(obj)
+
+
+def test_in_app_assistant_tool_entries_stay_separate_from_agent_cli_tallies_and_disclosure(
+    tmp_path: Path,
+) -> None:
+    """In-app assistant library tools count under in-app assistant activity, never external Agent CLI."""
+    store = WorkRecordStore(tmp_path / 'wr')
+    pid = 'project_inapp_sep'
+    store.append(
+        pid,
+        actor=Actor.user(),
+        entry_type='work_record_enabled',
+        category='record_event',
+        attestation='user_attested',
+        producer='reading_room',
+        summary='Enabled project work record.',
+    )
+    store.append(
+        pid,
+        actor=Actor.agent('openai'),
+        entry_type='agent_search',
+        category='ai_assistance',
+        attestation='system_recorded',
+        producer='in_app_assistant',
+        summary='Assistant search (exact) for "harbor" (1 direct, 0 connections).',
+        details={'engine': 'exact', 'query': 'harbor', 'hit_count': 1},
+    )
+    store.append(
+        pid,
+        actor=Actor.agent('openai'),
+        entry_type='agent_citation',
+        category='ai_assistance',
+        attestation='system_recorded',
+        producer='in_app_assistant',
+        summary='Assistant drafted Chicago 18 citation for passage passage_abc (ready: no, warnings: 2).',
+        details={'cli_command': 'cite', 'target_scope': 'passage', 'target_id': 'passage_abc', 'ready': False, 'warning_count': 2},
+    )
+    store.append(
+        pid,
+        actor=Actor.agent('openai'),
+        entry_type='selection_suggested',
+        category='ai_assistance',
+        attestation='system_recorded',
+        producer='in_app_assistant',
+        summary='Assistant suggested selection sugs_0123456789abcdef0123 from "Harbor Guide" (sec. "Ch 1") (awaiting author confirmation).',
+        details={
+            'suggestion_id': 'sugs_0123456789abcdef0123',
+            'work_id': 'work_1',
+            'unit_id': 'unit_1',
+            'work_title': 'Harbor Guide',
+            'location': 'sec. "Ch 1"',
+        },
+    )
+
+    entries_only_in_app = store.entries(pid)
+    tallies_only = compute_ai_activity_tallies(entries_only_in_app)
+    assert tallies_only['has_ai_assistance'] is True
+    assert tallies_only['agent_cli_action_count'] == 0
+    assert tallies_only['agent_cli_breakdown'] == {'search': 0, 'read': 0, 'selection': 0, 'citation': 0, 'action': 0}
+    assert tallies_only['in_app_tool_action_count'] == 3
+    assert tallies_only['in_app_tool_breakdown']['search'] == 1
+    assert tallies_only['in_app_tool_breakdown']['citation'] == 1
+    assert tallies_only['in_app_tool_breakdown']['selection_suggested'] == 1
+    stats_only = summarize_entries(entries_only_in_app)
+    assert stats_only['agent_cli_action_count'] == 0
+    assert stats_only['in_app_tool_action_count'] == 3
+
+    disc_only = build_guided_disclosure_template(
+        project={'id': pid, 'title': 'Test Paper'},
+        entries=entries_only_in_app,
+        work_record_enabled=True,
+        include_assistive_technology_disclosure=False,
+    )
+    assert 'in-app assistant library tools' in disc_only['text']
+    assert 'Agent CLI' not in disc_only['text']
+
+    # Adding one genuine external Agent CLI search counts strictly as 1 Agent CLI action.
+    store.append(
+        pid,
+        actor=Actor.agent('codex'),
+        entry_type='agent_search',
+        category='ai_assistance',
+        attestation='system_recorded',
+        producer='agent_cli',
+        summary='Agent CLI ran exact search for "channel".',
+        details={'engine': 'exact', 'query': 'channel', 'hit_count': 1},
+    )
+    entries_mixed = store.entries(pid)
+    tallies_mixed = compute_ai_activity_tallies(entries_mixed)
+    assert tallies_mixed['agent_cli_action_count'] == 1
+    assert tallies_mixed['agent_cli_breakdown']['search'] == 1
+    assert tallies_mixed['agent_cli_breakdown']['citation'] == 0
+    assert tallies_mixed['in_app_tool_action_count'] == 3
+    assert tallies_mixed['named_agents'] == ['codex']
+
+    disc_mixed = build_guided_disclosure_template(
+        project={'id': pid, 'title': 'Test Paper'},
+        entries=entries_mixed,
+        work_record_enabled=True,
+        include_assistive_technology_disclosure=False,
+    )
+    assert '1 Agent CLI action' in disc_mixed['text']
+    assert 'Agent CLI library search' in disc_mixed['text']
+    assert 'Agent CLI citation drafting' not in disc_mixed['text']
+
+
+def test_field_redactions_on_agent_citation_and_selection_suggested_mask_hydrated_pointers_and_summaries(
+    tmp_path: Path,
+) -> None:
+    """Redacting target_id/work_title/location on in-app tool entries masks hydrated pointers and summaries."""
+    store = WorkRecordStore(tmp_path / 'wr_red')
+    pid = 'project_ptr_red'
+    store.append(
+        pid,
+        actor=Actor.user(),
+        entry_type='work_record_enabled',
+        category='record_event',
+        attestation='user_attested',
+        producer='reading_room',
+        summary='Enabled project work record.',
+    )
+    chat_id = 'chat_0123456789abcdef0123'
+    u_turn_id = 'turn_0123456789abcdef0123'
+    a_turn_id = 'turn_fedcba9876543210fedc'
+    cite_handle = 'pp_0123456789abcdef01234567'
+    sugg_handle = 'pp_fedcba9876543210fedcba98'
+    store.append(
+        pid,
+        actor=Actor.user(),
+        entry_type='assistant_chat_user_turn',
+        category='ai_assistance',
+        attestation='system_recorded',
+        producer='in_app_assistant',
+        summary='User prompt in Project chat.',
+        details={
+            'chat_id': chat_id,
+            'turn_id': u_turn_id,
+            'turn_index': 1,
+            'chat_title': 'Research Chat',
+            'role': 'user',
+            'content': 'Find and cite the secret passage.',
+            'provider': 'openai',
+            'model': 'gpt-6.2-sol',
+            'requested_model': 'gpt-6.2-sol',
+            'level': 'everyday',
+            'instruction_version': 'reading-room-project-v4',
+            'status': 'sent',
+            'request_id': 'req_ptr_red_01',
+        },
+    )
+    sugg_entry = store.append(
+        pid,
+        actor=Actor.agent('openai'),
+        entry_type='selection_suggested',
+        category='ai_assistance',
+        attestation='system_recorded',
+        producer='in_app_assistant',
+        summary=(
+            'Assistant suggested selection sugs_11112222333344445555 '
+            'from "Secret Harbor Book" (sec. "Private Bay") (awaiting author confirmation).'
+        ),
+        details={
+            'chat_id': chat_id,
+            'parent_turn_id': u_turn_id,
+            'request_id': 'req_ptr_red_01',
+            'suggestion_id': 'sugs_11112222333344445555',
+            'work_id': 'work_secret_harbor',
+            'unit_id': 'unit_secret_harbor',
+            'work_title': 'Secret Harbor Book',
+            'location': 'sec. "Private Bay"',
+            'pointer_handle': sugg_handle,
+            'passage_pointers': [
+                {
+                    'handle': sugg_handle,
+                    'source_title': 'Secret Harbor Book',
+                    'locator_display': 'sec. "Private Bay"',
+                    'match_kind': 'suggested_selection',
+                    'pointer_only': True,
+                    'source_permission': 'local_only',
+                    'work_id': 'work_secret_harbor',
+                }
+            ],
+        },
+    )
+    cite_entry = store.append(
+        pid,
+        actor=Actor.agent('openai'),
+        entry_type='agent_citation',
+        category='ai_assistance',
+        attestation='system_recorded',
+        producer='in_app_assistant',
+        summary=(
+            'Assistant drafted Chicago 18 citation for passage passage_secret_999 '
+            '(ready: no, warnings: 1).'
+        ),
+        details={
+            'cli_command': 'cite',
+            'chat_id': chat_id,
+            'parent_turn_id': u_turn_id,
+            'request_id': 'req_ptr_red_01',
+            'target_scope': 'passage',
+            'target_id': 'passage_secret_999',
+            'work_id': 'work_secret_river',
+            'ready': False,
+            'warning_count': 1,
+            'passage_pointers': [
+                {
+                    'handle': cite_handle,
+                    'source_title': 'Secret River Volume',
+                    'locator_display': 'sec. "Hidden Bend"',
+                    'match_kind': 'citation_draft',
+                    'pointer_only': False,
+                    'source_permission': 'external_allowed',
+                    'work_id': 'work_secret_river',
+                }
+            ],
+        },
+    )
+    store.append(
+        pid,
+        actor=Actor.agent('openai'),
+        entry_type='assistant_chat_assistant_turn',
+        category='ai_assistance',
+        attestation='system_recorded',
+        producer='in_app_assistant',
+        summary='Assistant reply in Project chat.',
+        details={
+            'chat_id': chat_id,
+            'turn_id': a_turn_id,
+            'turn_index': 2,
+            'chat_title': 'Research Chat',
+            'role': 'assistant',
+            'parent_turn_id': u_turn_id,
+            'content': 'Please inspect the referenced passages locally.',
+            'provider': 'openai',
+            'model': 'gpt-6.2-sol',
+            'requested_model': 'gpt-6.2-sol',
+            'level': 'everyday',
+            'instruction_version': 'reading-room-project-v4',
+            'status': 'completed',
+            'reply_received': True,
+            'request_id': 'req_ptr_red_01',
+            'tool_calls': [
+                {
+                    'step_number': 1,
+                    'tool_name': 'suggest_selection',
+                    'status': 'completed',
+                    'pointer_count': 1,
+                    'work_record_entry_id': sugg_entry.entry_id,
+                    'work_record_seq': sugg_entry.seq,
+                },
+                {
+                    'step_number': 2,
+                    'tool_name': 'draft_citation',
+                    'status': 'completed',
+                    'pointer_count': 1,
+                    'work_record_entry_id': cite_entry.entry_id,
+                    'work_record_seq': cite_entry.seq,
+                },
+            ],
+            'passage_pointers': [
+                {'handle': sugg_handle, 'scope': 'passage', 'source_permission': 'local_only', 'pointer_only': True},
+                {'handle': cite_handle, 'scope': 'passage', 'source_permission': 'external_allowed', 'pointer_only': False},
+            ],
+        },
+    )
+
+    # Redact details.target_id on agent_citation and details.work_title + details.location on selection_suggested.
+    store.redact_entry(
+        pid,
+        entry_id=cite_entry.entry_id,
+        field='details.target_id',
+        start=0,
+        end=len('passage_secret_999'),
+        reason='Hide citation target identifier',
+    )
+    store.redact_entry(
+        pid,
+        entry_id=sugg_entry.entry_id,
+        field='details.work_title',
+        start=0,
+        end=len('Secret Harbor Book'),
+        reason='Hide suggested book title',
+    )
+    store.redact_entry(
+        pid,
+        entry_id=sugg_entry.entry_id,
+        field='details.location',
+        start=0,
+        end=len('sec. "Private Bay"'),
+        reason='Hide suggested location',
+    )
+
+    entries = store.entries(pid)
+    ver = store.verify(pid)
+    ctx = ExportContext(project_id=pid, project_title='Redaction Probe')
+    md = render_markdown(entries, ver, context=ctx)
+    html = render_html(entries, ver, context=ctx)
+    for rendered in (md, html):
+        assert 'passage_secret_999' not in rendered
+        assert 'Secret River Volume' not in rendered
+        assert 'Hidden Bend' not in rendered
+        assert 'Secret Harbor Book' not in rendered
+        assert 'Private Bay' not in rendered
+        assert 'Source metadata redacted — see linked research tool entry' in rendered
+        assert 'Redacted — see linked research tool entry' in rendered

@@ -767,7 +767,7 @@ def run(lib, args) -> dict[str, Any]:
             raise ValueError(
                 'Provide --output-dir <packet_dir>, --output <packet.zip>, and/or --tampered-dir <tampered_dir> for sample-packet.'
             )
-        targets_to_check: list[tuple[str, Path, Path]] = []
+        targets_to_check: list[tuple[str, Path]] = []
         for flag_name, raw_target, is_dir in (
             ('--output', args.output, False),
             ('--output-dir', args.output_dir, True),
@@ -778,6 +778,10 @@ def run(lib, args) -> dict[str, Any]:
             raw_str = str(raw_target)
             if not raw_str.strip() or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_str):
                 raise ValueError(f'Sample Record packet destination for {flag_name} must be a valid path.')
+            if flag_name == '--output' and raw_target.suffix.lower() != '.zip':
+                raise ValueError(
+                    'Sample Record packet --output path must end with .zip so verify-packet can check it directly.'
+                )
             expanded = raw_target.expanduser()
             try:
                 os.lstat(expanded)
@@ -794,24 +798,17 @@ def run(lib, args) -> dict[str, Any]:
                     f'Sample Record packet destination for {flag_name} already exists or is a symlink ({expanded}). '
                     f'Choose a new {kind_word} path instead of overwriting an existing path.'
                 )
-            resolved = expanded.resolve(strict=False)
-            cmp_path = (
-                Path(*[part.casefold() for part in resolved.parts])
-                if sys.platform == 'darwin'
-                else resolved
-            )
-            targets_to_check.append((flag_name, resolved, cmp_path))
-        for idx, (flag_a, path_a, cmp_a) in enumerate(targets_to_check):
-            for flag_b, path_b, cmp_b in targets_to_check[idx + 1:]:
-                if path_a == path_b or cmp_a == cmp_b:
-                    raise ValueError(f'{flag_a} and {flag_b} must be distinct destination paths.')
-                if (
-                    path_b.is_relative_to(path_a)
-                    or path_a.is_relative_to(path_b)
-                    or cmp_b.is_relative_to(cmp_a)
-                    or cmp_a.is_relative_to(cmp_b)
-                ):
-                    raise ValueError(f'{flag_a} and {flag_b} cannot be nested inside each other.')
+            targets_to_check.append((flag_name, expanded))
+        from .install_defaults import paths_overlap
+
+        for idx, (flag_a, path_a) in enumerate(targets_to_check):
+            for flag_b, path_b in targets_to_check[idx + 1:]:
+                if paths_overlap(path_a, path_b):
+                    if path_a.resolve(strict=False) == path_b.resolve(strict=False):
+                        raise ValueError(f'{flag_a} and {flag_b} must be distinct destination paths.')
+                    raise ValueError(
+                        f'{flag_a} and {flag_b} cannot overlap or be nested inside each other.'
+                    )
 
         from .sample_packet import generate_sample_packet_artifacts
 

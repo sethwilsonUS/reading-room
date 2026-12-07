@@ -10,7 +10,9 @@ For technical format details and trust boundaries, see [Record packet format](wo
 
 ### Your privacy and your control
 
-Your **Project work record** stays in private storage on your own computer (inside `.library/work-records/`). Nothing is uploaded, synced, or shared unless you choose to export a report or **Record packet** and send it yourself.
+Your stored **Project work record** and any exported **Record packets** stay in private storage on your own computer (inside `.library/work-records/`). The Reading Room never uploads, syncs, or shares your work record or packets unless you choose to export a report or **Record packet** and send it yourself.
+
+Only if you explicitly turn on and invoke an optional cloud AI feature—such as an in-app **Assistant chat**, the project-context tool that shares author-confirmed **Work notes**, or a **Check & Proofread Studio** AI proofreading pass—does the checked prompt, confirmed note, or draft text for that specific request leave your computer to your configured AI provider (with matched wording from indexed **Local only** sources withheld locally before sending).
 
 Sharing a **Record stamp** (labeled **work record reference** in the app) reveals none of your notes, book titles, project titles, drafts, or chat transcripts. It shares only an opaque record tag (`rec=`, which lets a reader tell whether two stamps came from the same work record), the sequence number (`seq=`), the SHA-256 verification code (`sha256=`), and the UTC time (`utc=`).
 
@@ -56,11 +58,13 @@ As you research, draft in your preferred editor (such as Google Docs or Word), a
 
 ### Visible export redactions
 
-If an entry, chat turn, or `.md`/`.txt` attachment contains a personal detail you should keep private—such as a family reminder or health note unrelated to coursework—record a visible export redaction before exporting:
+If an entry, chat turn, or `.md`/`.txt` attachment contains a personal detail you should keep private—such as a family reminder or health note unrelated to coursework—record a visible export redaction before exporting. A global redaction (`--export-scope all`, the default) applies to every export:
 
 ```sh
-./bin/library work-record redact PROJECT_ID --entry ENTRY_ID --field details.description --start 0 --end 14 --reason 'Personal detail' --export-scope instructor-share --json
+./bin/library work-record redact PROJECT_ID --entry ENTRY_ID --field details.description --start 0 --end 14 --reason 'Personal detail' --export-scope all --json
 ```
+
+To hide a detail only for a specific audience—such as an instructor copy—pass a named scope instead (for example, `--export-scope instructor-share`), and make sure you select that matching export scope when saving the **Record packet**.
 
 Export redaction never alters or deletes the original entry or archived file in your private record. In an exported **Record packet**, redacted items are withheld and replaced by their SHA-256 hashes and the visible notice `"present in the record; content withheld in this bundle; not checkable here"`. Because the integrity links stay intact, a verifier can still check every unredacted entry around each redacted gap.
 
@@ -82,7 +86,7 @@ When your draft is nearly ready, open **Finish and submit** from your Project pa
    ```
 
 4. **Seal the file you're turning in (Submission seal):** Select the exact exported `.docx` or `.pdf` you plan to upload (or seal without a file if your assignment has no uploaded document). Reading Room records a **Submission seal** with your finalized disclosure and the file's SHA-256 fingerprint, reminding you: *"Upload this exact file. If you change it, seal it again."*
-5. **Save the Record packet:** Export a self-contained `.zip` **Record packet** containing the readable report (`index.html` and `index.md`), a plain-language `how-to-check.html` companion page, `manifest.json`, unredacted attachments, and your sealed submission copy. Keep the packet on your computer and share it only if an instructor asks to see your process; if you share it, you can also download the standalone offline verifier (`work-record-verifier.html`) separately so the **Record packet** itself stays completely free of scripts.
+5. **Save the Record packet:** Export a self-contained `.zip` **Record packet** containing the readable report (`index.html` and `index.md`), a plain-language `how-to-check.html` companion page, `manifest.json`, unredacted attachments, and your sealed submission copy. If you recorded any scope-specific redactions (such as `instructor-share`), select that matching export scope before exporting—the default (**All exports (global redactions only)**) applies only global redactions—and inspect the exported report before sharing it. Keep the packet on your computer and share it only if an instructor asks to see your process; if you share it, you can also download the standalone offline verifier (`work-record-verifier.html`) separately so the **Record packet** itself stays completely free of scripts.
 
 From the terminal, Steps 4 and 5 use:
 
@@ -180,14 +184,14 @@ To try the checked-in sample **Record packet** in your browser without installin
 2. Select the `examples/work-record-sample-packet` folder.
 3. Optionally paste either sample **Record stamp** below:
    - Earlier milestone Record stamp (before redactions — clean append-only `PASS`):
-     `RRFP1 rec=1033324a378df2f6 seq=9 sha256=42069634d61ae5e3b4acac917c28ee4229e3501f6b73c0d524f42ac032b8ac04 utc=2026-12-07T20:00:19Z`
+     `RRFP1 rec=7548d8121ffeab2a seq=9 sha256=031587290e305ac2b71fc784d7ed63f71d60fc07191cb88bb96fb8ff7ca11a40 utc=2026-12-07T20:16:34Z`
    - Paper AI disclosure work record reference (taken right before sealing — qualified `PASS` across 1 redacted gap):
-     `RRFP1 rec=1033324a378df2f6 seq=48 sha256=af4e818d6af3440db22239a2054cabffe65a26b2afc55b4eb44d3739b2ff25c0 utc=2026-12-07T20:00:21Z`
+     `RRFP1 rec=7548d8121ffeab2a seq=48 sha256=bf23eb106849e7e5196d574c32b9598fd85601fe0b905a8bf0aa738d4c853a16 utc=2026-12-07T20:16:36Z`
 
 To verify the checked-in sample **Record packet** from the terminal:
 
 ```sh
-./bin/library work-record verify-packet examples/work-record-sample-packet --against 'RRFP1 rec=1033324a378df2f6 seq=9 sha256=42069634d61ae5e3b4acac917c28ee4229e3501f6b73c0d524f42ac032b8ac04 utc=2026-12-07T20:00:19Z' --json
+./bin/library work-record verify-packet examples/work-record-sample-packet --against 'RRFP1 rec=7548d8121ffeab2a seq=9 sha256=031587290e305ac2b71fc784d7ed63f71d60fc07191cb88bb96fb8ff7ca11a40 utc=2026-12-07T20:16:34Z' --json
 ```
 
 To generate a fresh synthetic sample **Record packet** and a deliberately tampered copy in a temporary folder (zero network calls, zero Keychain access, and zero reads from any real library):

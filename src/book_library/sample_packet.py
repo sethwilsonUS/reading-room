@@ -14,7 +14,8 @@ import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any
+from typing import Any, Literal
+import uuid
 from xml.sax.saxutils import escape
 from zipfile import ZipFile
 
@@ -67,10 +68,20 @@ from .studio_proofread import (
 )
 from .work_record import (
     Actor,
+    SCHEMA_VERSION,
     build_bundle_zip_bytes,
     format_disclosure_reference_line,
     verify_bundle_directory,
     verify_bundle_manifest,
+)
+from .work_record.hybrid import (
+    ATTACHMENT_META_FILENAME,
+    ATTACHMENT_RAW_FILENAME,
+    ATTACHMENTS_DIRNAME,
+    ArchivedAttachment,
+    read_attachment_source_file,
+    utc_attachment_timestamp,
+    validate_source_path_string,
 )
 
 SAMPLE_COURSE_SYLLABUS_STATEMENT = (
@@ -260,10 +271,89 @@ def _assert_no_local_only_text_sent(provider: _RecordingFakeAssistantProvider) -
                 raise RuntimeError('Synthetic generator leaked Local-only quotation text in system prompt.')
 
 
+def _attach_synthetic_evidence(
+    lib: Library,
+    project_id: str,
+    file_path: Path,
+    *,
+    kind: Literal['external_chat', 'process_evidence'],
+    source_label: str,
+    event_date: str,
+) -> dict[str, Any]:
+    """Archive a synthetic sample attachment with a neutral sample-project path without touching production APIs."""
+    raw_bytes, content_sha256, _observed_path, raw_filename, extension = read_attachment_source_file(file_path)
+    neutral_source_path = validate_source_path_string(f'sample-project/{raw_filename}')
+    att_id = f'att_{uuid.uuid4().hex[:24]}'
+    archived_at = utc_attachment_timestamp(None)
+    archived = ArchivedAttachment.from_dict(
+        ArchivedAttachment(
+            schema_version=SCHEMA_VERSION,
+            attachment_id=att_id,
+            record_id=project_id,
+            kind=kind,
+            source_label=source_label,
+            event_date=event_date,
+            extension=extension,
+            content_sha256=content_sha256,
+            byte_size=len(raw_bytes),
+            raw_filename=raw_filename,
+            source_path=neutral_source_path,
+            archived_at=archived_at,
+        ).to_dict()
+    )
+    wr = lib.work_record_store()
+    att_dir = wr.base_dir / ATTACHMENTS_DIRNAME / project_id / att_id
+    att_dir.mkdir(parents=True, exist_ok=True)
+    raw_dest = att_dir / ATTACHMENT_RAW_FILENAME
+    raw_dest.write_bytes(raw_bytes)
+    os.chmod(raw_dest, 0o600)
+    meta_dest = att_dir / ATTACHMENT_META_FILENAME
+    meta_dest.write_text(
+        json.dumps(archived.to_dict(), ensure_ascii=False, indent=2, sort_keys=True) + '\n',
+        encoding='utf-8',
+    )
+    os.chmod(meta_dest, 0o600)
+
+    kind_label = 'External chat' if kind == 'external_chat' else 'Process evidence'
+    entry_category: Literal['ai_assistance', 'author_work'] = (
+        'ai_assistance' if kind == 'external_chat' else 'author_work'
+    )
+    record_dir = wr._record_dir(project_id)
+    with wr._write_lock(record_dir):
+        verification, parsed = wr._recover_pending_unlocked(project_id, record_dir)
+        if not verification.valid:
+            raise RuntimeError('Synthetic sample work record failed integrity check before attaching evidence.')
+        entry = wr._append_entry_unlocked(
+            project_id,
+            record_dir,
+            verification,
+            parsed,
+            actor=Actor.user(),
+            entry_type='evidence_attached',
+            category=entry_category,
+            attestation='user_attested',
+            producer='reading_room',
+            summary=f'Attached {kind_label}: {source_label} — {raw_filename} ({event_date})',
+            details={
+                'attachment_id': att_id,
+                'kind': kind,
+                'source_label': source_label,
+                'event_date': event_date,
+                'extension': extension,
+                'content_sha256': content_sha256,
+                'byte_size': len(raw_bytes),
+                'raw_filename': raw_filename,
+                'source_path': neutral_source_path,
+                'archived_at': archived_at,
+            },
+        )
+    return {'attachment': archived.to_dict(), 'entry': entry.to_dict()}
+
+
 def generate_sample_packet_artifacts() -> dict[str, Any]:
     """Build a 100% synthetic Record packet and tampered copy inside a temporary directory."""
     with TemporaryDirectory(prefix='reading-room-sample-packet-') as tmp:
-        tmp_path = Path(tmp)
+        tmp_path = Path(tmp).resolve()
         empty_downloads = tmp_path / 'empty-downloads'
         empty_downloads.mkdir(parents=True, exist_ok=True)
         with _isolated_sample_env(empty_downloads):
@@ -464,13 +554,13 @@ def _build_sample_packet_in_dir(tmp_path: Path) -> dict[str, Any]:
         '3. Conclusion: distinguishing direct quotation from interpretation.\n',
         encoding='utf-8',
     )
-    lib.attach_work_record_evidence(
+    _attach_synthetic_evidence(
+        lib,
         pid,
         outline_file,
         kind='process_evidence',
         source_label='Working outline',
         event_date='2026-12-01',
-        display_source_path='sample-project/outline-notes.md',
     )
 
     # Early milestone Record stamp BEFORE any redactions (verifies with zero redacted gaps before it).
@@ -750,13 +840,13 @@ def _build_sample_packet_in_dir(tmp_path: Path) -> dict[str, Any]:
         'Private scheduling reminder: dentist appointment Tuesday at 3pm.\n',
         encoding='utf-8',
     )
-    ext_att = lib.attach_work_record_evidence(
+    ext_att = _attach_synthetic_evidence(
+        lib,
         pid,
         ext_chat_file,
         kind='external_chat',
         source_label='External web assistant scratchpad',
         event_date='2026-12-02',
-        display_source_path='sample-project/external-brainstorm-scratch.txt',
     )
     ext_att_id = ext_att['attachment']['attachment_id']
     lib.redact_work_record_attachment(

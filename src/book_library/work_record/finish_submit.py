@@ -305,6 +305,8 @@ def summarize_recorded_activities(
     activities: list[str] = []
     if int(tallies.get('assistant_chat_turn_count', 0)) > 0:
         activities.append('in-app assistant chats')
+    if int(tallies.get('in_app_tool_action_count', 0)) > 0:
+        activities.append('in-app assistant library tools')
     if int(proofreading.get('pass_count', 0)) > 0:
         in_app = int(proofreading.get('in_app_pass_count', 0))
         external = int(proofreading.get('external_pass_count', 0))
@@ -530,6 +532,7 @@ def build_guided_disclosure_template(
     assistant_chat_linked_count = int(tallies.get('assistant_chat_linked_count', 0))
     assistant_chat_turn_count = int(tallies.get('assistant_chat_turn_count', 0))
     assistant_chat_branch_count = int(tallies.get('assistant_chat_branch_count', 0))
+    in_app_tool_count = int(tallies.get('in_app_tool_action_count', 0))
     policy_decline_count = int(assistant_chats.get('policy_decline_count', 0))
     linked_conv_count = int(tallies.get('linked_conversation_count', 0))
     ext_chat_count = int(tallies.get('external_chat_attachment_count', 0))
@@ -568,11 +571,15 @@ def build_guided_disclosure_template(
                 extras.append(_plural(assistant_chat_branch_count, 'edit or regenerate branch', 'edit or regenerate branches'))
             if policy_decline_count > 0:
                 extras.append(_plural(policy_decline_count, 'activity-rule decline'))
+            if in_app_tool_count > 0:
+                extras.append(_plural(in_app_tool_count, 'library tool call'))
             chat_parts.append(
                 f"{_plural(assistant_chat_count, 'recorded assistant chat')} ({', '.join(extras)})"
             )
         else:
             chat_parts.append('0 recorded assistant chats')
+            if in_app_tool_count > 0:
+                chat_parts.append(_plural(in_app_tool_count, 'in-app assistant library tool call'))
         if linked_conv_count > 0:
             chat_parts.append(_plural(linked_conv_count, 'linked external agent conversation'))
         if ext_chat_count > 0:

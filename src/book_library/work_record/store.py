@@ -4434,12 +4434,9 @@ class WorkRecordStore:
         source_path: Path | str,
         *,
         timestamp: str | None = None,
-        display_source_path: str | None = None,
     ) -> dict[str, Any]:
         """Store a dated, byte-identical private draft snapshot (0o600) and return extracted text."""
         raw_bytes, sha256_hex, snap_id, draft_format, display_path, leaf_name = read_draft_source_file(source_path)
-        if display_source_path is not None:
-            display_path = validate_source_path_string(display_source_path)
         return self._archive_draft_snapshot_validated(
             raw_bytes=raw_bytes,
             sha256_hex=sha256_hex,
@@ -5206,7 +5203,6 @@ class WorkRecordStore:
         archived_at: str | None = None,
         timestamp: str | None = None,
         max_bytes: int | None = None,
-        display_source_path: str | None = None,
     ) -> dict[str, Any]:
         """Archive an external evidence file byte-identically and append a linked chain entry."""
         cleaned_record_id = validate_identifier(record_id, 'record')
@@ -5231,8 +5227,6 @@ class WorkRecordStore:
             source_path,
             max_bytes=max_bytes,
         )
-        if display_source_path is not None:
-            recorded_source_path = validate_source_path_string(display_source_path)
         att_id = f'att_{uuid.uuid4().hex[:24]}'
         archived = ArchivedAttachment.from_dict(
             ArchivedAttachment(
@@ -5955,14 +5949,11 @@ class WorkRecordStore:
         fmt: str = 'auto',
         title: str = '',
         imported_at: str | None = None,
-        display_source_path: str | None = None,
     ) -> dict[str, Any]:
         """Archive a whole Antigravity or Codex transcript byte-for-byte without modifying source."""
         cleaned_title_override = validate_conversation_title(title)
         cleaned_imported_at = utc_imported_timestamp(imported_at)
         raw_bytes, content_sha256, recorded_source_path, raw_filename = read_transcript_source_file(source_path)
-        if display_source_path is not None:
-            recorded_source_path = validate_source_path_string(display_source_path)
         parsed = detect_and_parse_transcript(raw_bytes, fmt=fmt)
 
         conv_id = conversation_id_from_sha256(content_sha256)
