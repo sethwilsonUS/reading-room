@@ -1865,3 +1865,153 @@ def test_single_pass_line_scan_unified_draft_name_and_explicit_txt_upload_size_l
             },
         )
         assert resp.status_code == 413
+
+
+def test_unicode_fullwidth_soft_hyphen_zwsp_and_casefold_local_only_sources_caught(tmp_path):
+    """Local only passages containing fullwidth Latin, soft hyphens, zero-width word splitters,
+    or multi-character casefold letters (`ß`) must never slip past candidate retrieval when
+    the author supplies normal ASCII / normalized text.
+    """
+    root = tmp_path / 'unicode-divergent-books'
+    fullwidth_quote = (
+        'Ｌａｎｔｅｒｎ ｋｅｅｐｅｒｓ ｍｅａｓｕｒｅ ｗｉｎｔｅｒ ｃｕｒｒｅｎｔｓ '
+        'ｂｅｓｉｄｅ ｔｈｅ ｌｉｍｅｓｔｏｎｅ ｗｅｉｒ ｂｅｆｏｒｅ ｓｕｎｒｉｓｅ．'
+    )
+    soft_hyphen_quote = (
+        'Salt wea\u00advers mend lin\u00aden sails be\u00adneath ce\u00addar raf\u00adters '
+        'when\u00adever har\u00adbor winds sub\u00adside.'
+    )
+    zwsp_quote = (
+        'Or\u200bchard chron\u2060iclers cat\u200balog graf\u200bted quin\u200bce '
+        'bran\u200bches across stone ter\u200braces in late Oc\u200btober.'
+    )
+    sharp_s_source = 'Große Straße führt Wanderer über ruhige weiße Steinbrücken im Winter.'
+    sharp_s_input = 'Grosse Strasse führt Wanderer über ruhige weisse Steinbrücken im Winter.'
+
+    doc_path = make_source_docx(
+        root / 'Divergent Unicode' / 'divergent.docx',
+        [
+            ('Heading1', 'Typographic Archive'),
+            'S. Archivist',
+            ('Heading1', 'Chapter 1: Fullwidth'),
+            fullwidth_quote,
+            ('Heading1', 'Chapter 2: Soft Hyphens'),
+            soft_hyphen_quote,
+            ('Heading1', 'Chapter 3: Zero Width'),
+            zwsp_quote,
+            ('Heading1', 'Chapter 4: Casefold'),
+            sharp_s_source,
+        ],
+    )
+    lib = seed(root, [{'title': 'Typographic Archive', 'author': 'S. Archivist', 'paths': [doc_path]}])
+    wid = next(iter(lib._catalog()['works']))
+    ai_permissions.set_work_permission(lib, wid, permission='local_only', origin='user_choice', reason='Local only')
+
+    for idx, (label, author_text) in enumerate(
+        (
+            ('fullwidth', LOCAL_QUOTE_A),
+            ('soft_hyphen', LOCAL_QUOTE_B),
+            ('zwsp', LOCAL_QUOTE_C),
+            ('sharp_s', sharp_s_input),
+        ),
+        start=1,
+    ):
+        msg = f'Context note: “{author_text}”'
+        # Pending check must refuse ready_to_send until withheld or removed
+        pending = lib.prepare_outgoing_text(text=msg, input_kind='chat_message', decision=None)
+        assert pending['ready_to_send'] is False, label
+        assert pending['action_required'] is True, label
+        assert pending['check']['match_count'] == 1, label
+        assert pending['check']['matches'][0]['span']['matched_text'] == author_text
+
+        # Second pass exercises cached divergent-shard lookup and verifies withhold + exact restore
+        prep = lib.prepare_outgoing_text(
+            text=msg,
+            input_kind='chat_message',
+            decision='withhold',
+        )
+        assert prep['ready_to_send'] is True, label
+        assert prep['withheld_count'] == 1, label
+        assert author_text not in prep['prepared_text']
+        restored = lib.restore_withheld_quotations(restore_map=prep['restore_map'], text=prep['prepared_text'])
+        assert restored['restored_text'] == msg
+
+
+def test_restore_translates_position_independently_alongside_start_and_end(tmp_path):
+    """When a proposal object includes both `start`/`end` and `position`, all three coordinates
+    must be translated back to original-text offsets so they agree after earlier placeholders expand.
+    """
+    lib, _ = _build_synthetic_library(tmp_path)
+    original = (
+        f'Opening: “{LOCAL_QUOTE_A}” however we conclude clearly. '
+        f'Closing: “{LOCAL_QUOTE_B}”'
+    )
+    prep = lib.prepare_outgoing_text(text=original, input_kind='draft', fmt='plain', decision='withhold')
+    withheld = prep['prepared_text']
+    rmap = prep['restore_map']
+    ph1 = '[Quotation 1, kept on this computer]'
+    assert len(LOCAL_QUOTE_A) != len(ph1)
+
+    target = 'however we conclude'
+    w_start = withheld.index(target)
+    w_end = w_start + len(target)
+    w_mid = w_start + len('however ')
+
+    o_start = original.index(target)
+    o_end = o_start + len(target)
+    o_mid = o_start + len('however ')
+    assert w_start != o_start
+
+    restored = lib.restore_withheld_quotations(
+        restore_map=rmap,
+        proposals={
+            'edits': [
+                {
+                    'edit_id': 'edit_combined_offsets',
+                    'start': w_start,
+                    'end': w_end,
+                    'position': w_start,
+                    'before': target,
+                    'after': 'therefore we conclude',
+                },
+                {
+                    'edit_id': 'edit_distinct_position',
+                    'start': w_start,
+                    'end': w_end,
+                    'position': w_mid,
+                    'note': 'Anchor cursor inside target span after start.',
+                },
+            ]
+        },
+    )
+    assert restored['touches_withheld_quotations'] is False
+    e1, e2 = restored['restored_proposals']['edits']
+    assert e1['start'] == o_start
+    assert e1['end'] == o_end
+    assert e1['position'] == o_start
+    assert original[e1['start']:e1['end']] == target
+    assert original[e1['position'] : e1['position'] + len(target)] == target
+
+    assert e2['start'] == o_start
+    assert e2['end'] == o_end
+    assert e2['position'] == o_mid
+    assert original[e2['position'] : e2['end']] == 'we conclude'
+
+    # Also verify `position` inside a withheld placeholder is flagged even when `start`/`end` are outside
+    inside_pos = withheld.index(ph1) + 5
+    flagged = lib.restore_withheld_quotations(
+        restore_map=rmap,
+        proposals={
+            'comments': [
+                {
+                    'comment_id': 'c_mixed_inside',
+                    'start': w_start,
+                    'end': w_end,
+                    'position': inside_pos,
+                    'comment': 'Points inside placeholder 1.',
+                }
+            ]
+        },
+    )
+    assert flagged['touches_withheld_quotations'] is True
+    assert any(a['reason'] == 'offset_inside_withheld_placeholder' and a['number'] == 1 for a in flagged['altered_placeholders'])

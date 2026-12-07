@@ -21,6 +21,7 @@ Scope (stated plainly in docs and API coverage metadata):
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import difflib
@@ -32,6 +33,7 @@ from pathlib import Path
 import re
 import secrets
 import sqlite3
+import threading
 from typing import Any
 import unicodedata
 
@@ -94,8 +96,18 @@ _FTS_PHRASE_BATCH_SIZE = 16
 _FTS_PROBE_BATCH_SIZE = 48
 _FTS_MAX_CANDIDATES_PER_SHARD = 5_000
 _FTS_MAX_TOTAL_CANDIDATES = 20_000
+_DIVERGENT_SHARD_CACHE_MAX = 256
+_FTS_IGNORABLE_CHARS: tuple[str, ...] = ('\u00ad', '\u200b', '\u2060', '\ufeff')
 _CROSS_PASSAGE_LOOKBACK_BLOCKS = 3
 _CROSS_PASSAGE_LOOKAHEAD_BLOCKS = 6
+
+# Bounded thread-safe cache of normalization-divergent passages per immutable shard
+# keyed by (shard_path, st_mtime_ns, st_size).
+_DIVERGENT_SHARD_CACHE: OrderedDict[
+    tuple[str, int, int],
+    tuple[tuple[str, frozenset[tuple[str, str]], frozenset[str]], ...],
+] = OrderedDict()
+_DIVERGENT_SHARD_CACHE_LOCK = threading.Lock()
 
 SCOPE_NOTE = (
     'Checks indexed Local only sources only. Detects quotation-length exact and '
@@ -210,7 +222,7 @@ def _check_text_utf8_no_nul(value: str, label: str) -> None:
 def _normalize_word_token(raw: str, *, markdown: bool = False) -> str:
     """Normalize a raw word token consistently with quotation_check plus NFKC/dash folding."""
     cleaned = quotation_check._normalize_smart(raw)
-    cleaned = cleaned.replace('\u200b', '').replace('\ufeff', '')
+    cleaned = cleaned.replace('\u200b', '').replace('\u2060', '').replace('\ufeff', '')
     cleaned = unicodedata.normalize('NFKC', cleaned)
     if markdown:
         cleaned = _MD_ESCAPE_RE.sub(r'\1', cleaned)
@@ -2014,6 +2026,137 @@ def _build_fts_queries(runs: Sequence[_ScanRun]) -> tuple[list[str], list[str]]:
     return unique_probe_terms, selective_exprs
 
 
+def _text_diverges_from_fts_unicode61(text: str) -> bool:
+    """Return True when `text` contains characters where FTS5 `unicode61` diverges from
+    `_normalize_word_token(...).casefold()` (soft hyphens, zero-width word splitters,
+    NFKC compatibility letters/digits/ligatures/fullwidth forms, or multi-char casefold).
+    """
+    if not text or text.isascii():
+        return False
+    for ch in _FTS_IGNORABLE_CHARS:
+        if ch in text:
+            return True
+    if text.casefold() != text.lower():
+        return True
+    if unicodedata.is_normalized('NFKC', text):
+        return False
+    for ch in text:
+        nfkc = unicodedata.normalize('NFKC', ch)
+        if nfkc != ch and any(c.isalnum() for c in nfkc):
+            return True
+    return False
+
+
+def _normalize_text_words_for_fallback(text: str) -> tuple[frozenset[tuple[str, str]], frozenset[str]]:
+    """Build normalized word bigrams and content-word set matching `_tokenize_source_blocks_outgoing`."""
+    raw_text = quotation_check._normalize_smart(str(text or ''))
+    words: list[str] = []
+    content: set[str] = set()
+    for m in _SRC_CHUNK_RE.finditer(raw_text):
+        chunk = m.group(0)
+        parts = re.split(r'--+', chunk) if '--' in chunk else [chunk]
+        for part in parts:
+            w_norm = _normalize_word_token(part, markdown=False)
+            if w_norm:
+                fold = w_norm.casefold()
+                words.append(fold)
+                if _is_content_word(fold):
+                    content.add(fold)
+    bigrams: set[tuple[str, str]] = set()
+    for i in range(len(words) - 1):
+        w0 = words[i]
+        w1 = words[i + 1]
+        if w0 in content or w1 in content:
+            bigrams.add((w0, w1))
+    return frozenset(bigrams), frozenset(content)
+
+
+def _build_normalized_fallback_probes(runs: Sequence[_ScanRun]) -> tuple[set[tuple[str, str]], set[str]]:
+    """Build normalized bigrams (and bracket-run content words) for the Unicode/NFKC fallback."""
+    bigrams: set[tuple[str, str]] = set()
+    bracket_content: set[str] = set()
+    for run in runs:
+        sub_runs: list[list[_InputToken]] = []
+        cur: list[_InputToken] = []
+        for tok in run.tokens:
+            if tok.kind in ('word', 'affix_bracket'):
+                cur.append(tok)
+                if run.has_brackets and tok.is_content:
+                    bracket_content.add(tok.fold)
+                    if tok.base_fold and _is_content_word(tok.base_fold):
+                        bracket_content.add(tok.base_fold)
+            else:
+                if cur:
+                    sub_runs.append(cur)
+                    cur = []
+        if cur:
+            sub_runs.append(cur)
+        for sub in sub_runs:
+            for i in range(len(sub) - 1):
+                t0 = sub[i]
+                t1 = sub[i + 1]
+                if not (t0.is_content or t1.is_content):
+                    continue
+                opts0 = [t0.fold] + ([t0.base_fold] if t0.base_fold and t0.base_fold != t0.fold else [])
+                opts1 = [t1.fold] + ([t1.base_fold] if t1.base_fold and t1.base_fold != t1.fold else [])
+                for w0 in opts0:
+                    for w1 in opts1:
+                        bigrams.add((w0, w1))
+    return bigrams, bracket_content
+
+
+def _shard_cache_key(db: Any, lib: Any, work_id: str) -> tuple[str, int, int] | None:
+    manifest = getattr(db, 'manifest', None)
+    if not isinstance(manifest, Mapping):
+        return None
+    works_map = manifest.get('works')
+    if not isinstance(works_map, Mapping):
+        return None
+    entry = works_map.get(work_id)
+    if not isinstance(entry, Mapping):
+        return None
+    rel_file = entry.get('shard_file')
+    if not isinstance(rel_file, str) or not rel_file:
+        return None
+    shard_path = exact_index.generations_root(lib) / rel_file
+    try:
+        st = shard_path.stat()
+    except OSError:
+        return None
+    return (str(shard_path), st.st_mtime_ns, st.st_size)
+
+
+def _divergent_passages_for_shard(
+    sdb: Any,
+    cache_key: tuple[str, int, int] | None,
+) -> tuple[tuple[str, frozenset[tuple[str, str]], frozenset[str]], ...]:
+    """Return cached `(passage_id, norm_bigrams, norm_content)` entries for shard passages
+    whose raw text diverges from FTS5 `unicode61` normalization.
+    """
+    if cache_key is not None:
+        with _DIVERGENT_SHARD_CACHE_LOCK:
+            cached = _DIVERGENT_SHARD_CACHE.get(cache_key)
+            if cached is not None:
+                _DIVERGENT_SHARD_CACHE.move_to_end(cache_key)
+                return cached
+
+    entries: list[tuple[str, frozenset[tuple[str, str]], frozenset[str]]] = []
+    for pid, raw_text in sdb.execute('SELECT id, text FROM passages WHERE boilerplate = 0'):
+        if isinstance(raw_text, str) and _text_diverges_from_fts_unicode61(raw_text):
+            bigrams, content = _normalize_text_words_for_fallback(raw_text)
+            if bigrams or content:
+                entries.append((str(pid), bigrams, content))
+    result = tuple(entries)
+
+    if cache_key is not None:
+        with _DIVERGENT_SHARD_CACHE_LOCK:
+            _DIVERGENT_SHARD_CACHE[cache_key] = result
+            _DIVERGENT_SHARD_CACHE.move_to_end(cache_key)
+            while len(_DIVERGENT_SHARD_CACHE) > _DIVERGENT_SHARD_CACHE_MAX:
+                _DIVERGENT_SHARD_CACHE.popitem(last=False)
+    return result
+
+
 def _collect_local_only_candidates(
     db: Any,
     indexed_local_only_work_ids: Sequence[str],
@@ -2022,7 +2165,9 @@ def _collect_local_only_candidates(
     db_works: dict[str, dict[str, Any]],
     lib: Any,
 ) -> tuple[list[Any], set[str], bool]:
-    """Query FTS5 strictly within indexed Local only works with zero silent eviction.
+    """Query FTS5 strictly within indexed Local only works with zero silent eviction,
+    plus a normalized fallback for passages containing characters where `unicode61`
+    diverges from final matching (e.g., fullwidth Latin, soft hyphens, ligatures, `ß`).
 
     Returns `(candidate_rows, stale_work_ids, candidate_limit_hit)`.
     Never skips indexed Local only passages when a file's mtime changed on disk;
@@ -2032,7 +2177,8 @@ def _collect_local_only_candidates(
         return [], set(), False
 
     probe_terms, selective_exprs = _build_fts_queries(runs)
-    if not probe_terms or not selective_exprs:
+    fallback_bigrams, fallback_bracket_content = _build_normalized_fallback_probes(runs)
+    if not probe_terms and not fallback_bigrams and not fallback_bracket_content:
         return [], set(), False
 
     probe_batches = [
@@ -2061,51 +2207,84 @@ def _collect_local_only_candidates(
         if file_ids and not lib._current_files({'file_ids': file_ids}, db_work):
             stale_work_ids.add(wid)
 
+    def _accept_row(row: Any, wid: str, db_work: dict[str, Any], shard_pids: set[str] | None) -> bool:
+        nonlocal limit_hit
+        pid = row['id']
+        if pid in seen_pids:
+            return True
+        try:
+            row_data = json.loads(row['data'])
+        except ValueError:
+            row_data = {}
+        if not lib._current_files(row_data, db_work):
+            stale_work_ids.add(wid)
+        if (shard_pids is not None and len(shard_pids) >= _FTS_MAX_CANDIDATES_PER_SHARD) or len(candidate_rows) >= _FTS_MAX_TOTAL_CANDIDATES:
+            limit_hit = True
+            return False
+        seen_pids.add(pid)
+        if shard_pids is not None:
+            shard_pids.add(pid)
+        candidate_rows.append(row)
+        return True
+
     if is_sharded:
         for wid, sdb in db.iter_work_shards(indexed_local_only_work_ids):
             db_work = db_works.get(wid)
             if db_work is None:
                 continue
-            if not any(
+
+            shard_pids: set[str] = set()
+            fts_probe_hit = bool(probe_batches and query_batches) and any(
                 sdb.execute(
                     'SELECT 1 FROM passage_fts WHERE passage_fts MATCH ? LIMIT 1',
                     (probe,),
                 ).fetchone()
                 is not None
                 for probe in probe_batches
-            ):
-                continue
+            )
+            if fts_probe_hit:
+                for expr in query_batches:
+                    rows = sdb.execute(
+                        'SELECT p.* '
+                        'FROM passage_fts JOIN passages p ON p.rowid = passage_fts.rowid '
+                        'WHERE passage_fts MATCH ? AND p.boilerplate = 0 '
+                        'LIMIT ?',
+                        (expr, _FTS_MAX_CANDIDATES_PER_SHARD + 1),
+                    ).fetchall()
+                    if len(rows) > _FTS_MAX_CANDIDATES_PER_SHARD:
+                        limit_hit = True
+                        rows = rows[:_FTS_MAX_CANDIDATES_PER_SHARD]
+                    for row in rows:
+                        if not _accept_row(row, wid, db_work, shard_pids):
+                            break
+                    if limit_hit:
+                        break
 
-            shard_pids: set[str] = set()
-            for expr in query_batches:
-                rows = sdb.execute(
-                    'SELECT p.* '
-                    'FROM passage_fts JOIN passages p ON p.rowid = passage_fts.rowid '
-                    'WHERE passage_fts MATCH ? AND p.boilerplate = 0 '
-                    'LIMIT ?',
-                    (expr, _FTS_MAX_CANDIDATES_PER_SHARD + 1),
-                ).fetchall()
-                if len(rows) > _FTS_MAX_CANDIDATES_PER_SHARD:
-                    limit_hit = True
-                    rows = rows[:_FTS_MAX_CANDIDATES_PER_SHARD]
-                for row in rows:
-                    pid = row['id']
+            # Always check normalization-divergent passages in this shard (cached per immutable shard)
+            # even when FTS5 probe missed (e.g. fullwidth Latin or soft-hyphenated Local only prose).
+            if not limit_hit and (fallback_bigrams or fallback_bracket_content):
+                divergent = _divergent_passages_for_shard(sdb, _shard_cache_key(db, lib, wid))
+                matched_div_pids: list[str] = []
+                for pid, p_bigrams, p_content in divergent:
                     if pid in seen_pids:
                         continue
-                    try:
-                        row_data = json.loads(row['data'])
-                    except ValueError:
-                        row_data = {}
-                    if not lib._current_files(row_data, db_work):
-                        stale_work_ids.add(wid)
-                    if len(shard_pids) >= _FTS_MAX_CANDIDATES_PER_SHARD or len(candidate_rows) >= _FTS_MAX_TOTAL_CANDIDATES:
-                        limit_hit = True
+                    if (fallback_bigrams and not p_bigrams.isdisjoint(fallback_bigrams)) or (
+                        fallback_bracket_content and len(p_content & fallback_bracket_content) >= 2
+                    ):
+                        matched_div_pids.append(pid)
+                for pid_start in range(0, len(matched_div_pids), 200):
+                    pid_chunk = tuple(matched_div_pids[pid_start : pid_start + 200])
+                    ph = ','.join('?' for _ in pid_chunk)
+                    div_rows = sdb.execute(
+                        f'SELECT * FROM passages WHERE id IN ({ph}) AND boilerplate = 0',
+                        pid_chunk,
+                    ).fetchall()
+                    for row in div_rows:
+                        if not _accept_row(row, wid, db_work, shard_pids):
+                            break
+                    if limit_hit:
                         break
-                    seen_pids.add(pid)
-                    shard_pids.add(pid)
-                    candidate_rows.append(row)
-                if limit_hit:
-                    break
+
             if len(candidate_rows) >= _FTS_MAX_TOTAL_CANDIDATES:
                 limit_hit = True
                 break
@@ -2125,26 +2304,46 @@ def _collect_local_only_candidates(
                     limit_hit = True
                     rows = rows[:_FTS_MAX_TOTAL_CANDIDATES]
                 for row in rows:
-                    pid = row['id']
-                    if pid in seen_pids:
-                        continue
                     wid = row['work_id']
                     db_work = db_works.get(wid)
                     if db_work is None:
                         continue
-                    try:
-                        row_data = json.loads(row['data'])
-                    except ValueError:
-                        row_data = {}
-                    if not lib._current_files(row_data, db_work):
-                        stale_work_ids.add(wid)
-                    if len(candidate_rows) >= _FTS_MAX_TOTAL_CANDIDATES:
-                        limit_hit = True
+                    if not _accept_row(row, wid, db_work, None):
                         break
-                    seen_pids.add(pid)
-                    candidate_rows.append(row)
                 if limit_hit:
                     break
+            if not limit_hit and (fallback_bigrams or fallback_bracket_content):
+                matched_legacy_pids: list[str] = []
+                for pid, raw_text in db.execute(
+                    f'SELECT id, text FROM passages WHERE boilerplate = 0 AND work_id IN ({placeholders})',
+                    wid_chunk,
+                ):
+                    pid_s = str(pid)
+                    if pid_s in seen_pids or not isinstance(raw_text, str):
+                        continue
+                    if not _text_diverges_from_fts_unicode61(raw_text):
+                        continue
+                    p_bigrams, p_content = _normalize_text_words_for_fallback(raw_text)
+                    if (fallback_bigrams and not p_bigrams.isdisjoint(fallback_bigrams)) or (
+                        fallback_bracket_content and len(p_content & fallback_bracket_content) >= 2
+                    ):
+                        matched_legacy_pids.append(pid_s)
+                for pid_start in range(0, len(matched_legacy_pids), 200):
+                    pid_chunk = tuple(matched_legacy_pids[pid_start : pid_start + 200])
+                    ph = ','.join('?' for _ in pid_chunk)
+                    div_rows = db.execute(
+                        f'SELECT * FROM passages WHERE id IN ({ph}) AND boilerplate = 0',
+                        pid_chunk,
+                    ).fetchall()
+                    for row in div_rows:
+                        wid = row['work_id']
+                        db_work = db_works.get(wid)
+                        if db_work is None:
+                            continue
+                        if not _accept_row(row, wid, db_work, None):
+                            break
+                    if limit_hit:
+                        break
             if limit_hit:
                 break
 
@@ -3678,6 +3877,21 @@ def restore_withheld_quotations(
                     out_dict[key] = transform(val, f'{path_label}.{key}')
 
                 if entries:
+                    recorded_inside: set[int] = set()
+
+                    def _record_inside(touched_num: int, label_word: str) -> None:
+                        if touched_num not in recorded_inside:
+                            recorded_inside.add(touched_num)
+                            altered_placeholders.append({
+                                'path': path_label,
+                                'number': touched_num,
+                                'placeholder': format_placeholder(touched_num),
+                                'reason': 'offset_inside_withheld_placeholder',
+                            })
+                        warnings.append(
+                            f'Proposal at {path_label} references {label_word} inside {format_placeholder(touched_num)}.'
+                        )
+
                     if is_strict_int(out_dict.get('start')) and is_strict_int(out_dict.get('end')):
                         raw_s = int(out_dict['start'])
                         raw_e = int(out_dict['end'])
@@ -3688,15 +3902,7 @@ def restore_withheld_quotations(
                         out_dict['start'] = new_s
                         out_dict['end'] = new_e
                         for touched in {n for n in (inside_s, inside_e) if n is not None}:
-                            altered_placeholders.append({
-                                'path': path_label,
-                                'number': touched,
-                                'placeholder': format_placeholder(touched),
-                                'reason': 'offset_inside_withheld_placeholder',
-                            })
-                            warnings.append(
-                                f'Proposal at {path_label} references an offset inside {format_placeholder(touched)}.'
-                            )
+                            _record_inside(touched, 'an offset')
                     if is_strict_int(out_dict.get('start_offset')) and is_strict_int(out_dict.get('end_offset')):
                         raw_s = int(out_dict['start_offset'])
                         raw_e = int(out_dict['end_offset'])
@@ -3707,15 +3913,7 @@ def restore_withheld_quotations(
                         out_dict['start_offset'] = new_s
                         out_dict['end_offset'] = new_e
                         for touched in {n for n in (inside_s, inside_e) if n is not None}:
-                            altered_placeholders.append({
-                                'path': path_label,
-                                'number': touched,
-                                'placeholder': format_placeholder(touched),
-                                'reason': 'offset_inside_withheld_placeholder',
-                            })
-                            warnings.append(
-                                f'Proposal at {path_label} references an offset inside {format_placeholder(touched)}.'
-                            )
+                            _record_inside(touched, 'an offset')
                     if is_strict_int(out_dict.get('offset')) and is_strict_int(out_dict.get('length')):
                         raw_off = int(out_dict['offset'])
                         raw_len = int(out_dict['length'])
@@ -3726,30 +3924,12 @@ def restore_withheld_quotations(
                         out_dict['offset'] = new_s
                         out_dict['length'] = new_e - new_s
                         for touched in {n for n in (inside_s, inside_e) if n is not None}:
-                            altered_placeholders.append({
-                                'path': path_label,
-                                'number': touched,
-                                'placeholder': format_placeholder(touched),
-                                'reason': 'offset_inside_withheld_placeholder',
-                            })
-                            warnings.append(
-                                f'Proposal at {path_label} references an offset inside {format_placeholder(touched)}.'
-                            )
-                    if is_strict_int(out_dict.get('position')) and not (
-                        is_strict_int(out_dict.get('start')) and is_strict_int(out_dict.get('end'))
-                    ):
+                            _record_inside(touched, 'an offset')
+                    if is_strict_int(out_dict.get('position')):
                         new_p, inside_p = map_withheld_offset_to_original(int(out_dict['position']), validated_map, side='start')
                         out_dict['position'] = new_p
                         if inside_p is not None:
-                            altered_placeholders.append({
-                                'path': path_label,
-                                'number': inside_p,
-                                'placeholder': format_placeholder(inside_p),
-                                'reason': 'offset_inside_withheld_placeholder',
-                            })
-                            warnings.append(
-                                f'Proposal at {path_label} references a position inside {format_placeholder(inside_p)}.'
-                            )
+                            _record_inside(inside_p, 'a position')
                 return out_dict
             return node
 
