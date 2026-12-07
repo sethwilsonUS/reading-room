@@ -641,7 +641,7 @@ def test_audit_regressions_summary_date_redactions_legacy_rollback_budget_whites
         str(ws_file),
         kind='external_chat',
         source_label='SecretChatLabel99',
-        event_date='2026-12-09',
+        event_date='1999-04-09',
         note='SecretAttachmentNote88 ' + ('N' * 120),
     )
     aid_ws = att_ws['attachment']['attachment_id']
@@ -653,7 +653,7 @@ def test_audit_regressions_summary_date_redactions_legacy_rollback_budget_whites
         pid,
         note_category='research',
         text='OriginalSecretText77 before revision.',
-        note_date='2026-12-08',
+        note_date='1999-04-08',
         source='OriginalSource66',
         actor=Actor.agent('codex'),
     )
@@ -675,7 +675,7 @@ def test_audit_regressions_summary_date_redactions_legacy_rollback_budget_whites
         pid,
         nid_edited,
         text='CleanRevisedText44 with SensitiveNew55.',
-        note_date='2026-12-07',
+        note_date='1999-04-07',
         revision_note='SensitiveRevNote33',
     )
 
@@ -694,7 +694,7 @@ def test_audit_regressions_summary_date_redactions_legacy_rollback_budget_whites
         entry_id=edited_entry['entry_id'],
         field='details.note_date',
         start=0,
-        end=len('2026-12-07'),
+        end=len('1999-04-07'),
         reason='Hide note date',
     )
     att_entry_id = att_ws['entry']['entry_id']
@@ -703,7 +703,7 @@ def test_audit_regressions_summary_date_redactions_legacy_rollback_budget_whites
         entry_id=att_entry_id,
         field='details.event_date',
         start=0,
-        end=len('2026-12-09'),
+        end=len('1999-04-09'),
         reason='Hide att date',
     )
     lib.redact_work_record_entry(
@@ -717,7 +717,7 @@ def test_audit_regressions_summary_date_redactions_legacy_rollback_budget_whites
 
     md_out = lib.export_work_record(pid, fmt='markdown')['content']
     html_out = lib.export_work_record(pid, fmt='html')['content']
-    for secret in ('OriginalSecretText77', 'SensitiveNew55', 'SecretChatLabel99', '2026-12-07', '2026-12-09'):
+    for secret in ('OriginalSecretText77', 'SensitiveNew55', 'SecretChatLabel99', '1999-04-07', '1999-04-09'):
         assert secret not in md_out, f'{secret} leaked in Markdown export'
         assert secret not in html_out, f'{secret} leaked in HTML export'
     assert 'CleanRevisedText44' in md_out
@@ -729,7 +729,7 @@ def test_audit_regressions_summary_date_redactions_legacy_rollback_budget_whites
         pid,
         note_category='discussion',
         text='Pending note with redacted category.',
-        note_date='2026-12-10',
+        note_date='1999-04-10',
         actor=Actor.agent('codex'),
     )
     lib.redact_work_record_entry(
