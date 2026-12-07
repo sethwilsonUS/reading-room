@@ -102,4 +102,27 @@ describe('resolveProjectBranchPath', () => {
     });
     expect(path.map((t) => t.id)).toEqual(['turn_b1', 'turn_b2']);
   });
+
+  it('defaults to backend latest_path_turn_ids even when an earlier root branch received the newest reply', () => {
+    const tA4 = makeTurn({
+      id: 'turn_a4',
+      turn_index: 6,
+      role: 'assistant',
+      parent_turn_id: 'turn_a1',
+      regenerates_turn_id: 'turn_a3',
+      content: 'Regenerated Reply A3 after branch B existed',
+    });
+    const turnsWithOlderRootLatest = [...allTurns, tA4];
+    const path = resolveProjectBranchPath(turnsWithOlderRootLatest, {}, ['turn_a1', 'turn_a4']);
+    expect(path.map((t) => t.id)).toEqual(['turn_a1', 'turn_a4']);
+    expect(isSameTurnPath(path, ['turn_a1', 'turn_a4'])).toBe(true);
+
+    // Explicit navigation to branch B still overrides latest_path_turn_ids cleanly.
+    const branchBPath = resolveProjectBranchPath(
+      turnsWithOlderRootLatest,
+      { [branchSlotKey('user', null)]: 'turn_b1' },
+      ['turn_a1', 'turn_a4'],
+    );
+    expect(branchBPath.map((t) => t.id)).toEqual(['turn_b1', 'turn_b2']);
+  });
 });

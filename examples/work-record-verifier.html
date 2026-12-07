@@ -1421,19 +1421,28 @@ const WorkRecordVerifier = (() => {
       validateLine(payload.chat_title, 'Assistant chat title', MAX_ASSISTANT_CHAT_TITLE, true);
       validateIdentifier(payload.provider, 'provider');
       validateLine(payload.model, 'Assistant chat model', 200, true);
-      if (payload.requested_model !== undefined && payload.requested_model !== null) {
-        validateLine(payload.requested_model, 'Assistant chat requested_model', 200, true);
-      }
+      validateLine(payload.requested_model, 'Assistant chat requested_model', 200, true);
       if (typeof payload.level !== 'string' || !ASSISTANT_CHAT_LEVELS.has(payload.level)) {
         throw new Error("Assistant chat details.level must be 'everyday', 'careful', or 'custom'.");
       }
       validateIdentifier(payload.instruction_version, 'instruction version');
+      validateIdentifier(payload.request_id, 'chat request');
       if (payload.outgoing_check !== undefined && payload.outgoing_check !== null) {
         if (!isPlainObject(payload.outgoing_check)) {
           throw new Error('Assistant chat details.outgoing_check must be a JSON object when provided.');
         }
         assertNoForbiddenOutgoingTextKeys(payload.outgoing_check, 'Assistant chat details.outgoing_check');
       }
+
+      const assertNoMultilineControls = (text, label) => {
+        assertNoUnpairedSurrogates(text, label);
+        for (let idx = 0; idx < text.length; idx++) {
+          const code = text.charCodeAt(idx);
+          if ((code < 32 && code !== 9 && code !== 10 && code !== 13) || code === 127) {
+            throw new Error(`${label} cannot contain control characters.`);
+          }
+        }
+      };
 
       if (entryType === 'assistant_chat_user_turn') {
         if (actor.kind !== 'user') {
@@ -1448,7 +1457,7 @@ const WorkRecordVerifier = (() => {
         if (typeof payload.content !== 'string' || !payload.content.trim()) {
           throw new Error("An 'assistant_chat_user_turn' entry must include non-empty details.content.");
         }
-        assertNoUnpairedSurrogates(payload.content, 'Assistant chat prompt');
+        assertNoMultilineControls(payload.content, 'Assistant chat prompt');
         if (codePointLength(payload.content) > MAX_ASSISTANT_CHAT_CONTENT_CHARS) {
           throw new Error('Assistant chat prompt exceeds maximum length.');
         }
@@ -1486,7 +1495,7 @@ const WorkRecordVerifier = (() => {
         if (typeof payload.content !== 'string') {
           throw new Error("An 'assistant_chat_assistant_turn' entry must specify string details.content.");
         }
-        assertNoUnpairedSurrogates(payload.content, 'Assistant chat reply');
+        assertNoMultilineControls(payload.content, 'Assistant chat reply');
         if (codePointLength(payload.content) > MAX_ASSISTANT_CHAT_CONTENT_CHARS) {
           throw new Error('Assistant chat reply exceeds maximum length.');
         }
@@ -1515,7 +1524,7 @@ const WorkRecordVerifier = (() => {
           if (payload.reply_received && !payload.content.trim()) {
             throw new Error("An 'assistant_chat_assistant_turn' with reply_received=true must include non-empty content.");
           }
-          if (!payload.reply_received && payload.content.trim()) {
+          if (!payload.reply_received && payload.content !== '') {
             throw new Error("An 'assistant_chat_assistant_turn' with reply_received=false must have empty content.");
           }
         }

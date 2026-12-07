@@ -101,6 +101,7 @@ from .chat import (
     _retry_ledger_prefix,
     _summarize_outgoing_for_turn,
     _unregister_active_request,
+    has_active_chat_request,
     validate_chat_id,
     validate_chat_level,
     validate_chat_message,
@@ -191,6 +192,75 @@ def _project_recording_notice(work_record_enabled: bool, archived: bool) -> str:
         'and can be deleted after confirmation. Enable the project work record on the project page '
         'if you want future turns recorded.'
     )
+
+
+def _forbid_all_ai_reason(project: Mapping[str, Any]) -> str | None:
+    """Return a plain-language refusal message if effective project/course AI policy forbids all AI."""
+    restrictions = project.get('effective_ai_policy_restrictions')
+    if not isinstance(restrictions, Mapping) or not restrictions.get('forbid_all_ai'):
+        return None
+    sources = project.get('ai_policy_restriction_sources')
+    source = str(sources.get('forbid_all_ai') or 'project') if isinstance(sources, Mapping) else 'project'
+    if source == 'course':
+        scope_phrase = 'this project’s course AI policy'
+    elif source == 'course_and_project':
+        scope_phrase = 'both this project’s and its course’s AI policy'
+    else:
+        scope_phrase = 'this project’s AI policy'
+    return (
+        f'Assistant chat is disabled here because {scope_phrase} sets '
+        '“No AI assistance permitted” (forbid_all_ai).'
+    )
+
+
+def _recorded_work_record_title(title: str, title_custom: bool) -> str:
+    """Use a neutral recorded title unless the author explicitly named the chat (prevents prompt leakage)."""
+    cleaned = str(title or '').strip()
+    if title_custom and cleaned:
+        return cleaned
+    return 'Project assistant chat'
+
+
+def _bounded_outgoing_request_id(prefix: str, request_id: str, idx: int) -> str:
+    """Build a valid <=160-char identifier for derived outgoing-check work-record entries."""
+    candidate = f'{prefix}_{request_id}_{idx}'
+    if len(candidate) <= 160:
+        return candidate
+    digest = hashlib.sha256(f'{prefix}:{request_id}:{idx}'.encode('utf-8')).hexdigest()[:32]
+    return f'{prefix}_{digest}_{idx}'
+
+
+def _validate_recorded_ancestry(
+    row_by_id: Mapping[str, sqlite3.Row],
+    *,
+    parent_turn_id: str | None = None,
+    replaces_turn_id: str | None = None,
+    regenerates_turn_id: str | None = None,
+    target_user_turn_id: str | None = None,
+) -> None:
+    """Refuse appending recorded work-record turns that reference unrecorded SQLite-only turns."""
+    unrecorded_msg = (
+        'This chat contains unrecorded turns from when the project work record was off. '
+        'Start a new project chat so recorded turns keep a complete, verifiable work-record chain.'
+    )
+    for ref_id in (replaces_turn_id, regenerates_turn_id, target_user_turn_id):
+        if ref_id is None:
+            continue
+        row = row_by_id.get(ref_id)
+        if row is not None and not bool(row['work_record_recorded']):
+            raise PrivateChatConflictError(unrecorded_msg, code='unrecorded_branch_reference')
+
+    seen: set[str] = set()
+    cur = parent_turn_id
+    while cur is not None and cur not in seen:
+        seen.add(cur)
+        row = row_by_id.get(cur)
+        if row is None:
+            break
+        if not bool(row['work_record_recorded']):
+            raise PrivateChatConflictError(unrecorded_msg, code='unrecorded_branch_reference')
+        raw_parent = row['parent_turn_id']
+        cur = str(raw_parent) if isinstance(raw_parent, str) and raw_parent else None
 
 
 def _chat_deletability(
@@ -518,6 +588,10 @@ def create_project_chat(
 def rename_project_chat(lib: Any, project_id: str, chat_id: str, title: str) -> dict[str, Any]:
     """Rename an existing project chat label (historical work-record entries stay unchanged)."""
     project = _resolve_project(lib, project_id)
+    if project.get('archived'):
+        raise PrivateChatConflictError(
+            'This project is archived. Restore the project before renaming project chats.'
+        )
     clean_chat_id = validate_chat_id(chat_id)
     clean_title = validate_chat_title(title)
     state_dir = Path(lib.state)
@@ -539,6 +613,10 @@ def rename_project_chat(lib: Any, project_id: str, chat_id: str, title: str) -> 
 def set_project_chat_level(lib: Any, project_id: str, chat_id: str, level: str) -> dict[str, Any]:
     """Switch the model level for one project chat (Everyday, Careful, or configured Custom)."""
     project = _resolve_project(lib, project_id)
+    if project.get('archived'):
+        raise PrivateChatConflictError(
+            'This project is archived. Restore the project before changing the model level.'
+        )
     clean_chat_id = validate_chat_id(chat_id)
     state_dir = Path(lib.state)
     cfg = read_assistant_config(state_dir)
@@ -574,17 +652,18 @@ def delete_project_chat(
     if confirmed is not True:
         raise PrivateChatError('Confirm deletion before removing this project chat.')
 
-    with _ACTIVE_LOCK:
-        active_req_id = _ACTIVE_BY_CHAT.get(clean_chat_id)
-        active = _ACTIVE_BY_REQUEST.get(active_req_id) if active_req_id else None
-    if active is not None and not active.completed:
+    state_dir = Path(lib.state)
+    if has_active_chat_request(clean_chat_id, state_dir=state_dir):
         raise PrivateChatConflictError(
             'Stop the in-progress reply before deleting this project chat.'
         )
 
-    state_dir = Path(lib.state)
     # Acquire writer(lib.state) BEFORE _chat_store_lock so enabling the work record cannot race with deletion.
     with _work_records_writer(lib):
+        if has_active_chat_request(clean_chat_id, state_dir=state_dir):
+            raise PrivateChatConflictError(
+                'Stop the in-progress reply before deleting this project chat.'
+            )
         store = load_store(lib)
         try:
             raw_project = _require_project(store, clean_pid)
@@ -762,6 +841,7 @@ def project_chat_workspace_view(
             ),
         })
 
+    forbid_all_ai_reason = _forbid_all_ai_reason(project)
     enabled = bool(cfg is not None and cfg['enabled'] is True)
     can_chat = bool(
         enabled
@@ -772,11 +852,14 @@ def project_chat_workspace_view(
         and not config_error
         and not chats_unavailable
         and not archived
+        and forbid_all_ai_reason is None
         and (not work_record_enabled or wr_valid)
     )
     blocker_reason = ''
     if archived:
         blocker_reason = 'This project is archived. Restore it on the project page before sending messages.'
+    elif forbid_all_ai_reason is not None:
+        blocker_reason = forbid_all_ai_reason
     elif work_record_enabled and not wr_valid:
         blocker_reason = (
             f'This project’s work record failed integrity verification ({wr_error}). '
@@ -1057,9 +1140,6 @@ def _build_outgoing_events_from_applied(
             total_match_count=len(matches),
         )
     )
-    decisions_map = applied.get('match_decisions') if isinstance(applied.get('match_decisions'), Mapping) else {}
-    withheld_matches: list[dict[str, Any]] = []
-    removed_matches: list[dict[str, Any]] = []
     restore_entries = (
         applied.get('restore_map', {}).get('entries', [])
         if isinstance(applied.get('restore_map'), Mapping)
@@ -1074,19 +1154,39 @@ def _build_outgoing_events_from_applied(
                 if isinstance(ph, str) and ph:
                     placeholder_by_span[(sp['start'], sp['end'])] = ph
 
-    for m in matches:
-        mid = str(m.get('match_id') or '')
-        dec = str(decisions_map.get(mid) or applied.get('decision') or '')
-        cloned = dict(m)
-        if dec == 'withhold':
+    raw_withheld = applied.get('withheld_matches')
+    raw_removed = applied.get('removed_matches')
+    withheld_matches: list[dict[str, Any]] = []
+    removed_matches: list[dict[str, Any]] = []
+    if isinstance(raw_withheld, list) or isinstance(raw_removed, list):
+        for m in (raw_withheld or []):
+            if not isinstance(m, Mapping):
+                continue
+            cloned = dict(m)
             sp = m.get('span') if isinstance(m.get('span'), Mapping) else {}
             if isinstance(sp.get('start'), int) and isinstance(sp.get('end'), int):
                 ph_override = placeholder_by_span.get((sp['start'], sp['end']))
                 if ph_override:
                     cloned['placeholder'] = ph_override
             withheld_matches.append(cloned)
-        elif dec == 'remove':
-            removed_matches.append(cloned)
+        for m in (raw_removed or []):
+            if isinstance(m, Mapping):
+                removed_matches.append(dict(m))
+    else:
+        decisions_map = applied.get('match_decisions') if isinstance(applied.get('match_decisions'), Mapping) else {}
+        for m in matches:
+            mid = str(m.get('match_id') or '')
+            dec = str(decisions_map.get(mid) or applied.get('decision') or '')
+            cloned = dict(m)
+            if dec == 'withhold':
+                sp = m.get('span') if isinstance(m.get('span'), Mapping) else {}
+                if isinstance(sp.get('start'), int) and isinstance(sp.get('end'), int):
+                    ph_override = placeholder_by_span.get((sp['start'], sp['end']))
+                    if ph_override:
+                        cloned['placeholder'] = ph_override
+                withheld_matches.append(cloned)
+            elif dec == 'remove':
+                removed_matches.append(cloned)
 
     if withheld_matches:
         events.append(
@@ -1136,7 +1236,7 @@ def _record_match_found_events(
             input_kind='chat_message',
             matches=matches,
             total_match_count=len(matches),
-            request_id=f'og_found_{request_id}_{idx}',
+            request_id=_bounded_outgoing_request_id('og_found', request_id, idx),
             producer='reading_room_ui',
             require_enabled=False,
         )
@@ -1232,11 +1332,12 @@ def _append_user_turn_live(
     user_restore_map: Mapping[str, str] | None,
     history_provider_updates: Mapping[str, str] | None,
     user_created_at: str,
-) -> tuple[dict[str, Any], bool, str]:
+) -> tuple[dict[str, Any], bool, str, int]:
     """Durably persist the author turn in the work record (when enabled) AND SQLite BEFORE calling the provider."""
     from ..work_records import (
         _preflight_project_activity_locked,
         _work_records_writer,
+        project_work_record_generation_locked,
         work_record_store,
     )
 
@@ -1257,10 +1358,9 @@ def _append_user_turn_live(
         )
         assert decorated is not None
         should_record = bool(decorated.get('work_record_enabled'))
+        pinned_generation = project_work_record_generation_locked(lib, project_id)
 
-        # Read current chat title and next turn_index under _chat_store_lock? No: we keep strict lock order
-        # (writer.lock -> record/.lock -> release -> _chat_store_lock). First peek title/turn_index via _chat_store_lock
-        # only AFTER deciding index, OR compute next_turn_index safely while holding writer.lock!
+        # Read current chat title and next turn_index under _chat_store_lock while holding writer.lock.
         with _chat_store_lock(state_dir):
             with _open_chat_db_rw(state_dir) as conn:
                 chat_row = conn.execute(
@@ -1269,15 +1369,27 @@ def _append_user_turn_live(
                 ).fetchone()
                 if chat_row is None:
                     raise PrivateChatNotFoundError('That project chat was not found.')
+                if should_record and (parent_turn_id is not None or replaces_turn_id is not None):
+                    live_rows = conn.execute(
+                        'SELECT id, parent_turn_id, work_record_recorded FROM chat_turns WHERE chat_id = ?',
+                        (chat_id,),
+                    ).fetchall()
+                    live_row_by_id = {str(r['id']): r for r in live_rows}
+                    _validate_recorded_ancestry(
+                        live_row_by_id,
+                        parent_turn_id=parent_turn_id,
+                        replaces_turn_id=replaces_turn_id,
+                    )
                 max_row = conn.execute(
                     'SELECT COALESCE(MAX(turn_index), 0) AS max_idx FROM chat_turns WHERE chat_id = ?',
                     (chat_id,),
                 ).fetchone()
                 next_turn_index = (int(max_row['max_idx']) if max_row is not None else 0) + 1
+                title_is_custom = bool(chat_row['title_custom'])
                 next_title = str(chat_row['title'])
                 if (
                     next_turn_index == 1
-                    and not bool(chat_row['title_custom'])
+                    and not title_is_custom
                     and next_title == DEFAULT_PROJECT_CHAT_TITLE
                 ):
                     next_title = _auto_title_from_text(user_provider_content)
@@ -1296,9 +1408,10 @@ def _append_user_turn_live(
             if resolved_outgoing_meta is not None and event_entry_ids:
                 resolved_outgoing_meta['event_entry_ids'] = event_entry_ids
 
+            wr_chat_title = _recorded_work_record_title(next_title, title_is_custom)
             details = _build_user_turn_work_record_details(
                 chat_id=chat_id,
-                chat_title=next_title,
+                chat_title=wr_chat_title,
                 turn_id=user_turn_id,
                 turn_index=next_turn_index,
                 provider_content=user_provider_content,
@@ -1311,9 +1424,9 @@ def _append_user_turn_live(
                 outgoing_meta=resolved_outgoing_meta,
             )
             summary = _clip_entry_summary(
-                f'Assistant chat “{next_title}”: author prompt edited and resent (turn {next_turn_index}).'
+                f'Assistant chat “{wr_chat_title}”: author prompt edited and resent (turn {next_turn_index}).'
                 if replaces_turn_id
-                else f'Assistant chat “{next_title}”: author prompt sent (turn {next_turn_index}).'
+                else f'Assistant chat “{wr_chat_title}”: author prompt sent (turn {next_turn_index}).'
             )
             wr_entry = wr_store.append(
                 project_id,
@@ -1392,7 +1505,7 @@ def _append_user_turn_live(
                     (user_turn_id,),
                 ).fetchone()
 
-    return _serialize_project_turn_row(saved_user), wr_recorded, next_title
+    return _serialize_project_turn_row(saved_user), wr_recorded, next_title, pinned_generation
 
 
 def _append_assistant_turn_live(
@@ -1421,11 +1534,14 @@ def _append_assistant_turn_live(
     history_provider_updates: Mapping[str, str] | None,
     new_restore_map: Mapping[str, str] | None,
     assistant_created_at: str,
+    pinned_record_in_work_record: bool | None = None,
+    pinned_work_record_generation: int | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Durably append the assistant turn (completed, stopped, failed, or interrupted) to work record AND SQLite."""
     from ..work_records import (
         _preflight_project_activity_locked,
         _work_records_writer,
+        project_work_record_generation_locked,
         work_record_store,
     )
 
@@ -1439,6 +1555,9 @@ def _append_assistant_turn_live(
     cleaned_reason = _clip_status_reason(status_reason) if status_reason is not None else (
         _clip_status_reason('Request did not complete.') if assistant_status != 'completed' else None
     )
+    if not reply_received:
+        assistant_content = ''
+        assistant_provider_content = ''
 
     wr_entry_id: str | None = None
     wr_seq: int | None = None
@@ -1446,31 +1565,48 @@ def _append_assistant_turn_live(
 
     with _work_records_writer(lib):
         should_record = False
-        try:
-            decorated = _preflight_project_activity_locked(
-                lib,
-                project_id,
-                wr_store,
-                require_enabled=False,
-                return_disabled=True,
-            )
-            should_record = bool(decorated is not None and decorated.get('work_record_enabled'))
-        except WorkRecordIntegrityError:
-            if assistant_status == 'completed':
-                raise
+        if pinned_record_in_work_record is False:
             should_record = False
-        except (ValueError, KeyError):
-            should_record = False
+        else:
+            try:
+                decorated = _preflight_project_activity_locked(
+                    lib,
+                    project_id,
+                    wr_store,
+                    require_enabled=False,
+                    return_disabled=True,
+                )
+                current_gen = project_work_record_generation_locked(lib, project_id)
+                same_generation = (
+                    pinned_work_record_generation is None
+                    or current_gen == pinned_work_record_generation
+                )
+                if pinned_record_in_work_record is True:
+                    # Pair reply with its already-recorded prompt even if recording/archive state changed mid-flight.
+                    should_record = bool(decorated is not None and same_generation)
+                else:
+                    should_record = bool(
+                        decorated is not None
+                        and decorated.get('work_record_enabled')
+                        and same_generation
+                    )
+            except WorkRecordIntegrityError:
+                if assistant_status == 'completed':
+                    raise
+                should_record = False
+            except (ValueError, KeyError):
+                should_record = False
 
         with _chat_store_lock(state_dir):
             with _open_chat_db_rw(state_dir) as conn:
                 chat_row = conn.execute(
-                    "SELECT id, title FROM chats WHERE id = ? AND home_kind = 'project' AND project_id = ?",
+                    "SELECT id, title, title_custom FROM chats WHERE id = ? AND home_kind = 'project' AND project_id = ?",
                     (chat_id, project_id),
                 ).fetchone()
                 if chat_row is None:
                     raise PrivateChatNotFoundError('That project chat was removed before the reply finished.')
                 live_title = str(chat_row['title'] or chat_title or DEFAULT_PROJECT_CHAT_TITLE)
+                wr_chat_title = _recorded_work_record_title(live_title, bool(chat_row['title_custom']))
                 max_row = conn.execute(
                     'SELECT COALESCE(MAX(turn_index), 0) AS max_idx FROM chat_turns WHERE chat_id = ?',
                     (chat_id,),
@@ -1480,7 +1616,7 @@ def _append_assistant_turn_live(
         if should_record:
             details: dict[str, Any] = {
                 'chat_id': chat_id,
-                'chat_title': live_title,
+                'chat_title': wr_chat_title,
                 'turn_id': asst_turn_id,
                 'turn_index': next_turn_index,
                 'role': 'assistant',
@@ -1508,20 +1644,22 @@ def _append_assistant_turn_live(
             if assistant_status == 'completed':
                 action_phrase = 'regenerated reply' if regenerates_turn_id else 'assistant reply'
                 summary = _clip_entry_summary(
-                    f'Assistant chat “{live_title}”: {action_phrase} ({level_lbl}, {reported_model}, turn {next_turn_index}).'
+                    f'Assistant chat “{wr_chat_title}”: {action_phrase} ({level_lbl}, {reported_model}, turn {next_turn_index}).'
                 )
             elif assistant_status == 'stopped':
                 outcome_phrase = 'stopped early with partial reply' if reply_received else 'stopped before a reply arrived'
                 summary = _clip_entry_summary(
-                    f'Assistant chat “{live_title}”: {outcome_phrase} ({level_lbl}, {reported_model}, turn {next_turn_index}).'
+                    f'Assistant chat “{wr_chat_title}”: {outcome_phrase} ({level_lbl}, {reported_model}, turn {next_turn_index}).'
                 )
             elif assistant_status == 'failed':
+                outcome_phrase = 'request failed with partial reply' if reply_received else 'request failed, no reply'
                 summary = _clip_entry_summary(
-                    f'Assistant chat “{live_title}”: request failed, no reply ({level_lbl}, {reported_model}, turn {next_turn_index}).'
+                    f'Assistant chat “{wr_chat_title}”: {outcome_phrase} ({level_lbl}, {reported_model}, turn {next_turn_index}).'
                 )
             else:
+                outcome_phrase = 'request interrupted with partial reply' if reply_received else 'request interrupted before reply'
                 summary = _clip_entry_summary(
-                    f'Assistant chat “{live_title}”: request interrupted before reply ({level_lbl}, {reported_model}, turn {next_turn_index}).'
+                    f'Assistant chat “{wr_chat_title}”: {outcome_phrase} ({level_lbl}, {reported_model}, turn {next_turn_index}).'
                 )
 
             wr_entry = wr_store.append(
@@ -1615,14 +1753,17 @@ def _record_regenerate_outgoing_events_live(
     outgoing_events: list[dict[str, Any]],
     *,
     timestamp: str,
+    pinned_record_in_work_record: bool | None = None,
+    pinned_work_record_generation: int | None = None,
 ) -> list[str]:
     from ..work_records import (
         _preflight_project_activity_locked,
         _work_records_writer,
+        project_work_record_generation_locked,
         work_record_store,
     )
 
-    if not outgoing_events:
+    if not outgoing_events or pinned_record_in_work_record is False:
         return []
     wr_store = work_record_store(lib)
     with _work_records_writer(lib):
@@ -1633,7 +1774,12 @@ def _record_regenerate_outgoing_events_live(
             require_enabled=False,
             return_disabled=True,
         )
-        if decorated is None or not decorated.get('work_record_enabled'):
+        current_gen = project_work_record_generation_locked(lib, project_id)
+        if pinned_work_record_generation is not None and current_gen != pinned_work_record_generation:
+            return []
+        if decorated is None:
+            return []
+        if pinned_record_in_work_record is None and not decorated.get('work_record_enabled'):
             return []
         return _append_outgoing_events_under_writer_locked(
             wr_store,
@@ -1669,6 +1815,12 @@ def _dispatch_provider_call(
     requested_model_id: str,
 ) -> Iterator[dict[str, Any] | tuple[str, CompletionResponse]]:
     """Run provider completion or streaming while holding zero file locks."""
+    if is_cancelled():
+        raise ChatRequestCancelledError(
+            'Stopped before sending to provider.',
+            dispatched=False,
+            partial_text='',
+        )
     stream_fn = getattr(provider_adapter, 'stream_complete', None)
     response: CompletionResponse | None = None
 
@@ -1865,9 +2017,17 @@ def stream_project_chat_message(
         raise PrivateChatConflictError(
             'This project is archived. Restore the project before sending messages.'
         )
+    forbid_msg = _forbid_all_ai_reason(project)
+    if forbid_msg is not None:
+        raise PrivateChatConflictError(forbid_msg, code='ai_policy_forbidden')
 
     state_dir = Path(lib.state)
-    active_req = _register_active_request(clean_chat_id, clean_req_id, project_id=clean_pid)
+    active_req = _register_active_request(
+        clean_chat_id,
+        clean_req_id,
+        project_id=clean_pid,
+        state_dir=state_dir,
+    )
     if cancel_event is not None and cancel_event.is_set():
         active_req.cancel()
 
@@ -1896,6 +2056,9 @@ def stream_project_chat_message(
     user_created_at = now()
     user_turn_id = uid('turn')
     user_turn_persisted: dict[str, Any] | None = None
+    pinned_record_in_work_record: bool | None = None
+    pinned_wr_generation: int | None = None
+    terminal_turn_committed = False
     live_chat_title = DEFAULT_PROJECT_CHAT_TITLE
 
     prepared_text = clean_message
@@ -1958,6 +2121,13 @@ def stream_project_chat_message(
                     effective_parent_id = str(raw_tp) if isinstance(raw_tp, str) and raw_tp else None
                 else:
                     effective_parent_id = None
+
+        if project.get('work_record_enabled'):
+            _validate_recorded_ancestry(
+                row_by_id,
+                parent_turn_id=effective_parent_id,
+                replaces_turn_id=clean_replaces_arg,
+            )
 
         fingerprint = _project_request_fingerprint(
             kind='edit_resend' if clean_replaces_arg else 'send',
@@ -2295,7 +2465,7 @@ def stream_project_chat_message(
         _validate_user_turn_details_size(
             _build_user_turn_work_record_details(
                 chat_id=clean_chat_id,
-                chat_title=live_chat_title,
+                chat_title=_recorded_work_record_title(live_chat_title, bool(chat_meta.get('title_custom'))),
                 turn_id=user_turn_id,
                 turn_index=len(all_turns) + 1,
                 provider_content=prepared_text,
@@ -2330,6 +2500,15 @@ def stream_project_chat_message(
         def _recheck_under_lock() -> None:
             if _is_cancelled():
                 raise ChatRequestCancelledError('Stopped before sending.', dispatched=False)
+            require_paid_requests_allowed('In-app AI assistant request')
+            latest_project = _resolve_project(lib, clean_pid)
+            if latest_project.get('archived'):
+                raise PrivateChatConflictError(
+                    'This project is archived. Restore the project before sending messages.'
+                )
+            latest_forbid = _forbid_all_ai_reason(latest_project)
+            if latest_forbid is not None:
+                raise PrivateChatConflictError(latest_forbid, code='ai_policy_forbidden')
             latest_cfg = read_assistant_config(state_dir)
             if latest_cfg['enabled'] is not True:
                 raise AssistantDisabledError(
@@ -2353,6 +2532,8 @@ def stream_project_chat_message(
         if _is_cancelled():
             yield _stopped_pre_dispatch_event()
             return
+
+        require_paid_requests_allowed('In-app AI assistant request')
 
         # Step 3: Reserve conservatively against the separate assistant monthly budget.
         reservation, pricing = active_budget.reserve(
@@ -2385,7 +2566,7 @@ def stream_project_chat_message(
         require_paid_requests_allowed('In-app AI assistant request')
 
         # Step 4 (LIVE APPEND AT SEND): Persist author turn to work record (when enabled) & SQLite BEFORE provider I/O!
-        user_turn_persisted, _wr_rec, live_chat_title = _append_user_turn_live(
+        user_turn_persisted, pinned_record_in_work_record, live_chat_title, pinned_wr_generation = _append_user_turn_live(
             lib,
             project_id=clean_pid,
             chat_id=clean_chat_id,
@@ -2416,6 +2597,13 @@ def stream_project_chat_message(
             'level': target_level,
             'level_label': level_label,
         }
+
+        if _is_cancelled():
+            raise ChatRequestCancelledError(
+                'Stopped before sending to provider.',
+                dispatched=False,
+                partial_text='',
+            )
 
         # Step 5: Dispatch to provider (zero file locks held).
         active_req.dispatched = True
@@ -2499,7 +2687,10 @@ def stream_project_chat_message(
             history_provider_updates=None,
             new_restore_map=None,
             assistant_created_at=now(),
+            pinned_record_in_work_record=pinned_record_in_work_record,
+            pinned_work_record_generation=pinned_wr_generation,
         )
+        terminal_turn_committed = True
         meter = assistant_budget_meter(lib)
         yield {
             'type': 'done',
@@ -2514,8 +2705,9 @@ def stream_project_chat_message(
 
     except ChatRequestCancelledError as exc:
         settlement: AssistantBudgetSettlement | None = None
+        was_dispatched = bool(exc.dispatched or active_req.dispatched)
         if reservation is not None and pricing is not None:
-            if not exc.dispatched and not active_req.dispatched:
+            if not was_dispatched:
                 settlement = _finalize_reservation_once(
                     active_req,
                     active_budget,
@@ -2544,10 +2736,10 @@ def stream_project_chat_message(
                     cost_basis='uncertain_error',
                     note='Stopped by user during generation; conservative reservation retained.',
                 )
-        dispatched = bool(exc.dispatched or active_req.dispatched or user_turn_persisted is not None)
-        if dispatched and user_turn_persisted is not None:
-            partial_provider = exc.partial_text or ''.join(streamed_parts)
-            reply_received = bool(partial_provider.strip())
+        if user_turn_persisted is not None:
+            raw_partial = (exc.partial_text or ''.join(streamed_parts)) if was_dispatched else ''
+            reply_received = bool(raw_partial.strip())
+            partial_provider = raw_partial if reply_received else ''
             display_partial = partial_provider
             asst_og_meta: dict[str, Any] | None = None
             if conversation_restore and partial_provider:
@@ -2558,13 +2750,12 @@ def stream_project_chat_message(
                 if restored_count > 0:
                     display_partial = restored_text
                     asst_og_meta = {'restored_withheld_count': restored_count}
-            reason_text = (
-                'Stopped by user during generation (partial reply received).'
-                if reply_received
-                else 'Stopped by user before a reply arrived.'
-            )
-            if not display_partial.strip():
-                display_partial = ''
+            if not was_dispatched:
+                reason_text = 'Stopped by user before the request was sent to the provider.'
+            elif reply_received:
+                reason_text = 'Stopped by user during generation (partial reply received).'
+            else:
+                reason_text = 'Stopped by user before a reply arrived.'
             chat_full, asst_turn = _append_assistant_turn_live(
                 lib,
                 project_id=clean_pid,
@@ -2590,15 +2781,19 @@ def stream_project_chat_message(
                 history_provider_updates=None,
                 new_restore_map=None,
                 assistant_created_at=now(),
+                pinned_record_in_work_record=pinned_record_in_work_record,
+                pinned_work_record_generation=pinned_wr_generation,
             )
-            honest_note = (
-                'Stopped early. Budget settled to provider-reported usage.'
-                if settlement is not None and settlement.cost_basis == 'actual'
-                else 'Stopped early. Because the request had already been sent, the conservative budget reservation was retained.'
-            )
+            terminal_turn_committed = True
+            if not was_dispatched:
+                honest_note = 'Stopped before sending to the provider. The budget reservation was released.'
+            elif settlement is not None and settlement.cost_basis == 'actual':
+                honest_note = 'Stopped early. Budget settled to provider-reported usage.'
+            else:
+                honest_note = 'Stopped early. Because the request had already been sent, the conservative budget reservation was retained.'
             yield {
                 'type': 'stopped',
-                'dispatched': True,
+                'dispatched': was_dispatched,
                 'request_id': clean_req_id,
                 'message': honest_note,
                 'chat': chat_full,
@@ -2661,8 +2856,9 @@ def stream_project_chat_message(
                     note=str(exc),
                 )
         if user_turn_persisted is not None:
-            partial_provider = ''.join(streamed_parts)
-            reply_received = bool(partial_provider.strip())
+            raw_partial = ''.join(streamed_parts)
+            reply_received = bool(raw_partial.strip())
+            partial_provider = raw_partial if reply_received else ''
             display_partial = partial_provider
             asst_og_meta = None
             if conversation_restore and partial_provider:
@@ -2698,13 +2894,18 @@ def stream_project_chat_message(
                 history_provider_updates=None,
                 new_restore_map=None,
                 assistant_created_at=now(),
+                pinned_record_in_work_record=pinned_record_in_work_record,
+                pinned_work_record_generation=pinned_wr_generation,
             )
+            terminal_turn_committed = True
             setattr(exc, 'recorded_chat', chat_full)
             setattr(exc, 'recorded_user_turn', user_turn_persisted)
             setattr(exc, 'recorded_assistant_turn', asst_turn)
         raise
 
     except BaseException as exc:
+        if terminal_turn_committed:
+            raise
         settlement = None
         if reservation is not None and pricing is not None:
             if not active_req.dispatched:
@@ -2728,8 +2929,24 @@ def stream_project_chat_message(
                     note=f'Interrupted ({type(exc).__name__}); conservative reservation retained.',
                 )
         if user_turn_persisted is not None:
-            partial_provider = ''.join(streamed_parts)
-            reply_received = bool(partial_provider.strip())
+            raw_partial = ''.join(streamed_parts)
+            reply_received = bool(raw_partial.strip())
+            partial_provider = raw_partial if reply_received else ''
+            display_partial = partial_provider
+            asst_og_meta = None
+            if conversation_restore and partial_provider:
+                restored_text, restored_count = _restore_conversation_placeholders(
+                    partial_provider,
+                    conversation_restore,
+                )
+                if restored_count > 0:
+                    display_partial = restored_text
+                    asst_og_meta = {'restored_withheld_count': restored_count}
+            interrupt_reason = (
+                'Request interrupted before the reply finished (partial reply saved).'
+                if reply_received
+                else 'Request interrupted before a reply arrived.'
+            )
             try:
                 chat_full, asst_turn = _append_assistant_turn_live(
                     lib,
@@ -2738,7 +2955,7 @@ def stream_project_chat_message(
                     chat_title=live_chat_title,
                     parent_user_turn_id=user_turn_id,
                     regenerates_turn_id=None,
-                    assistant_content=partial_provider,
+                    assistant_content=display_partial,
                     assistant_provider_content=partial_provider,
                     provider=provider_id,
                     requested_model=requested_model_id,
@@ -2746,17 +2963,20 @@ def stream_project_chat_message(
                     level=target_level,
                     assistant_status='interrupted',
                     reply_received=reply_received,
-                    status_reason='Request interrupted before a reply arrived.',
+                    status_reason=interrupt_reason,
                     finish_reason='interrupted',
                     request_id=clean_req_id,
                     request_fingerprint=fingerprint,
                     usage=None,
                     settlement=settlement,
-                    assistant_outgoing_meta=None,
+                    assistant_outgoing_meta=asst_og_meta,
                     history_provider_updates=None,
                     new_restore_map=None,
                     assistant_created_at=now(),
+                    pinned_record_in_work_record=pinned_record_in_work_record,
+                    pinned_work_record_generation=pinned_wr_generation,
                 )
+                terminal_turn_committed = True
                 setattr(exc, 'recorded_chat', chat_full)
                 setattr(exc, 'recorded_user_turn', user_turn_persisted)
                 setattr(exc, 'recorded_assistant_turn', asst_turn)
@@ -2901,9 +3121,17 @@ def stream_project_chat_regenerate(
         raise PrivateChatConflictError(
             'This project is archived. Restore the project before regenerating replies.'
         )
+    forbid_msg = _forbid_all_ai_reason(project)
+    if forbid_msg is not None:
+        raise PrivateChatConflictError(forbid_msg, code='ai_policy_forbidden')
 
     state_dir = Path(lib.state)
-    active_req = _register_active_request(clean_chat_id, clean_req_id, project_id=clean_pid)
+    active_req = _register_active_request(
+        clean_chat_id,
+        clean_req_id,
+        project_id=clean_pid,
+        state_dir=state_dir,
+    )
     if cancel_event is not None and cancel_event.is_set():
         active_req.cancel()
 
@@ -2944,6 +3172,9 @@ def stream_project_chat_regenerate(
     new_restore_compact: dict[str, str] = {}
     outgoing_events_to_record: list[dict[str, Any]] = []
     regen_outgoing_meta: dict[str, Any] | None = None
+    pinned_record_in_work_record: bool | None = None
+    pinned_wr_generation: int | None = None
+    terminal_turn_committed = False
 
     try:
         chat_meta, all_turns, row_by_id, next_placeholder_num, conversation_restore = _load_project_chat_tree(
@@ -2983,6 +3214,17 @@ def stream_project_chat_regenerate(
         target_user_turn_dict = _serialize_project_turn_row(user_row)
         user_parent_raw = user_row['parent_turn_id']
         user_parent_id = str(user_parent_raw) if isinstance(user_parent_raw, str) and user_parent_raw else None
+
+        if project.get('work_record_enabled'):
+            _validate_recorded_ancestry(
+                row_by_id,
+                parent_turn_id=user_parent_id,
+                regenerates_turn_id=regenerates_turn_id,
+                target_user_turn_id=target_user_turn_id,
+            )
+            pinned_record_in_work_record = True
+        else:
+            pinned_record_in_work_record = False
 
         fingerprint = _project_request_fingerprint(
             kind='regenerate',
@@ -3259,6 +3501,15 @@ def stream_project_chat_regenerate(
         def _recheck_under_lock() -> None:
             if _is_cancelled():
                 raise ChatRequestCancelledError('Stopped before sending.', dispatched=False)
+            require_paid_requests_allowed('In-app AI assistant request')
+            latest_project = _resolve_project(lib, clean_pid)
+            if latest_project.get('archived'):
+                raise PrivateChatConflictError(
+                    'This project is archived. Restore the project before regenerating replies.'
+                )
+            latest_forbid = _forbid_all_ai_reason(latest_project)
+            if latest_forbid is not None:
+                raise PrivateChatConflictError(latest_forbid, code='ai_policy_forbidden')
             latest_cfg = read_assistant_config(state_dir)
             if latest_cfg['enabled'] is not True:
                 raise AssistantDisabledError(
@@ -3282,6 +3533,8 @@ def stream_project_chat_regenerate(
         if _is_cancelled():
             yield _stopped_pre_dispatch_event()
             return
+
+        require_paid_requests_allowed('In-app AI assistant request')
 
         reservation, pricing = active_budget.reserve(
             cfg,
@@ -3312,12 +3565,19 @@ def stream_project_chat_regenerate(
             )
         require_paid_requests_allowed('In-app AI assistant request')
 
+        from ..work_records import _work_records_writer, project_work_record_generation_locked
+
+        with _work_records_writer(lib):
+            pinned_wr_generation = project_work_record_generation_locked(lib, clean_pid)
+
         if outgoing_events_to_record:
             og_ids = _record_regenerate_outgoing_events_live(
                 lib,
                 clean_pid,
                 outgoing_events_to_record,
                 timestamp=now(),
+                pinned_record_in_work_record=pinned_record_in_work_record,
+                pinned_work_record_generation=pinned_wr_generation,
             )
             if regen_outgoing_meta is not None and og_ids:
                 regen_outgoing_meta['event_entry_ids'] = og_ids
@@ -3332,6 +3592,13 @@ def stream_project_chat_regenerate(
             'level': target_level,
             'level_label': level_label,
         }
+
+        if _is_cancelled():
+            raise ChatRequestCancelledError(
+                'Stopped before sending to provider.',
+                dispatched=False,
+                partial_text='',
+            )
 
         active_req.dispatched = True
         response: CompletionResponse | None = None
@@ -3416,7 +3683,10 @@ def stream_project_chat_regenerate(
             history_provider_updates=history_provider_updates or None,
             new_restore_map=new_restore_compact or None,
             assistant_created_at=now(),
+            pinned_record_in_work_record=pinned_record_in_work_record,
+            pinned_work_record_generation=pinned_wr_generation,
         )
+        terminal_turn_committed = True
         meter = assistant_budget_meter(lib)
         yield {
             'type': 'done',
@@ -3431,8 +3701,9 @@ def stream_project_chat_regenerate(
 
     except ChatRequestCancelledError as exc:
         settlement = None
+        was_dispatched = bool(exc.dispatched or active_req.dispatched)
         if reservation is not None and pricing is not None:
-            if not exc.dispatched and not active_req.dispatched:
+            if not was_dispatched:
                 settlement = _finalize_reservation_once(
                     active_req,
                     active_budget,
@@ -3461,10 +3732,10 @@ def stream_project_chat_regenerate(
                     cost_basis='uncertain_error',
                     note='Stopped by user during regeneration; conservative reservation retained.',
                 )
-        dispatched = bool(exc.dispatched or active_req.dispatched)
-        if dispatched:
-            partial_provider = exc.partial_text or ''.join(streamed_parts)
-            reply_received = bool(partial_provider.strip())
+        if was_dispatched:
+            raw_partial = exc.partial_text or ''.join(streamed_parts)
+            reply_received = bool(raw_partial.strip())
+            partial_provider = raw_partial if reply_received else ''
             display_partial = partial_provider
             asst_og_meta = dict(regen_outgoing_meta) if regen_outgoing_meta else None
             if conversation_restore and partial_provider:
@@ -3490,7 +3761,7 @@ def stream_project_chat_regenerate(
                 chat_title=live_chat_title,
                 parent_user_turn_id=target_user_turn_id,
                 regenerates_turn_id=regenerates_turn_id,
-                assistant_content=display_partial if display_partial.strip() else '',
+                assistant_content=display_partial,
                 assistant_provider_content=partial_provider,
                 provider=provider_id,
                 requested_model=requested_model_id,
@@ -3508,7 +3779,10 @@ def stream_project_chat_regenerate(
                 history_provider_updates=history_provider_updates or None,
                 new_restore_map=new_restore_compact or None,
                 assistant_created_at=now(),
+                pinned_record_in_work_record=pinned_record_in_work_record,
+                pinned_work_record_generation=pinned_wr_generation,
             )
+            terminal_turn_committed = True
             honest_note = (
                 'Stopped early. Budget settled to provider-reported usage.'
                 if settlement is not None and settlement.cost_basis == 'actual'
@@ -3579,8 +3853,22 @@ def stream_project_chat_regenerate(
                     note=str(exc),
                 )
         if active_req.dispatched:
-            partial_provider = ''.join(streamed_parts)
-            reply_received = bool(partial_provider.strip())
+            raw_partial = ''.join(streamed_parts)
+            reply_received = bool(raw_partial.strip())
+            partial_provider = raw_partial if reply_received else ''
+            display_partial = partial_provider
+            asst_og_meta = dict(regen_outgoing_meta) if regen_outgoing_meta else None
+            if conversation_restore and partial_provider:
+                restored_text, restored_count = _restore_conversation_placeholders(
+                    partial_provider,
+                    conversation_restore,
+                )
+                if restored_count > 0:
+                    display_partial = restored_text
+                    if asst_og_meta is None:
+                        asst_og_meta = {'restored_withheld_count': restored_count}
+                    else:
+                        asst_og_meta['restored_withheld_count'] = restored_count
             chat_full, asst_turn = _append_assistant_turn_live(
                 lib,
                 project_id=clean_pid,
@@ -3588,7 +3876,7 @@ def stream_project_chat_regenerate(
                 chat_title=live_chat_title,
                 parent_user_turn_id=target_user_turn_id,
                 regenerates_turn_id=regenerates_turn_id,
-                assistant_content=partial_provider,
+                assistant_content=display_partial,
                 assistant_provider_content=partial_provider,
                 provider=provider_id,
                 requested_model=requested_model_id,
@@ -3602,17 +3890,22 @@ def stream_project_chat_regenerate(
                 request_fingerprint=fingerprint,
                 usage=exc.usage.to_dict() if isinstance(exc.usage, TokenUsage) else None,
                 settlement=settlement,
-                assistant_outgoing_meta=regen_outgoing_meta,
+                assistant_outgoing_meta=asst_og_meta,
                 history_provider_updates=history_provider_updates or None,
                 new_restore_map=new_restore_compact or None,
                 assistant_created_at=now(),
+                pinned_record_in_work_record=pinned_record_in_work_record,
+                pinned_work_record_generation=pinned_wr_generation,
             )
+            terminal_turn_committed = True
             setattr(exc, 'recorded_chat', chat_full)
             setattr(exc, 'recorded_user_turn', target_user_turn_dict)
             setattr(exc, 'recorded_assistant_turn', asst_turn)
         raise
 
     except BaseException as exc:
+        if terminal_turn_committed:
+            raise
         settlement = None
         if reservation is not None and pricing is not None:
             if not active_req.dispatched:
@@ -3636,8 +3929,27 @@ def stream_project_chat_regenerate(
                     note=f'Interrupted ({type(exc).__name__}); conservative reservation retained.',
                 )
         if active_req.dispatched:
-            partial_provider = ''.join(streamed_parts)
-            reply_received = bool(partial_provider.strip())
+            raw_partial = ''.join(streamed_parts)
+            reply_received = bool(raw_partial.strip())
+            partial_provider = raw_partial if reply_received else ''
+            display_partial = partial_provider
+            asst_og_meta = dict(regen_outgoing_meta) if regen_outgoing_meta else None
+            if conversation_restore and partial_provider:
+                restored_text, restored_count = _restore_conversation_placeholders(
+                    partial_provider,
+                    conversation_restore,
+                )
+                if restored_count > 0:
+                    display_partial = restored_text
+                    if asst_og_meta is None:
+                        asst_og_meta = {'restored_withheld_count': restored_count}
+                    else:
+                        asst_og_meta['restored_withheld_count'] = restored_count
+            interrupt_reason = (
+                'Regenerate request interrupted before the reply finished (partial reply saved).'
+                if reply_received
+                else 'Regenerate request interrupted before a reply arrived.'
+            )
             try:
                 chat_full, asst_turn = _append_assistant_turn_live(
                     lib,
@@ -3646,7 +3958,7 @@ def stream_project_chat_regenerate(
                     chat_title=live_chat_title,
                     parent_user_turn_id=target_user_turn_id,
                     regenerates_turn_id=regenerates_turn_id,
-                    assistant_content=partial_provider,
+                    assistant_content=display_partial,
                     assistant_provider_content=partial_provider,
                     provider=provider_id,
                     requested_model=requested_model_id,
@@ -3654,17 +3966,20 @@ def stream_project_chat_regenerate(
                     level=target_level,
                     assistant_status='interrupted',
                     reply_received=reply_received,
-                    status_reason='Regenerate request interrupted before a reply arrived.',
+                    status_reason=interrupt_reason,
                     finish_reason='interrupted',
                     request_id=clean_req_id,
                     request_fingerprint=fingerprint,
                     usage=None,
                     settlement=settlement,
-                    assistant_outgoing_meta=regen_outgoing_meta,
+                    assistant_outgoing_meta=asst_og_meta,
                     history_provider_updates=history_provider_updates or None,
                     new_restore_map=new_restore_compact or None,
                     assistant_created_at=now(),
+                    pinned_record_in_work_record=pinned_record_in_work_record,
+                    pinned_work_record_generation=pinned_wr_generation,
                 )
+                terminal_turn_committed = True
                 setattr(exc, 'recorded_chat', chat_full)
                 setattr(exc, 'recorded_user_turn', target_user_turn_dict)
                 setattr(exc, 'recorded_assistant_turn', asst_turn)

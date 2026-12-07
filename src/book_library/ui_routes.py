@@ -301,7 +301,13 @@ def install_ui_routes(app: FastAPI, bundle_dir: Path) -> None:
                 if name == "ui_chat_page":
                     responses.pop(404, None)
                 responses.pop(409, None)
-                responses[500] = {"model": UiError, "description": "Private chat storage unavailable"}
+                is_project_chat = name in ("ui_project_chat_page", "ui_project_chat_detail_page")
+                responses[500] = {
+                    "model": UiError,
+                    "description": "Project chat storage unavailable" if is_project_chat else "Private chat storage unavailable",
+                }
+                if is_project_chat:
+                    responses[404] = {"model": UiError, "description": "Project or project chat not found"}
             elif name in ASSISTANT_POST_ROUTES:
                 responses.pop(404, None)
                 if name in ASSISTANT_CONFLICT_ROUTES:

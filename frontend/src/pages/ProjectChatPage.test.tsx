@@ -521,4 +521,236 @@ describe('ProjectChatPage', () => {
     );
     expect(() => chatApi.parseProjectChatWorkspaceData({ chats: [] })).toThrow(ChatApiError);
   });
+
+  it('preserves keyboard focus when switching branches and returning to latest path', async () => {
+    const user = userEvent.setup();
+    const t1 = makeTurn({
+      id: 'turn_00000000000000000010',
+      turn_index: 1,
+      role: 'user',
+      content: 'Root prompt',
+    });
+    const t2a = makeTurn({
+      id: 'turn_00000000000000000011',
+      turn_index: 2,
+      role: 'assistant',
+      parent_turn_id: t1.id,
+      content: 'First assistant answer.',
+      branch_index: 1,
+      branch_count: 2,
+      sibling_turn_ids: ['turn_00000000000000000011', 'turn_00000000000000000012'],
+      on_latest_path: false,
+    });
+    const t2b = makeTurn({
+      id: 'turn_00000000000000000012',
+      turn_index: 3,
+      role: 'assistant',
+      parent_turn_id: t1.id,
+      regenerates_turn_id: t2a.id,
+      content: 'Second assistant answer.',
+      branch_index: 2,
+      branch_count: 2,
+      sibling_turn_ids: ['turn_00000000000000000011', 'turn_00000000000000000012'],
+      on_latest_path: true,
+    });
+    const branchedChat = makeChatDetail({
+      turns: [t1, t2b],
+      all_turns: [t1, t2a, t2b],
+      latest_path_turn_ids: [t1.id, t2b.id],
+      turn_count: 3,
+      branch_count: 1,
+    });
+    const ws = makeWorkspace({ active_chat: branchedChat, chats: [branchedChat] });
+    vi.spyOn(chatApi, 'apiGetProjectChatWorkspace').mockResolvedValue(ws);
+    vi.spyOn(chatApi, 'apiGetProjectChat').mockResolvedValue(branchedChat);
+
+    renderProjectChat(`/projects/proj_seminar_01/chat/${branchedChat.id}`);
+    await screen.findByText('Second assistant answer.');
+
+    await user.click(screen.getByRole('button', { name: 'Previous assistant response' }));
+    await screen.findByText('First assistant answer.');
+    await waitFor(() => {
+      expect(document.activeElement?.id).toBe(`turn-heading-${t2a.id}`);
+    });
+
+    await user.click(screen.getByRole('button', { name: 'Return to latest path' }));
+    await screen.findByText('Second assistant answer.');
+    await waitFor(() => {
+      expect(document.activeElement?.id).toBe(`turn-heading-${t2b.id}`);
+    });
+  });
+
+  it('clears stale edit-branch outgoing prompt on edit and restores focus to edit textarea on cancel', async () => {
+    const user = userEvent.setup();
+    const t1 = makeTurn({
+      id: 'turn_00000000000000000021',
+      turn_index: 1,
+      role: 'user',
+      content: 'Original question.',
+    });
+    const t2 = makeTurn({
+      id: 'turn_00000000000000000022',
+      turn_index: 2,
+      role: 'assistant',
+      parent_turn_id: t1.id,
+      content: 'First assistant answer.',
+    });
+    const chat = makeChatDetail({ turns: [t1, t2], all_turns: [t1, t2], turn_count: 2 });
+    const ws = makeWorkspace({ active_chat: chat, chats: [chat] });
+    vi.spyOn(chatApi, 'apiGetProjectChatWorkspace').mockResolvedValue(ws);
+    vi.spyOn(chatApi, 'apiGetProjectChat').mockResolvedValue(chat);
+    vi.spyOn(chatApi, 'apiSendProjectChatMessage').mockResolvedValue({
+      status: 'outgoing_check_required',
+      allow_send_anyway: false,
+      request_id: 'chat_req_edit_og_1',
+      chat: null,
+      user_turn: null,
+      assistant_turn: null,
+      budget: null,
+      settlement: null,
+      message: '',
+      outgoing_check: {
+        check_id: 'og_chk_1',
+        match_count: 1,
+        allowed_decisions: ['withhold', 'remove'],
+        allow_send_anyway: false,
+        scope_note: 'Checks indexed Local only sources only.',
+        coverage: {
+          scope: 'indexed_local_only_quotations',
+          local_only_work_count: 1,
+          indexed_local_only_work_count: 1,
+          unindexed_local_only_work_count: 0,
+          stale_local_only_work_count: 0,
+          index_available: true,
+          incomplete: false,
+          matches_paraphrase: false,
+          scope_note: 'Checks indexed Local only sources only.',
+          warnings: [],
+        },
+        matches: [
+          {
+            match_id: 'm1',
+            number: 1,
+            placeholder: '[Quotation 1, kept on this computer]',
+            match_kind: 'exact',
+            matched_word_count: 12,
+            similarity: 1,
+            alterations_tolerated: [],
+            source: {
+              work_id: 'work_1',
+              work_title: 'Quiet Canal Notes',
+              author: 'A. Author',
+              editors: '',
+              contributor_role: 'author',
+              section_id: 's1',
+              section_title: 'Ch. 1',
+              passage_id: 'p1',
+              ai_permission: 'local_only',
+              permission_origin: 'institutional_license',
+              permission_reason: 'Licensed copy',
+            },
+            locator: {
+              rung: 'section',
+              display: 'Ch. 1',
+              value: 'Ch. 1',
+              origin: 'section_heading',
+              origin_label: 'Section heading',
+              uses_page_witness: false,
+              verified: null,
+            },
+            additional_sources: [],
+            span: {
+              start: 0,
+              end: 35,
+              length: 35,
+              area: 'text',
+              paragraph_index: 0,
+              note_id: null,
+              draft_location: 'Edited message',
+              segment_start: 0,
+              segment_end: 35,
+              matched_text: 'Edited prompt with restricted quote',
+              matched_text_sha256: 'abc',
+            },
+          },
+        ],
+      },
+    });
+
+    renderProjectChat(`/projects/proj_seminar_01/chat/${chat.id}`);
+    await screen.findByText('First assistant answer.');
+
+    await user.click(screen.getByRole('button', { name: /^Edit and resend:/i }));
+    const editBox = screen.getByLabelText(/Edit prompt \(creates a new branch/i);
+    await user.clear(editBox);
+    await user.type(editBox, 'Edited prompt with restricted quote');
+    await user.click(screen.getByRole('button', { name: 'Send edited branch' }));
+
+    await screen.findByRole('heading', { level: 2, name: /Local only text detected/i });
+    await user.click(screen.getByRole('button', { name: 'Cancel and edit message' }));
+    await waitFor(() => {
+      expect(document.activeElement).toBe(editBox);
+    });
+
+    // Trigger prompt again, then modify editDraftText -> stale outgoing prompt clears automatically!
+    await user.click(screen.getByRole('button', { name: 'Send edited branch' }));
+    await screen.findByRole('heading', { level: 2, name: /Local only text detected/i });
+    await user.type(editBox, ' revised');
+    expect(
+      screen.queryByRole('heading', { level: 2, name: /Local only text detected/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('disables Rename and Model level controls when the project is archived', async () => {
+    const t1 = makeTurn({
+      id: 'turn_00000000000000000031',
+      turn_index: 1,
+      role: 'user',
+      content: 'Archived question.',
+    });
+    const t2 = makeTurn({
+      id: 'turn_00000000000000000032',
+      turn_index: 2,
+      role: 'assistant',
+      parent_turn_id: t1.id,
+      content: 'First assistant answer.',
+    });
+    const chat = makeChatDetail({
+      project_id: 'proj_archived_01',
+      turns: [t1, t2],
+      all_turns: [t1, t2],
+      turn_count: 2,
+    });
+    const ws = makeWorkspace({
+      project: {
+        id: 'proj_archived_01',
+        title: 'Archived Seminar Essay',
+        archived: true,
+        course_id: null,
+        course_title: null,
+        work_record_enabled: true,
+        work_record_valid: true,
+        work_record_status: 'valid',
+        work_record_entry_count: 2,
+        work_record_error: '',
+        recording_notice: 'This project is archived; project chats are read-only.',
+      },
+      active_chat: chat,
+      chats: [chat],
+      assistant: {
+        ...makeWorkspace().assistant,
+        can_chat: false,
+        blocker_reason:
+          'This project is archived. Restore it on the project page before sending messages.',
+      },
+    });
+    vi.spyOn(chatApi, 'apiGetProjectChatWorkspace').mockResolvedValue(ws);
+    vi.spyOn(chatApi, 'apiGetProjectChat').mockResolvedValue(chat);
+
+    renderProjectChat(`/projects/proj_archived_01/chat/${chat.id}`);
+    await screen.findByText('First assistant answer.');
+
+    expect(screen.getByLabelText('Model level for this chat')).toBeDisabled();
+    expect(screen.getByRole('button', { name: /^Rename /i })).toBeDisabled();
+  });
 });

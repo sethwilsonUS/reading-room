@@ -16,12 +16,14 @@ export function branchSlotKey(role: 'user' | 'assistant', parentTurnId: string |
 export function resolveProjectBranchPath(
   allTurns: readonly ProjectChatTurn[],
   selectedBySlot: Readonly<Record<string, string>>,
+  latestPathTurnIds?: readonly string[],
 ): ProjectChatTurn[] {
   if (allTurns.length === 0) return [];
 
   const byId = new Map<string, ProjectChatTurn>();
   const childrenByParent = new Map<string, ProjectChatTurn[]>();
   const roots: ProjectChatTurn[] = [];
+  const latestSet = new Set<string>(latestPathTurnIds ?? []);
 
   for (const turn of allTurns) {
     byId.set(turn.id, turn);
@@ -49,6 +51,10 @@ export function resolveProjectBranchPath(
     if (preferredId) {
       const match = candidates.find((item) => item.id === preferredId);
       if (match) return match;
+    }
+    if (latestSet.size > 0) {
+      const latestMatch = candidates.find((item) => latestSet.has(item.id));
+      if (latestMatch) return latestMatch;
     }
     return last;
   };

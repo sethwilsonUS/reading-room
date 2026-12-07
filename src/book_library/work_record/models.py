@@ -919,7 +919,7 @@ def validate_entry_semantics(
         raw_turn_index = payload.get('turn_index')
         if not is_strict_int(raw_turn_index) or raw_turn_index < 1:
             raise ValueError('Assistant chat turn entry requires a positive integer details.turn_index.')
-        validate_line(payload.get('provider'), 'Assistant provider', maximum=120, required=True)
+        validate_identifier(payload.get('provider'), 'provider')
         validate_line(payload.get('model'), 'Assistant model', maximum=200, required=True)
         validate_line(payload.get('requested_model'), 'Assistant requested_model', maximum=200, required=True)
         raw_level = payload.get('level')
@@ -927,7 +927,7 @@ def validate_entry_semantics(
             raise ValueError(
                 f"Assistant chat turn details.level must be one of: {', '.join(ASSISTANT_CHAT_LEVELS)}."
             )
-        validate_line(payload.get('instruction_version'), 'Assistant instruction_version', maximum=120, required=True)
+        validate_identifier(payload.get('instruction_version'), 'instruction version')
         validate_identifier(payload.get('request_id'), 'chat request')
         if 'outgoing_check' in payload and payload['outgoing_check'] is not None:
             if not isinstance(payload['outgoing_check'], dict):
@@ -985,6 +985,8 @@ def validate_entry_semantics(
             )
             if reply_received and not cleaned_content:
                 raise ValueError('Assistant turn with reply_received=true must contain non-empty content.')
+            if not reply_received and raw_content != '':
+                raise ValueError('Assistant turn with reply_received=false must have empty content.')
             raw_reason = payload.get('status_reason')
             if raw_status != 'completed':
                 validate_line(

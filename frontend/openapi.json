@@ -13607,7 +13607,7 @@
             }
           },
           "400": {
-            "description": "Invalid chat identifier or assistant settings",
+            "description": "Invalid project or chat identifier, or invalid assistant settings",
             "content": {
               "application/json": {
                 "schema": {
@@ -13617,7 +13617,7 @@
             }
           },
           "404": {
-            "description": "Private chat not found",
+            "description": "Project or project chat not found",
             "content": {
               "application/json": {
                 "schema": {
@@ -13627,7 +13627,7 @@
             }
           },
           "500": {
-            "description": "Private chat storage unavailable",
+            "description": "Project chat storage unavailable",
             "content": {
               "application/json": {
                 "schema": {
@@ -13672,7 +13672,7 @@
             }
           },
           "400": {
-            "description": "Invalid private chat request",
+            "description": "Invalid project chat request",
             "content": {
               "application/json": {
                 "schema": {
@@ -13692,7 +13692,7 @@
             }
           },
           "404": {
-            "description": "Private chat not found",
+            "description": "Project or project chat not found",
             "content": {
               "application/json": {
                 "schema": {
@@ -13702,7 +13702,7 @@
             }
           },
           "409": {
-            "description": "Chat conflict, assistant disabled, budget paused, or permission check failed",
+            "description": "Project chat conflict, archived project, policy restriction, assistant disabled, budget paused, or work-record check failed",
             "content": {
               "application/json": {
                 "schema": {
@@ -13732,7 +13732,7 @@
             }
           },
           "500": {
-            "description": "Private chat storage error",
+            "description": "Project chat storage error",
             "content": {
               "application/json": {
                 "schema": {
@@ -13822,7 +13822,7 @@
             }
           },
           "400": {
-            "description": "Invalid chat identifier or assistant settings",
+            "description": "Invalid project or chat identifier, or invalid assistant settings",
             "content": {
               "application/json": {
                 "schema": {
@@ -13832,7 +13832,7 @@
             }
           },
           "404": {
-            "description": "Private chat not found",
+            "description": "Project or project chat not found",
             "content": {
               "application/json": {
                 "schema": {
@@ -13842,7 +13842,7 @@
             }
           },
           "500": {
-            "description": "Private chat storage unavailable",
+            "description": "Project chat storage unavailable",
             "content": {
               "application/json": {
                 "schema": {
@@ -13898,7 +13898,7 @@
             }
           },
           "400": {
-            "description": "Invalid private chat request",
+            "description": "Invalid project chat request",
             "content": {
               "application/json": {
                 "schema": {
@@ -13918,7 +13918,7 @@
             }
           },
           "404": {
-            "description": "Private chat not found",
+            "description": "Project or project chat not found",
             "content": {
               "application/json": {
                 "schema": {
@@ -13928,7 +13928,7 @@
             }
           },
           "409": {
-            "description": "Chat conflict, assistant disabled, budget paused, or permission check failed",
+            "description": "Project chat conflict, archived project, policy restriction, assistant disabled, budget paused, or work-record check failed",
             "content": {
               "application/json": {
                 "schema": {
@@ -13958,7 +13958,7 @@
             }
           },
           "500": {
-            "description": "Private chat storage error",
+            "description": "Project chat storage error",
             "content": {
               "application/json": {
                 "schema": {
@@ -14035,7 +14035,7 @@
             }
           },
           "400": {
-            "description": "Invalid private chat request",
+            "description": "Invalid project chat request",
             "content": {
               "application/json": {
                 "schema": {
@@ -14055,7 +14055,7 @@
             }
           },
           "404": {
-            "description": "Private chat not found",
+            "description": "Project or project chat not found",
             "content": {
               "application/json": {
                 "schema": {
@@ -14065,7 +14065,7 @@
             }
           },
           "409": {
-            "description": "Chat conflict, assistant disabled, budget paused, or permission check failed",
+            "description": "Project chat conflict, archived project, policy restriction, assistant disabled, budget paused, or work-record check failed",
             "content": {
               "application/json": {
                 "schema": {
@@ -14095,7 +14095,7 @@
             }
           },
           "500": {
-            "description": "Private chat storage error",
+            "description": "Project chat storage error",
             "content": {
               "application/json": {
                 "schema": {
@@ -14177,7 +14177,7 @@
             }
           },
           "400": {
-            "description": "Invalid private chat request",
+            "description": "Invalid project chat request",
             "content": {
               "application/json": {
                 "schema": {
@@ -14197,7 +14197,7 @@
             }
           },
           "404": {
-            "description": "Private chat not found",
+            "description": "Project or project chat not found",
             "content": {
               "application/json": {
                 "schema": {
@@ -14207,7 +14207,7 @@
             }
           },
           "409": {
-            "description": "Chat conflict, assistant disabled, budget paused, or permission check failed",
+            "description": "Project chat conflict, archived project, policy restriction, assistant disabled, budget paused, or work-record check failed",
             "content": {
               "application/json": {
                 "schema": {
@@ -14237,7 +14237,7 @@
             }
           },
           "500": {
-            "description": "Private chat storage error",
+            "description": "Project chat storage error",
             "content": {
               "application/json": {
                 "schema": {
@@ -14314,7 +14314,7 @@
             }
           },
           "400": {
-            "description": "Invalid private chat request",
+            "description": "Invalid project chat request",
             "content": {
               "application/json": {
                 "schema": {
@@ -14334,7 +14334,7 @@
             }
           },
           "404": {
-            "description": "Private chat not found",
+            "description": "Project or project chat not found",
             "content": {
               "application/json": {
                 "schema": {
@@ -14344,7 +14344,7 @@
             }
           },
           "409": {
-            "description": "Chat conflict, assistant disabled, budget paused, or permission check failed",
+            "description": "Project chat conflict, archived project, policy restriction, assistant disabled, budget paused, or work-record check failed",
             "content": {
               "application/json": {
                 "schema": {
@@ -14374,7 +14374,7 @@
             }
           },
           "500": {
-            "description": "Private chat storage error",
+            "description": "Project chat storage error",
             "content": {
               "application/json": {
                 "schema": {
@@ -14452,7 +14452,7 @@
             }
           },
           "400": {
-            "description": "Invalid private chat request",
+            "description": "Invalid project chat request",
             "content": {
               "application/json": {
                 "schema": {
@@ -14472,7 +14472,7 @@
             }
           },
           "404": {
-            "description": "Private chat not found",
+            "description": "Project or project chat not found",
             "content": {
               "application/json": {
                 "schema": {
@@ -14482,7 +14482,7 @@
             }
           },
           "409": {
-            "description": "Chat conflict, assistant disabled, budget paused, or permission check failed",
+            "description": "Project chat conflict, archived project, policy restriction, assistant disabled, budget paused, or work-record check failed",
             "content": {
               "application/json": {
                 "schema": {
@@ -14512,7 +14512,7 @@
             }
           },
           "500": {
-            "description": "Private chat storage error",
+            "description": "Project chat storage error",
             "content": {
               "application/json": {
                 "schema": {
@@ -14717,7 +14717,7 @@
             }
           },
           "400": {
-            "description": "Invalid private chat request",
+            "description": "Invalid project chat request",
             "content": {
               "application/json": {
                 "schema": {
@@ -14737,7 +14737,7 @@
             }
           },
           "404": {
-            "description": "Private chat not found",
+            "description": "Project or project chat not found",
             "content": {
               "application/json": {
                 "schema": {
@@ -14747,7 +14747,7 @@
             }
           },
           "409": {
-            "description": "Chat conflict, assistant disabled, budget paused, or permission check failed",
+            "description": "Project chat conflict, archived project, policy restriction, assistant disabled, budget paused, or work-record check failed",
             "content": {
               "application/json": {
                 "schema": {
@@ -14777,7 +14777,7 @@
             }
           },
           "500": {
-            "description": "Private chat storage error",
+            "description": "Project chat storage error",
             "content": {
               "application/json": {
                 "schema": {
@@ -14977,7 +14977,7 @@
             }
           },
           "400": {
-            "description": "Invalid private chat request",
+            "description": "Invalid project chat request",
             "content": {
               "application/json": {
                 "schema": {
@@ -14997,7 +14997,7 @@
             }
           },
           "404": {
-            "description": "Private chat not found",
+            "description": "Project or project chat not found",
             "content": {
               "application/json": {
                 "schema": {
@@ -15007,7 +15007,7 @@
             }
           },
           "409": {
-            "description": "Chat conflict, assistant disabled, budget paused, or permission check failed",
+            "description": "Project chat conflict, archived project, policy restriction, assistant disabled, budget paused, or work-record check failed",
             "content": {
               "application/json": {
                 "schema": {
@@ -15037,7 +15037,7 @@
             }
           },
           "500": {
-            "description": "Private chat storage error",
+            "description": "Project chat storage error",
             "content": {
               "application/json": {
                 "schema": {
@@ -15220,7 +15220,7 @@
             }
           },
           "400": {
-            "description": "Invalid private chat request",
+            "description": "Invalid project chat request",
             "content": {
               "application/json": {
                 "schema": {
@@ -15240,7 +15240,7 @@
             }
           },
           "404": {
-            "description": "Private chat not found",
+            "description": "Project or project chat not found",
             "content": {
               "application/json": {
                 "schema": {
@@ -15250,7 +15250,7 @@
             }
           },
           "409": {
-            "description": "Chat conflict, assistant disabled, budget paused, or permission check failed",
+            "description": "Project chat conflict, archived project, policy restriction, assistant disabled, budget paused, or work-record check failed",
             "content": {
               "application/json": {
                 "schema": {
@@ -15280,7 +15280,7 @@
             }
           },
           "500": {
-            "description": "Private chat storage error",
+            "description": "Project chat storage error",
             "content": {
               "application/json": {
                 "schema": {
@@ -65659,17 +65659,17 @@
             "description": "Forbidden"
           },
           "404": {
+            "description": "Project or project chat not found",
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/UiError"
                 }
               }
-            },
-            "description": "Not Found"
+            }
           },
           "500": {
-            "description": "Private chat storage unavailable",
+            "description": "Project chat storage unavailable",
             "content": {
               "application/json": {
                 "schema": {
@@ -65887,17 +65887,17 @@
             "description": "Forbidden"
           },
           "404": {
+            "description": "Project or project chat not found",
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/UiError"
                 }
               }
-            },
-            "description": "Not Found"
+            }
           },
           "500": {
-            "description": "Private chat storage unavailable",
+            "description": "Project chat storage unavailable",
             "content": {
               "application/json": {
                 "schema": {

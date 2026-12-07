@@ -1209,6 +1209,66 @@ def _project_cli_activity_summary(
             )
         return None
 
+    if entry.entry_type in ('assistant_chat_user_turn', 'assistant_chat_assistant_turn'):
+        meta_reds: list[ActiveRedaction] = []
+        for fkey in ('details.chat_title', 'details.model', 'details.provider', 'details.instruction_version'):
+            meta_reds.extend(entry_map.get((entry.entry_id, fkey), []))
+        if not meta_reds:
+            return None
+        chat_title = str(details.get('chat_title') or '')
+        turn_index = details.get('turn_index')
+        if is_strict_int(turn_index):
+            if entry.entry_type == 'assistant_chat_user_turn':
+                for action_str in ('author prompt edited and resent', 'author prompt sent'):
+                    matched = _project_collapsed_template_parts(
+                        summary_text,
+                        [
+                            (None, 'Assistant chat “', None),
+                            ('chat_title', chat_title, None),
+                            (None, f'”: {action_str} (turn {turn_index}).', None),
+                        ],
+                        summary_limit=1000,
+                        entry_id=entry.entry_id,
+                        entry_map=entry_map,
+                    )
+                    if matched is not None:
+                        return matched
+            else:
+                model_val = str(details.get('model') or '')
+                lvl_raw = str(details.get('level') or '')
+                lvl_lbl = (
+                    'Everyday'
+                    if lvl_raw == 'everyday'
+                    else ('Careful' if lvl_raw == 'careful' else ('Custom model' if lvl_raw == 'custom' else lvl_raw.title()))
+                )
+                for outcome_str in (
+                    'regenerated reply',
+                    'assistant reply',
+                    'stopped early with partial reply',
+                    'stopped before a reply arrived',
+                    'request failed with partial reply',
+                    'request failed, no reply',
+                    'request interrupted with partial reply',
+                    'request interrupted before reply',
+                ):
+                    matched = _project_collapsed_template_parts(
+                        summary_text,
+                        [
+                            (None, 'Assistant chat “', None),
+                            ('chat_title', chat_title, None),
+                            (None, f'”: {outcome_str} ({lvl_lbl}, ', None),
+                            ('model', model_val, None),
+                            (None, f', turn {turn_index}).', None),
+                        ],
+                        summary_limit=1000,
+                        entry_id=entry.entry_id,
+                        entry_map=entry_map,
+                    )
+                    if matched is not None:
+                        return matched
+        # Fail closed on custom/unmappable chat summaries when redacted metadata fields may appear in summary.
+        return [_project_redaction(item, 0, len(summary_text)) for item in meta_reds]
+
     return None
 
 
@@ -2441,27 +2501,43 @@ def _assistant_chat_provider_label(provider: str) -> str:
     return provider or 'Unknown'
 
 
-def _assistant_chat_turn_status_note(turn: dict[str, Any]) -> str:
+def _assistant_chat_turn_status_segments(
+    turn: dict[str, Any],
+    entry_redactions: dict[tuple[str, str], list[ActiveRedaction]],
+) -> list[RedactedSegment]:
+    """Build status segments with ``details.status_reason`` redactions applied to the raw reason BEFORE prefixing."""
+    eid = str(turn.get('entry_id') or '')
     role = str(turn.get('role') or '')
     status = str(turn.get('status') or '')
     reply_received = bool(turn.get('reply_received', True))
-    reason = str(turn.get('status_reason') or '').strip()
+    raw_reason = str(turn.get('status_reason') or '')
+
     if role == 'user':
-        if not turn.get('has_assistant_reply', True):
-            return 'Sent — no reply recorded (request interrupted before completion).'
-        return 'Sent'
+        text = (
+            'Sent — no reply recorded (request interrupted before completion).'
+            if not turn.get('has_assistant_reply', True)
+            else 'Sent'
+        )
+        return [RedactedSegment(kind='text', text=text)]
     if status == 'completed':
-        return 'Completed'
+        return [RedactedSegment(kind='text', text='Completed')]
+
     if status == 'stopped':
         prefix = 'Stopped early (partial reply)' if reply_received else 'Stopped before a reply arrived (no reply)'
-        return f'{prefix}: {reason}' if reason else prefix
-    if status == 'failed':
+    elif status == 'failed':
         prefix = 'Request failed (partial reply)' if reply_received else 'Request failed (sent, no reply)'
-        return f'{prefix}: {reason}' if reason else prefix
-    if status == 'interrupted':
+    elif status == 'interrupted':
         prefix = 'Request interrupted (partial reply)' if reply_received else 'Request interrupted (sent, no reply)'
-        return f'{prefix}: {reason}' if reason else prefix
-    return status or 'Recorded'
+    else:
+        prefix = status or 'Recorded'
+
+    if not raw_reason.strip():
+        return [RedactedSegment(kind='text', text=prefix)]
+    reason_segs, _ = apply_redactions_to_segments(
+        raw_reason,
+        entry_redactions.get((eid, 'details.status_reason'), []),
+    )
+    return [RedactedSegment(kind='text', text=f'{prefix}: '), *reason_segs]
 
 
 def _assistant_chat_branch_notes(turn: dict[str, Any]) -> list[str]:
@@ -2512,30 +2588,100 @@ def _assistant_chat_outgoing_note(turn: dict[str, Any]) -> str:
     return '; '.join(parts)
 
 
-def _visible_chat_title(
+def _turn_field_display(
+    eid: str,
+    field_name: str,
+    raw_value: str,
+    entry_redactions: dict[tuple[str, str], list[ActiveRedaction]],
+    *,
+    unredacted_formatter: Any = None,
+) -> tuple[str, list[RedactedSegment], bool]:
+    """Apply active field redactions to raw metadata; returns ``(plain_text, segments, was_redacted)``."""
+    reds = entry_redactions.get((eid, field_name), [])
+    if reds:
+        segs, applied = apply_redactions_to_segments(raw_value, reds)
+        if applied:
+            return _segments_to_text(segs), segs, True
+    formatted = unredacted_formatter(raw_value) if callable(unredacted_formatter) else raw_value
+    return formatted, [RedactedSegment(kind='text', text=formatted)], False
+
+
+def _visible_chat_title_segments(
     chat: dict[str, Any],
     *,
     entry_redactions: dict[tuple[str, str], list[ActiveRedaction]],
     redacted_entry_ids: Mapping[str, list[str]] | None,
     withhold_content: bool,
     withhold_notice: str,
-) -> str:
+) -> tuple[str, list[RedactedSegment]]:
     if withhold_content:
-        return ''
+        return '', []
     unredacted_turns = [
         t
         for t in (chat.get('all_turns') or [])
         if redacted_entry_ids is None or t['entry_id'] not in redacted_entry_ids
     ]
     if not unredacted_turns:
-        return withhold_notice
+        return withhold_notice, [RedactedSegment(kind='text', text=withhold_notice)]
     latest_turn = unredacted_turns[-1]
     raw_title = str(latest_turn.get('chat_title') or chat.get('title') or chat.get('chat_id') or '')
     segs, _ = apply_redactions_to_segments(
         raw_title,
         entry_redactions.get((latest_turn['entry_id'], 'details.chat_title'), []),
     )
-    return _segments_to_text(segs) or raw_title
+    text = _segments_to_text(segs) or raw_title
+    return text, segs
+
+
+def _visible_chat_header_metadata(
+    chat: dict[str, Any],
+    *,
+    entry_redactions: dict[tuple[str, str], list[ActiveRedaction]],
+    redacted_entry_ids: Mapping[str, list[str]] | None,
+) -> tuple[
+    list[tuple[str, list[Any], bool]],
+    list[tuple[str, list[Any], bool]],
+    list[tuple[str, list[Any], bool]],
+]:
+    """Collect deduplicated provider, model, and instruction-version labels from non-withheld, redaction-aware turns."""
+    providers: list[tuple[str, list[Any], bool]] = []
+    seen_providers: set[str] = set()
+    models: list[tuple[str, list[Any], bool]] = []
+    seen_models: set[str] = set()
+    versions: list[tuple[str, list[Any], bool]] = []
+    seen_versions: set[str] = set()
+
+    for turn in chat.get('all_turns') or []:
+        eid = str(turn.get('entry_id') or '')
+        if redacted_entry_ids is not None and eid in redacted_entry_ids:
+            continue
+        p_raw = str(turn.get('provider') or '')
+        if p_raw:
+            p_text, p_segs, p_red = _turn_field_display(
+                eid,
+                'details.provider',
+                p_raw,
+                entry_redactions,
+                unredacted_formatter=_assistant_chat_provider_label,
+            )
+            if p_text not in seen_providers:
+                seen_providers.add(p_text)
+                providers.append((p_text, p_segs, p_red))
+        m_raw = str(turn.get('model') or '')
+        if m_raw:
+            m_text, m_segs, m_red = _turn_field_display(eid, 'details.model', m_raw, entry_redactions)
+            if m_text not in seen_models:
+                seen_models.add(m_text)
+                models.append((m_text, m_segs, m_red))
+        v_raw = str(turn.get('instruction_version') or '')
+        if v_raw:
+            v_text, v_segs, v_red = _turn_field_display(
+                eid, 'details.instruction_version', v_raw, entry_redactions
+            )
+            if v_text not in seen_versions:
+                seen_versions.add(v_text)
+                versions.append((v_text, v_segs, v_red))
+    return providers, models, versions
 
 
 def _render_markdown_assistant_chat(
@@ -2568,13 +2714,22 @@ def _render_markdown_assistant_chat(
         ])
         return
 
-    chat_title = _visible_chat_title(
+    chat_title, _title_segs = _visible_chat_title_segments(
         chat,
         entry_redactions=entry_redactions,
         redacted_entry_ids=redacted_entry_ids,
         withhold_content=withhold_content,
         withhold_notice=withhold_notice,
     )
+    hdr_providers, hdr_models, hdr_versions = _visible_chat_header_metadata(
+        chat,
+        entry_redactions=entry_redactions,
+        redacted_entry_ids=redacted_entry_ids,
+    )
+    providers_md = ', '.join(_md_inline(t) for t, _s, _r in hdr_providers) or 'Withheld'
+    models_md = ', '.join(_md_inline(t) if r else _md_code_span(t) for t, _s, r in hdr_models) or 'withheld'
+    versions_md = ', '.join(_md_inline(t) if r else _md_code_span(t) for t, _s, r in hdr_versions) or 'withheld'
+
     out.extend([
         f'{h_chat} Project chat {index}: {_md_inline(chat_title)} ({scope_label})',
         '',
@@ -2582,9 +2737,8 @@ def _render_markdown_assistant_chat(
         f'- **Recorded turns:** {chat["total_turns"]} total ({chat["latest_path_turn_count"]} on latest path, '
         f'{chat["edit_branch_count"]} edited prompt(s), {chat["regenerate_branch_count"]} regenerated reply/ies, '
         f'{chat["interrupted_or_failed_count"]} stopped/failed/interrupted)',
-        f'- **Providers / models:** {_md_inline(", ".join(_assistant_chat_provider_label(p) for p in chat["providers"]) or "Unknown")} '
-        f'({", ".join(_md_code_span(m) for m in chat["models"]) or "none"})',
-        f'- **Instruction version(s):** {", ".join(_md_code_span(v) for v in chat["instruction_versions"]) or "none"}',
+        f'- **Providers / models:** {providers_md} ({models_md})',
+        f'- **Instruction version(s):** {versions_md}',
         f'- **Recorded span (UTC):** {_md_inline(chat["first_timestamp"])} to {_md_inline(chat["last_timestamp"])}',
         '',
     ])
@@ -2608,25 +2762,42 @@ def _render_markdown_assistant_chat(
             continue
 
         is_user = turn['role'] == 'user'
-        speaker = f'{cleaned_author} prompt' if is_user else f'Assistant reply ({turn["level_label"]}, {turn["model"]})'
+        prov_text, _prov_segs, _prov_red = _turn_field_display(
+            eid,
+            'details.provider',
+            str(turn['provider']),
+            entry_redactions,
+            unredacted_formatter=_assistant_chat_provider_label,
+        )
+        model_text, _model_segs, model_red = _turn_field_display(
+            eid,
+            'details.model',
+            str(turn['model']),
+            entry_redactions,
+        )
+        ver_text, _ver_segs, ver_red = _turn_field_display(
+            eid,
+            'details.instruction_version',
+            str(turn['instruction_version']),
+            entry_redactions,
+        )
+        speaker = f'{cleaned_author} prompt' if is_user else f'Assistant reply ({turn["level_label"]}, {model_text})'
         branch_tag = 'Latest path' if turn.get('on_latest_path') else 'Earlier branch'
+        model_md_val = _md_inline(model_text) if model_red else _md_code_span(model_text)
+        ver_md_val = _md_inline(ver_text) if ver_red else _md_code_span(ver_text)
         out.extend([
             f'{h_turn} Turn {turn["turn_index"]} (Entry #{turn["seq"]}) — {_md_inline(speaker)} [{branch_tag}]',
             '',
             f'- **Recorded (UTC):** {_md_inline(turn["timestamp"])}',
             f'- **Turn ID / Entry ID:** {_md_code_span(turn["turn_id"])} / {_md_code_span(eid)}',
-            f'- **Provider / model / level:** {_md_inline(_assistant_chat_provider_label(turn["provider"]))} · '
-            f'{_md_code_span(turn["model"])} · {_md_inline(turn["level_label"])}',
-            f'- **Instruction version:** {_md_code_span(turn["instruction_version"])}',
+            f'- **Provider / model / level:** {_md_inline(prov_text)} · '
+            f'{model_md_val} · {_md_inline(turn["level_label"])}',
+            f'- **Instruction version:** {ver_md_val}',
         ])
         branch_notes = _assistant_chat_branch_notes(turn)
         if branch_notes:
             out.append(f'- **Branch reference:** {_md_inline("; ".join(branch_notes))}')
-        status_note = _assistant_chat_turn_status_note(turn)
-        status_segs, _ = apply_redactions_to_segments(
-            status_note,
-            entry_redactions.get((eid, 'details.status_reason'), []),
-        )
+        status_segs = _assistant_chat_turn_status_segments(turn, entry_redactions)
         out.append(f'- **Outcome:** {_md_inline(_segments_to_text(status_segs))}')
         og_note = _assistant_chat_outgoing_note(turn)
         if og_note:
@@ -2685,12 +2856,29 @@ def _render_html_assistant_chat(
             '</article></li>'
         )
 
-    chat_title = _visible_chat_title(
+    _chat_title_text, title_segs = _visible_chat_title_segments(
         chat,
         entry_redactions=entry_redactions,
         redacted_entry_ids=redacted_entry_ids,
         withhold_content=withhold_content,
         withhold_notice=withhold_notice,
+    )
+    hdr_providers, hdr_models, hdr_versions = _visible_chat_header_metadata(
+        chat,
+        entry_redactions=entry_redactions,
+        redacted_entry_ids=redacted_entry_ids,
+    )
+    providers_html = (
+        ', '.join(_html_segments(segs).html if red else _esc(text) for text, segs, red in hdr_providers)
+        or 'Withheld'
+    )
+    models_html = (
+        ', '.join(_html_segments(segs).html if red else _html_code(text).html for text, segs, red in hdr_models)
+        or 'withheld'
+    )
+    versions_html = (
+        ', '.join(_html_segments(segs).html if red else _html_code(text).html for text, segs, red in hdr_versions)
+        or 'withheld'
     )
     meta_pairs: list[tuple[str, str | _TrustedHtml]] = [
         ('Assistant chat ID', _html_code(chat['chat_id'])),
@@ -2702,14 +2890,11 @@ def _render_html_assistant_chat(
         ),
         (
             'Providers and models',
-            _TrustedHtml(
-                f'{_esc(", ".join(_assistant_chat_provider_label(p) for p in chat["providers"]) or "Unknown")} '
-                f'({", ".join(_html_code(m).html for m in chat["models"]) or "none"})'
-            ),
+            _TrustedHtml(f'{providers_html} ({models_html})'),
         ),
         (
             'Instruction version(s)',
-            _TrustedHtml(', '.join(_html_code(v).html for v in chat['instruction_versions']) or 'none'),
+            _TrustedHtml(versions_html),
         ),
         (
             'Recorded span (UTC)',
@@ -2739,34 +2924,53 @@ def _render_html_assistant_chat(
             continue
 
         is_user = turn['role'] == 'user'
-        speaker = f'{cleaned_author} prompt' if is_user else f'Assistant reply ({turn["level_label"]}, {turn["model"]})'
+        prov_text, prov_segs, prov_red = _turn_field_display(
+            eid,
+            'details.provider',
+            str(turn['provider']),
+            entry_redactions,
+            unredacted_formatter=_assistant_chat_provider_label,
+        )
+        model_text, model_segs, model_red = _turn_field_display(
+            eid,
+            'details.model',
+            str(turn['model']),
+            entry_redactions,
+        )
+        ver_text, ver_segs, ver_red = _turn_field_display(
+            eid,
+            'details.instruction_version',
+            str(turn['instruction_version']),
+            entry_redactions,
+        )
+        if is_user:
+            speaker_html = _esc(f'{cleaned_author} prompt')
+        else:
+            model_heading_html = _html_segments(model_segs).html if model_red else _esc(model_text)
+            speaker_html = f'Assistant reply ({_esc(turn["level_label"])}, {model_heading_html})'
         branch_tag = 'Latest path' if turn.get('on_latest_path') else 'Earlier branch'
         role_cls = 'turn-user' if is_user else 'turn-assistant'
         role_attr = 'user' if is_user else 'assistant'
         badges = (
-            f'<span class="badge">{_esc(speaker)}</span> '
+            f'<span class="badge">{speaker_html}</span> '
             f'<span class="badge">{_esc(branch_tag)}</span>'
         )
+        prov_cell_html = _html_segments(prov_segs).html if prov_red else _esc(prov_text)
+        model_cell_html = _html_segments(model_segs).html if model_red else _html_code(model_text).html
+        ver_cell: str | _TrustedHtml = _html_segments(ver_segs) if ver_red else _html_code(ver_text)
         t_pairs: list[tuple[str, str | _TrustedHtml]] = [
             ('Recorded (UTC)', _html_time(turn['timestamp'])),
             ('Turn / Entry ID', _TrustedHtml(f'{_html_code(turn["turn_id"]).html} / {_html_code(eid).html}')),
             (
                 'Provider / model / level',
-                _TrustedHtml(
-                    f'{_esc(_assistant_chat_provider_label(turn["provider"]))} · '
-                    f'{_html_code(turn["model"]).html} · {_esc(turn["level_label"])}'
-                ),
+                _TrustedHtml(f'{prov_cell_html} · {model_cell_html} · {_esc(turn["level_label"])}'),
             ),
-            ('Instruction version', _html_code(turn['instruction_version'])),
+            ('Instruction version', ver_cell),
         ]
         branch_notes = _assistant_chat_branch_notes(turn)
         if branch_notes:
             t_pairs.append(('Branch reference', '; '.join(branch_notes)))
-        status_note = _assistant_chat_turn_status_note(turn)
-        status_segs, _ = apply_redactions_to_segments(
-            status_note,
-            entry_redactions.get((eid, 'details.status_reason'), []),
-        )
+        status_segs = _assistant_chat_turn_status_segments(turn, entry_redactions)
         t_pairs.append(('Outcome', _html_segments(status_segs)))
         og_note = _assistant_chat_outgoing_note(turn)
         if og_note:
@@ -2786,7 +2990,7 @@ def _render_html_assistant_chat(
             f'<li id="{_esc(turn_anchor)}">'
             f'<article class="turn-card {role_cls}" data-speaker-role="{role_attr}" aria-labelledby="{_esc(turn_heading_id)}">'
             f'<div class="turn-header"><{turn_tag} id="{_esc(turn_heading_id)}">'
-            f'Turn {turn["turn_index"]} (Entry #{turn["seq"]}) — {_esc(speaker)} [{_esc(branch_tag)}]</{turn_tag}>'
+            f'Turn {turn["turn_index"]} (Entry #{turn["seq"]}) — {speaker_html} [{_esc(branch_tag)}]</{turn_tag}>'
             f'<p>{badges}</p></div>'
             f'{_html_dl(t_pairs)}'
             f'{body_block}'
@@ -2796,7 +3000,7 @@ def _render_html_assistant_chat(
     turns_html = f'<ol class="turn-list">{"".join(turn_items)}</ol>'
     return (
         f'<li id="{_esc(chat_anchor)}"><article class="conversation-card" aria-labelledby="{_esc(heading_id)}">'
-        f'<{chat_tag} id="{_esc(heading_id)}">Project chat {index}: {_esc(chat_title)} ({_esc(scope_label)})</{chat_tag}>'
+        f'<{chat_tag} id="{_esc(heading_id)}">Project chat {index}: {_html_segments(title_segs).html} ({_esc(scope_label)})</{chat_tag}>'
         f'{_html_dl(meta_pairs)}'
         f'{summary_note}'
         f'{turns_html}'

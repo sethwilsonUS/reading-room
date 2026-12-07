@@ -453,7 +453,7 @@ export function ProjectChatPage() {
   const displayedTurns = useMemo(() => {
     if (!activeChat) return [];
     const source = activeChat.all_turns.length > 0 ? activeChat.all_turns : activeChat.turns;
-    return resolveProjectBranchPath(source, branchSelections);
+    return resolveProjectBranchPath(source, branchSelections, activeChat.latest_path_turn_ids);
   }, [activeChat, branchSelections]);
 
   const viewingEarlierBranch = useMemo(() => {
@@ -621,11 +621,29 @@ export function ProjectChatPage() {
     setBranchSelections((prev) => ({ ...prev, [slot]: nextId }));
     const kindLabel = turn.role === 'user' ? 'version' : 'response';
     announceStatus(`Showing ${kindLabel} ${nextPos + 1} of ${turn.sibling_turn_ids.length}.`);
+    scheduleFocus(() => {
+      const headingEl = turnHeadingRefs.current.get(nextId);
+      if (headingEl) {
+        headingEl.focus();
+        scrollElementCalmly(headingEl);
+      }
+    });
   }
 
   function handleReturnToLatestPath() {
+    const latestIds = activeChat?.latest_path_turn_ids ?? [];
+    const targetId = latestIds.length > 0 ? latestIds[latestIds.length - 1] : null;
     setBranchSelections({});
     announceStatus('Returned to the latest conversation path.');
+    scheduleFocus(() => {
+      const headingEl = targetId ? turnHeadingRefs.current.get(targetId) : null;
+      if (headingEl) {
+        headingEl.focus();
+        scrollElementCalmly(headingEl);
+      } else {
+        composerRef.current?.focus();
+      }
+    });
   }
 
   function applyUpdatedChat(updated: ProjectChatDetail, resetBranches = true) {
@@ -1459,9 +1477,17 @@ export function ProjectChatPage() {
   };
 
   const handleCancelOutgoingPrompt = () => {
+    const wasEditBranch = outgoingPrompt?.kind === 'send' && Boolean(outgoingPrompt.replacesTurnId);
     setOutgoingPrompt(null);
+    retryRequestRef.current = null;
     announceStatus('Cancelled sending. Your message is still ready to edit.');
-    scheduleFocus(() => composerRef.current?.focus());
+    scheduleFocus(() => {
+      if (wasEditBranch && editTextareaRef.current) {
+        editTextareaRef.current.focus();
+      } else {
+        composerRef.current?.focus();
+      }
+    });
   };
 
   if (!projectId) {
@@ -1531,7 +1557,7 @@ export function ProjectChatPage() {
                       type="button"
                       className="secondary chat-compact-button"
                       aria-label={`Rename ${disambiguated}`}
-                      disabled={mutatingChat || isSending}
+                      disabled={mutatingChat || isSending || Boolean(project?.archived)}
                       onClick={() => startRename(chat)}
                     >
                       Rename
@@ -1719,7 +1745,7 @@ export function ProjectChatPage() {
                 <button
                   type="button"
                   onClick={() => void handleLevelChange(modelSuggestion.level)}
-                  disabled={isSending || mutatingChat}
+                  disabled={isSending || mutatingChat || Boolean(project?.archived)}
                 >
                   Switch this chat to {modelSuggestion.label}
                 </button>
@@ -1739,7 +1765,13 @@ export function ProjectChatPage() {
               <select
                 id={levelSelectId}
                 value={currentLevel}
-                disabled={isSending || mutatingChat || !assistant || !isRouteChatReady}
+                disabled={
+                  isSending ||
+                  mutatingChat ||
+                  !assistant ||
+                  !isRouteChatReady ||
+                  Boolean(project?.archived)
+                }
                 onChange={(event) => {
                   const val = event.target.value;
                   if (val === 'everyday' || val === 'careful' || val === 'custom') {
@@ -2108,7 +2140,16 @@ export function ProjectChatPage() {
                                 rows={3}
                                 value={editDraftText}
                                 disabled={isSending}
-                                onChange={(event) => setEditDraftText(event.target.value)}
+                                onChange={(event) => {
+                                  setEditDraftText(event.target.value);
+                                  if (
+                                    outgoingPrompt?.kind === 'send' &&
+                                    outgoingPrompt.replacesTurnId
+                                  ) {
+                                    setOutgoingPrompt(null);
+                                    retryRequestRef.current = null;
+                                  }
+                                }}
                               />
                               <div className="chat-inline-actions">
                                 <button
@@ -2129,6 +2170,13 @@ export function ProjectChatPage() {
                                   onClick={() => {
                                     setEditingTurnId(null);
                                     setEditDraftText('');
+                                    if (
+                                      outgoingPrompt?.kind === 'send' &&
+                                      outgoingPrompt.replacesTurnId
+                                    ) {
+                                      setOutgoingPrompt(null);
+                                      retryRequestRef.current = null;
+                                    }
                                   }}
                                 >
                                   Cancel

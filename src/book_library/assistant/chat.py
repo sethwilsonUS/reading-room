@@ -133,7 +133,6 @@ CREATE TABLE IF NOT EXISTS chats(
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS chats_updated_idx ON chats(updated_at DESC, id DESC);
-CREATE INDEX IF NOT EXISTS chats_project_idx ON chats(home_kind, project_id, updated_at DESC, id DESC);
 CREATE TABLE IF NOT EXISTS chat_turns(
     id TEXT PRIMARY KEY,
     chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
@@ -168,7 +167,6 @@ CREATE TABLE IF NOT EXISTS chat_turns(
 );
 CREATE INDEX IF NOT EXISTS chat_turns_chat_idx ON chat_turns(chat_id, turn_index);
 CREATE INDEX IF NOT EXISTS chat_turns_request_idx ON chat_turns(request_id);
-CREATE INDEX IF NOT EXISTS chat_turns_parent_idx ON chat_turns(chat_id, parent_turn_id);
 '''
 
 
@@ -205,6 +203,7 @@ class _ActiveChatRequest:
     reservation_settled: bool = False
     completed: bool = False
     close_hooks: list[Callable[[], None]] = field(default_factory=list)
+    lease_fds: list[int] = field(default_factory=list)
 
     def add_close_hook(self, hook: Callable[[], None]) -> None:
         with self.settlement_lock:
@@ -232,11 +231,129 @@ _ACTIVE_BY_REQUEST: dict[str, _ActiveChatRequest] = {}
 _ACTIVE_BY_CHAT: dict[str, str] = {}
 
 
+_LEASE_DIR_NAME = 'assistant-chat-leases'
+
+
+def _lease_filename(kind: str, entity_id: str) -> str:
+    digest = hashlib.sha256(entity_id.encode('utf-8')).hexdigest()[:24]
+    return f'{kind}_{digest}.lease'
+
+
+def _open_chat_lease_fd(state_dir: Path, filename: str, *, create: bool) -> int | None:
+    """Open a symlink-safe 0o600 lease file under ``.library/assistant-chat-leases/``."""
+    if not _assert_safe_ancestors_and_state_dir(state_dir, create=create):
+        return None
+    lease_dir = state_dir / _LEASE_DIR_NAME
+    if create:
+        try:
+            st = os.lstat(lease_dir)
+        except FileNotFoundError:
+            os.mkdir(lease_dir, 0o700)
+            fsync_dir(state_dir)
+        except OSError as exc:
+            raise PrivateChatStorageError(
+                f'Project chat active-lease directory could not be inspected: {_safe_os_error(exc)}'
+            ) from None
+        else:
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                raise PrivateChatStorageError(
+                    'Project chat active-lease directory must be an ordinary directory, not a symlink.'
+                )
+    else:
+        try:
+            st = os.lstat(lease_dir)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise PrivateChatStorageError(
+                f'Project chat active-lease directory could not be inspected: {_safe_os_error(exc)}'
+            ) from None
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise PrivateChatStorageError(
+                'Project chat active-lease directory must be an ordinary directory, not a symlink.'
+            )
+
+    lease_path = lease_dir / filename
+    flags = os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0)
+    if create:
+        flags |= os.O_CREAT
+    try:
+        fd = os.open(lease_path, flags, 0o600)
+    except FileNotFoundError:
+        if not create:
+            return None
+        raise
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, getattr(errno, 'EMLINK', -1)):
+            raise PrivateChatStorageError(
+                'Project chat active-lease file must be an ordinary file, not a symlink.'
+            ) from None
+        raise PrivateChatStorageError(
+            f'Project chat active-lease file could not be opened: {_safe_os_error(exc)}'
+        ) from None
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise PrivateChatStorageError(
+                'Project chat active-lease file must be an ordinary regular file.'
+            )
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+    return fd
+
+
+def _release_lease_fds(fds: list[int]) -> None:
+    while fds:
+        fd = fds.pop()
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _probe_lease_active(state_dir: Path, filename: str) -> bool:
+    """Return True if another holder currently holds a shared or exclusive flock on ``filename``."""
+    fd = _open_chat_lease_fd(state_dir, filename, create=False)
+    if fd is None:
+        return False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                return True
+            raise PrivateChatStorageError(
+                f'Project chat active-lease check failed: {_safe_os_error(exc)}'
+            ) from None
+        else:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            return False
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
 def _register_active_request(
     chat_id: str,
     request_id: str,
     *,
     project_id: str | None = None,
+    state_dir: Path | str | None = None,
 ) -> _ActiveChatRequest:
     with _ACTIVE_LOCK:
         existing_req_id = _ACTIVE_BY_CHAT.get(chat_id)
@@ -253,15 +370,83 @@ def _register_active_request(
         active = _ActiveChatRequest(request_id=request_id, chat_id=chat_id, project_id=project_id)
         _ACTIVE_BY_REQUEST[request_id] = active
         _ACTIVE_BY_CHAT[chat_id] = request_id
-        return active
+
+    if state_dir is not None and project_id is not None:
+        resolved_state = Path(state_dir)
+        acquired: list[int] = []
+        try:
+            chat_fd = _open_chat_lease_fd(resolved_state, _lease_filename('chat', chat_id), create=True)
+            assert chat_fd is not None
+            try:
+                fcntl.flock(chat_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                os.close(chat_fd)
+                raise PrivateChatConflictError(
+                    'A reply is already in progress in this chat. Wait for it to finish or press Stop first.'
+                ) from None
+            except OSError as exc:
+                os.close(chat_fd)
+                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                    raise PrivateChatConflictError(
+                        'A reply is already in progress in this chat. Wait for it to finish or press Stop first.'
+                    ) from None
+                raise PrivateChatStorageError(
+                    f'Project chat lease lock failed: {_safe_os_error(exc)}'
+                ) from None
+            acquired.append(chat_fd)
+
+            proj_fd = _open_chat_lease_fd(resolved_state, _lease_filename('project', project_id), create=True)
+            assert proj_fd is not None
+            try:
+                fcntl.flock(proj_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                os.close(proj_fd)
+                raise PrivateChatConflictError(
+                    'This project’s work record is currently being updated or deleted. Try again once it finishes.'
+                ) from None
+            except OSError as exc:
+                os.close(proj_fd)
+                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                    raise PrivateChatConflictError(
+                        'This project’s work record is currently being updated or deleted. Try again once it finishes.'
+                    ) from None
+                raise PrivateChatStorageError(
+                    f'Project work-record lease lock failed: {_safe_os_error(exc)}'
+                ) from None
+            acquired.append(proj_fd)
+            active.lease_fds.extend(acquired)
+        except BaseException:
+            _release_lease_fds(acquired)
+            _unregister_active_request(active)
+            raise
+    return active
 
 
-def has_active_project_chat_request(project_id: str) -> bool:
-    """Return True if any chat belonging to ``project_id`` currently has an active in-flight request."""
+def has_active_chat_request(chat_id: str, *, state_dir: Path | str | None = None) -> bool:
+    """Return True if ``chat_id`` currently has an active in-flight request in this or another process."""
+    with _ACTIVE_LOCK:
+        req_id = _ACTIVE_BY_CHAT.get(chat_id)
+        if req_id is not None:
+            active = _ACTIVE_BY_REQUEST.get(req_id)
+            if active is not None and not active.completed:
+                return True
+    if state_dir is not None:
+        return _probe_lease_active(Path(state_dir), _lease_filename('chat', chat_id))
+    return False
+
+
+def has_active_project_chat_request(
+    project_id: str,
+    *,
+    state_dir: Path | str | None = None,
+) -> bool:
+    """Return True if any chat in ``project_id`` currently has an active request in this or another process."""
     with _ACTIVE_LOCK:
         for active in _ACTIVE_BY_REQUEST.values():
             if not active.completed and active.project_id == project_id:
                 return True
+    if state_dir is not None:
+        return _probe_lease_active(Path(state_dir), _lease_filename('project', project_id))
     return False
 
 
@@ -272,6 +457,9 @@ def _unregister_active_request(active: _ActiveChatRequest) -> None:
             _ACTIVE_BY_REQUEST.pop(active.request_id, None)
         if _ACTIVE_BY_CHAT.get(active.chat_id) == active.request_id:
             _ACTIVE_BY_CHAT.pop(active.chat_id, None)
+        fds = list(active.lease_fds)
+        active.lease_fds.clear()
+    _release_lease_fds(fds)
 
 
 def cancel_chat_request(

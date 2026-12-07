@@ -1577,6 +1577,14 @@ def _toggle_and_update_project_locked(
         if retain_until is not _UNSET:
             target_updates['retain_until'] = candidate_project['retain_until']
 
+        if effective_after != effective_before:
+            from .assistant.chat import has_active_project_chat_request
+
+            if has_active_project_chat_request(cleaned_id, state_dir=lib.state):
+                raise ValueError(
+                    'Stop the in-progress assistant chat reply for this project before changing its work-record recording setting.'
+                )
+
         new_event: dict[str, Any] | None = None
         if effective_after and (not effective_before or verification.entry_count == 0):
             new_event = {
@@ -4861,7 +4869,7 @@ def delete_project_work_record(
             )
         from .assistant.chat import has_active_project_chat_request
 
-        if has_active_project_chat_request(project['id']):
+        if has_active_project_chat_request(project['id'], state_dir=lib.state):
             raise ValueError(
                 'Stop the in-progress assistant chat reply for this project before deleting its Project work record.'
             )

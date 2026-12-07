@@ -17489,7 +17489,7 @@ export interface operations {
                     "application/json": components["schemas"]["ProjectChatWorkspaceResponse"];
                 };
             };
-            /** @description Invalid chat identifier or assistant settings */
+            /** @description Invalid project or chat identifier, or invalid assistant settings */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -17498,7 +17498,7 @@ export interface operations {
                     "application/json": components["schemas"]["UiError"];
                 };
             };
-            /** @description Private chat not found */
+            /** @description Project or project chat not found */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -17507,7 +17507,7 @@ export interface operations {
                     "application/json": components["schemas"]["UiError"];
                 };
             };
-            /** @description Private chat storage unavailable */
+            /** @description Project chat storage unavailable */
             500: {
                 headers: {
                     [name: string]: unknown;
@@ -17549,7 +17549,7 @@ export interface operations {
                     "application/json": components["schemas"]["ProjectChatDetail"];
                 };
             };
-            /** @description Invalid private chat request */
+            /** @description Invalid project chat request */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -17567,7 +17567,7 @@ export interface operations {
                     "application/json": components["schemas"]["UiError"];
                 };
             };
-            /** @description Private chat not found */
+            /** @description Project or project chat not found */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -17576,7 +17576,7 @@ export interface operations {
                     "application/json": components["schemas"]["UiError"];
                 };
             };
-            /** @description Chat conflict, assistant disabled, budget paused, or permission check failed */
+            /** @description Project chat conflict, archived project, policy restriction, assistant disabled, budget paused, or work-record check failed */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -17603,7 +17603,7 @@ export interface operations {
                     "application/json": components["schemas"]["UiError"];
                 };
             };
-            /** @description Private chat storage error */
+            /** @description Project chat storage error */
             500: {
                 headers: {
                     [name: string]: unknown;
@@ -17635,7 +17635,7 @@ export interface operations {
                     "application/json": components["schemas"]["ProjectChatDetail"];
                 };
             };
-            /** @description Invalid chat identifier or assistant settings */
+            /** @description Invalid project or chat identifier, or invalid assistant settings */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -17644,7 +17644,7 @@ export interface operations {
                     "application/json": components["schemas"]["UiError"];
                 };
             };
-            /** @description Private chat not found */
+            /** @description Project or project chat not found */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -17653,7 +17653,7 @@ export interface operations {
                     "application/json": components["schemas"]["UiError"];
                 };
             };
-            /** @description Private chat storage unavailable */
+            /** @description Project chat storage unavailable */
             500: {
                 headers: {
                     [name: string]: unknown;
@@ -17694,7 +17694,7 @@ export interface operations {
                     "application/json": components["schemas"]["ProjectChatDetail"];
                 };
             };
-            /** @description Invalid private chat request */
+            /** @description Invalid project chat request */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -17712,7 +17712,7 @@ export interface operations {
                     "application/json": components["schemas"]["UiError"];
                 };
             };
-            /** @description Private chat not found */
+            /** @description Project or project chat not found */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -17721,7 +17721,7 @@ export interface operations {
                     "application/json": components["schemas"]["UiError"];
                 };
             };
-            /** @description Chat conflict, assistant disabled, budget paused, or permission check failed */
+            /** @description Project chat conflict, archived project, policy restriction, assistant disabled, budget paused, or work-record check failed */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -17748,7 +17748,7 @@ export interface operations {
                     "application/json": components["schemas"]["UiError"];
                 };
             };
-            /** @description Private chat storage error */
+            /** @description Project chat storage error */
             500: {
                 headers: {
                     [name: string]: unknown;
@@ -17792,7 +17792,7 @@ export interface operations {
                     "application/json": components["schemas"]["ProjectChatDetail"];
                 };
             };
-            /** @description Invalid private chat request */
+            /** @description Invalid project chat request */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -17810,7 +17810,7 @@ export interface operations {
                     "application/json": components["schemas"]["UiError"];
                 };
             };
-            /** @description Private chat not found */
+            /** @description Project or project chat not found */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -17819,7 +17819,7 @@ export interface operations {
                     "application/json": components["schemas"]["UiError"];
                 };
             };
-            /** @description Chat conflict, assistant disabled, budget paused, or permission check failed */
+            /** @description Project chat conflict, archived project, policy restriction, assistant disabled, budget paused, or work-record check failed */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -17846,7 +17846,7 @@ export interface operations {
                     "application/json": components["schemas"]["UiError"];
                 };
             };
-            /** @description Private chat storage error */
+            /** @description Project chat storage error */
             500: {
                 headers: {
                     [name: string]: unknown;
@@ -17887,7 +17887,7 @@ export interface operations {
                     "application/json": components["schemas"]["ChatDeleteResponse"];
                 };
             };
-            /** @description Invalid private chat request */
+            /** @description Invalid project chat request */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -17905,7 +17905,7 @@ export interface operations {
                     "application/json": components["schemas"]["UiError"];
                 };
             };
-            /** @description Private chat not found */
+            /** @description Project or project chat not found */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -17914,7 +17914,7 @@ export interface operations {
                     "application/json": components["schemas"]["UiError"];
                 };
             };
-            /** @description Chat conflict, assistant disabled, budget paused, or permission check failed */
+            /** @description Project chat conflict, archived project, policy restriction, assistant disabled, budget paused, or work-record check failed */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -17941,7 +17941,7 @@ export interface operations {
                     "application/json": components["schemas"]["UiError"];
                 };
             };
-            /** @description Private chat storage error */
+            /** @description Project chat storage error */
             500: {
                 headers: {
                     [name: string]: unknown;
@@ -17982,7 +17982,7 @@ export interface operations {
                     "application/json": components["schemas"]["ChatCancelResponse"];
                 };
             };
-            /** @description Invalid private chat request */
+            /** @description Invalid project chat request */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -18000,7 +18000,7 @@ export interface operations {
                     "application/json": components["schemas"]["UiError"];
                 };
             };
-            /** @description Private chat not found */
+            /** @description Project or project chat not found */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -18009,7 +18009,7 @@ export interface operations {
                     "application/json": components["schemas"]["UiError"];
                 };
             };
-            /** @description Chat conflict, assistant disabled, budget paused, or permission check failed */
+            /** @description Project chat conflict, archived project, policy restriction, assistant disabled, budget paused, or work-record check failed */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -18036,7 +18036,7 @@ export interface operations {
                     "application/json": components["schemas"]["UiError"];
                 };
             };
-            /** @description Private chat storage error */
+            /** @description Project chat storage error */
             500: {
                 headers: {
                     [name: string]: unknown;
@@ -18091,7 +18091,7 @@ export interface operations {
                     "application/json": components["schemas"]["ProjectChatSendResponse"];
                 };
             };
-            /** @description Invalid private chat request */
+            /** @description Invalid project chat request */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -18109,7 +18109,7 @@ export interface operations {
                     "application/json": components["schemas"]["UiError"];
                 };
             };
-            /** @description Private chat not found */
+            /** @description Project or project chat not found */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -18118,7 +18118,7 @@ export interface operations {
                     "application/json": components["schemas"]["UiError"];
                 };
             };
-            /** @description Chat conflict, assistant disabled, budget paused, or permission check failed */
+            /** @description Project chat conflict, archived project, policy restriction, assistant disabled, budget paused, or work-record check failed */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -18163,7 +18163,7 @@ export interface operations {
                     "application/json": components["schemas"]["UiError"];
                 };
             };
-            /** @description Private chat storage error */
+            /** @description Project chat storage error */
             500: {
                 headers: {
                     [name: string]: unknown;
@@ -18237,7 +18237,7 @@ export interface operations {
                     "application/x-ndjson": string;
                 };
             };
-            /** @description Invalid private chat request */
+            /** @description Invalid project chat request */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -18255,7 +18255,7 @@ export interface operations {
                     "application/json": components["schemas"]["UiError"];
                 };
             };
-            /** @description Private chat not found */
+            /** @description Project or project chat not found */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -18264,7 +18264,7 @@ export interface operations {
                     "application/json": components["schemas"]["UiError"];
                 };
             };
-            /** @description Chat conflict, assistant disabled, budget paused, or permission check failed */
+            /** @description Project chat conflict, archived project, policy restriction, assistant disabled, budget paused, or work-record check failed */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -18309,7 +18309,7 @@ export interface operations {
                     "application/json": components["schemas"]["UiError"];
                 };
             };
-            /** @description Private chat storage error */
+            /** @description Project chat storage error */
             500: {
                 headers: {
                     [name: string]: unknown;
@@ -18378,7 +18378,7 @@ export interface operations {
                     "application/json": components["schemas"]["ProjectChatSendResponse"];
                 };
             };
-            /** @description Invalid private chat request */
+            /** @description Invalid project chat request */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -18396,7 +18396,7 @@ export interface operations {
                     "application/json": components["schemas"]["UiError"];
                 };
             };
-            /** @description Private chat not found */
+            /** @description Project or project chat not found */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -18405,7 +18405,7 @@ export interface operations {
                     "application/json": components["schemas"]["UiError"];
                 };
             };
-            /** @description Chat conflict, assistant disabled, budget paused, or permission check failed */
+            /** @description Project chat conflict, archived project, policy restriction, assistant disabled, budget paused, or work-record check failed */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -18450,7 +18450,7 @@ export interface operations {
                     "application/json": components["schemas"]["UiError"];
                 };
             };
-            /** @description Private chat storage error */
+            /** @description Project chat storage error */
             500: {
                 headers: {
                     [name: string]: unknown;
@@ -18520,7 +18520,7 @@ export interface operations {
                     "application/x-ndjson": string;
                 };
             };
-            /** @description Invalid private chat request */
+            /** @description Invalid project chat request */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -18538,7 +18538,7 @@ export interface operations {
                     "application/json": components["schemas"]["UiError"];
                 };
             };
-            /** @description Private chat not found */
+            /** @description Project or project chat not found */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -18547,7 +18547,7 @@ export interface operations {
                     "application/json": components["schemas"]["UiError"];
                 };
             };
-            /** @description Chat conflict, assistant disabled, budget paused, or permission check failed */
+            /** @description Project chat conflict, archived project, policy restriction, assistant disabled, budget paused, or work-record check failed */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -18592,7 +18592,7 @@ export interface operations {
                     "application/json": components["schemas"]["UiError"];
                 };
             };
-            /** @description Private chat storage error */
+            /** @description Project chat storage error */
             500: {
                 headers: {
                     [name: string]: unknown;
@@ -28100,7 +28100,7 @@ export interface operations {
                     "application/json": components["schemas"]["UiError"];
                 };
             };
-            /** @description Not Found */
+            /** @description Project or project chat not found */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -28109,7 +28109,7 @@ export interface operations {
                     "application/json": components["schemas"]["UiError"];
                 };
             };
-            /** @description Private chat storage unavailable */
+            /** @description Project chat storage unavailable */
             500: {
                 headers: {
                     [name: string]: unknown;
@@ -28159,7 +28159,7 @@ export interface operations {
                     "application/json": components["schemas"]["UiError"];
                 };
             };
-            /** @description Not Found */
+            /** @description Project or project chat not found */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -28168,7 +28168,7 @@ export interface operations {
                     "application/json": components["schemas"]["UiError"];
                 };
             };
-            /** @description Private chat storage unavailable */
+            /** @description Project chat storage unavailable */
             500: {
                 headers: {
                     [name: string]: unknown;

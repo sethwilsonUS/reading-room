@@ -916,3 +916,539 @@ def test_partial_match_decisions_rejected_and_record_delete_blocked_while_active
         t.join(timeout=5.0)
     assert errors == []
     assert verify_project_work_record(lib, proj['id'])['valid'] is True
+
+
+def test_legacy_private_chat_db_upgrades_cleanly_in_place(tmp_path: Path):
+    from book_library.assistant.chat import create_private_chat, list_private_chats
+    from book_library.storage import open_sqlite
+
+    lib, keychain, adapter = _setup_library(tmp_path, with_restricted_book=False)
+    db_path = lib.state / 'assistant-chats.sqlite3'
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    # Seed a pre-upgrade base-branch private chat DB (WITHOUT project_id / parent_turn_id columns).
+    with open_sqlite(db_path) as conn:
+        conn.executescript(
+            '''
+            PRAGMA journal_mode=DELETE;
+            PRAGMA synchronous=FULL;
+            PRAGMA foreign_keys=ON;
+            CREATE TABLE chats(
+                id TEXT PRIMARY KEY,
+                home_kind TEXT NOT NULL DEFAULT 'private',
+                title TEXT NOT NULL,
+                title_custom INTEGER NOT NULL DEFAULT 0,
+                level TEXT NOT NULL DEFAULT 'everyday',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX chats_updated_idx ON chats(updated_at DESC, id DESC);
+            CREATE TABLE chat_turns(
+                id TEXT PRIMARY KEY,
+                chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+                turn_index INTEGER NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                provider_content TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                model TEXT NOT NULL,
+                requested_model TEXT NOT NULL,
+                level TEXT NOT NULL,
+                instruction_version TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'completed',
+                finish_reason TEXT,
+                request_id TEXT,
+                request_fingerprint TEXT,
+                usage_json TEXT,
+                cost_usd TEXT,
+                cost_basis TEXT,
+                outgoing_check_json TEXT,
+                restore_map_json TEXT,
+                created_at TEXT NOT NULL,
+                UNIQUE(chat_id, turn_index)
+            );
+            CREATE INDEX chat_turns_chat_idx ON chat_turns(chat_id, turn_index);
+            CREATE INDEX chat_turns_request_idx ON chat_turns(request_id);
+            INSERT INTO chats(id, home_kind, title, title_custom, level, created_at, updated_at)
+            VALUES('chat_legacy00000000000001', 'private', 'Legacy private chat', 1, 'everyday',
+                   '2026-12-01T10:00:00Z', '2026-12-01T10:00:00Z');
+            '''
+        )
+
+    # Opening both private chats AND creating/sending a new project chat upgrades in place cleanly!
+    new_priv = create_private_chat(lib, title='Post-upgrade private chat')
+    assert any(c['id'] == 'chat_legacy00000000000001' for c in list_private_chats(lib))
+    assert new_priv['title'] == 'Post-upgrade private chat'
+
+    proj = _create_project(lib, title='Upgraded DB Project', work_record_enabled=True)
+    pchat = create_project_chat(lib, proj['id'], title='Post-upgrade project chat')
+    res = send_project_chat_message(
+        lib, proj['id'], pchat['id'], 'Check upgraded schema.', keychain=keychain, adapter=adapter
+    )
+    assert res['status'] == 'completed'
+    assert verify_project_work_record(lib, proj['id'])['valid'] is True
+
+
+def test_unrecorded_turns_rejected_from_recorded_branches(tmp_path: Path):
+    from book_library.work_records import set_project_work_record
+
+    lib, keychain, adapter = _setup_library(tmp_path, with_restricted_book=False)
+    proj = _create_project(lib, title='Toggle Later Project', work_record_enabled=False)
+
+    # Empty chat created while work record is off CAN start cleanly once recording turns on.
+    empty_chat = create_project_chat(lib, proj['id'], title='Empty before toggle')
+
+    # Chat with unrecorded turns sent while work record is off.
+    unrec_chat = create_project_chat(lib, proj['id'], title='Started unrecorded')
+    first = send_project_chat_message(
+        lib, proj['id'], unrec_chat['id'], 'Unrecorded opening prompt.', keychain=keychain, adapter=adapter
+    )
+    assert first['user_turn']['work_record_recorded'] is False
+
+    # Enable project work record now.
+    set_project_work_record(lib, proj['id'], enabled=True)
+
+    # Continuing, editing, or regenerating the unrecorded chat must fail closed BEFORE calling provider!
+    calls_before = len(adapter.calls)
+    with pytest.raises(PrivateChatConflictError) as exc_cont:
+        send_project_chat_message(
+            lib, proj['id'], unrec_chat['id'], 'Follow-up after enable.', keychain=keychain, adapter=adapter
+        )
+    assert exc_cont.value.code == 'unrecorded_branch_reference'
+
+    with pytest.raises(PrivateChatConflictError) as exc_edit:
+        send_project_chat_message(
+            lib,
+            proj['id'],
+            unrec_chat['id'],
+            'Edited unrecorded prompt.',
+            replaces_turn_id=first['user_turn']['id'],
+            keychain=keychain,
+            adapter=adapter,
+        )
+    assert exc_edit.value.code == 'unrecorded_branch_reference'
+
+    with pytest.raises(PrivateChatConflictError) as exc_regen:
+        regenerate_project_chat_reply(
+            lib, proj['id'], unrec_chat['id'], first['assistant_turn']['id'], keychain=keychain, adapter=adapter
+        )
+    assert exc_regen.value.code == 'unrecorded_branch_reference'
+    assert len(adapter.calls) == calls_before
+    assert verify_project_work_record(lib, proj['id'])['valid'] is True
+
+    # Empty chat created earlier works cleanly and keeps the chain valid.
+    ok = send_project_chat_message(
+        lib, proj['id'], empty_chat['id'], 'Clean recorded root.', keychain=keychain, adapter=adapter
+    )
+    assert ok['user_turn']['work_record_recorded'] is True
+    assert verify_project_work_record(lib, proj['id'])['valid'] is True
+
+
+def test_forbid_all_ai_policy_blocks_project_chat_workspace_send_and_regenerate(tmp_path: Path):
+    from book_library.projects import create_course, create_project
+
+    lib, keychain, adapter = _setup_library(tmp_path, with_restricted_book=False)
+
+    # Direct project-level forbid_all_ai
+    p_direct = create_project(
+        lib,
+        title='No AI Project',
+        ai_policy_restrictions={'forbid_all_ai': True},
+        work_record_enabled=True,
+    )
+    ws_direct = project_chat_workspace_view(lib, p_direct['id'], keychain=keychain)
+    assert ws_direct['assistant']['can_chat'] is False
+    assert 'forbid_all_ai' in (ws_direct['assistant']['blocker_reason'] or '')
+
+    chat_direct = create_project_chat(lib, p_direct['id'], title='Blocked chat')
+    with pytest.raises(PrivateChatConflictError) as exc_send:
+        send_project_chat_message(
+            lib, p_direct['id'], chat_direct['id'], 'Should be blocked.', keychain=keychain, adapter=adapter
+        )
+    assert exc_send.value.code == 'ai_policy_forbidden'
+    assert len(adapter.calls) == 0
+
+    # Inherited course-level forbid_all_ai also blocks send and regenerate
+    course = create_course(
+        lib,
+        title='Strict Course',
+        term='Spring 2027',
+        ai_policy_restrictions={'forbid_all_ai': True},
+    )
+    p_course = create_project(lib, title='Course Essay', course_id=course['id'])
+    ws_course = project_chat_workspace_view(lib, p_course['id'], keychain=keychain)
+    assert ws_course['assistant']['can_chat'] is False
+    assert 'course' in (ws_course['assistant']['blocker_reason'] or '').lower()
+
+    # Create a turn before setting forbid_all_ai, then verify regenerate is also blocked!
+    p_later = _create_project(lib, title='Policy Tightened Later', work_record_enabled=True)
+    chat_later = create_project_chat(lib, p_later['id'], title='Later blocked')
+    r1 = send_project_chat_message(
+        lib, p_later['id'], chat_later['id'], 'Initial allowed turn.', keychain=keychain, adapter=adapter
+    )
+    lib.update_project(p_later['id'], ai_policy_restrictions={'forbid_all_ai': True})
+    calls_before = len(adapter.calls)
+    with pytest.raises(PrivateChatConflictError) as exc_regen:
+        regenerate_project_chat_reply(
+            lib, p_later['id'], chat_later['id'], r1['assistant_turn']['id'], keychain=keychain, adapter=adapter
+        )
+    assert exc_regen.value.code == 'ai_policy_forbidden'
+    assert len(adapter.calls) == calls_before
+
+
+def test_redaction_leak_prevention_untitled_chat_title_status_reason_and_model_headers(tmp_path: Path):
+    lib, keychain, _ = _setup_library(tmp_path, with_restricted_book=False)
+    proj = _create_project(lib, title='Redaction Deep Check', work_record_enabled=True)
+
+    # 1. Untitled chat auto-title stays local; work-record uses neutral title so redacting turn 1 never leaks into turn 2!
+    adapter_ok = FakeAssistantProvider(
+        provider_id='openai',
+        available_models={'gpt-6.2-sol'},
+        default_reply_text='Neutral assistant response.',
+    )
+    untitled = create_project_chat(lib, proj['id'])
+    r1 = send_project_chat_message(
+        lib, proj['id'], untitled['id'], 'TopSecretPhrase99 help me outline.', keychain=keychain, adapter=adapter_ok
+    )
+    assert 'TopSecretPhrase99' in r1['chat']['title']  # local sidebar auto-title works
+    entries = work_record_store(lib).entries(proj['id'])
+    assert entries[-2].details['chat_title'] == 'Project assistant chat'
+    assert entries[-1].details['chat_title'] == 'Project assistant chat'
+    assert 'TopSecretPhrase99' not in entries[-1].summary
+
+    redact_project_entry(
+        lib,
+        proj['id'],
+        entry_id=r1['user_turn']['work_record_entry_id'],
+        field='details.content',
+        start=0,
+        end=len('TopSecretPhrase99'),
+        reason='Hide private drafting phrase',
+    )
+    md_out = export_project_work_record(lib, proj['id'], fmt='markdown')['content']
+    html_out = export_project_work_record(lib, proj['id'], fmt='html')['content']
+    assert 'TopSecretPhrase99' not in md_out
+    assert 'TopSecretPhrase99' not in html_out
+    pkt = export_project_submission_bundle(lib, proj['id'], fmt='dir')
+    assert 'TopSecretPhrase99' not in pkt['files']['index.md'].decode('utf-8')
+    assert 'TopSecretPhrase99' not in pkt['files']['index.html'].decode('utf-8')
+
+    # 2. Redacting details.status_reason applies to raw reason BEFORE outcome prefix (no shifted tail leak!)
+    class _SecretReasonFailProvider(FakeAssistantProvider):
+        def complete(self, request: CompletionRequest, *, api_key: str) -> CompletionResponse:
+            raise ProviderTimeoutError(
+                'Upstream failed for SecretReasonToken77 right now.',
+                provider='openai',
+                model=request.model,
+            )
+
+    fail_adapter = _SecretReasonFailProvider(provider_id='openai', available_models={'gpt-6.2-sol'})
+    with pytest.raises(ProviderTimeoutError) as fail_exc:
+        send_project_chat_message(
+            lib, proj['id'], untitled['id'], 'Trigger failure with secret reason.', keychain=keychain, adapter=fail_adapter
+        )
+    failed_turn = getattr(fail_exc.value, 'recorded_assistant_turn')
+    raw_reason = str(failed_turn['status_reason'])
+    idx = raw_reason.index('SecretReasonToken77')
+    redact_project_entry(
+        lib,
+        proj['id'],
+        entry_id=failed_turn['work_record_entry_id'],
+        field='details.status_reason',
+        start=idx,
+        end=idx + len('SecretReasonToken77'),
+        reason='Hide private token in failure reason',
+    )
+    md_reason = export_project_work_record(lib, proj['id'], fmt='markdown')['content']
+    html_reason = export_project_work_record(lib, proj['id'], fmt='html')['content']
+    assert 'SecretReasonToken77' not in md_reason
+    assert 'SecretReasonToken77' not in html_reason
+
+    # 3. Redacting details.model hides the model ID in ordinary export headers/headings/summaries AND Record packet headers!
+    p_model = _create_project(lib, title='Model Redaction Project', work_record_enabled=True)
+    c_model = create_project_chat(lib, p_model['id'], title='Model check')
+    r_m = send_project_chat_message(
+        lib, p_model['id'], c_model['id'], 'Single turn model redaction check.', keychain=keychain, adapter=adapter_ok
+    )
+    # Redact details.model on BOTH user and assistant entries so gpt-6.2-sol must not appear anywhere visible!
+    for eid in (r_m['user_turn']['work_record_entry_id'], r_m['assistant_turn']['work_record_entry_id']):
+        redact_project_entry(
+            lib,
+            p_model['id'],
+            entry_id=eid,
+            field='details.model',
+            start=0,
+            end=len('gpt-6.2-sol'),
+            reason='Hide model identifier',
+        )
+    md_m = export_project_work_record(lib, p_model['id'], fmt='markdown')['content']
+    html_m = export_project_work_record(lib, p_model['id'], fmt='html')['content']
+    # Strip details.requested_model lines if checking headings/headers — assert chat header & turn heading redact model!
+    chat_summary_md = md_m.split('### Project assistant chats (latest path summary)', 1)[1].split('## Complete evidence timeline', 1)[0]
+    assert 'gpt-6.2-sol' not in chat_summary_md
+    chat_summary_html = html_m.split('id="assistant-chats-summary-heading"', 1)[1].split('id="complete-timeline"', 1)[0]
+    assert 'gpt-6.2-sol' not in chat_summary_html
+    # In Record packet, withheld entries are excluded from chat headers AND timeline!
+    pkt_m = export_project_submission_bundle(lib, p_model['id'], fmt='dir')
+    assert 'gpt-6.2-sol' not in pkt_m['files']['index.md'].decode('utf-8')
+    assert 'gpt-6.2-sol' not in pkt_m['files']['index.html'].decode('utf-8')
+
+
+def test_stop_on_waiting_skips_provider_and_generator_exit_no_duplicate(tmp_path: Path):
+    lib, keychain, adapter = _setup_library(tmp_path, with_restricted_book=False)
+    proj = _create_project(lib, title='Stop & GeneratorExit Project', work_record_enabled=True)
+    chat = create_project_chat(lib, proj['id'], title='Cancel timing test')
+
+    # 1. Cancelling right when 'waiting' is yielded skips provider call and releases pre-dispatch!
+    cancel_evt = threading.Event()
+    events: list[dict] = []
+    for ev in stream_project_chat_message(
+        lib,
+        proj['id'],
+        chat['id'],
+        'Cancel right at waiting.',
+        keychain=keychain,
+        adapter=adapter,
+        cancel_event=cancel_evt,
+    ):
+        events.append(ev)
+        if ev.get('type') == 'status' and ev.get('stage') == 'waiting':
+            cancel_evt.set()
+    assert len(adapter.calls) == 0
+    assert events[-1]['type'] == 'stopped'
+    assert events[-1]['dispatched'] is False
+    assert events[-1]['settlement']['cost_basis'] == 'released_pre_dispatch'
+    assert events[-1]['assistant_turn']['status'] == 'stopped'
+    assert events[-1]['assistant_turn']['reply_received'] is False
+    assert events[-1]['assistant_turn']['content'] == ''
+    assert verify_project_work_record(lib, proj['id'])['valid'] is True
+
+    # 2. Breaking out of stream generator on 'done' (GeneratorExit) must NOT append a duplicate interrupted turn!
+    chat2 = create_project_chat(lib, proj['id'], title='Break on done test')
+    gen = stream_project_chat_message(
+        lib, proj['id'], chat2['id'], 'Break cleanly on done.', keychain=keychain, adapter=adapter
+    )
+    done_ev = None
+    for ev in gen:
+        if ev.get('type') == 'done':
+            done_ev = ev
+            break
+    gen.close()
+    assert done_ev is not None
+    after_send = get_project_chat(lib, proj['id'], chat2['id'])
+    asst_turns = [t for t in after_send['all_turns'] if t['role'] == 'assistant']
+    assert len(asst_turns) == 1
+    assert [t['status'] for t in asst_turns] == ['completed']
+
+    # Same for regenerate stream!
+    from book_library.assistant.project_chat import stream_project_chat_regenerate
+
+    regen_gen = stream_project_chat_regenerate(
+        lib, proj['id'], chat2['id'], asst_turns[0]['id'], keychain=keychain, adapter=adapter
+    )
+    for ev in regen_gen:
+        if ev.get('type') == 'done':
+            break
+    regen_gen.close()
+    after_regen = get_project_chat(lib, proj['id'], chat2['id'])
+    asst_after_regen = [t for t in after_regen['all_turns'] if t['role'] == 'assistant']
+    assert len(asst_after_regen) == 2
+    assert [t['status'] for t in asst_after_regen] == ['completed', 'completed']
+
+
+def test_cross_process_lease_and_pinned_recording_state(tmp_path: Path):
+    import fcntl
+    from book_library.assistant.chat import _lease_filename, _open_chat_lease_fd
+    from book_library.projects import archive_project
+    from book_library.work_records import set_project_work_record
+
+    lib, keychain, adapter = _setup_library(tmp_path, with_restricted_book=False)
+    proj = _create_project(lib, title='Lease & Pinning Project', work_record_enabled=True)
+    chat = create_project_chat(lib, proj['id'], title='Lease test')
+
+    # Simulate a SEPARATE PROCESS holding a project + chat flock lease (empty in-process _ACTIVE_BY_REQUEST!)
+    p_fd = _open_chat_lease_fd(lib.state, _lease_filename('project', proj['id']), create=True)
+    c_fd = _open_chat_lease_fd(lib.state, _lease_filename('chat', chat['id']), create=True)
+    assert p_fd is not None and c_fd is not None
+    try:
+        fcntl.flock(p_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        fcntl.flock(c_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(ValueError, match='Stop the in-progress assistant chat reply'):
+            delete_project_work_record(lib, proj['id'], confirm=True, confirm_project_id=proj['id'])
+        with pytest.raises(ValueError, match='Stop the in-progress assistant chat reply'):
+            set_project_work_record(lib, proj['id'], enabled=False)
+        with pytest.raises(ValueError, match='Stop the in-progress assistant chat reply'):
+            archive_project(lib, proj['id'])
+        with pytest.raises(PrivateChatConflictError, match='Stop the in-progress reply'):
+            delete_project_chat(lib, proj['id'], chat['id'], confirmed=True)
+    finally:
+        fcntl.flock(c_fd, fcntl.LOCK_UN)
+        fcntl.flock(p_fd, fcntl.LOCK_UN)
+        import os
+
+        os.close(c_fd)
+        os.close(p_fd)
+
+    # Pinning recording state across mid-flight out-of-band projects.json edit keeps prompt & reply paired!
+    class _MidFlightFlipProvider(FakeAssistantProvider):
+        def complete(self, request: CompletionRequest, *, api_key: str) -> CompletionResponse:
+            raw_path = lib.state / 'projects.json'
+            data = json.loads(raw_path.read_text(encoding='utf-8'))
+            data['projects'][proj['id']]['work_record_enabled'] = False
+            raw_path.write_text(json.dumps(data), encoding='utf-8')
+            return super().complete(request, api_key=api_key)
+
+    flip_adapter = _MidFlightFlipProvider(
+        provider_id='openai',
+        available_models={'gpt-6.2-sol'},
+        default_reply_text='Paired recorded reply despite out-of-band pause.',
+    )
+    res = send_project_chat_message(
+        lib, proj['id'], chat['id'], 'Prompt recorded before out-of-band flip.', keychain=keychain, adapter=flip_adapter
+    )
+    assert res['user_turn']['work_record_recorded'] is True
+    assert res['assistant_turn']['work_record_recorded'] is True
+    assert verify_project_work_record(lib, proj['id'])['valid'] is True
+
+
+def test_mixed_outgoing_decisions_and_160_char_request_id(tmp_path: Path):
+    lib, keychain, adapter = _setup_library(tmp_path, with_restricted_book=True)
+    proj = _create_project(lib, title='Mixed Outgoing Project', work_record_enabled=True)
+    chat = create_project_chat(lib, proj['id'], title='Mixed outgoing test')
+
+    # 1. Valid 160-char request_id must NOT crash _record_match_found_events!
+    long_req_id = 'req_' + ('a' * 156)
+    assert len(long_req_id) == 160
+    two_quote_msg = f'Compare "{RESTRICTED_QUOTE}" and again "{RESTRICTED_QUOTE}".'
+    check_res = send_project_chat_message(
+        lib, proj['id'], chat['id'], two_quote_msg, request_id=long_req_id, keychain=keychain, adapter=adapter
+    )
+    assert check_res['status'] == 'outgoing_check_required'
+    matches = check_res['outgoing_check']['matches']
+    assert len(matches) >= 2
+
+    # 2. Mixed match_decisions (one withhold, one remove) MUST record BOTH outgoing_text_withheld AND outgoing_text_removed!
+    mixed_res = send_project_chat_message(
+        lib,
+        proj['id'],
+        chat['id'],
+        two_quote_msg,
+        match_decisions={
+            matches[0]['match_id']: 'withhold',
+            matches[1]['match_id']: 'remove',
+        },
+        keychain=keychain,
+        adapter=adapter,
+    )
+    assert mixed_res['status'] == 'completed'
+    entry_types = [e.entry_type for e in work_record_store(lib).entries(proj['id'])]
+    assert 'outgoing_check_match_found' in entry_types
+    assert 'outgoing_text_withheld' in entry_types
+    assert 'outgoing_text_removed' in entry_types
+    assert verify_project_work_record(lib, proj['id'])['valid'] is True
+
+
+def test_partial_reply_summaries_whitespace_normalization_and_placeholder_restore(tmp_path: Path):
+    lib, keychain, _ = _setup_library(tmp_path, with_restricted_book=True)
+    proj = _create_project(lib, title='Partial Reply Edge Project', work_record_enabled=True)
+    chat = create_project_chat(lib, proj['id'], title='Partial test')
+
+    # First establish a withheld quotation placeholder in the conversation.
+    base_adapter = FakeAssistantProvider(
+        provider_id='openai',
+        available_models={'gpt-6.2-sol'},
+        default_reply_text='Initial reply on [Quotation 1, kept on this computer].',
+    )
+    first = send_project_chat_message(
+        lib,
+        proj['id'],
+        chat['id'],
+        f'Examine "{RESTRICTED_QUOTE}"',
+        outgoing_decision='withhold',
+        keychain=keychain,
+        adapter=base_adapter,
+    )
+    assert first['status'] == 'completed'
+
+    # 1. Whitespace-only streamed delta on failure normalizes to reply_received=False and exact content=''!
+    class _WhitespaceFailStreamProvider(FakeAssistantProvider):
+        def stream_complete(self, request, *, api_key, on_delta, cancel_event=None, register_close_hook=None):
+            on_delta('   \n\t  ')
+            raise ProviderTimeoutError('Stream timed out after whitespace.', provider='openai', model=request.model)
+
+    with pytest.raises(ProviderTimeoutError) as ws_exc:
+        list(
+            stream_project_chat_message(
+                lib,
+                proj['id'],
+                chat['id'],
+                'Prompt hitting whitespace-only failure.',
+                stream=True,
+                keychain=keychain,
+                adapter=_WhitespaceFailStreamProvider(provider_id='openai', available_models={'gpt-6.2-sol'}),
+            )
+        )
+    ws_turn = getattr(ws_exc.value, 'recorded_assistant_turn')
+    assert ws_turn['reply_received'] is False
+    assert ws_turn['content'] == ''
+    assert verify_project_work_record(lib, proj['id'])['valid'] is True
+
+    # 2. Partial streamed delta with placeholder on regenerate failure AND interruption restores locally & marks 'partial reply'!
+    class _PartialPlaceholderFailProvider(FakeAssistantProvider):
+        def stream_complete(self, request, *, api_key, on_delta, cancel_event=None, register_close_hook=None):
+            on_delta('Partial on [Quotation 1, kept on this computer] before fail')
+            raise ProviderTimeoutError('Dropped mid-stream.', provider='openai', model=request.model)
+
+    from book_library.assistant.project_chat import stream_project_chat_regenerate
+
+    with pytest.raises(ProviderTimeoutError) as reg_exc:
+        list(
+            stream_project_chat_regenerate(
+                lib,
+                proj['id'],
+                chat['id'],
+                first['assistant_turn']['id'],
+                stream=True,
+                keychain=keychain,
+                adapter=_PartialPlaceholderFailProvider(provider_id='openai', available_models={'gpt-6.2-sol'}),
+            )
+        )
+    reg_turn = getattr(reg_exc.value, 'recorded_assistant_turn')
+    assert reg_turn['reply_received'] is True
+    assert 'Velvet lanterns drift slowly' in reg_turn['content']
+    assert 'partial reply' in work_record_store(lib).entries(proj['id'])[-1].summary.lower()
+    assert 'Velvet lanterns drift slowly' not in work_record_store(lib).entries(proj['id'])[-1].details['content']
+    assert verify_project_work_record(lib, proj['id'])['valid'] is True
+
+
+def test_archived_project_rejects_rename_level_and_paid_disabled_skips_ledger(tmp_path: Path):
+    from book_library.assistant.budget import AssistantBudget
+    from book_library.budget import PaidRequestsDisabledError, paid_requests_allowed
+    from book_library.projects import archive_project
+
+    lib, keychain, adapter = _setup_library(tmp_path, with_restricted_book=False)
+    proj = _create_project(lib, title='Archive & Paid Guard Project', work_record_enabled=True)
+    chat = create_project_chat(lib, proj['id'], title='Guard test')
+
+    # 1. Disabled paid mode fails BEFORE touching the assistant budget ledger!
+    ledger_path = lib.state / 'assistant-costs.jsonl'
+    ledger_before = AssistantBudget(lib.state).meter()
+    lines_before = ledger_path.read_text(encoding='utf-8').splitlines() if ledger_path.exists() else []
+    with paid_requests_allowed(False):
+        with pytest.raises(PaidRequestsDisabledError):
+            send_project_chat_message(
+                lib, proj['id'], chat['id'], 'Blocked by paid guard.', keychain=keychain, adapter=adapter
+            )
+    ledger_after = AssistantBudget(lib.state).meter()
+    lines_after = ledger_path.read_text(encoding='utf-8').splitlines() if ledger_path.exists() else []
+    assert ledger_after == ledger_before
+    assert lines_after == lines_before
+    assert [
+        e for e in work_record_store(lib).entries(proj['id']) if e.entry_type.startswith('assistant_chat')
+    ] == []
+
+    # 2. Archived project rejects rename and level switch cleanly!
+    archive_project(lib, proj['id'])
+    with pytest.raises(PrivateChatConflictError, match='archived'):
+        rename_project_chat(lib, proj['id'], chat['id'], 'Cannot rename archived')
+    with pytest.raises(PrivateChatConflictError, match='archived'):
+        set_project_chat_level(lib, proj['id'], chat['id'], 'careful')

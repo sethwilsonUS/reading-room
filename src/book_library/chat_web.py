@@ -149,6 +149,31 @@ _CHAT_SEND_RESPONSES: dict[int | str, dict[str, Any]] = {
 }
 
 
+_PROJECT_CHAT_GET_RESPONSES: dict[int | str, dict[str, Any]] = {
+    400: {'model': UiError, 'description': 'Invalid project or chat identifier, or invalid assistant settings'},
+    404: {'model': UiError, 'description': 'Project or project chat not found'},
+    500: {'model': UiError, 'description': 'Project chat storage unavailable'},
+}
+
+_PROJECT_CHAT_MUTATION_RESPONSES: dict[int | str, dict[str, Any]] = {
+    400: {'model': UiError, 'description': 'Invalid project chat request'},
+    403: {'model': UiError, 'description': 'CSRF or origin check failed'},
+    404: {'model': UiError, 'description': 'Project or project chat not found'},
+    409: {'model': UiError, 'description': 'Project chat conflict, archived project, policy restriction, assistant disabled, budget paused, or work-record check failed'},
+    413: {'model': UiError, 'description': 'Request body too large'},
+    415: {'model': UiError, 'description': 'Unsupported request content type'},
+    500: {'model': UiError, 'description': 'Project chat storage error'},
+}
+
+_PROJECT_CHAT_SEND_RESPONSES: dict[int | str, dict[str, Any]] = {
+    **_PROJECT_CHAT_MUTATION_RESPONSES,
+    424: {'model': UiError, 'description': 'Configured model unavailable on provider account (no silent substitution)'},
+    429: {'model': UiError, 'description': 'Provider rate-limited the request'},
+    502: {'model': UiError, 'description': 'Provider request failed'},
+    503: {'model': UiError, 'description': 'macOS Keychain unavailable or locked'},
+}
+
+
 async def _parse_chat_json_body(
     request: Request,
     *,
@@ -629,7 +654,7 @@ def register_chat_routes(app: Any, library: Any, page: Any) -> None:
         '/api/projects/{project_id}/chats',
         name='api_project_chat_workspace',
         response_model=ProjectChatWorkspaceResponse,
-        responses=deepcopy(_CHAT_GET_RESPONSES),
+        responses=deepcopy(_PROJECT_CHAT_GET_RESPONSES),
     )
     async def api_project_chat_workspace(project_id: str) -> dict[str, Any]:
         """Read-only snapshot of one project's chats, work-record status, assistant readiness, and budget meter."""
@@ -647,7 +672,7 @@ def register_chat_routes(app: Any, library: Any, page: Any) -> None:
         '/api/projects/{project_id}/chats/{chat_id}',
         name='api_project_chat_detail',
         response_model=ProjectChatDetail,
-        responses=deepcopy(_CHAT_GET_RESPONSES),
+        responses=deepcopy(_PROJECT_CHAT_GET_RESPONSES),
     )
     async def api_project_chat_detail(project_id: str, chat_id: str) -> dict[str, Any]:
         """Read-only fetch of one project chat with latest path and all recorded branch turns."""
@@ -667,7 +692,7 @@ def register_chat_routes(app: Any, library: Any, page: Any) -> None:
         name='api_project_chat_create',
         response_model=ProjectChatDetail,
         openapi_extra=_json_post_openapi(ChatCreateRequest),
-        responses=deepcopy(_CHAT_MUTATION_RESPONSES),
+        responses=deepcopy(_PROJECT_CHAT_MUTATION_RESPONSES),
     )
     async def api_project_chat_create(request: Request, project_id: str) -> dict[str, Any]:
         parsed = await _parse_chat_json_body(request, label='Create project chat request')
@@ -699,7 +724,7 @@ def register_chat_routes(app: Any, library: Any, page: Any) -> None:
         name='api_project_chat_rename',
         response_model=ProjectChatDetail,
         openapi_extra=_json_post_openapi(ChatRenameRequest),
-        responses=deepcopy(_CHAT_MUTATION_RESPONSES),
+        responses=deepcopy(_PROJECT_CHAT_MUTATION_RESPONSES),
     )
     async def api_project_chat_rename(request: Request, project_id: str, chat_id: str) -> dict[str, Any]:
         parsed = await _parse_chat_json_body(request, label='Rename project chat request')
@@ -725,7 +750,7 @@ def register_chat_routes(app: Any, library: Any, page: Any) -> None:
         name='api_project_chat_level',
         response_model=ProjectChatDetail,
         openapi_extra=_json_post_openapi(ChatLevelRequest),
-        responses=deepcopy(_CHAT_MUTATION_RESPONSES),
+        responses=deepcopy(_PROJECT_CHAT_MUTATION_RESPONSES),
     )
     async def api_project_chat_level(request: Request, project_id: str, chat_id: str) -> dict[str, Any]:
         parsed = await _parse_chat_json_body(request, label='Update project chat level request')
@@ -751,7 +776,7 @@ def register_chat_routes(app: Any, library: Any, page: Any) -> None:
         name='api_project_chat_delete',
         response_model=ChatDeleteResponse,
         openapi_extra=_json_post_openapi(ChatDeleteRequest),
-        responses=deepcopy(_CHAT_MUTATION_RESPONSES),
+        responses=deepcopy(_PROJECT_CHAT_MUTATION_RESPONSES),
     )
     async def api_project_chat_delete(request: Request, project_id: str, chat_id: str) -> dict[str, Any]:
         parsed = await _parse_chat_json_body(request, label='Delete project chat request')
@@ -783,7 +808,7 @@ def register_chat_routes(app: Any, library: Any, page: Any) -> None:
         name='api_project_chat_cancel',
         response_model=ChatCancelResponse,
         openapi_extra=_json_post_openapi(ChatCancelRequest),
-        responses=deepcopy(_CHAT_MUTATION_RESPONSES),
+        responses=deepcopy(_PROJECT_CHAT_MUTATION_RESPONSES),
     )
     async def api_project_chat_cancel(request: Request, project_id: str, chat_id: str) -> dict[str, Any]:
         parsed = await _parse_chat_json_body(request, label='Cancel project chat request')
@@ -808,7 +833,7 @@ def register_chat_routes(app: Any, library: Any, page: Any) -> None:
         name='api_project_chat_send_message',
         response_model=ProjectChatSendResponse,
         openapi_extra=_json_post_openapi(ProjectChatSendRequest),
-        responses=deepcopy(_CHAT_SEND_RESPONSES),
+        responses=deepcopy(_PROJECT_CHAT_SEND_RESPONSES),
     )
     async def api_project_chat_send_message(request: Request, project_id: str, chat_id: str) -> Any:
         """Send or edit-and-resend a project chat prompt (all-at-once default reply mode)."""
@@ -884,7 +909,7 @@ def register_chat_routes(app: Any, library: Any, page: Any) -> None:
                 'content': {'application/x-ndjson': {'schema': {'type': 'string'}}},
                 'description': 'Newline-delimited JSON events for streaming project chat replies',
             },
-            **deepcopy(_CHAT_SEND_RESPONSES),
+            **deepcopy(_PROJECT_CHAT_SEND_RESPONSES),
         },
     )
     async def api_project_chat_send_message_stream(request: Request, project_id: str, chat_id: str) -> Any:
@@ -962,7 +987,7 @@ def register_chat_routes(app: Any, library: Any, page: Any) -> None:
         name='api_project_chat_regenerate',
         response_model=ProjectChatSendResponse,
         openapi_extra=_json_post_openapi(ProjectChatRegenerateRequest),
-        responses=deepcopy(_CHAT_SEND_RESPONSES),
+        responses=deepcopy(_PROJECT_CHAT_SEND_RESPONSES),
     )
     async def api_project_chat_regenerate(request: Request, project_id: str, chat_id: str) -> Any:
         """Regenerate an assistant reply (or retry an unanswered prompt) all-at-once, preserving prior branches."""
@@ -1036,7 +1061,7 @@ def register_chat_routes(app: Any, library: Any, page: Any) -> None:
                 'content': {'application/x-ndjson': {'schema': {'type': 'string'}}},
                 'description': 'Newline-delimited JSON events for streaming project chat regeneration',
             },
-            **deepcopy(_CHAT_SEND_RESPONSES),
+            **deepcopy(_PROJECT_CHAT_SEND_RESPONSES),
         },
     )
     async def api_project_chat_regenerate_stream(request: Request, project_id: str, chat_id: str) -> Any:
