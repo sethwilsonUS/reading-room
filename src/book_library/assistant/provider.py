@@ -120,6 +120,7 @@ class ProviderError(RuntimeError):
         retryable: bool = False,
         http_status: int | None = None,
         uncertain_cost: bool = False,
+        usage: TokenUsage | None = None,
     ) -> None:
         super().__init__(message)
         self.user_message = message
@@ -128,6 +129,7 @@ class ProviderError(RuntimeError):
         self.retryable = bool(retryable)
         self.http_status = http_status
         self.uncertain_cost = bool(uncertain_cost)
+        self.usage = usage
 
 
 class ProviderAuthError(ProviderError):
@@ -233,6 +235,32 @@ class ProviderNetworkError(ProviderError):
 
 class ProviderResponseError(ProviderError):
     code = 'invalid_response'
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        provider: str = '',
+        model: str = '',
+        retryable: bool = False,
+        http_status: int | None = None,
+        usage: TokenUsage | None = None,
+        uncertain_cost: bool | None = None,
+    ) -> None:
+        resolved_uncertain = (
+            (usage is None or not usage.complete)
+            if uncertain_cost is None
+            else bool(uncertain_cost)
+        )
+        super().__init__(
+            message,
+            provider=provider,
+            model=model,
+            retryable=retryable,
+            http_status=http_status,
+            uncertain_cost=resolved_uncertain,
+            usage=usage,
+        )
 
 
 @dataclass(frozen=True)

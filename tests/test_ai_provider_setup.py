@@ -1597,3 +1597,100 @@ def test_browser_fixture_script_isolates_host_provider_env_vars():
     assert payload['env_file'] is None
     assert payload['present'] is False
     assert '9999' not in payload['raw']
+
+
+def test_openai_adapter_response_errors_preserve_usage_and_uncertain_cost():
+    req_plain = CompletionRequest(model='gpt-6.2-sol', messages=(ChatMessage(role='user', content='hi'),))
+    schema = StructuredOutputSchema(
+        name='note',
+        schema={'type': 'object', 'properties': {'answer': {'type': 'string'}}, 'required': ['answer']},
+    )
+    req_structured = CompletionRequest(
+        model='gpt-6.2-sol',
+        messages=(ChatMessage(role='user', content='hi'),),
+        structured_output=schema,
+    )
+
+    # 1. Invalid tool-call JSON with complete usage -> attaches usage, uncertain_cost=False
+    client_bad_tool_usage = _FakeOpenAIClient(
+        responses_fn=lambda _payload: {
+            'status': 'completed',
+            'output': [
+                {
+                    'type': 'function_call',
+                    'call_id': 'call_bad_1',
+                    'name': 'search_library',
+                    'arguments': '{invalid json',
+                    'status': 'completed',
+                }
+            ],
+            'usage': {'input_tokens': 120, 'output_tokens': 35, 'total_tokens': 155},
+        }
+    )
+    with pytest.raises(ProviderResponseError) as caught_tool_usage:
+        OpenAIAdapter(client_factory=lambda *_: client_bad_tool_usage).complete(req_plain, api_key=SYNTH_KEY_A)
+    assert caught_tool_usage.value.usage == TokenUsage(
+        input_tokens=120, output_tokens=35, total_tokens=155, complete=True
+    )
+    assert caught_tool_usage.value.uncertain_cost is False
+
+    # 2. Invalid tool-call JSON with missing usage -> incomplete usage, uncertain_cost=True
+    client_bad_tool_no_usage = _FakeOpenAIClient(
+        responses_fn=lambda _payload: {
+            'status': 'completed',
+            'output': [
+                {
+                    'type': 'function_call',
+                    'call_id': 'call_bad_2',
+                    'name': 'search_library',
+                    'arguments': '{invalid json',
+                    'status': 'completed',
+                }
+            ],
+        }
+    )
+    with pytest.raises(ProviderResponseError) as caught_tool_no_usage:
+        OpenAIAdapter(client_factory=lambda *_: client_bad_tool_no_usage).complete(req_plain, api_key=SYNTH_KEY_A)
+    assert caught_tool_no_usage.value.usage is not None
+    assert caught_tool_no_usage.value.usage.complete is False
+    assert caught_tool_no_usage.value.uncertain_cost is True
+
+    # 3. Malformed structured output with complete usage -> attaches usage, uncertain_cost=False
+    client_bad_struct = _FakeOpenAIClient(
+        responses_fn=lambda _payload: {
+            'status': 'completed',
+            'output': [
+                {
+                    'type': 'message',
+                    'content': [{'type': 'output_text', 'text': 'not valid json'}],
+                }
+            ],
+            'usage': {'input_tokens': 90, 'output_tokens': 14, 'total_tokens': 104},
+        }
+    )
+    with pytest.raises(ProviderResponseError) as caught_struct:
+        OpenAIAdapter(client_factory=lambda *_: client_bad_struct).complete(req_structured, api_key=SYNTH_KEY_A)
+    assert caught_struct.value.usage == TokenUsage(
+        input_tokens=90, output_tokens=14, total_tokens=104, complete=True
+    )
+    assert caught_struct.value.uncertain_cost is False
+
+    # 4. Empty structured output without usage -> uncertain_cost=True
+    client_empty_struct = _FakeOpenAIClient(
+        responses_fn=lambda _payload: {
+            'status': 'completed',
+            'output': [{'type': 'message', 'content': [{'type': 'output_text', 'text': ''}]}],
+        }
+    )
+    with pytest.raises(ProviderResponseError) as caught_empty:
+        OpenAIAdapter(client_factory=lambda *_: client_empty_struct).complete(req_structured, api_key=SYNTH_KEY_A)
+    assert caught_empty.value.usage is not None
+    assert caught_empty.value.usage.complete is False
+    assert caught_empty.value.uncertain_cost is True
+
+    # 5. Unreadable non-dict response payload -> usage=None, uncertain_cost=True
+    client_unreadable = _FakeOpenAIClient(responses_fn=lambda _payload: 'unexpected-raw-string')
+    with pytest.raises(ProviderResponseError) as caught_unreadable:
+        OpenAIAdapter(client_factory=lambda *_: client_unreadable).complete(req_plain, api_key=SYNTH_KEY_A)
+    assert caught_unreadable.value.usage is None
+    assert caught_unreadable.value.uncertain_cost is True

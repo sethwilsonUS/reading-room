@@ -681,7 +681,19 @@ class OpenAIAdapter:
                 'OpenAI returned an unreadable response payload.',
                 provider=self.provider_id,
                 model=request.model,
+                usage=None,
+                uncertain_cost=True,
             )
+
+        # Extract usage and reported model before inspecting status or parsing
+        # output items so malformed tool/structured replies never lose paid
+        # token accounting (or uncertain-cost retention when usage is absent).
+        reported_model = (
+            data.get('model')
+            if isinstance(data.get('model'), str) and data.get('model').strip()
+            else request.model
+        )
+        usage = _extract_usage(data.get('usage'))
 
         if data.get('status') == 'failed':
             err_obj = data.get('error') if isinstance(data.get('error'), dict) else {}
@@ -717,6 +729,8 @@ class OpenAIAdapter:
                 'OpenAI reported that this request failed before completing.',
                 provider=self.provider_id,
                 model=request.model,
+                usage=usage if usage.complete else None,
+                uncertain_cost=not usage.complete,
             )
 
         status = data.get('status')
@@ -758,6 +772,7 @@ class OpenAIAdapter:
                             'OpenAI returned an overly nested or malformed reasoning item.',
                             provider=self.provider_id,
                             model=request.model,
+                            usage=usage,
                         ) from exc
             elif item_type == 'message':
                 content_list = item.get('content')
@@ -790,6 +805,7 @@ class OpenAIAdapter:
                         'OpenAI returned a malformed tool call.',
                         provider=self.provider_id,
                         model=request.model,
+                        usage=usage,
                     )
                 if isinstance(raw_args, dict):
                     parsed_args = raw_args
@@ -801,6 +817,7 @@ class OpenAIAdapter:
                             f'OpenAI returned incomplete or empty arguments for tool {name}.',
                             provider=self.provider_id,
                             model=request.model,
+                            usage=usage,
                         )
                     try:
                         parsed_args = loads_strict_json(raw_args)
@@ -809,18 +826,21 @@ class OpenAIAdapter:
                             f'OpenAI returned invalid JSON arguments for tool {name}.',
                             provider=self.provider_id,
                             model=request.model,
+                            usage=usage,
                         ) from exc
                 else:
                     raise ProviderResponseError(
                         f'OpenAI returned missing arguments for tool {name}.',
                         provider=self.provider_id,
                         model=request.model,
+                        usage=usage,
                     )
                 if not isinstance(parsed_args, dict):
                     raise ProviderResponseError(
                         f'OpenAI returned non-object arguments for tool {name}.',
                         provider=self.provider_id,
                         model=request.model,
+                        usage=usage,
                     )
                 try:
                     tool_calls.append(
@@ -837,6 +857,7 @@ class OpenAIAdapter:
                         f'OpenAI returned an invalid tool call ({exc}).',
                         provider=self.provider_id,
                         model=request.model,
+                        usage=usage,
                     ) from exc
 
         text = '\n'.join(text_parts)
@@ -887,6 +908,7 @@ class OpenAIAdapter:
                     'OpenAI returned an empty structured response.',
                     provider=self.provider_id,
                     model=request.model,
+                    usage=usage,
                 )
             try:
                 structured_data = loads_strict_json(text)
@@ -895,16 +917,15 @@ class OpenAIAdapter:
                     'OpenAI returned malformed JSON for the requested structured output.',
                     provider=self.provider_id,
                     model=request.model,
+                    usage=usage,
                 ) from exc
             if not isinstance(structured_data, dict):
                 raise ProviderResponseError(
                     'OpenAI structured output must be a JSON object.',
                     provider=self.provider_id,
                     model=request.model,
+                    usage=usage,
                 )
-
-        reported_model = data.get('model') if isinstance(data.get('model'), str) and data.get('model').strip() else request.model
-        usage = _extract_usage(data.get('usage'))
 
         return CompletionResponse(
             provider=self.provider_id,

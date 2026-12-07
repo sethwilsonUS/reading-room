@@ -91,12 +91,14 @@ export function AiSettingsPage() {
   // Key form state
   const [apiKeyInput, setApiKeyInput] = useState('');
   const [showKey, setShowKey] = useState(false);
+  const keyEditSeqRef = useRef(0);
 
   // Consent checkbox state (explicit opt-in required each time turning on)
   const [consentChecked, setConsentChecked] = useState(false);
 
   // Model form state (tracks unsaved edits so clean controls refresh on background refetches)
   const [modelFormDirty, setModelFormDirty] = useState(false);
+  const modelEditSeqRef = useRef(0);
   const lastSyncedModelRef = useRef<string | null>(null);
   const [selectedLevel, setSelectedLevel] = useState<'everyday' | 'careful'>('everyday');
   const [useCustomModel, setUseCustomModel] = useState(false);
@@ -289,8 +291,14 @@ export function AiSettingsPage() {
   const defaultHoldUsd = catalog.custom_model_default_hold_usd || '0.50';
   const isBusy = busyAction !== null;
 
+  function markModelFormDirty() {
+    modelEditSeqRef.current += 1;
+    setModelFormDirty(true);
+  }
+
   function handleSaveKey(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    const submittedKeySeq = keyEditSeqRef.current;
     void submitAction(
       'save_key',
       '/settings/ai/key',
@@ -300,8 +308,10 @@ export function AiSettingsPage() {
       },
       {
         onSuccess: () => {
-          setApiKeyInput('');
-          setShowKey(false);
+          if (keyEditSeqRef.current === submittedKeySeq) {
+            setApiKeyInput('');
+            setShowKey(false);
+          }
         },
       },
     );
@@ -342,6 +352,7 @@ export function AiSettingsPage() {
 
   function handleSaveModel(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    const submittedModelSeq = modelEditSeqRef.current;
     void submitAction(
       'model',
       '/settings/ai/model',
@@ -362,7 +373,11 @@ export function AiSettingsPage() {
       },
       {
         onSuccess: (nextData) => {
-          syncModelFormFromData(nextData);
+          if (modelEditSeqRef.current === submittedModelSeq) {
+            syncModelFormFromData(nextData);
+          } else {
+            lastSyncedModelRef.current = modelConfigSignature(nextData);
+          }
         },
       },
     );
@@ -370,6 +385,7 @@ export function AiSettingsPage() {
 
   function handleSwitchToSuggestedLevel(suggestedLevel: string) {
     const normalized = suggestedLevel === 'careful' ? 'careful' : 'everyday';
+    const submittedModelSeq = modelEditSeqRef.current;
     void submitAction(
       'model',
       '/settings/ai/model',
@@ -380,7 +396,11 @@ export function AiSettingsPage() {
       },
       {
         onSuccess: (nextData) => {
-          syncModelFormFromData(nextData);
+          if (modelEditSeqRef.current === submittedModelSeq) {
+            syncModelFormFromData(nextData);
+          } else {
+            lastSyncedModelRef.current = modelConfigSignature(nextData);
+          }
         },
         focusAfter: 'model_save_button',
       },
@@ -525,7 +545,10 @@ export function AiSettingsPage() {
               autoCorrect="off"
               spellCheck={false}
               value={apiKeyInput}
-              onChange={(event) => setApiKeyInput(event.target.value)}
+              onChange={(event) => {
+                keyEditSeqRef.current += 1;
+                setApiKeyInput(event.target.value);
+              }}
               aria-describedby="ai-api-key-help"
               disabled={!credential.keychain_available}
             />
@@ -541,7 +564,10 @@ export function AiSettingsPage() {
               id="ai-show-key"
               type="checkbox"
               checked={showKey}
-              onChange={(event) => setShowKey(event.target.checked)}
+              onChange={(event) => {
+                keyEditSeqRef.current += 1;
+                setShowKey(event.target.checked);
+              }}
               disabled={!credential.keychain_available}
             />
             <label htmlFor="ai-show-key">Show key while typing</label>
@@ -687,7 +713,7 @@ export function AiSettingsPage() {
                     onChange={() => {
                       setSelectedLevel('everyday');
                       setUseCustomModel(false);
-                      setModelFormDirty(true);
+                      markModelFormDirty();
                     }}
                   />
                   <span className="ai-level-body">
@@ -716,7 +742,7 @@ export function AiSettingsPage() {
                     onChange={() => {
                       setSelectedLevel('careful');
                       setUseCustomModel(false);
-                      setModelFormDirty(true);
+                      markModelFormDirty();
                     }}
                   />
                   <span className="ai-level-body">
@@ -759,7 +785,7 @@ export function AiSettingsPage() {
                   checked={useCustomModel}
                   onChange={(event) => {
                     setUseCustomModel(event.target.checked);
-                    setModelFormDirty(true);
+                    markModelFormDirty();
                   }}
                 />
                 <label htmlFor="ai-use-custom-model">
@@ -777,7 +803,7 @@ export function AiSettingsPage() {
                       value={customModelId}
                       onChange={(event) => {
                         setCustomModelId(event.target.value);
-                        setModelFormDirty(true);
+                        markModelFormDirty();
                       }}
                       placeholder="For example, gpt-6-luna"
                       autoCapitalize="none"
@@ -797,7 +823,7 @@ export function AiSettingsPage() {
                         checked={customPricingMode === 'per_million'}
                         onChange={() => {
                           setCustomPricingMode('per_million');
-                          setModelFormDirty(true);
+                          markModelFormDirty();
                         }}
                       />
                       <label htmlFor="ai-custom-pricing-per-million">
@@ -818,7 +844,7 @@ export function AiSettingsPage() {
                             value={customInputPrice}
                             onChange={(event) => {
                               setCustomInputPrice(event.target.value);
-                              setModelFormDirty(true);
+                              markModelFormDirty();
                             }}
                             placeholder="0.10"
                           />
@@ -834,7 +860,7 @@ export function AiSettingsPage() {
                             value={customOutputPrice}
                             onChange={(event) => {
                               setCustomOutputPrice(event.target.value);
-                              setModelFormDirty(true);
+                              markModelFormDirty();
                             }}
                             placeholder="0.50"
                           />
@@ -851,7 +877,7 @@ export function AiSettingsPage() {
                         checked={customPricingMode === 'conservative_hold'}
                         onChange={() => {
                           setCustomPricingMode('conservative_hold');
-                          setModelFormDirty(true);
+                          markModelFormDirty();
                         }}
                       />
                       <label htmlFor="ai-custom-pricing-hold">
@@ -867,7 +893,7 @@ export function AiSettingsPage() {
                           checked={acceptConservativeHold}
                           onChange={(event) => {
                             setAcceptConservativeHold(event.target.checked);
-                            setModelFormDirty(true);
+                            markModelFormDirty();
                           }}
                         />
                         <label htmlFor="ai-accept-conservative-hold">

@@ -480,4 +480,117 @@ describe('AiSettingsPage', () => {
     });
     expect(carefulRadio).not.toBeChecked();
   });
+
+  it('preserves newer edits typed while Keychain save or model save is in flight', async () => {
+    const user = userEvent.setup();
+    let resolveKeySave: ((response: Response) => void) | null = null;
+    let resolveModelSave: ((response: Response) => void) | null = null;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/ui/bootstrap') return jsonResponse({ csrf: 'd'.repeat(64) });
+      if (url === '/api/ui/settings/ai') return jsonResponse(makeAiSettingsPage());
+      if (url === '/api/ui/settings/ai/key' && init?.method === 'POST') {
+        return new Promise<Response>((resolve) => {
+          resolveKeySave = resolve;
+        });
+      }
+      if (url === '/api/ui/settings/ai/model' && init?.method === 'POST') {
+        return new Promise<Response>((resolve) => {
+          resolveModelSave = resolve;
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    const { queryClient } = renderPage();
+    await screen.findByRole('heading', { level: 1, name: /AI assistant settings/i });
+
+    // 1. Keychain save in flight: newer key text typed before resolution is NOT wiped
+    const keyInput = screen.getByLabelText('OpenAI API key');
+    await user.type(keyInput, 'synthetic-first-key-1111');
+    await user.click(screen.getByRole('button', { name: 'Save key to Keychain' }));
+    await waitFor(() => {
+      expect(resolveKeySave).not.toBeNull();
+    });
+
+    await user.clear(keyInput);
+    await user.type(keyInput, 'synthetic-newer-key-2222');
+
+    act(() => {
+      resolveKeySave?.(
+        jsonResponse(
+          makeAiSettingsPage({
+            credential: {
+              present: true,
+              active_source: 'keychain',
+              active_source_label: 'macOS Keychain',
+              last_four: '1111',
+              keychain_present: true,
+              keychain_last_four: '1111',
+            },
+            message: 'Saved your OpenAI API key to macOS Keychain (ending in 1111).',
+          }),
+        ),
+      );
+    });
+    await waitFor(() => {
+      expect(screen.getByRole('status')).toHaveTextContent(/ending in 1111/i);
+    });
+    expect(keyInput).toHaveValue('synthetic-newer-key-2222');
+
+    // 2. Model save in flight: newer model edit made before resolution is preserved
+    const everydayRadio = screen.getByRole('radio', { name: /^Everyday/i });
+    const carefulRadio = screen.getByRole('radio', { name: /^Careful/i });
+    await user.click(carefulRadio);
+    await user.click(screen.getByRole('button', { name: 'Save model choice' }));
+    await waitFor(() => {
+      expect(resolveModelSave).not.toBeNull();
+    });
+
+    // User changes mind back to Everyday while Careful save is still in flight
+    await user.click(everydayRadio);
+    expect(everydayRadio).toBeChecked();
+
+    act(() => {
+      resolveModelSave?.(
+        jsonResponse(
+          makeAiSettingsPage({
+            assistant: { default_level: 'careful' },
+            active_model: {
+              provider: 'openai',
+              level: 'careful',
+              level_label: 'Careful',
+              model_id: 'gpt-6.2-astra',
+              display_name: 'GPT-6.2 Astra',
+              is_custom: false,
+              pricing_mode: 'curated',
+              input_usd_per_million: '8.00',
+              output_usd_per_million: '40.00',
+              conservative_hold_usd: null,
+              price_check_date: '2026-12-06',
+              tool_support_confirmed: true,
+            },
+            message: 'Saved default level: Careful (GPT-6.2 Astra).',
+          }),
+        ),
+      );
+    });
+    await waitFor(() => {
+      expect(screen.getByRole('status')).toHaveTextContent(/Saved default level: Careful/i);
+    });
+    expect(everydayRadio).toBeChecked();
+    expect(carefulRadio).not.toBeChecked();
+
+    // Even a subsequent background refetch keeps the unsaved Everyday edit intact
+    act(() => {
+      queryClient.setQueryData(
+        pageKey('/settings/ai'),
+        makeAiSettingsPage({ assistant: { default_level: 'careful' } }),
+      );
+    });
+    await waitFor(() => {
+      expect(everydayRadio).toBeChecked();
+    });
+  });
 });
