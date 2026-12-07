@@ -96,6 +96,8 @@ function makeTurn(overrides: Partial<ProjectChatTurn> & { id: string }): Project
     has_assistant_reply: overrides.has_assistant_reply ?? true,
     tool_calls: overrides.tool_calls ?? [],
     passage_pointers: overrides.passage_pointers ?? [],
+    suggested_selections: overrides.suggested_selections ?? [],
+    citation_drafts: overrides.citation_drafts ?? [],
   };
 }
 
@@ -1435,6 +1437,191 @@ describe('ProjectChatPage', () => {
     await waitFor(() => {
       expect(scrollSpy).toHaveBeenCalledWith(0, 360);
       expect(document.activeElement?.id).toBe(`chat-ptr-${t2a.id}-${ptrA.handle}`);
+    });
+  });
+
+  it('announces pending suggested selections on reply and lets the author confirm or dismiss them in place', async () => {
+    const user = userEvent.setup();
+    const pendingLocal: chatApi.ChatSelectionSuggestion = {
+      id: 'sugg_page_1',
+      chat_id: 'chat_11112222333344445555',
+      turn_id: 'turn_sugg_asst_1',
+      home_kind: 'project',
+      project_id: 'proj_seminar_01',
+      status: 'pending',
+      work_id: 'work_canal',
+      work_title: 'Quiet Canal Notes',
+      unit_id: 'unit_canal',
+      unit_title: 'Chapter One',
+      passage_id: 'pass_canal',
+      pointer_handle: 'pp_111111111111111111111111',
+      ai_permission: 'local_only',
+      pointer_only: true,
+      reason: 'Key watchkeeping quote.',
+      available_locally: true,
+      unavailable_reason: null,
+      preview_text: 'Velvet lanterns drift slowly across the quiet northern canal.',
+      char_count: 60,
+      block_count: 1,
+      locator: { kind: 'page', display: 'p. 14', value: '14' },
+      attribution: 'Mira Vance',
+      warnings: [],
+      read_url: '/read/pass_canal',
+      bookshare_reader_url: null,
+      bookshare_id: null,
+      selection_id: null,
+      receipt_id: null,
+      selection_url: null,
+      citation_url: null,
+      provenance: null,
+      dismiss_reason: null,
+      work_record_entry_id: 'wr_s1',
+      work_record_seq: 4,
+      created_at: '2026-12-07T15:00:00Z',
+      decided_at: null,
+    };
+    const pendingSecond: chatApi.ChatSelectionSuggestion = {
+      ...pendingLocal,
+      id: 'sugg_page_2',
+      pointer_handle: 'pp_222222222222222222222222',
+      work_id: 'work_cedar',
+      work_title: 'Cedar Bridge',
+      ai_permission: 'external_allowed',
+      pointer_only: false,
+      reason: 'Secondary schedule note.',
+      preview_text: 'Cedar bridge archives preserve local ferry schedules.',
+      char_count: 52,
+      attribution: 'Morgan Reed',
+    };
+
+    const confirmedLocal: chatApi.ChatSelectionSuggestion = {
+      ...pendingLocal,
+      status: 'confirmed',
+      decided_at: '2026-12-07T15:02:00Z',
+      selection_id: 'sel_confirmed_01',
+      receipt_id: 'rcpt_confirmed_01',
+      provenance: 'suggested by the assistant, accepted by the author',
+      selection_url: '/selections/sel_confirmed_01',
+      citation_url: '/cite/selection/sel_confirmed_01',
+    };
+    const dismissedSecond: chatApi.ChatSelectionSuggestion = {
+      ...pendingSecond,
+      status: 'dismissed',
+      decided_at: '2026-12-07T15:03:00Z',
+      dismiss_reason: null,
+      work_record_entry_id: 'wr_dis_2',
+      work_record_seq: 6,
+    };
+
+    const tUser = makeTurn({
+      id: 'turn_sugg_user_1',
+      turn_index: 1,
+      role: 'user',
+      content: 'Suggest passages for my essay.',
+      work_record_seq: 2,
+    });
+    const tAsstPending = makeTurn({
+      id: 'turn_sugg_asst_1',
+      turn_index: 2,
+      role: 'assistant',
+      parent_turn_id: tUser.id,
+      content: 'Here are two suggested selections for you to review locally.',
+      work_record_seq: 4,
+      suggested_selections: [pendingLocal, pendingSecond],
+    });
+    const initialChat = makeChatDetail({ turns: [], all_turns: [], turn_count: 0 });
+    const afterReplyChat = makeChatDetail({
+      turns: [tUser, tAsstPending],
+      all_turns: [tUser, tAsstPending],
+      latest_path_turn_ids: [tUser.id, tAsstPending.id],
+      turn_count: 2,
+    });
+    const afterConfirmChat = makeChatDetail({
+      turns: [tUser, { ...tAsstPending, suggested_selections: [confirmedLocal, pendingSecond] }],
+      all_turns: [
+        tUser,
+        { ...tAsstPending, suggested_selections: [confirmedLocal, pendingSecond] },
+      ],
+      latest_path_turn_ids: [tUser.id, tAsstPending.id],
+      turn_count: 2,
+    });
+    const afterDismissChat = makeChatDetail({
+      turns: [tUser, { ...tAsstPending, suggested_selections: [confirmedLocal, dismissedSecond] }],
+      all_turns: [
+        tUser,
+        { ...tAsstPending, suggested_selections: [confirmedLocal, dismissedSecond] },
+      ],
+      latest_path_turn_ids: [tUser.id, tAsstPending.id],
+      turn_count: 2,
+    });
+
+    const ws = makeWorkspace({ active_chat: initialChat, chats: [initialChat] });
+    vi.spyOn(chatApi, 'apiGetProjectChatWorkspace').mockResolvedValue(ws);
+    vi.spyOn(chatApi, 'apiGetProjectChat').mockResolvedValue(initialChat);
+    vi.spyOn(chatApi, 'apiStreamProjectChatMessage').mockImplementation(
+      async (_pid, _cid, _opts, onEvent) => {
+        onEvent({
+          type: 'done',
+          request_id: 'req_sugg_1',
+          chat: afterReplyChat,
+          user_turn: tUser,
+          assistant_turn: tAsstPending,
+          budget: ws.budget,
+        });
+      },
+    );
+    const confirmSpy = vi.spyOn(chatApi, 'apiConfirmProjectChatSuggestion').mockResolvedValue({
+      ok: true,
+      status: 'confirmed',
+      already_decided: false,
+      message: 'Saved Selection as yours (suggested by the assistant, accepted by the author).',
+      suggestion: confirmedLocal,
+      selection: { id: 'sel_confirmed_01' },
+      chat: afterConfirmChat,
+    });
+    const dismissSpy = vi.spyOn(chatApi, 'apiDismissProjectChatSuggestion').mockResolvedValue({
+      ok: true,
+      status: 'dismissed',
+      already_decided: false,
+      message: 'Dismissed suggested selection.',
+      suggestion: dismissedSecond,
+      selection: null,
+      chat: afterDismissChat,
+    });
+
+    renderProjectChat(`/projects/proj_seminar_01/chat/${initialChat.id}`);
+    const composer = await screen.findByLabelText('Message');
+    await user.type(composer, 'Suggest passages for my essay.');
+    await user.click(screen.getByRole('button', { name: 'Send' }));
+
+    await screen.findByText(/Velvet lanterns drift slowly across the quiet northern canal\./i);
+    await waitFor(() => {
+      expect(screen.getByRole('status')).toHaveTextContent(
+        /2 suggested selections awaiting your confirmation/i,
+      );
+    });
+
+    // Confirm first suggestion (Local only preview) with one action!
+    await user.click(screen.getByRole('button', { name: /Confirm selection: Quiet Canal Notes/i }));
+    expect(confirmSpy).toHaveBeenCalledWith('proj_seminar_01', initialChat.id, 'sugg_page_1');
+    const openSelLink = await screen.findByRole('link', {
+      name: /Open saved selection: Quiet Canal Notes/i,
+    });
+    expect(openSelLink).toHaveAttribute('href', '/selections/sel_confirmed_01');
+    await waitFor(() => {
+      expect(screen.getByRole('status')).toHaveTextContent(
+        /suggested by the assistant, accepted by the author/i,
+      );
+    });
+
+    // Dismiss second suggestion!
+    await user.click(
+      screen.getByRole('button', { name: /Dismiss suggested selection: Cedar Bridge/i }),
+    );
+    expect(dismissSpy).toHaveBeenCalledWith('proj_seminar_01', initialChat.id, 'sugg_page_2');
+    await screen.findByText('Dismissed');
+    await waitFor(() => {
+      expect(screen.getByRole('status')).toHaveTextContent(/Dismissed suggested selection/i);
     });
   });
 });

@@ -50,6 +50,7 @@ ENTRY_TYPES: dict[str, str] = {
     'agent_search': 'Agent search',
     'agent_read': 'Agent reading',
     'agent_selection': 'Agent selection',
+    'selection_suggested': 'Selection suggested by assistant',
     'agent_citation': 'Agent citation draft',
     'agent_policy_refusal': 'Agent policy refusal',
     'agent_action': 'Agent action',
@@ -62,6 +63,7 @@ ENTRY_TYPES: dict[str, str] = {
     'work_record_enabled': 'Project work record enabled',
     'work_record_disabled': 'Project work record paused',
     'work_note_dismissed': 'Work note dismissed',
+    'selection_suggestion_dismissed': 'Selection suggestion dismissed',
     'evidence_unlinked': 'Unlinked evidence attachment',
     'redaction': 'Visible export redaction',
     'redaction_removed': 'Visible export redaction removed',
@@ -78,6 +80,7 @@ AUTHOR_ONLY_ENTRY_TYPES: frozenset[str] = frozenset({
     'work_note_confirmed',
     'work_note_edited',
     'work_note_dismissed',
+    'selection_suggestion_dismissed',
     'evidence_attached',
     'evidence_unlinked',
     'reading_marked',
@@ -234,6 +237,7 @@ RECORD_EVENT_ENTRY_TYPES: frozenset[str] = frozenset({
     'work_record_enabled',
     'work_record_disabled',
     'work_note_dismissed',
+    'selection_suggestion_dismissed',
     'evidence_unlinked',
     'redaction',
     'redaction_removed',
@@ -309,6 +313,7 @@ PRE_SUBMISSION_SEVERITY_ORDER: tuple[str, ...] = (
 ASSISTIVE_TECHNOLOGY_DISCLOSURE_SENTENCE = (
     'I used assistive technology to read and write; it did not generate content.'
 )
+SELECTION_SUGGESTED_ACCEPTED_PROVENANCE = 'suggested by the assistant, accepted by the author'
 
 
 class WorkRecordIntegrityError(RuntimeError):
@@ -640,6 +645,32 @@ def validate_entry_semantics(
             raise ValueError("A work_note_dismissed entry must carry attestation 'user_attested'.")
         payload = details if isinstance(details, dict) else {}
         validate_identifier(payload.get('note_id'), 'work note')
+    if strict_author_types and entry_type == 'selection_suggested':
+        if actor.kind != 'agent':
+            raise ValueError('A selection_suggested entry must be attributed to an agent actor.')
+        if category != 'ai_assistance':
+            raise ValueError("A selection_suggested entry must belong to category 'ai_assistance'.")
+        if attestation != 'system_recorded':
+            raise ValueError("A selection_suggested entry must carry attestation 'system_recorded'.")
+        payload = details if isinstance(details, dict) else {}
+        validate_identifier(payload.get('suggestion_id'), 'selection suggestion')
+        validate_identifier(payload.get('work_id'), 'work')
+        validate_identifier(payload.get('unit_id'), 'reading unit')
+        _assert_no_forbidden_outgoing_text_keys(payload, 'Selection suggestion work-record entry')
+    if strict_author_types and entry_type == 'selection_suggestion_dismissed':
+        if actor.kind != 'user':
+            raise ValueError('Dismissing a suggested selection requires a user actor, not an agent.')
+        if category != 'record_event':
+            raise ValueError(
+                "A selection_suggestion_dismissed entry must belong to category 'record_event'."
+            )
+        if attestation != 'user_attested':
+            raise ValueError(
+                "A selection_suggestion_dismissed entry must carry attestation 'user_attested'."
+            )
+        payload = details if isinstance(details, dict) else {}
+        validate_identifier(payload.get('suggestion_id'), 'selection suggestion')
+        _assert_no_forbidden_outgoing_text_keys(payload, 'Selection suggestion dismissal entry')
     if strict_author_types and entry_type == 'evidence_attached':
         if actor.kind != 'user':
             raise ValueError('Attaching evidence requires a user actor, not an agent.')

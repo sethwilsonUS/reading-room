@@ -16201,6 +16201,654 @@
         }
       }
     },
+    "/api/chat/{chat_id}/suggestions/{suggestion_id}/confirm": {
+      "post": {
+        "summary": "Api Chat Suggestion Confirm",
+        "description": "Confirm one assistant-suggested selection in a private chat as the author's Selection.",
+        "operationId": "api_chat_suggestion_confirm_api_chat__chat_id__suggestions__suggestion_id__confirm_post",
+        "parameters": [
+          {
+            "name": "chat_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Chat Id"
+            }
+          },
+          {
+            "name": "suggestion_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Suggestion Id"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-CSRF-Token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PrivateChatSuggestionDecisionResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid private chat request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "CSRF or origin check failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Private chat not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Chat conflict, assistant disabled, budget paused, or permission check failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Unsupported request content type",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Private chat storage error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "request_id": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Request Id"
+                  }
+                },
+                "title": "ChatSuggestionConfirmRequest",
+                "type": "object"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/chat/{chat_id}/suggestions/{suggestion_id}/dismiss": {
+      "post": {
+        "summary": "Api Chat Suggestion Dismiss",
+        "description": "Dismiss one assistant-suggested selection in a private chat without creating a Selection.",
+        "operationId": "api_chat_suggestion_dismiss_api_chat__chat_id__suggestions__suggestion_id__dismiss_post",
+        "parameters": [
+          {
+            "name": "chat_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Chat Id"
+            }
+          },
+          {
+            "name": "suggestion_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Suggestion Id"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-CSRF-Token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PrivateChatSuggestionDecisionResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid private chat request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "CSRF or origin check failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Private chat not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Chat conflict, assistant disabled, budget paused, or permission check failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Unsupported request content type",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Private chat storage error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "reason": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Reason"
+                  },
+                  "request_id": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Request Id"
+                  }
+                },
+                "title": "ChatSuggestionDismissRequest",
+                "type": "object"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/projects/{project_id}/chats/{chat_id}/suggestions/{suggestion_id}/confirm": {
+      "post": {
+        "summary": "Api Project Chat Suggestion Confirm",
+        "description": "Confirm one assistant-suggested selection in a project chat as the author's Selection.",
+        "operationId": "api_project_chat_suggestion_confirm_api_projects__project_id__chats__chat_id__suggestions__suggestion_id__confirm_post",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "chat_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Chat Id"
+            }
+          },
+          {
+            "name": "suggestion_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Suggestion Id"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-CSRF-Token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectChatSuggestionDecisionResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid project chat request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "CSRF or origin check failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Project or project chat not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Project chat conflict, archived project, policy restriction, assistant disabled, budget paused, or work-record check failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Unsupported request content type",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Project chat storage error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "request_id": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Request Id"
+                  }
+                },
+                "title": "ChatSuggestionConfirmRequest",
+                "type": "object"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/projects/{project_id}/chats/{chat_id}/suggestions/{suggestion_id}/dismiss": {
+      "post": {
+        "summary": "Api Project Chat Suggestion Dismiss",
+        "description": "Dismiss one assistant-suggested selection in a project chat (recorded in project work record).",
+        "operationId": "api_project_chat_suggestion_dismiss_api_projects__project_id__chats__chat_id__suggestions__suggestion_id__dismiss_post",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "chat_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Chat Id"
+            }
+          },
+          {
+            "name": "suggestion_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Suggestion Id"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-CSRF-Token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectChatSuggestionDecisionResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid project chat request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "CSRF or origin check failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Project or project chat not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Project chat conflict, archived project, policy restriction, assistant disabled, budget paused, or work-record check failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Unsupported request content type",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Project chat storage error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "reason": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Reason"
+                  },
+                  "request_id": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Request Id"
+                  }
+                },
+                "title": "ChatSuggestionDismissRequest",
+                "type": "object"
+              }
+            }
+          }
+        }
+      }
+    },
     "/projects/{project_id}/finish/verifier": {
       "get": {
         "summary": "Download Finish Verifier",
@@ -70633,6 +71281,220 @@
         ],
         "title": "ChatCancelResponse"
       },
+      "ChatCitationDraft": {
+        "additionalProperties": {
+          "$ref": "#/components/schemas/JsonValue"
+        },
+        "properties": {
+          "citation_id": {
+            "default": "",
+            "title": "Citation Id",
+            "type": "string"
+          },
+          "style": {
+            "default": "chicago-18-notes-bibliography",
+            "title": "Style",
+            "type": "string"
+          },
+          "style_name": {
+            "default": "Chicago 18th edition (Notes and Bibliography)",
+            "title": "Style Name",
+            "type": "string"
+          },
+          "target_scope": {
+            "default": "passage",
+            "title": "Target Scope",
+            "type": "string"
+          },
+          "target_id": {
+            "default": "",
+            "title": "Target Id",
+            "type": "string"
+          },
+          "segment_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Segment Id"
+          },
+          "work_id": {
+            "default": "",
+            "title": "Work Id",
+            "type": "string"
+          },
+          "work_title": {
+            "default": "",
+            "title": "Work Title",
+            "type": "string"
+          },
+          "pointer_handle": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Pointer Handle"
+          },
+          "pointer_only": {
+            "default": false,
+            "title": "Pointer Only",
+            "type": "boolean"
+          },
+          "full_note": {
+            "default": "",
+            "title": "Full Note",
+            "type": "string"
+          },
+          "short_note": {
+            "default": "",
+            "title": "Short Note",
+            "type": "string"
+          },
+          "bibliography": {
+            "default": "",
+            "title": "Bibliography",
+            "type": "string"
+          },
+          "ready": {
+            "default": false,
+            "title": "Ready",
+            "type": "boolean"
+          },
+          "needs_review": {
+            "default": true,
+            "title": "Needs Review",
+            "type": "boolean"
+          },
+          "missing_fields": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Missing Fields",
+            "type": "array"
+          },
+          "review_fields": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Review Fields",
+            "type": "array"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Warnings",
+            "type": "array"
+          },
+          "locator": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChatPassagePointerLocator"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "local_citation_url": {
+            "default": "",
+            "title": "Local Citation Url",
+            "type": "string"
+          },
+          "components": {
+            "items": {
+              "$ref": "#/components/schemas/ChatCitationDraftComponent"
+            },
+            "title": "Components",
+            "type": "array"
+          }
+        },
+        "title": "ChatCitationDraft",
+        "type": "object"
+      },
+      "ChatCitationDraftComponent": {
+        "additionalProperties": {
+          "$ref": "#/components/schemas/JsonValue"
+        },
+        "properties": {
+          "citation_id": {
+            "default": "",
+            "title": "Citation Id",
+            "type": "string"
+          },
+          "segment_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Segment Id"
+          },
+          "full_note": {
+            "default": "",
+            "title": "Full Note",
+            "type": "string"
+          },
+          "short_note": {
+            "default": "",
+            "title": "Short Note",
+            "type": "string"
+          },
+          "bibliography": {
+            "default": "",
+            "title": "Bibliography",
+            "type": "string"
+          },
+          "ready": {
+            "default": false,
+            "title": "Ready",
+            "type": "boolean"
+          },
+          "needs_review": {
+            "default": true,
+            "title": "Needs Review",
+            "type": "boolean"
+          },
+          "missing_fields": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Missing Fields",
+            "type": "array"
+          },
+          "review_fields": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Review Fields",
+            "type": "array"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Warnings",
+            "type": "array"
+          }
+        },
+        "title": "ChatCitationDraftComponent",
+        "type": "object"
+      },
       "ChatDeleteResponse": {
         "properties": {
           "ok": {
@@ -70923,6 +71785,30 @@
             "default": null,
             "title": "Unit Id"
           },
+          "selection_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Selection Id"
+          },
+          "section_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Section Id"
+          },
           "title": {
             "default": "",
             "title": "Title",
@@ -71200,6 +72086,20 @@
             "title": "Passage Pointers",
             "type": "array"
           },
+          "suggested_selections": {
+            "items": {
+              "$ref": "#/components/schemas/ChatSelectionSuggestion"
+            },
+            "title": "Suggested Selections",
+            "type": "array"
+          },
+          "citation_drafts": {
+            "items": {
+              "$ref": "#/components/schemas/ChatCitationDraft"
+            },
+            "title": "Citation Drafts",
+            "type": "array"
+          },
           "created_at": {
             "title": "Created At",
             "type": "string"
@@ -71225,6 +72125,326 @@
           "updated_at"
         ],
         "title": "ChatPendingContinuation",
+        "type": "object"
+      },
+      "ChatSelectionSuggestion": {
+        "additionalProperties": {
+          "$ref": "#/components/schemas/JsonValue"
+        },
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "chat_id": {
+            "title": "Chat Id",
+            "type": "string"
+          },
+          "turn_id": {
+            "default": "",
+            "title": "Turn Id",
+            "type": "string"
+          },
+          "home_kind": {
+            "default": "private",
+            "enum": [
+              "private",
+              "project"
+            ],
+            "title": "Home Kind",
+            "type": "string"
+          },
+          "project_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Project Id"
+          },
+          "status": {
+            "default": "pending",
+            "enum": [
+              "pending",
+              "confirmed",
+              "dismissed"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "work_id": {
+            "default": "",
+            "title": "Work Id",
+            "type": "string"
+          },
+          "work_title": {
+            "default": "",
+            "title": "Work Title",
+            "type": "string"
+          },
+          "unit_id": {
+            "default": "",
+            "title": "Unit Id",
+            "type": "string"
+          },
+          "unit_title": {
+            "default": "",
+            "title": "Unit Title",
+            "type": "string"
+          },
+          "passage_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Passage Id"
+          },
+          "pointer_handle": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Pointer Handle"
+          },
+          "ai_permission": {
+            "default": "local_only",
+            "title": "Ai Permission",
+            "type": "string"
+          },
+          "pointer_only": {
+            "default": true,
+            "title": "Pointer Only",
+            "type": "boolean"
+          },
+          "reason": {
+            "default": "",
+            "title": "Reason",
+            "type": "string"
+          },
+          "available_locally": {
+            "default": false,
+            "title": "Available Locally",
+            "type": "boolean"
+          },
+          "unavailable_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Unavailable Reason"
+          },
+          "preview_text": {
+            "default": "",
+            "title": "Preview Text",
+            "type": "string"
+          },
+          "char_count": {
+            "default": 0,
+            "title": "Char Count",
+            "type": "integer"
+          },
+          "block_count": {
+            "default": 0,
+            "title": "Block Count",
+            "type": "integer"
+          },
+          "locator": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChatPassagePointerLocator"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "attribution": {
+            "default": "",
+            "title": "Attribution",
+            "type": "string"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Warnings",
+            "type": "array"
+          },
+          "read_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Read Url"
+          },
+          "bookshare_reader_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Bookshare Reader Url"
+          },
+          "bookshare_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Bookshare Id"
+          },
+          "selection_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Selection Id"
+          },
+          "receipt_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Receipt Id"
+          },
+          "selection_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Selection Url"
+          },
+          "citation_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Citation Url"
+          },
+          "provenance": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Provenance"
+          },
+          "dismiss_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Dismiss Reason"
+          },
+          "work_record_entry_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Work Record Entry Id"
+          },
+          "work_record_seq": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Work Record Seq"
+          },
+          "created_at": {
+            "default": "",
+            "title": "Created At",
+            "type": "string"
+          },
+          "decided_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Decided At"
+          }
+        },
+        "required": [
+          "id",
+          "chat_id"
+        ],
+        "title": "ChatSelectionSuggestion",
         "type": "object"
       },
       "ChatSendResponse": {
@@ -74326,6 +75546,63 @@
         "title": "PrivateChatDetail",
         "type": "object"
       },
+      "PrivateChatSuggestionDecisionResponse": {
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "title": "Ok",
+            "default": true
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "confirmed",
+              "dismissed"
+            ],
+            "title": "Status"
+          },
+          "already_decided": {
+            "type": "boolean",
+            "title": "Already Decided",
+            "default": false
+          },
+          "suggestion": {
+            "$ref": "#/components/schemas/ChatSelectionSuggestion"
+          },
+          "selection": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "$ref": "#/components/schemas/JsonValue"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Selection"
+          },
+          "chat": {
+            "$ref": "#/components/schemas/PrivateChatDetail"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message",
+            "default": ""
+          }
+        },
+        "additionalProperties": {
+          "$ref": "#/components/schemas/JsonValue"
+        },
+        "type": "object",
+        "required": [
+          "status",
+          "suggestion",
+          "chat"
+        ],
+        "title": "PrivateChatSuggestionDecisionResponse"
+      },
       "PrivateChatSummary": {
         "additionalProperties": {
           "$ref": "#/components/schemas/JsonValue"
@@ -74563,6 +75840,20 @@
               "$ref": "#/components/schemas/ChatPassagePointer"
             },
             "title": "Passage Pointers",
+            "type": "array"
+          },
+          "suggested_selections": {
+            "items": {
+              "$ref": "#/components/schemas/ChatSelectionSuggestion"
+            },
+            "title": "Suggested Selections",
+            "type": "array"
+          },
+          "citation_drafts": {
+            "items": {
+              "$ref": "#/components/schemas/ChatCitationDraft"
+            },
+            "title": "Citation Drafts",
             "type": "array"
           },
           "created_at": {
@@ -75404,6 +76695,63 @@
         ],
         "title": "ProjectChatSendResponse"
       },
+      "ProjectChatSuggestionDecisionResponse": {
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "title": "Ok",
+            "default": true
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "confirmed",
+              "dismissed"
+            ],
+            "title": "Status"
+          },
+          "already_decided": {
+            "type": "boolean",
+            "title": "Already Decided",
+            "default": false
+          },
+          "suggestion": {
+            "$ref": "#/components/schemas/ChatSelectionSuggestion"
+          },
+          "selection": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "$ref": "#/components/schemas/JsonValue"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Selection"
+          },
+          "chat": {
+            "$ref": "#/components/schemas/ProjectChatDetail"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message",
+            "default": ""
+          }
+        },
+        "additionalProperties": {
+          "$ref": "#/components/schemas/JsonValue"
+        },
+        "type": "object",
+        "required": [
+          "status",
+          "suggestion",
+          "chat"
+        ],
+        "title": "ProjectChatSuggestionDecisionResponse"
+      },
       "ProjectChatSummary": {
         "additionalProperties": {
           "$ref": "#/components/schemas/JsonValue"
@@ -75760,6 +77108,20 @@
               "$ref": "#/components/schemas/ChatPassagePointer"
             },
             "title": "Passage Pointers",
+            "type": "array"
+          },
+          "suggested_selections": {
+            "items": {
+              "$ref": "#/components/schemas/ChatSelectionSuggestion"
+            },
+            "title": "Suggested Selections",
+            "type": "array"
+          },
+          "citation_drafts": {
+            "items": {
+              "$ref": "#/components/schemas/ChatCitationDraft"
+            },
+            "title": "Citation Drafts",
             "type": "array"
           },
           "created_at": {

@@ -1,7 +1,8 @@
 """Library research tool definitions, pointer-mode execution, work-record logging, and step-cap loop.
 
-Exposes the four read-only library research tools to the in-app AI assistant across
-OpenAI, Anthropic Claude, and Google Gemini behind one shared provider interface:
+Exposes the library research, suggested-selection, citation-drafting, and project-context
+tools to the in-app AI assistant across OpenAI, Anthropic Claude, and Google Gemini behind
+one shared provider interface:
 - ``search_library`` (wholly local exact search by default; semantic only when ADR 0007
   authorized and not forbidden by Project or Course AI policy)
 - ``read_passage`` (passage or reading-unit read by ``passage_id``, ``unit_id``, or
@@ -9,16 +10,27 @@ OpenAI, Anthropic Claude, and Google Gemini behind one shared provider interface
 - ``get_book_contents`` (book outline lookup by ``work_id`` or opaque ``handle``)
 - ``lookup_scripture_passage`` (Scripture passage index preserving explicit vs. inferred
   reference provenance)
+- ``suggest_selection`` (queues a confirmation card for the author to preview locally and
+  confirm or dismiss; never creates a Selection directly)
+- ``draft_citation`` (drafts Chicago 18 notes via the existing citation drafter, respecting
+  ``forbid_citation_drafting``, carrying verification warnings, and never including personal
+  Bookshare reader links)
+- ``list_project_selections`` (Project chats only; pointer-only with zero wording for Local
+  only sources or ``require_local_only``)
+- ``list_project_work_notes`` (Project chats only; confirmed Work notes only, checked
+  through local outgoing-text checks before leaving this computer)
 
-Invariants (ADRs 0007, 0017, 0018, 0019):
+Invariants (ADRs 0007, 0017, 0018, 0019, 0021):
 - Every tool executes exclusively through ``AgentCheckpoint`` in explicit
   ``dispatch_mode='in_app_pointer'`` so **Local only** sources emit zero wording (only
   Passage pointers) and **External AI allowed** sources stay within in-app size limits.
 - Code-enforced tool rules (``forbid_all_ai``, ``forbid_search``, ``forbid_semantic_search``,
-  ``forbid_reading``, ``forbid_contents``, ``require_local_only``) are hard-enforced and
-  recorded as ``agent_policy_refusal`` entries in project work records (when enabled).
-- Successful tool calls in recorded project chats append attributed ``agent_search`` /
-  ``agent_read`` work-record entries (including wording-free Passage pointers supplied).
+  ``forbid_reading``, ``forbid_contents``, ``forbid_citation_drafting``, ``require_local_only``)
+  are hard-enforced and recorded as ``agent_policy_refusal`` entries in project work records
+  (when enabled).
+- Successful tool calls in recorded project chats append attributed work-record entries
+  (``agent_search``, ``agent_read``, ``agent_citation``, ``selection_suggested``) without
+  storing restricted source wording.
 - Every question enforces ``ToolStepCap`` and returns a resumable ``ask_to_continue``
   pause when the step limit is reached; each provider round reserves conservatively and
   settles honestly against ``AssistantBudget``.
@@ -32,6 +44,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import secrets
 import threading
 from typing import Any, Literal
 
@@ -54,7 +67,7 @@ from ..passage_pointers import (
     resolve_passage_pointers_batch,
     validate_pointer_handle,
 )
-from ..storage import now
+from ..storage import now, stable
 from ..work_record.models import (
     MAX_DETAILS_BYTES,
     MAX_SUMMARY,
@@ -99,18 +112,37 @@ MAX_RECORDED_TOOL_CALLS_PER_TURN = 100
 MAX_LOGGED_PASSAGE_IDS = 100
 
 _HANDLE_IN_TEXT_RE = re.compile(r'\bpp_[0-9a-f]{24}\b')
+_PLACEHOLDER_NUM_RE = re.compile(r'\[Quotation (\d+), kept on this computer\]')
+_BOOKSHARE_URL_IN_TEXT_RE = re.compile(r'https?://[^\s<>"\')]*bookshare\.org[^\s<>"\')]*', re.IGNORECASE)
 
 TOOL_SEARCH_LIBRARY = 'search_library'
 TOOL_READ_PASSAGE = 'read_passage'
 TOOL_GET_BOOK_CONTENTS = 'get_book_contents'
 TOOL_LOOKUP_SCRIPTURE_PASSAGE = 'lookup_scripture_passage'
+TOOL_SUGGEST_SELECTION = 'suggest_selection'
+TOOL_DRAFT_CITATION = 'draft_citation'
+TOOL_LIST_PROJECT_SELECTIONS = 'list_project_selections'
+TOOL_LIST_PROJECT_WORK_NOTES = 'list_project_work_notes'
+
+MAX_SUGGESTED_SELECTIONS_PER_TURN = 20
+MAX_CITATION_DRAFTS_PER_TURN = 20
+_SUGGESTION_ID_RE = re.compile(r'^sugs_[0-9a-f]{20}$')
 
 RESEARCH_TOOL_NAMES: frozenset[str] = frozenset({
     TOOL_SEARCH_LIBRARY,
     TOOL_READ_PASSAGE,
     TOOL_GET_BOOK_CONTENTS,
     TOOL_LOOKUP_SCRIPTURE_PASSAGE,
+    TOOL_SUGGEST_SELECTION,
+    TOOL_DRAFT_CITATION,
 })
+
+PROJECT_CONTEXT_TOOL_NAMES: frozenset[str] = frozenset({
+    TOOL_LIST_PROJECT_SELECTIONS,
+    TOOL_LIST_PROJECT_WORK_NOTES,
+})
+
+ALL_CHAT_TOOL_NAMES: frozenset[str] = RESEARCH_TOOL_NAMES | PROJECT_CONTEXT_TOOL_NAMES
 
 LIBRARY_RESEARCH_TOOL_DEFINITIONS: tuple[ToolDefinition, ...] = (
     ToolDefinition(
@@ -300,6 +332,141 @@ LIBRARY_RESEARCH_TOOL_DEFINITIONS: tuple[ToolDefinition, ...] = (
             'additionalProperties': False,
         },
     ),
+    ToolDefinition(
+        name=TOOL_SUGGEST_SELECTION,
+        description=(
+            'Propose a library passage or reading unit for the author to save as a Selection. '
+            'Never creates a selection directly: queues a confirmation card so the author can '
+            'preview the exact wording locally (even for Local only sources) and confirm or '
+            'dismiss with one action. Confirmed selections are recorded as the author’s with '
+            'provenance “suggested by the assistant, accepted by the author”.'
+        ),
+        parameters={
+            'type': 'object',
+            'properties': {
+                'handle': {
+                    'type': 'string',
+                    'description': 'Opaque Passage pointer handle (pp_<24hex>) from an earlier tool result.',
+                },
+                'passage_id': {
+                    'type': 'string',
+                    'description': 'Indexed passage identifier from search_library or lookup_scripture_passage.',
+                },
+                'unit_id': {
+                    'type': 'string',
+                    'description': 'Reading unit identifier from get_book_contents or read_passage.',
+                },
+                'block_ids': {
+                    'type': 'array',
+                    'items': {'type': 'string'},
+                    'description': 'Optional contiguous subset of block identifiers within the reading unit.',
+                },
+                'reason': {
+                    'type': 'string',
+                    'description': 'Brief plain-language explanation of why this passage is worth selecting (max 600 chars).',
+                },
+            },
+            'additionalProperties': False,
+        },
+    ),
+    ToolDefinition(
+        name=TOOL_DRAFT_CITATION,
+        description=(
+            'Draft a Chicago 18 notes-and-bibliography citation using the Reading Room’s citation '
+            'drafter, carrying all verification warnings and missing/review fields. Respects '
+            'forbid_citation_drafting in project chats, keeps Local only sources wording-free, '
+            'and never includes personal Bookshare reader links.'
+        ),
+        parameters={
+            'type': 'object',
+            'properties': {
+                'handle': {
+                    'type': 'string',
+                    'description': 'Opaque Passage pointer handle (pp_<24hex>) referencing a passage, reading unit, selection, or section.',
+                },
+                'passage_id': {
+                    'type': 'string',
+                    'description': 'Indexed passage identifier to cite.',
+                },
+                'unit_id': {
+                    'type': 'string',
+                    'description': 'Reading unit identifier to cite.',
+                },
+                'selection_id': {
+                    'type': 'string',
+                    'description': 'Saved Selection identifier to cite.',
+                },
+                'locator': {
+                    'type': 'string',
+                    'description': 'Optional candidate locator note (treated as unverified unless verified in library metadata).',
+                },
+                'segment_id': {
+                    'type': 'string',
+                    'description': 'Optional component segment identifier for multi-component passages.',
+                },
+            },
+            'additionalProperties': False,
+        },
+    ),
+)
+
+PROJECT_CONTEXT_TOOL_DEFINITIONS: tuple[ToolDefinition, ...] = (
+    ToolDefinition(
+        name=TOOL_LIST_PROJECT_SELECTIONS,
+        description=(
+            'List the current project’s saved Selections and their quotation receipts. '
+            'Selections from Local only sources (or when project policy requires local-only '
+            'handling) return strictly as Passage pointers with zero source wording; selections '
+            'from External AI allowed sources return bounded quotation text.'
+        ),
+        parameters={
+            'type': 'object',
+            'properties': {
+                'limit': {
+                    'type': 'integer',
+                    'description': 'Maximum saved selections to return (1 to 50; default 20).',
+                    'minimum': 1,
+                    'maximum': 50,
+                },
+                'selection_id': {
+                    'type': 'string',
+                    'description': 'Optional specific selection_id linked to this project.',
+                },
+            },
+            'additionalProperties': False,
+        },
+    ),
+    ToolDefinition(
+        name=TOOL_LIST_PROJECT_WORK_NOTES,
+        description=(
+            'List the current project’s author-confirmed Work notes. Never returns pending '
+            'agent-dictated notes or dismissed notes. Every note passes through the local '
+            'outgoing-text check so matched Local only quotations are withheld as placeholders '
+            'before leaving this computer.'
+        ),
+        parameters={
+            'type': 'object',
+            'properties': {
+                'limit': {
+                    'type': 'integer',
+                    'description': 'Maximum confirmed Work notes to return (1 to 50; default 20).',
+                    'minimum': 1,
+                    'maximum': 50,
+                },
+                'category': {
+                    'type': 'string',
+                    'enum': ['reading', 'drafting', 'research', 'discussion'],
+                    'description': 'Optional Work note category filter.',
+                },
+            },
+            'additionalProperties': False,
+        },
+    ),
+)
+
+PROJECT_CHAT_TOOL_DEFINITIONS: tuple[ToolDefinition, ...] = (
+    *LIBRARY_RESEARCH_TOOL_DEFINITIONS,
+    *PROJECT_CONTEXT_TOOL_DEFINITIONS,
 )
 
 
@@ -476,6 +643,44 @@ def tool_step_status_line(
         if title:
             return f'Reading passage in “{title}”…'
         return 'Reading passage from your library…'
+    if tool_name == TOOL_SUGGEST_SELECTION:
+        wid = None
+        if isinstance(args.get('handle'), str) and POINTER_HANDLE_RE.fullmatch(args['handle'].strip()):
+            try:
+                target = lookup_pointer_target(
+                    lib,
+                    args['handle'].strip(),
+                    registry=checkpoint.pointer_registry() if checkpoint is not None else None,
+                )
+                if isinstance(target, Mapping) and isinstance(target.get('work_id'), str):
+                    wid = target['work_id']
+            except Exception:
+                wid = None
+        title = _extract_work_title_safely(lib, wid)
+        if title:
+            return f'Preparing suggested selection in “{title}”…'
+        return 'Preparing suggested selection…'
+    if tool_name == TOOL_DRAFT_CITATION:
+        wid = None
+        if isinstance(args.get('handle'), str) and POINTER_HANDLE_RE.fullmatch(args['handle'].strip()):
+            try:
+                target = lookup_pointer_target(
+                    lib,
+                    args['handle'].strip(),
+                    registry=checkpoint.pointer_registry() if checkpoint is not None else None,
+                )
+                if isinstance(target, Mapping) and isinstance(target.get('work_id'), str):
+                    wid = target['work_id']
+            except Exception:
+                wid = None
+        title = _extract_work_title_safely(lib, wid)
+        if title:
+            return f'Drafting Chicago 18 citation for “{title}”…'
+        return 'Drafting Chicago 18 citation…'
+    if tool_name == TOOL_LIST_PROJECT_SELECTIONS:
+        return 'Checking this project’s saved selections…'
+    if tool_name == TOOL_LIST_PROJECT_WORK_NOTES:
+        return 'Checking this project’s confirmed work notes…'
     return f'Running library tool “{_clip_line(tool_name, 48)}”…'
 
 
@@ -735,7 +940,290 @@ def _extract_pointers_from_tool_result(
                         tool_name=tool_name,
                     )
                 )
+    elif tool_name == TOOL_SUGGEST_SELECTION:
+        raw_ptr = payload.get('passage_pointer')
+        wid = str(payload.get('work_id') or '')
+        if isinstance(raw_ptr, Mapping):
+            _add(
+                _compact_pointer_record(
+                    raw_ptr,
+                    work_id=wid,
+                    match_kind='suggested_selection',
+                    glossary_label='Suggested selection',
+                    tool_name=tool_name,
+                )
+            )
+    elif tool_name == TOOL_DRAFT_CITATION:
+        raw_ptr = payload.get('passage_pointer')
+        si = payload.get('source_identity') if isinstance(payload.get('source_identity'), Mapping) else {}
+        wid = str(si.get('work_id') or payload.get('work_id') or '')
+        if isinstance(raw_ptr, Mapping):
+            _add(
+                _compact_pointer_record(
+                    raw_ptr,
+                    work_id=wid,
+                    match_kind='citation_draft',
+                    glossary_label='Citation draft',
+                    tool_name=tool_name,
+                )
+            )
+    elif tool_name == TOOL_LIST_PROJECT_SELECTIONS:
+        for sel in payload.get('selections') or []:
+            if not isinstance(sel, Mapping):
+                continue
+            raw_ptr = sel.get('passage_pointer')
+            wid = str(sel.get('work_id') or '')
+            if isinstance(raw_ptr, Mapping):
+                _add(
+                    _compact_pointer_record(
+                        raw_ptr,
+                        work_id=wid,
+                        match_kind='project_selection',
+                        glossary_label='Project selection',
+                        tool_name=tool_name,
+                    )
+                )
     return pointers
+
+
+def _strip_bookshare_urls_from_citation(
+    payload: Mapping[str, Any],
+    *,
+    strip_local_links: bool = False,
+) -> dict[str, Any]:
+    """Return a deep copy of a citation payload with zero personal Bookshare URLs."""
+    from ..intake_registration import is_bookshare_url
+
+    cleaned = copy.deepcopy(dict(payload))
+
+    def _scrub_str(text: Any) -> tuple[str, bool]:
+        if not isinstance(text, str):
+            return '', False
+        if not _BOOKSHARE_URL_IN_TEXT_RE.search(text):
+            return text, False
+        scrubbed = _BOOKSHARE_URL_IN_TEXT_RE.sub('', text)
+        scrubbed = re.sub(r'[ \t]{2,}', ' ', scrubbed).strip()
+        return scrubbed, True
+
+    def _clean_container(obj: dict[str, Any]) -> None:
+        stripped_any = False
+        links = obj.get('links')
+        if isinstance(links, dict):
+            new_links: dict[str, Any] = {}
+            for k, v in links.items():
+                if strip_local_links and k in ('local_passage', 'local_citation', 'source_files'):
+                    continue
+                if isinstance(v, str):
+                    if is_bookshare_url(v):
+                        stripped_any = True
+                        continue
+                    new_links[k] = v
+                elif isinstance(v, list):
+                    kept = [item for item in v if not (isinstance(item, str) and is_bookshare_url(item))]
+                    if len(kept) != len(v):
+                        stripped_any = True
+                    new_links[k] = kept
+                else:
+                    new_links[k] = v
+            obj['links'] = new_links
+
+        meta = obj.get('metadata')
+        if isinstance(meta, dict):
+            for mk in ('canonical_url', 'source_url', 'url', 'reader_url', 'bookshare_reader_url'):
+                mv = meta.get(mk)
+                if isinstance(mv, str) and is_bookshare_url(mv):
+                    meta[mk] = ''
+                    stripped_any = True
+
+        for key in ('full_note', 'short_note', 'bibliography'):
+            if isinstance(obj.get(key), str):
+                new_val, changed = _scrub_str(obj[key])
+                if changed:
+                    obj[key] = new_val
+                    stripped_any = True
+        for fmt_key in ('html', 'markdown'):
+            fmt_obj = obj.get(fmt_key)
+            if isinstance(fmt_obj, dict):
+                for key in ('full_note', 'short_note', 'bibliography'):
+                    if isinstance(fmt_obj.get(key), str):
+                        new_val, changed = _scrub_str(fmt_obj[key])
+                        if changed:
+                            fmt_obj[key] = new_val
+                            stripped_any = True
+
+        if stripped_any:
+            warnings = list(obj.get('warnings') or [])
+            notice = 'Personal Bookshare reader links are never included in citation drafts.'
+            if notice not in warnings:
+                warnings.append(notice)
+            obj['warnings'] = warnings
+
+        comps = obj.get('component_citations')
+        if isinstance(comps, list):
+            for comp in comps:
+                if isinstance(comp, dict):
+                    _clean_container(comp)
+
+    _clean_container(cleaned)
+    return cleaned
+
+
+def _local_citation_route_url(target_scope: str, target_id: str, segment_id: str | None = None) -> str:
+    from urllib.parse import quote
+
+    enc_id = quote(target_id, safe='')
+    if target_scope == 'unit':
+        base = f'/cite/unit/{enc_id}'
+    elif target_scope == 'selection':
+        base = f'/cite/selection/{enc_id}'
+    else:
+        base = f'/cite/{enc_id}'
+    if segment_id:
+        return f'{base}?segment={quote(segment_id, safe="")}'
+    return base
+
+
+def _extract_citation_draft_record(
+    payload: Mapping[str, Any],
+    *,
+    target_scope: str,
+    target_id: str,
+    segment_id: str | None = None,
+) -> dict[str, Any]:
+    """Build a compact, Bookshare-link-free Chicago 18 citation draft card for chat persistence/UI."""
+    ptr = payload.get('passage_pointer') if isinstance(payload.get('passage_pointer'), Mapping) else {}
+    ptr_src = ptr.get('source') if isinstance(ptr.get('source'), Mapping) else {}
+    si = payload.get('source_identity') if isinstance(payload.get('source_identity'), Mapping) else {}
+    meta = payload.get('metadata') if isinstance(payload.get('metadata'), Mapping) else {}
+    loc = _compact_locator(payload.get('locator') or ptr.get('locator'))
+    wire_locator = (
+        {
+            'kind': str(loc.get('rung') or ''),
+            'value': str(loc.get('value') or ''),
+            'display': str(loc.get('display') or ''),
+        }
+        if loc.get('rung') and loc.get('rung') != 'unavailable'
+        else None
+    )
+    work_id = _clip_line(si.get('work_id') or ptr_src.get('work_id') or payload.get('work_id') or '', 160)
+    work_title = _clip_line(
+        ptr_src.get('title') or meta.get('title') or payload.get('work_title') or 'Untitled source',
+        200,
+    )
+    handle = str(ptr.get('handle') or payload.get('handle') or '')
+    if POINTER_HANDLE_RE.fullmatch(handle) is None:
+        handle = ''
+
+    components_out: list[dict[str, Any]] = []
+    for comp in payload.get('component_citations') or []:
+        if not isinstance(comp, Mapping):
+            continue
+        components_out.append({
+            'citation_id': _clip_line(comp.get('citation_id') or '', 80),
+            'segment_id': _clip_line(comp.get('segment_id') or '', 160) or None,
+            'full_note': str(comp.get('full_note') or ''),
+            'short_note': str(comp.get('short_note') or ''),
+            'bibliography': str(comp.get('bibliography') or ''),
+            'ready': bool(comp.get('ready', False)),
+            'needs_review': bool(comp.get('needs_review', True)),
+            'missing_fields': [
+                _clip_line(f, 80) for f in (comp.get('missing_fields') or []) if isinstance(f, str) and f.strip()
+            ][:20],
+            'review_fields': [
+                _clip_line(f, 80) for f in (comp.get('review_fields') or []) if isinstance(f, str) and f.strip()
+            ][:20],
+            'warnings': [
+                _clip_line(w, 400) for w in (comp.get('warnings') or []) if isinstance(w, str) and w.strip()
+            ][:20],
+        })
+
+    return {
+        'citation_id': _clip_line(payload.get('citation_id') or stable('cdraft', target_scope, target_id), 80),
+        'style': _clip_line(payload.get('style') or 'chicago-18-notes-bibliography', 64),
+        'style_name': _clip_line(
+            payload.get('style_name') or 'Chicago 18th edition (Notes and Bibliography)',
+            120,
+        ),
+        'target_scope': target_scope,
+        'target_id': target_id,
+        'segment_id': segment_id,
+        'work_id': work_id,
+        'work_title': work_title,
+        'pointer_handle': handle or None,
+        'pointer_only': bool(payload.get('pointer_only', False)),
+        'full_note': str(payload.get('full_note') or ''),
+        'short_note': str(payload.get('short_note') or ''),
+        'bibliography': str(payload.get('bibliography') or ''),
+        'ready': bool(payload.get('ready', False)),
+        'needs_review': bool(payload.get('needs_review', True)),
+        'missing_fields': [
+            _clip_line(f, 80) for f in (payload.get('missing_fields') or []) if isinstance(f, str) and f.strip()
+        ][:30],
+        'review_fields': [
+            _clip_line(f, 80) for f in (payload.get('review_fields') or []) if isinstance(f, str) and f.strip()
+        ][:30],
+        'warnings': [
+            _clip_line(w, 500) for w in (payload.get('warnings') or []) if isinstance(w, str) and w.strip()
+        ][:30],
+        'locator': wire_locator,
+        'local_citation_url': _local_citation_route_url(target_scope, target_id, segment_id),
+        'components': components_out[:12],
+    }
+
+
+def _next_placeholder_number_from_text(text: str) -> int:
+    highest = 0
+    if text:
+        for m in _PLACEHOLDER_NUM_RE.finditer(text):
+            try:
+                num = int(m.group(1))
+            except ValueError:
+                continue
+            if num > highest:
+                highest = num
+    return highest + 1
+
+
+def _next_placeholder_number_from_messages(messages: Sequence[ChatMessage]) -> int:
+    highest = 0
+    for msg in messages:
+        if not msg.content:
+            continue
+        candidate = _next_placeholder_number_from_text(msg.content) - 1
+        if candidate > highest:
+            highest = candidate
+    return highest + 1
+
+
+def _resolve_section_first_passage_or_unit(lib: Any, work_id: str, section_id: str) -> tuple[str | None, str | None]:
+    """Resolve a section_id to its first indexed passage_id or reading unit_id."""
+    from ..exact_index import resolve_work_db
+
+    try:
+        with lib._db() as db:
+            target_db = resolve_work_db(db, work_id) if work_id else db
+            if target_db is not None:
+                prow = target_db.execute(
+                    'SELECT id FROM passages WHERE section_id = ? ORDER BY first_ordinal LIMIT 1',
+                    (section_id,),
+                ).fetchone()
+                if prow is not None and prow[0]:
+                    return str(prow[0]), None
+    except Exception:
+        pass
+    try:
+        units = lib.reading_units(work_id) if work_id else []
+        for u in units or []:
+            if isinstance(u, Mapping) and (
+                u.get('section_id') == section_id
+                or section_id in (u.get('section_ids') or [])
+            ):
+                uid = u.get('id')
+                if isinstance(uid, str) and uid.strip():
+                    return None, uid.strip()
+    except Exception:
+        pass
+    return None, None
 
 
 def merge_pointer_records(
@@ -954,6 +1442,8 @@ def resolve_turn_passage_pointers(
             'work_id': str(live.get('work_id') or item.get('work_id') or ''),
             'passage_id': str(live['passage_id']) if live.get('passage_id') else None,
             'unit_id': str(live['unit_id']) if live.get('unit_id') else None,
+            'selection_id': str(live['selection_id']) if live.get('selection_id') else None,
+            'section_id': str(live['section_id']) if live.get('section_id') else None,
             'title': str(live.get('source_title') or item.get('source_title') or 'Untitled source'),
             'authors': authors,
             'heading': None if heading_withheld or not heading_raw else heading_raw,
@@ -1140,7 +1630,17 @@ def _record_assistant_tool_work_record_entry(
     *,
     project_id: str,
     actor: Actor,
-    action: Literal['search', 'read', 'read-unit', 'contents', 'scripture passage'],
+    action: Literal[
+        'search',
+        'read',
+        'read-unit',
+        'contents',
+        'scripture passage',
+        'suggest-selection',
+        'draft-citation',
+        'project-selections',
+        'project-work-notes',
+    ],
     tool_name: str,
     result: Mapping[str, Any],
     context: Mapping[str, Any],
@@ -1326,6 +1826,152 @@ def _record_assistant_tool_work_record_entry(
             'pointer_only': bool(result.get('pointer_only', False)),
             'pointer_only_count': pointer_only_count,
         }
+    elif action == 'suggest-selection':
+        entry_type = 'selection_suggested'
+        suggestion_id = _clip_line(result.get('suggestion_id') or context.get('suggestion_id') or '', 80)
+        work_id = _clip_line(result.get('work_id') or context.get('work_id') or '', 160)
+        unit_id = _clip_line(result.get('unit_id') or context.get('unit_id') or '', 160)
+        passage_id = _clip_line(result.get('passage_id') or context.get('passage_id') or '', 160) or None
+        ptr = result.get('passage_pointer') if isinstance(result.get('passage_pointer'), Mapping) else {}
+        ptr_src = ptr.get('source') if isinstance(ptr.get('source'), Mapping) else {}
+        ptr_loc = ptr.get('locator') if isinstance(ptr.get('locator'), Mapping) else {}
+        work_title = _clip_line(ptr_src.get('title') or work_id, 160)
+        loc_text = _clip_line(ptr_loc.get('display') or '', 160)
+        loc_part = f' ({loc_text})' if loc_text else ''
+        summary = _clip_line(
+            f'Assistant suggested selection {suggestion_id} from "{work_title}"{loc_part} '
+            '(awaiting author confirmation).',
+            900,
+        )
+        details = {
+            'surface': RESEARCH_TOOL_SURFACE,
+            'tool_name': tool_name,
+            'step_number': step_number,
+            'chat_id': chat_id,
+            'parent_turn_id': parent_turn_id,
+            'request_id': request_id,
+            'dispatch_mode': 'in_app_pointer',
+            'suggestion_id': suggestion_id,
+            'work_id': work_id,
+            'unit_id': unit_id,
+            'passage_id': passage_id,
+            'work_title': _clip_line(ptr_src.get('title') or '', 240),
+            'location': loc_text,
+            'block_count': int(result.get('block_count') or 0),
+            'char_count': int(result.get('char_count') or 0),
+            'pointer_handle': _clip_line(result.get('handle') or ptr.get('handle') or '', 64) or None,
+            'pointer_only': bool(result.get('pointer_only', True)),
+            'source_permission': str(result.get('source_permission') or 'local_only'),
+            'reason': _clip_line(context.get('reason') or '', 600),
+            'selection_created': False,
+            'pointer_only_count': pointer_only_count,
+        }
+    elif action == 'draft-citation':
+        entry_type = 'agent_citation'
+        target_scope = _clip_line(context.get('target_scope') or result.get('target_scope') or 'passage', 40)
+        target_id = _clip_line(context.get('target_id') or result.get('target_id') or '', 160)
+        si = result.get('source_identity') if isinstance(result.get('source_identity'), Mapping) else {}
+        work_id = _clip_line(si.get('work_id') or context.get('work_id') or '', 160)
+        warnings_list = result.get('warnings') if isinstance(result.get('warnings'), list) else []
+        ready_flag = bool(result.get('ready', False))
+        ready_str = 'yes' if ready_flag else 'no'
+        summary = _clip_line(
+            f'Assistant drafted Chicago 18 citation for {target_scope} {target_id} '
+            f'(ready: {ready_str}, warnings: {len(warnings_list)}).',
+            900,
+        )
+        details = {
+            'cli_command': (
+                'cite-selection'
+                if target_scope == 'selection'
+                else ('cite-unit' if target_scope == 'unit' else 'cite')
+            ),
+            'surface': RESEARCH_TOOL_SURFACE,
+            'tool_name': tool_name,
+            'step_number': step_number,
+            'chat_id': chat_id,
+            'parent_turn_id': parent_turn_id,
+            'request_id': request_id,
+            'dispatch_mode': 'in_app_pointer',
+            'citation_id': _clip_line(result.get('citation_id') or '', 80),
+            'style': _clip_line(result.get('style') or 'chicago-18-notes-bibliography', 64),
+            'target_scope': target_scope,
+            'target_id': target_id,
+            'segment_id': _clip_line(context.get('segment_id') or '', 160) or None,
+            'work_id': work_id,
+            'ready': ready_flag,
+            'needs_review': bool(result.get('needs_review', not ready_flag)),
+            'warning_count': len(warnings_list),
+            'missing_fields': [
+                _clip_line(f, 80) for f in (result.get('missing_fields') or []) if isinstance(f, str)
+            ][:30],
+            'review_fields': [
+                _clip_line(f, 80) for f in (result.get('review_fields') or []) if isinstance(f, str)
+            ][:30],
+            'pointer_only': bool(result.get('pointer_only', False)),
+            'pointer_only_count': pointer_only_count,
+        }
+    elif action == 'project-selections':
+        entry_type = 'agent_read'
+        selections_list = result.get('selections') if isinstance(result.get('selections'), list) else []
+        sel_ids = [
+            _clip_line(s.get('id') or '', 160)
+            for s in selections_list
+            if isinstance(s, Mapping) and s.get('id')
+        ]
+        summary = _clip_line(
+            f'Assistant listed project selections ({len(selections_list)} returned, '
+            f'{pointer_only_count} pointer-only).',
+            900,
+        )
+        details = {
+            'cli_command': 'project-selections',
+            'surface': RESEARCH_TOOL_SURFACE,
+            'tool_name': tool_name,
+            'step_number': step_number,
+            'chat_id': chat_id,
+            'parent_turn_id': parent_turn_id,
+            'request_id': request_id,
+            'dispatch_mode': 'in_app_pointer',
+            'project_id': project_id,
+            'selection_count': len(selections_list),
+            'selection_ids': sel_ids[:MAX_LOGGED_PASSAGE_IDS],
+            'requested_selection_id': _clip_line(context.get('selection_id') or '', 160) or None,
+            'bounded': bool(result.get('bounded', True)),
+            'pointer_only_count': pointer_only_count,
+        }
+    elif action == 'project-work-notes':
+        entry_type = 'agent_read'
+        notes_list = result.get('work_notes') if isinstance(result.get('work_notes'), list) else []
+        note_ids = [
+            _clip_line(n.get('note_id') or '', 160)
+            for n in notes_list
+            if isinstance(n, Mapping) and n.get('note_id')
+        ]
+        excluded_unconfirmed = int(result.get('excluded_unconfirmed_count') or 0)
+        withheld_quotes = int(result.get('withheld_quote_count') or 0)
+        summary = _clip_line(
+            f'Assistant read {len(notes_list)} confirmed project Work note(s) '
+            f'({excluded_unconfirmed} unconfirmed excluded; {withheld_quotes} Local only quote(s) withheld).',
+            900,
+        )
+        details = {
+            'cli_command': 'project-work-notes',
+            'surface': RESEARCH_TOOL_SURFACE,
+            'tool_name': tool_name,
+            'step_number': step_number,
+            'chat_id': chat_id,
+            'parent_turn_id': parent_turn_id,
+            'request_id': request_id,
+            'dispatch_mode': 'in_app_pointer',
+            'project_id': project_id,
+            'returned_note_count': len(notes_list),
+            'total_confirmed_count': int(result.get('total_confirmed_count') or len(notes_list)),
+            'excluded_unconfirmed_count': excluded_unconfirmed,
+            'withheld_quote_count': withheld_quotes,
+            'note_ids': note_ids[:MAX_LOGGED_PASSAGE_IDS],
+            'category_filter': _clip_line(context.get('category') or '', 40) or None,
+        }
     else:  # scripture passage
         entry_type = 'agent_search'
         query_obj = result.get('query') if isinstance(result.get('query'), Mapping) else {}
@@ -1500,11 +2146,17 @@ def execute_research_tool(
     project_id: str | None = None,
     pinned_record_in_work_record: bool | None = None,
     pinned_work_record_generation: int | None = None,
-) -> tuple[str, dict[str, Any], list[dict[str, Any]], bool]:
-    """Execute one library research tool through ``AgentCheckpoint`` in pointer-only mode.
+    next_placeholder_number: int = 1,
+    provider_id: str = '',
+    model_id: str = '',
+) -> tuple[str, dict[str, Any], list[dict[str, Any]], bool, dict[str, Any]]:
+    """Execute one library research or project-context tool through ``AgentCheckpoint`` in pointer-only mode.
 
-    Returns ``(tool_output_json, tool_call_record, extracted_pointers, abort_forbid_all_ai)``.
+    Returns ``(tool_output_json, tool_call_record, extracted_pointers, abort_forbid_all_ai, extra_turn_items)``.
     """
+    from ..outgoing_check import OutgoingCheckPermissionError
+    from ..work_record.models import WorkRecordIntegrityError
+
     tool_name = tool_call.name
     args = tool_call.arguments if isinstance(tool_call.arguments, Mapping) else {}
     checkpoint.set_refusal_context({
@@ -1528,9 +2180,9 @@ def execute_research_tool(
             )
 
     try:
-        if tool_name not in RESEARCH_TOOL_NAMES:
+        if tool_name not in ALL_CHAT_TOOL_NAMES:
             err_payload = {
-                'error': f'Unsupported tool "{tool_name}". Only read-only library research tools are available.',
+                'error': f'Unsupported tool "{tool_name}". Only approved library and project-context tools are available.',
                 'code': 'unsupported_tool',
             }
             rec = {
@@ -1544,7 +2196,25 @@ def execute_research_tool(
                 'work_record_entry_id': None,
                 'work_record_seq': None,
             }
-            return json.dumps(err_payload, ensure_ascii=False), rec, [], False
+            return json.dumps(err_payload, ensure_ascii=False), rec, [], False, {}
+
+        if tool_name in PROJECT_CONTEXT_TOOL_NAMES and project_id is None:
+            err_payload = {
+                'error': f'Tool "{tool_name}" is only available inside a Project chat.',
+                'code': 'project_chat_required',
+            }
+            rec = {
+                'step_number': step_number,
+                'tool_name': tool_name,
+                'call_id': tool_call.id,
+                'status': 'error',
+                'status_line': status_line,
+                'summary': f'Tool "{tool_name}" requires a Project chat.',
+                'pointer_count': 0,
+                'work_record_entry_id': None,
+                'work_record_seq': None,
+            }
+            return json.dumps(err_payload, ensure_ascii=False), rec, [], False, {}
 
         if tool_name == TOOL_SEARCH_LIBRARY:
             query = _clean_text_arg(args, 'query', required=True, max_len=1500)
@@ -1634,7 +2304,7 @@ def execute_research_tool(
                 'work_record_entry_id': wr_entry_id,
                 'work_record_seq': wr_seq,
             }
-            return json.dumps(annotated, ensure_ascii=False), rec, pointers, False
+            return json.dumps(annotated, ensure_ascii=False), rec, pointers, False, {}
 
         if tool_name == TOOL_READ_PASSAGE:
             # Enforce policy fail-closed BEFORE inspecting handle or validating target args.
@@ -1729,7 +2399,7 @@ def execute_research_tool(
                 'work_record_entry_id': wr_entry_id,
                 'work_record_seq': wr_seq,
             }
-            return json.dumps(raw_res, ensure_ascii=False), rec, pointers, False
+            return json.dumps(raw_res, ensure_ascii=False), rec, pointers, False, {}
 
         if tool_name == TOOL_GET_BOOK_CONTENTS:
             checkpoint.refresh_policy_state()
@@ -1784,48 +2454,438 @@ def execute_research_tool(
                 'work_record_entry_id': wr_entry_id,
                 'work_record_seq': wr_seq,
             }
-            return json.dumps(raw_res, ensure_ascii=False), rec, pointers, False
+            return json.dumps(raw_res, ensure_ascii=False), rec, pointers, False, {}
 
-        # TOOL_LOOKUP_SCRIPTURE_PASSAGE
-        reference = _clean_text_arg(args, 'reference', required=True, max_len=240)
-        assert reference is not None
-        book_filter = _clean_text_arg(args, 'book', required=False, max_len=200)
-        work_id_filter = _clean_text_arg(args, 'work_id', required=False, max_len=160)
-        text_type_filter = _clean_text_arg(args, 'text_type', required=False, max_len=60)
-        resolution_kind = _clean_text_arg(args, 'resolution_kind', required=False, max_len=20) or 'all'
-        if resolution_kind not in ('all', 'explicit', 'inferred'):
-            raise ValueError('resolution_kind must be "all", "explicit", or "inferred".')
-        limit = _clean_int_arg(args, 'limit', default=20, minimum=1, maximum=50) or 20
+        if tool_name == TOOL_LOOKUP_SCRIPTURE_PASSAGE:
+            reference = _clean_text_arg(args, 'reference', required=True, max_len=240)
+            assert reference is not None
+            book_filter = _clean_text_arg(args, 'book', required=False, max_len=200)
+            work_id_filter = _clean_text_arg(args, 'work_id', required=False, max_len=160)
+            text_type_filter = _clean_text_arg(args, 'text_type', required=False, max_len=60)
+            resolution_kind = _clean_text_arg(args, 'resolution_kind', required=False, max_len=20) or 'all'
+            if resolution_kind not in ('all', 'explicit', 'inferred'):
+                raise ValueError('resolution_kind must be "all", "explicit", or "inferred".')
+            limit = _clean_int_arg(args, 'limit', default=20, minimum=1, maximum=50) or 20
 
-        raw_res = checkpoint.dispatch(
-            'scripture_passage',
-            reference=reference,
-            book=book_filter,
-            work_id=work_id_filter,
-            text_type=text_type_filter,
-            resolution_kind=resolution_kind,
-            limit=limit,
-        )
-        annotated = _annotate_tool_payload_glossary(tool_name, raw_res)
-        pointers = _extract_pointers_from_tool_result(tool_name, annotated)
-        total_matches = int(annotated.get('total_matches') or 0)
-        explicit_matches = int(annotated.get('explicit_matches') or 0)
-        inferred_matches = int(annotated.get('inferred_matches') or 0)
-        wr_entry_id, wr_seq = (
-            _record_assistant_tool_work_record_entry(
+            raw_res = checkpoint.dispatch(
+                'scripture_passage',
+                reference=reference,
+                book=book_filter,
+                work_id=work_id_filter,
+                text_type=text_type_filter,
+                resolution_kind=resolution_kind,
+                limit=limit,
+            )
+            annotated = _annotate_tool_payload_glossary(tool_name, raw_res)
+            pointers = _extract_pointers_from_tool_result(tool_name, annotated)
+            total_matches = int(annotated.get('total_matches') or 0)
+            explicit_matches = int(annotated.get('explicit_matches') or 0)
+            inferred_matches = int(annotated.get('inferred_matches') or 0)
+            wr_entry_id, wr_seq = (
+                _record_assistant_tool_work_record_entry(
+                    lib,
+                    project_id=project_id,
+                    actor=checkpoint.actor,
+                    action='scripture passage',
+                    tool_name=tool_name,
+                    result=annotated,
+                    context={
+                        'reference': reference,
+                        'book': book_filter,
+                        'work_id': work_id_filter,
+                        'text_type': text_type_filter,
+                        'resolution_kind': resolution_kind,
+                    },
+                    pointers=pointers,
+                    chat_id=chat_id,
+                    parent_turn_id=parent_turn_id,
+                    request_id=request_id,
+                    step_number=step_number,
+                    pinned_record_in_work_record=pinned_record_in_work_record,
+                    pinned_work_record_generation=pinned_work_record_generation,
+                )
+                if project_id is not None
+                else (None, None)
+            )
+            rec = {
+                'step_number': step_number,
+                'tool_name': tool_name,
+                'call_id': tool_call.id,
+                'status': 'completed',
+                'status_line': status_line,
+                'summary': (
+                    f'Checked Scripture index for “{_clip_line(reference, 80)}”: '
+                    f'{total_matches} {("match" if total_matches == 1 else "matches")} '
+                    f'({explicit_matches} explicit, {inferred_matches} inferred).'
+                ),
+                'explicit_matches': explicit_matches,
+                'inferred_matches': inferred_matches,
+                'pointer_count': len(pointers),
+                'work_record_entry_id': wr_entry_id,
+                'work_record_seq': wr_seq,
+            }
+            return json.dumps(annotated, ensure_ascii=False), rec, pointers, False, {}
+
+        if tool_name == TOOL_SUGGEST_SELECTION:
+            from .. import unit_citations
+            from ..work_record.models import SELECTION_SUGGESTED_ACCEPTED_PROVENANCE
+
+            checkpoint.refresh_policy_state()
+            checkpoint.enforce_project_policy('suggest-selection')
+            handle = _clean_text_arg(args, 'handle', required=False, max_len=64)
+            passage_id = _clean_text_arg(args, 'passage_id', required=False, max_len=160)
+            unit_id = _clean_text_arg(args, 'unit_id', required=False, max_len=160)
+            reason = _clean_text_arg(args, 'reason', required=False, max_len=600) or ''
+            raw_block_ids = args.get('block_ids')
+            block_ids: list[str] | None = None
+            if raw_block_ids is not None:
+                if not isinstance(raw_block_ids, list) or not raw_block_ids:
+                    raise ValueError('block_ids must be a non-empty list of block identifiers.')
+                if len(raw_block_ids) > 40:
+                    raise ValueError('block_ids cannot include more than 40 blocks.')
+                block_ids = []
+                for idx_b, raw_bid in enumerate(raw_block_ids):
+                    if not isinstance(raw_bid, str) or not raw_bid.strip() or len(raw_bid.strip()) > 160:
+                        raise ValueError(f'block_ids[{idx_b}] must be a valid block identifier.')
+                    block_ids.append(raw_bid.strip())
+
+            if not passage_id and not unit_id and handle:
+                clean_h = validate_pointer_handle(handle)
+                target = lookup_pointer_target(lib, clean_h, registry=checkpoint.pointer_registry())
+                if target is None:
+                    raise ValueError(f'Unknown passage pointer handle {clean_h!r}.')
+                if target.get('selection_id') or target.get('scope') == 'selection':
+                    sel_ref = str(target.get('selection_id') or target.get('target_id') or '')
+                    raise ValueError(
+                        f'Pointer {clean_h} already refers to saved Selection {sel_ref}. '
+                        'Only suggest passages or reading units that are not yet saved.'
+                    )
+                if target.get('passage_id'):
+                    passage_id = str(target['passage_id'])
+                elif target.get('unit_id'):
+                    unit_id = str(target['unit_id'])
+                elif target.get('scope') == 'passage' and target.get('target_id'):
+                    passage_id = str(target['target_id'])
+                elif target.get('scope') == 'unit' and target.get('target_id'):
+                    unit_id = str(target['target_id'])
+                elif target.get('section_id') and target.get('work_id'):
+                    sec_pid, sec_uid = _resolve_section_first_passage_or_unit(
+                        lib,
+                        str(target['work_id']),
+                        str(target['section_id']),
+                    )
+                    passage_id, unit_id = sec_pid, sec_uid
+                if not passage_id and not unit_id:
+                    raise ValueError(
+                        'That pointer does not refer to a selectable passage or reading unit. '
+                        'Pass a passage or reading-unit pointer handle, passage_id, or unit_id.'
+                    )
+
+            if not passage_id and not unit_id:
+                raise ValueError('Provide handle, passage_id, or unit_id to suggest a selection.')
+
+            coords = unit_citations.resolve_passage_selection_coordinates(
+                lib,
+                passage_id=passage_id,
+                unit_id=unit_id,
+                block_ids=block_ids,
+            )
+            source_policy = checkpoint.resolve_source_policy(coords['work_id'])
+            first_block_id = str(coords['source_ranges'][0]['block_id']) if coords['source_ranges'] else None
+            ptr_scope: Literal['passage', 'unit'] = 'passage' if coords.get('passage_id') else 'unit'
+            ptr_target = str(coords['passage_id'] or coords['unit_id'])
+            pointer = checkpoint._mint_pointer(
+                scope=ptr_scope,
+                target_id=ptr_target,
+                work_id=coords['work_id'],
+                decision=source_policy,
+                heading=coords.get('unit_title') or '',
+                fallback_title=coords.get('work_title') or '',
+                passage_id=coords.get('passage_id'),
+                unit_id=coords['unit_id'],
+                block_id=first_block_id,
+            )
+            suggestion_id = f'sugs_{secrets.token_hex(10)}'
+            model_payload: dict[str, Any] = {
+                'suggested': True,
+                'selection_created': False,
+                'requires_author_confirmation': True,
+                'suggestion_id': suggestion_id,
+                'work_id': coords['work_id'],
+                'unit_id': coords['unit_id'],
+                'passage_id': coords.get('passage_id'),
+                'source_ranges': coords['source_ranges'],
+                'block_count': coords['block_count'],
+                'char_count': coords['char_count'],
+                'handle': pointer['handle'],
+                'passage_pointer': pointer,
+                'pointer_only': bool(source_policy.pointer_only),
+                'source_permission': source_policy.source_permission,
+                'reason': reason,
+                'provenance_if_confirmed': SELECTION_SUGGESTED_ACCEPTED_PROVENANCE,
+                'message': (
+                    'Queued a suggested-selection confirmation card for the author. '
+                    'No Selection has been created yet; the author can preview the exact passage locally '
+                    'and confirm or dismiss with one action.'
+                ),
+            }
+            pointers = _extract_pointers_from_tool_result(tool_name, model_payload)
+            wr_entry_id, wr_seq = (
+                _record_assistant_tool_work_record_entry(
+                    lib,
+                    project_id=project_id,
+                    actor=checkpoint.actor,
+                    action='suggest-selection',
+                    tool_name=tool_name,
+                    result=model_payload,
+                    context={'reason': reason},
+                    pointers=pointers,
+                    chat_id=chat_id,
+                    parent_turn_id=parent_turn_id,
+                    request_id=request_id,
+                    step_number=step_number,
+                    pinned_record_in_work_record=pinned_record_in_work_record,
+                    pinned_work_record_generation=pinned_work_record_generation,
+                )
+                if project_id is not None
+                else (None, None)
+            )
+            title_lbl = _clip_line((pointer.get('source') or {}).get('title') or coords.get('work_title') or 'source', 80)
+            rec = {
+                'step_number': step_number,
+                'tool_name': tool_name,
+                'call_id': tool_call.id,
+                'status': 'completed',
+                'status_line': status_line,
+                'summary': f'Suggested selection from “{title_lbl}” (awaiting author confirmation).',
+                'pointer_count': len(pointers),
+                'work_record_entry_id': wr_entry_id,
+                'work_record_seq': wr_seq,
+            }
+            suggestion_record = {
+                'id': suggestion_id,
+                'work_id': coords['work_id'],
+                'unit_id': coords['unit_id'],
+                'passage_id': coords.get('passage_id'),
+                'source_ranges': coords['source_ranges'],
+                'block_count': coords['block_count'],
+                'char_count': coords['char_count'],
+                'pointer_handle': pointer['handle'],
+                'pointer_only': bool(source_policy.pointer_only),
+                'source_permission': source_policy.source_permission,
+                'reason': reason,
+                'suggested_by_provider': provider_id,
+                'suggested_by_model': model_id,
+                'work_record_entry_id': wr_entry_id,
+                'work_record_seq': wr_seq,
+            }
+            return (
+                json.dumps(model_payload, ensure_ascii=False),
+                rec,
+                pointers,
+                False,
+                {'suggested_selection': suggestion_record},
+            )
+
+        if tool_name == TOOL_DRAFT_CITATION:
+            checkpoint.refresh_policy_state()
+            checkpoint.enforce_project_policy('cite')
+            handle = _clean_text_arg(args, 'handle', required=False, max_len=64)
+            selection_id = _clean_text_arg(args, 'selection_id', required=False, max_len=160)
+            passage_id = _clean_text_arg(args, 'passage_id', required=False, max_len=160)
+            unit_id = _clean_text_arg(args, 'unit_id', required=False, max_len=160)
+            locator_arg = _clean_text_arg(args, 'locator', required=False, max_len=160)
+            segment_id = _clean_text_arg(args, 'segment_id', required=False, max_len=160)
+
+            if not selection_id and not passage_id and not unit_id and handle:
+                clean_h = validate_pointer_handle(handle)
+                target = lookup_pointer_target(lib, clean_h, registry=checkpoint.pointer_registry())
+                if target is None:
+                    raise ValueError(f'Unknown passage pointer handle {clean_h!r}.')
+                if target.get('selection_id'):
+                    selection_id = str(target['selection_id'])
+                elif target.get('scope') == 'selection' and target.get('target_id'):
+                    selection_id = str(target['target_id'])
+                elif target.get('passage_id'):
+                    passage_id = str(target['passage_id'])
+                elif target.get('scope') == 'passage' and target.get('target_id'):
+                    passage_id = str(target['target_id'])
+                elif target.get('unit_id'):
+                    unit_id = str(target['unit_id'])
+                elif target.get('scope') == 'unit' and target.get('target_id'):
+                    unit_id = str(target['target_id'])
+                elif target.get('section_id') and target.get('work_id'):
+                    sec_pid, sec_uid = _resolve_section_first_passage_or_unit(
+                        lib,
+                        str(target['work_id']),
+                        str(target['section_id']),
+                    )
+                    passage_id, unit_id = sec_pid, sec_uid
+                if not selection_id and not passage_id and not unit_id:
+                    raise ValueError(
+                        'That pointer refers to a whole book without a specific passage, unit, or selection. '
+                        'Pass a passage, unit, or selection pointer handle or identifier.'
+                    )
+
+            if not selection_id and not passage_id and not unit_id:
+                raise ValueError('Provide handle, selection_id, passage_id, or unit_id to draft a citation.')
+
+            if selection_id:
+                raw_res = checkpoint.dispatch('cite_selection', selection_id=selection_id, locator=locator_arg)
+                target_scope = 'selection'
+                target_id = selection_id
+            elif passage_id:
+                raw_res = checkpoint.dispatch(
+                    'cite',
+                    passage_id=passage_id,
+                    locator=locator_arg,
+                    segment_id=segment_id,
+                )
+                target_scope = 'passage'
+                target_id = passage_id
+            else:
+                assert unit_id is not None
+                raw_res = checkpoint.dispatch('cite_unit', unit_id=unit_id, locator=locator_arg)
+                target_scope = 'unit'
+                target_id = unit_id
+
+            sanitized = _strip_bookshare_urls_from_citation(raw_res, strip_local_links=True)
+            sanitized['target_scope'] = target_scope
+            sanitized['target_id'] = target_id
+            if segment_id:
+                sanitized['segment_id'] = segment_id
+            citation_draft = _extract_citation_draft_record(
+                sanitized,
+                target_scope=target_scope,
+                target_id=target_id,
+                segment_id=segment_id,
+            )
+            pointers = _extract_pointers_from_tool_result(tool_name, sanitized)
+            wr_entry_id, wr_seq = (
+                _record_assistant_tool_work_record_entry(
+                    lib,
+                    project_id=project_id,
+                    actor=checkpoint.actor,
+                    action='draft-citation',
+                    tool_name=tool_name,
+                    result=sanitized,
+                    context={
+                        'target_scope': target_scope,
+                        'target_id': target_id,
+                        'segment_id': segment_id,
+                        'work_id': citation_draft['work_id'],
+                    },
+                    pointers=pointers,
+                    chat_id=chat_id,
+                    parent_turn_id=parent_turn_id,
+                    request_id=request_id,
+                    step_number=step_number,
+                    pinned_record_in_work_record=pinned_record_in_work_record,
+                    pinned_work_record_generation=pinned_work_record_generation,
+                )
+                if project_id is not None
+                else (None, None)
+            )
+            warn_count = len(citation_draft['warnings'])
+            ready_label = 'ready to double-check' if citation_draft['ready'] else 'needs verification'
+            rec = {
+                'step_number': step_number,
+                'tool_name': tool_name,
+                'call_id': tool_call.id,
+                'status': 'completed',
+                'status_line': status_line,
+                'summary': (
+                    f'Drafted Chicago 18 citation for “{_clip_line(citation_draft["work_title"], 80)}” '
+                    f'({ready_label}; {warn_count} {("warning" if warn_count == 1 else "warnings")}).'
+                ),
+                'pointer_count': len(pointers),
+                'work_record_entry_id': wr_entry_id,
+                'work_record_seq': wr_seq,
+            }
+            return (
+                json.dumps(sanitized, ensure_ascii=False),
+                rec,
+                pointers,
+                False,
+                {'citation_draft': citation_draft},
+            )
+
+        if tool_name == TOOL_LIST_PROJECT_SELECTIONS:
+            from .. import unit_citations
+            from ..ai_policy import truncate_excerpt
+
+            assert project_id is not None
+            checkpoint.refresh_policy_state()
+            checkpoint.enforce_project_policy('selection')
+            limit = _clean_int_arg(args, 'limit', default=20, minimum=1, maximum=50) or 20
+            requested_sel_id = _clean_text_arg(args, 'selection_id', required=False, max_len=160)
+
+            raw_selections = unit_citations.list_project_selections(
+                lib,
+                project_id,
+                limit=100 if requested_sel_id else limit,
+            )
+            if requested_sel_id:
+                raw_selections = [
+                    s for s in raw_selections if isinstance(s, Mapping) and str(s.get('id') or '') == requested_sel_id
+                ]
+            raw_selections = raw_selections[:limit]
+
+            remaining_total_chars = int(checkpoint.in_app_search_total_chars)
+            sanitized_items: list[dict[str, Any]] = []
+            for raw_sel in raw_selections:
+                wid = str(raw_sel.get('work_id') or '').strip()
+                source_policy = checkpoint.resolve_source_policy(wid)
+                bounded_sel = checkpoint.apply_selection_bounds(dict(raw_sel), source_policy)
+                ptr_only = bool(bounded_sel.get('pointer_only', source_policy.pointer_only))
+                if not ptr_only and isinstance(bounded_sel.get('quotation'), str):
+                    if remaining_total_chars <= 0:
+                        bounded_sel['quotation'] = ''
+                        bounded_sel['bounded'] = True
+                    else:
+                        clipped_q, was_clipped = truncate_excerpt(bounded_sel['quotation'], remaining_total_chars)
+                        bounded_sel['quotation'] = clipped_q
+                        remaining_total_chars = max(0, remaining_total_chars - len(clipped_q))
+                        if was_clipped:
+                            bounded_sel['bounded'] = True
+                item_out: dict[str, Any] = {
+                    'id': str(bounded_sel.get('id') or ''),
+                    'work_id': wid,
+                    'unit_id': str(bounded_sel.get('unit_id') or ''),
+                    'work_title': str(bounded_sel.get('work_title') or ''),
+                    'title': str(bounded_sel.get('title') or ''),
+                    'created_at': str(bounded_sel.get('created_at') or ''),
+                    'provenance': bounded_sel.get('provenance'),
+                    'locator': bounded_sel.get('locator') or bounded_sel.get('citation_locator'),
+                    'quotation': '' if ptr_only else str(bounded_sel.get('quotation') or ''),
+                    'pointer_only': ptr_only,
+                    'source_permission': str(bounded_sel.get('source_permission') or source_policy.source_permission),
+                    'bounded': bool(bounded_sel.get('bounded', True)),
+                    'bound_reason': bounded_sel.get('bound_reason'),
+                    'handle': bounded_sel.get('handle'),
+                    'passage_pointer': bounded_sel.get('passage_pointer'),
+                    'quotation_receipt': bounded_sel.get('quotation_receipt'),
+                }
+                sanitized_items.append(item_out)
+
+            payload_out: dict[str, Any] = {
+                'project_id': project_id,
+                'selection_count': len(sanitized_items),
+                'requested_selection_id': requested_sel_id,
+                'found': bool(sanitized_items) if requested_sel_id else True,
+                'bounded': True,
+                'selections': sanitized_items,
+            }
+            pointers = _extract_pointers_from_tool_result(tool_name, payload_out)
+            pointer_only_count = sum(1 for item in sanitized_items if item.get('pointer_only'))
+            wr_entry_id, wr_seq = _record_assistant_tool_work_record_entry(
                 lib,
                 project_id=project_id,
                 actor=checkpoint.actor,
-                action='scripture passage',
+                action='project-selections',
                 tool_name=tool_name,
-                result=annotated,
-                context={
-                    'reference': reference,
-                    'book': book_filter,
-                    'work_id': work_id_filter,
-                    'text_type': text_type_filter,
-                    'resolution_kind': resolution_kind,
-                },
+                result=payload_out,
+                context={'selection_id': requested_sel_id, 'limit': limit},
                 pointers=pointers,
                 chat_id=chat_id,
                 parent_turn_id=parent_turn_id,
@@ -1834,8 +2894,173 @@ def execute_research_tool(
                 pinned_record_in_work_record=pinned_record_in_work_record,
                 pinned_work_record_generation=pinned_work_record_generation,
             )
-            if project_id is not None
-            else (None, None)
+            rec = {
+                'step_number': step_number,
+                'tool_name': tool_name,
+                'call_id': tool_call.id,
+                'status': 'completed',
+                'status_line': status_line,
+                'summary': (
+                    f'Listed {len(sanitized_items)} project '
+                    f'{("selection" if len(sanitized_items) == 1 else "selections")} '
+                    f'({pointer_only_count} pointer-only).'
+                ),
+                'pointer_count': len(pointers),
+                'work_record_entry_id': wr_entry_id,
+                'work_record_seq': wr_seq,
+            }
+            return json.dumps(payload_out, ensure_ascii=False), rec, pointers, False, {}
+
+        # TOOL_LIST_PROJECT_WORK_NOTES
+        from ..outgoing_check import prepare_outgoing_text
+        from ..work_record.hybrid import derive_work_notes
+        from ..work_record.models import validate_work_note_category
+        from ..work_records import work_record_store
+
+        assert project_id is not None
+        checkpoint.refresh_policy_state()
+        checkpoint.enforce_project_policy('work-record')
+        limit = _clean_int_arg(args, 'limit', default=20, minimum=1, maximum=50) or 20
+        raw_cat = _clean_text_arg(args, 'category', required=False, max_len=40)
+        category_filter = validate_work_note_category(raw_cat) if raw_cat is not None else None
+
+        wr_store = work_record_store(lib)
+        ver = wr_store.verify(project_id)
+        if ver.entry_count > 0 and not ver.valid:
+            first_msg = ver.issues[0].message if ver.issues else 'Hash-chain verification failed.'
+            raise WorkRecordIntegrityError(
+                f'Project work record failed integrity verification: {first_msg}',
+                verification=ver,
+            )
+        entries = wr_store.entries(project_id) if ver.entry_count > 0 else []
+        notes_state = derive_work_notes(entries)
+        # Strictly confirmed author Work notes ONLY — never pending agent-dictated or dismissed notes.
+        confirmed_all = list(notes_state.get('confirmed') or [])
+        excluded_unconfirmed = len(notes_state.get('pending') or [])
+        if category_filter is not None:
+            confirmed_filtered = [n for n in confirmed_all if n.get('note_category') == category_filter]
+        else:
+            confirmed_filtered = confirmed_all
+        confirmed_sorted = sorted(
+            confirmed_filtered,
+            key=lambda n: int(n.get('latest_seq') or 0),
+            reverse=True,
+        )
+        selected_notes = confirmed_sorted[:limit]
+
+        cur_ph = max(1, int(next_placeholder_number))
+        total_withheld_quotes = 0
+        checked_notes: list[dict[str, Any]] = []
+        record_outgoing_events = bool(pinned_record_in_work_record is True)
+
+        for note in selected_notes:
+            note_id = str(note.get('note_id') or '')
+            raw_text = str(note.get('text') or '')
+            raw_source = str(note.get('source') or '')
+
+            prep_text = prepare_outgoing_text(
+                lib,
+                text=raw_text,
+                input_kind='work_note',
+                decision='withhold',
+                project_id=project_id,
+                record_events=record_outgoing_events,
+                request_id=stable('ogcwn', request_id, str(step_number), note_id, 'text'),
+                producer=RESEARCH_TOOL_PRODUCER,
+                min_placeholder_number=cur_ph,
+            )
+            cov_t = prep_text['check'].get('coverage') if isinstance(prep_text.get('check'), Mapping) else {}
+            if (
+                cov_t.get('incomplete')
+                or int(cov_t.get('unindexed_local_only_work_count') or 0) > 0
+                or (cov_t.get('index_available') is False and int(cov_t.get('local_only_work_count') or 0) > 0)
+            ):
+                raise OutgoingCheckPermissionError(
+                    'Cannot send confirmed Work notes because one or more Local only sources are not '
+                    'indexed yet for outgoing-text verification.'
+                )
+            withheld_here = int(prep_text.get('withheld_count') or 0)
+            prepared_note_text = str(prep_text.get('prepared_text') or '')
+            cur_ph = max(
+                cur_ph + withheld_here,
+                _next_placeholder_number_from_text(prepared_note_text),
+            )
+            safe_source = ''
+            if raw_source.strip():
+                prep_src = prepare_outgoing_text(
+                    lib,
+                    text=raw_source,
+                    input_kind='work_note',
+                    decision='withhold',
+                    project_id=project_id,
+                    record_events=record_outgoing_events,
+                    request_id=stable('ogcwn', request_id, str(step_number), note_id, 'source'),
+                    producer=RESEARCH_TOOL_PRODUCER,
+                    min_placeholder_number=cur_ph,
+                )
+                cov_s = prep_src['check'].get('coverage') if isinstance(prep_src.get('check'), Mapping) else {}
+                if (
+                    cov_s.get('incomplete')
+                    or int(cov_s.get('unindexed_local_only_work_count') or 0) > 0
+                    or (cov_s.get('index_available') is False and int(cov_s.get('local_only_work_count') or 0) > 0)
+                ):
+                    raise OutgoingCheckPermissionError(
+                        'Cannot send confirmed Work notes because one or more Local only sources are not '
+                        'indexed yet for outgoing-text verification.'
+                    )
+                src_wh = int(prep_src.get('withheld_count') or 0)
+                withheld_here += src_wh
+                safe_source = str(prep_src.get('prepared_text') or '')
+                cur_ph = max(
+                    cur_ph + src_wh,
+                    _next_placeholder_number_from_text(safe_source),
+                )
+
+            total_withheld_quotes += withheld_here
+            checked_notes.append({
+                'note_id': note_id,
+                'status': 'confirmed',
+                'attribution': str(note.get('attribution') or 'attested by author'),
+                'note_date': str(note.get('note_date') or ''),
+                'note_category': str(note.get('note_category') or ''),
+                'note_category_label': str(note.get('note_category_label') or ''),
+                'text': prepared_note_text,
+                'source': safe_source,
+                'confirmed_at': note.get('confirmed_at'),
+                'withheld_quote_count': withheld_here,
+            })
+
+        payload_out = {
+            'project_id': project_id,
+            'confirmed_only': True,
+            'total_confirmed_count': len(confirmed_filtered),
+            'returned_count': len(checked_notes),
+            'truncated': len(confirmed_filtered) > len(checked_notes),
+            'excluded_unconfirmed_count': excluded_unconfirmed,
+            'withheld_quote_count': total_withheld_quotes,
+            'category_filter': category_filter,
+            'work_notes': checked_notes,
+            'note': (
+                'Only author-confirmed Work notes are included; pending agent-dictated notes and '
+                'dismissed notes are never returned as confirmed work. Local only quotations matched '
+                'by the outgoing-text check are withheld as placeholders.'
+            ),
+        }
+        wr_entry_id, wr_seq = _record_assistant_tool_work_record_entry(
+            lib,
+            project_id=project_id,
+            actor=checkpoint.actor,
+            action='project-work-notes',
+            tool_name=tool_name,
+            result=payload_out,
+            context={'category': category_filter, 'limit': limit},
+            pointers=[],
+            chat_id=chat_id,
+            parent_turn_id=parent_turn_id,
+            request_id=request_id,
+            step_number=step_number,
+            pinned_record_in_work_record=pinned_record_in_work_record,
+            pinned_work_record_generation=pinned_work_record_generation,
         )
         rec = {
             'step_number': step_number,
@@ -1844,17 +3069,26 @@ def execute_research_tool(
             'status': 'completed',
             'status_line': status_line,
             'summary': (
-                f'Checked Scripture index for “{_clip_line(reference, 80)}”: '
-                f'{total_matches} {("match" if total_matches == 1 else "matches")} '
-                f'({explicit_matches} explicit, {inferred_matches} inferred).'
+                f'Read {len(checked_notes)} confirmed project Work '
+                f'{("note" if len(checked_notes) == 1 else "notes")}'
+                + (
+                    f' ({total_withheld_quotes} Local only quote'
+                    f'{"" if total_withheld_quotes == 1 else "s"} withheld).'
+                    if total_withheld_quotes
+                    else '.'
+                )
             ),
-            'explicit_matches': explicit_matches,
-            'inferred_matches': inferred_matches,
-            'pointer_count': len(pointers),
+            'pointer_count': 0,
             'work_record_entry_id': wr_entry_id,
             'work_record_seq': wr_seq,
         }
-        return json.dumps(annotated, ensure_ascii=False), rec, pointers, False
+        return (
+            json.dumps(payload_out, ensure_ascii=False),
+            rec,
+            [],
+            False,
+            {'next_placeholder_number': cur_ph},
+        )
 
     except PolicyRefusalError as exc:
         ref = exc.refusal if isinstance(getattr(exc, 'refusal', None), Mapping) else {}
@@ -1892,9 +3126,9 @@ def execute_research_tool(
             'work_record_seq': None,
         }
         abort_all_ai = rule == 'forbid_all_ai'
-        return json.dumps(refusal_payload, ensure_ascii=False), rec, [], abort_all_ai
+        return json.dumps(refusal_payload, ensure_ascii=False), rec, [], abort_all_ai, {}
 
-    except (PolicyStateError, PolicyConfigurationError):
+    except (PolicyStateError, PolicyConfigurationError, OutgoingCheckPermissionError, WorkRecordIntegrityError):
         raise
 
     except (ValueError, KeyError, PaidRequestsDisabledError) as exc:
@@ -1919,7 +3153,7 @@ def execute_research_tool(
             'work_record_entry_id': None,
             'work_record_seq': None,
         }
-        return json.dumps(err_payload, ensure_ascii=False), rec, [], False
+        return json.dumps(err_payload, ensure_ascii=False), rec, [], False, {}
     finally:
         checkpoint.set_refusal_context(None)
 
@@ -2041,6 +3275,7 @@ _WORDING_PAYLOAD_KEYS: frozenset[str] = frozenset({
     'excerpt',
     'snippet',
     'text',
+    'quotation',
     'blocks',
     'passages',
     'context_before',
@@ -2064,6 +3299,9 @@ def _work_id_from_item(item: Mapping[str, Any]) -> str:
     direct_wid = item.get('work_id')
     if isinstance(direct_wid, str) and direct_wid.strip():
         return direct_wid.strip()
+    si = item.get('source_identity')
+    if isinstance(si, Mapping) and isinstance(si.get('work_id'), str) and si['work_id'].strip():
+        return si['work_id'].strip()
     ptr = item.get('passage_pointer')
     if isinstance(ptr, Mapping):
         src = ptr.get('source')
@@ -2085,6 +3323,10 @@ def _extract_wording_source_work_ids(
     """Return ``(work_ids, has_unattributed_wording)`` for any wording-bearing tool output."""
     if payload.get('refused') is True or payload.get('stopped_at_step_cap') is True or 'error' in payload:
         return [], False
+    if tool_name == TOOL_SUGGEST_SELECTION or payload.get('suggested') is True:
+        return [], False
+    if tool_name == TOOL_LIST_PROJECT_WORK_NOTES or 'work_notes' in payload:
+        return [], False
 
     work_ids: list[str] = []
     seen: set[str] = set()
@@ -2098,6 +3340,12 @@ def _extract_wording_source_work_ids(
                 work_ids.append(wid)
         else:
             unattributed = True
+
+    if tool_name == TOOL_LIST_PROJECT_SELECTIONS or 'selections' in payload:
+        for sel in payload.get('selections') or []:
+            if isinstance(sel, Mapping) and _payload_item_has_wording(sel):
+                _record(_work_id_from_item(sel))
+        return work_ids, unattributed
 
     if tool_name == TOOL_SEARCH_LIBRARY or ('direct' in payload or 'connections' in payload):
         for group_key in ('direct', 'connections'):
@@ -2263,6 +3511,8 @@ def run_research_tool_loop(
     finish_without_more_tools: bool = False,
     prior_tool_calls: Sequence[Mapping[str, Any]] = (),
     prior_pointers: Sequence[Mapping[str, Any]] = (),
+    prior_suggested_selections: Sequence[Mapping[str, Any]] = (),
+    prior_citation_drafts: Sequence[Mapping[str, Any]] = (),
     prior_wording_work_ids: Sequence[str] = (),
     prior_usage: TokenUsage | None = None,
     prior_cost_usd: Decimal = Decimal('0'),
@@ -2312,6 +3562,13 @@ def run_research_tool_loop(
         prior_pointers,
         limit=MAX_COLLECTED_POINTERS_IN_LOOP,
     )
+    collected_suggestions: list[dict[str, Any]] = [
+        dict(s) for s in prior_suggested_selections if isinstance(s, Mapping)
+    ][:MAX_SUGGESTED_SELECTIONS_PER_TURN]
+    collected_citation_drafts: list[dict[str, Any]] = [
+        dict(c) for c in prior_citation_drafts if isinstance(c, Mapping)
+    ][:MAX_CITATION_DRAFTS_PER_TURN]
+    next_placeholder_number = _next_placeholder_number_from_messages(working_messages)
     wording_work_ids: set[str] = {
         str(wid).strip() for wid in prior_wording_work_ids if isinstance(wid, str) and wid.strip()
     }
@@ -2362,6 +3619,8 @@ def run_research_tool_loop(
     def _attach_accumulated(exc: BaseException) -> BaseException:
         setattr(exc, 'accumulated_tool_calls', list(recorded_tool_calls))
         setattr(exc, 'accumulated_pointers', list(collected_pointers))
+        setattr(exc, 'accumulated_suggested_selections', list(collected_suggestions))
+        setattr(exc, 'accumulated_citation_drafts', list(collected_citation_drafts))
         setattr(exc, 'accumulated_declines', list(recorded_declines))
         setattr(exc, 'accumulated_usage', total_usage)
         setattr(exc, 'accumulated_cost_usd', format(total_cost_usd, 'f') if cost_bases else None)
@@ -2399,6 +3658,8 @@ def run_research_tool_loop(
             'step_cap': step_cap.to_dict(),
             'tool_calls': recorded_tool_calls[-MAX_RECORDED_TOOL_CALLS_PER_TURN:],
             'passage_pointers': collected_pointers[:MAX_COLLECTED_POINTERS_IN_LOOP],
+            'suggested_selections': collected_suggestions[:MAX_SUGGESTED_SELECTIONS_PER_TURN],
+            'citation_drafts': collected_citation_drafts[:MAX_CITATION_DRAFTS_PER_TURN],
             'policy_declines': list(recorded_declines),
             'wording_source_work_ids': sorted(wording_work_ids),
             'usage_totals': total_usage.to_dict(),
@@ -2485,6 +3746,8 @@ def run_research_tool_loop(
                             'step_cap': step_cap.to_dict(),
                             'tool_calls': list(recorded_tool_calls),
                             'passage_pointers': list(collected_pointers),
+                            'suggested_selections': list(collected_suggestions),
+                            'citation_drafts': list(collected_citation_drafts),
                             'usage': total_usage.to_dict(),
                             'cost_usd': format(total_cost_usd, 'f') if cost_bases else None,
                             'cost_basis': _combine_cost_basis(cost_bases),
@@ -2513,7 +3776,7 @@ def run_research_tool_loop(
                 step_cap.record_step(tc.name, summary=status_line)
 
                 try:
-                    tool_json, tool_rec, extracted_ptrs, abort_forbid_all = execute_research_tool(
+                    tool_json, tool_rec, extracted_ptrs, abort_forbid_all, extra_items = execute_research_tool(
                         lib,
                         checkpoint,
                         tc,
@@ -2525,6 +3788,9 @@ def run_research_tool_loop(
                         project_id=project_id,
                         pinned_record_in_work_record=pinned_record_in_work_record,
                         pinned_work_record_generation=pinned_work_record_generation,
+                        next_placeholder_number=next_placeholder_number,
+                        provider_id=provider_id,
+                        model_id=last_reported_model,
                     )
                 except BaseException as exc:
                     raise _attach_accumulated(exc)
@@ -2534,6 +3800,17 @@ def run_research_tool_loop(
                         collected_pointers,
                         extracted_ptrs,
                         limit=MAX_COLLECTED_POINTERS_IN_LOOP,
+                    )
+                if isinstance(extra_items.get('suggested_selection'), Mapping):
+                    if len(collected_suggestions) < MAX_SUGGESTED_SELECTIONS_PER_TURN:
+                        collected_suggestions.append(dict(extra_items['suggested_selection']))
+                if isinstance(extra_items.get('citation_draft'), Mapping):
+                    if len(collected_citation_drafts) < MAX_CITATION_DRAFTS_PER_TURN:
+                        collected_citation_drafts.append(dict(extra_items['citation_draft']))
+                if isinstance(extra_items.get('next_placeholder_number'), int):
+                    next_placeholder_number = max(
+                        next_placeholder_number,
+                        int(extra_items['next_placeholder_number']),
                     )
                 try:
                     parsed_tool_out = json.loads(tool_json)
@@ -2612,7 +3889,10 @@ def run_research_tool_loop(
         has_tool_history = any(
             m.role == 'tool' or bool(m.tool_calls) for m in working_messages
         )
-        base_tools = (*LIBRARY_RESEARCH_TOOL_DEFINITIONS, *extra_tools)
+        default_tool_defs = (
+            PROJECT_CHAT_TOOL_DEFINITIONS if project_id is not None else LIBRARY_RESEARCH_TOOL_DEFINITIONS
+        )
+        base_tools = (*default_tool_defs, *extra_tools)
         # Keep tool definitions present whenever tool_use/tool_result blocks appear in history
         # (Anthropic Claude Messages API rejects tool_use/tool_result blocks if top-level tools is omitted).
         round_tools = (
@@ -3031,6 +4311,8 @@ def run_research_tool_loop(
                                 'settlement': last_settlement,
                                 'tool_calls': recorded_tool_calls[-MAX_RECORDED_TOOL_CALLS_PER_TURN:],
                                 'passage_pointers': final_pointers[:MAX_RECORDED_POINTERS_PER_TURN],
+                                'suggested_selections': collected_suggestions[:MAX_SUGGESTED_SELECTIONS_PER_TURN],
+                                'citation_drafts': collected_citation_drafts[:MAX_CITATION_DRAFTS_PER_TURN],
                                 'policy_declines': list(recorded_declines),
                                 'steps_taken': step_cap.steps_taken,
                             },
@@ -3113,6 +4395,8 @@ def run_research_tool_loop(
                 'settlement': last_settlement,
                 'tool_calls': recorded_tool_calls[-MAX_RECORDED_TOOL_CALLS_PER_TURN:],
                 'passage_pointers': final_pointers[:MAX_RECORDED_POINTERS_PER_TURN],
+                'suggested_selections': collected_suggestions[:MAX_SUGGESTED_SELECTIONS_PER_TURN],
+                'citation_drafts': collected_citation_drafts[:MAX_CITATION_DRAFTS_PER_TURN],
                 'policy_declines': list(recorded_declines),
                 'steps_taken': step_cap.steps_taken,
             },

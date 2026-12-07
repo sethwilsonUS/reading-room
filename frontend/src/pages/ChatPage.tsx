@@ -13,8 +13,10 @@ import type { AssistantBudgetMeterData } from '../api';
 import {
   ChatApiError,
   apiCancelChatRequest,
+  apiConfirmPrivateChatSuggestion,
   apiCreatePrivateChat,
   apiDeletePrivateChat,
+  apiDismissPrivateChatSuggestion,
   apiGetChatWorkspace,
   apiGetPrivateChat,
   apiRenamePrivateChat,
@@ -24,6 +26,7 @@ import {
   type ChatContinueAction,
   type ChatLevelOptionKind,
   type ChatOutgoingPrompt,
+  type ChatSelectionSuggestion,
   type ChatStreamEvent,
   type ChatWorkspaceData,
   type OutgoingDecision,
@@ -41,7 +44,9 @@ import {
 import { matchChatShortcut } from '../chatShortcuts';
 import { AssistantBudgetMeter } from '../components/AssistantBudgetMeter';
 import {
+  ChatCitationDrafts,
   ChatStepCapPrompt,
+  ChatSuggestedSelections,
   ChatTurnSources,
   ChatTurnToolActivity,
   readableReplyTextForSpeech,
@@ -231,6 +236,7 @@ export function ChatPage() {
   const [renameInput, setRenameInput] = useState('');
   const [deletingChatId, setDeletingChatId] = useState<string | null>(null);
   const [mutatingChat, setMutatingChat] = useState(false);
+  const [pendingSuggestionIds, setPendingSuggestionIds] = useState<Set<string>>(() => new Set());
   const [meterBusy, setMeterBusy] = useState(false);
   const [budgetStateEpoch, setBudgetStateEpoch] = useState(0);
 
@@ -243,6 +249,7 @@ export function ChatPage() {
   const focusTimerRef = useRef<number | null>(null);
   const loadAbortRef = useRef<AbortController | null>(null);
   const sendAbortRef = useRef<AbortController | null>(null);
+  const suggestionPendingRef = useRef<Set<string>>(new Set());
   const activeSendRef = useRef<{ chatId: string; requestId: string } | null>(null);
   const loadSeqRef = useRef(0);
   const sendSeqRef = useRef(0);
@@ -285,6 +292,75 @@ export function ChatPage() {
       if (mountedRef.current) setStatusAnnouncement(message);
     }, 20);
   }, []);
+
+  const handleConfirmSuggestion = useCallback(
+    async (sugg: ChatSelectionSuggestion) => {
+      const targetChatId = activeChat?.id ?? sugg.chat_id;
+      if (!targetChatId || suggestionPendingRef.current.has(sugg.id)) return;
+      suggestionPendingRef.current.add(sugg.id);
+      setPendingSuggestionIds(new Set(suggestionPendingRef.current));
+      setErrorMessage('');
+      announceStatus(`Saving suggested selection from ${sugg.work_title || sugg.work_id}…`);
+      try {
+        const result = await apiConfirmPrivateChatSuggestion(targetChatId, sugg.id);
+        if (!mountedRef.current) return;
+        if (currentRouteChatIdRef.current === targetChatId || activeChat?.id === targetChatId) {
+          setActiveChat(result.chat);
+        }
+        setWorkspace((prev) =>
+          prev ? { ...prev, chats: mergeChatIntoList(prev.chats, result.chat) } : prev,
+        );
+        announceStatus(
+          result.message ||
+            'Saved Selection as yours (suggested by the assistant, accepted by the author).',
+        );
+      } catch (err) {
+        if (!mountedRef.current) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        setErrorMessage(msg);
+        announceStatus(msg);
+      } finally {
+        suggestionPendingRef.current.delete(sugg.id);
+        if (mountedRef.current) {
+          setPendingSuggestionIds(new Set(suggestionPendingRef.current));
+        }
+      }
+    },
+    [activeChat?.id, announceStatus],
+  );
+
+  const handleDismissSuggestion = useCallback(
+    async (sugg: ChatSelectionSuggestion) => {
+      const targetChatId = activeChat?.id ?? sugg.chat_id;
+      if (!targetChatId || suggestionPendingRef.current.has(sugg.id)) return;
+      suggestionPendingRef.current.add(sugg.id);
+      setPendingSuggestionIds(new Set(suggestionPendingRef.current));
+      setErrorMessage('');
+      announceStatus(`Dismissing suggested selection from ${sugg.work_title || sugg.work_id}…`);
+      try {
+        const result = await apiDismissPrivateChatSuggestion(targetChatId, sugg.id);
+        if (!mountedRef.current) return;
+        if (currentRouteChatIdRef.current === targetChatId || activeChat?.id === targetChatId) {
+          setActiveChat(result.chat);
+        }
+        setWorkspace((prev) =>
+          prev ? { ...prev, chats: mergeChatIntoList(prev.chats, result.chat) } : prev,
+        );
+        announceStatus(result.message || 'Dismissed suggested selection.');
+      } catch (err) {
+        if (!mountedRef.current) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        setErrorMessage(msg);
+        announceStatus(msg);
+      } finally {
+        suggestionPendingRef.current.delete(sugg.id);
+        if (mountedRef.current) {
+          setPendingSuggestionIds(new Set(suggestionPendingRef.current));
+        }
+      }
+    },
+    [activeChat?.id, announceStatus],
+  );
 
   const readAloud = useChatReadAloud(announceStatus);
   const readAloudStopRef = useRef(readAloud.stopReading);
@@ -1002,7 +1078,16 @@ export function ChatPage() {
             setStreamingPreview('');
             activeTurnNavIndexRef.current = ev.chat.turns.length - 1;
             // Exactly ONE announcement per completed reply.
-            announceStatus('Assistant replied.');
+            const pendingSuggCount = (ev.assistant_turn.suggested_selections ?? []).filter(
+              (s) => s.status === 'pending',
+            ).length;
+            announceStatus(
+              pendingSuggCount > 0
+                ? `Assistant replied with ${pendingSuggCount} suggested ${
+                    pendingSuggCount === 1 ? 'selection' : 'selections'
+                  } awaiting your confirmation.`
+                : 'Assistant replied.',
+            );
           } else if (ev.type === 'stopped') {
             sawTerminalEvent = true;
             retryRequestRef.current = null;
@@ -1206,7 +1291,16 @@ export function ChatPage() {
             applyMeterUpdate(ev.budget);
             setStreamingPreview('');
             activeTurnNavIndexRef.current = ev.chat.turns.length - 1;
-            announceStatus('Assistant replied.');
+            const pendingSuggCountCont = (ev.assistant_turn.suggested_selections ?? []).filter(
+              (s) => s.status === 'pending',
+            ).length;
+            announceStatus(
+              pendingSuggCountCont > 0
+                ? `Assistant replied with ${pendingSuggCountCont} suggested ${
+                    pendingSuggCountCont === 1 ? 'selection' : 'selections'
+                  } awaiting your confirmation.`
+                : 'Assistant replied.',
+            );
           } else if (ev.type === 'stopped') {
             sawTerminalEvent = true;
             setActiveChat(ev.chat);
@@ -1760,11 +1854,30 @@ export function ChatPage() {
                           {turn.role === 'assistant' && (
                             <>
                               <ChatTurnToolActivity toolCalls={turn.tool_calls} />
+                              <ChatSuggestedSelections
+                                turnId={turn.id}
+                                suggestions={turn.suggested_selections}
+                                busy={isSending}
+                                pendingSuggestionIds={pendingSuggestionIds}
+                                onConfirm={handleConfirmSuggestion}
+                                onDismiss={handleDismissSuggestion}
+                                buildReturnState={buildReturnState(turn.id)}
+                                onBeforeOpenPassage={handleBeforeOpenPassage(turn.id)}
+                                announceStatus={announceStatus}
+                              />
+                              <ChatCitationDrafts
+                                turnId={turn.id}
+                                drafts={turn.citation_drafts}
+                                buildReturnState={buildReturnState(turn.id)}
+                                onBeforeOpenPassage={handleBeforeOpenPassage(turn.id)}
+                                announceStatus={announceStatus}
+                              />
                               <ChatTurnSources
                                 turnId={turn.id}
                                 pointers={turn.passage_pointers}
                                 buildReturnState={buildReturnState(turn.id)}
                                 onBeforeOpenPassage={handleBeforeOpenPassage(turn.id)}
+                                announceStatus={announceStatus}
                               />
                             </>
                           )}
@@ -1861,6 +1974,7 @@ export function ChatPage() {
                   onAction={(action) => void handleContinueAction(action)}
                   buildReturnState={buildReturnState(pendingContinuation.id)}
                   onBeforeOpenPassage={handleBeforeOpenPassage(pendingContinuation.id)}
+                  announceStatus={announceStatus}
                 />
               )}
 

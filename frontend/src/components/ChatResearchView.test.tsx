@@ -3,7 +3,14 @@ import { cleanup, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { createRef } from 'react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
-import type { ChatPassagePointer, ChatPendingContinuation, ChatToolCallRecord } from '../chatApi';
+import type {
+  ChatCitationDraft,
+  ChatPassagePointer,
+  ChatPendingContinuation,
+  ChatSelectionSuggestion,
+  ChatToolCallRecord,
+} from '../chatApi';
+import * as apiModule from '../api';
 import {
   CHAT_RETURN_STORAGE_KEY,
   clearSavedChatPosition,
@@ -13,7 +20,9 @@ import {
   saveChatReturnPosition,
 } from '../chatReturn';
 import {
+  ChatCitationDrafts,
   ChatStepCapPrompt,
+  ChatSuggestedSelections,
   ChatTurnSources,
   ChatTurnToolActivity,
   ReturnToChatBanner,
@@ -124,6 +133,10 @@ describe('chatReturn path validation and snapshot lifecycle', () => {
     expect(isSafeLocalReaderPath('/units/unit_1#p2')).toBe(true);
     expect(isSafeLocalReaderPath('/books/work_1')).toBe(true);
     expect(isSafeLocalReaderPath('/selections/sel_123')).toBe(true);
+    expect(isSafeLocalReaderPath('/cite/pass_1')).toBe(true);
+    expect(isSafeLocalReaderPath('/cite/unit/unit_1')).toBe(true);
+    expect(isSafeLocalReaderPath('/cite/selection/sel_123')).toBe(true);
+    expect(isSafeLocalReaderPath('/cite/../admin')).toBe(false);
     expect(isSafeLocalReaderPath('/read/book%20title%3A1?q=a%2Fb')).toBe(true);
     expect(isSafeLocalReaderPath('/units/unit%C3%A9#p2')).toBe(true);
     expect(isSafeLocalReaderPath('/read/%2e%2e/admin')).toBe(false);
@@ -454,5 +467,194 @@ describe('ChatResearchView components and inline pointer helpers', () => {
     expect(screen.queryByRole('button', { name: /Continue \(up to/i })).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Answer with what you have' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Stop here' })).toBeInTheDocument();
+  });
+
+  it('renders suggested selection confirmation card with local preview, focus transfer, and provenance', async () => {
+    const user = userEvent.setup();
+    const onConfirm = vi.fn();
+    const onDismiss = vi.fn();
+    const pendingSugg: ChatSelectionSuggestion = {
+      id: 'sugs_11111111111111111111',
+      chat_id: 'chat_1',
+      turn_id: 'turn_1',
+      home_kind: 'project',
+      project_id: 'proj_1',
+      status: 'pending',
+      work_id: 'work_local_1',
+      work_title: 'Harbor Ethics',
+      unit_id: 'unit_local_1',
+      unit_title: 'Chapter 1: Watchkeeping',
+      passage_id: 'pass_local_1',
+      pointer_handle: 'pp_111111111111111111111111',
+      ai_permission: 'local_only',
+      pointer_only: true,
+      reason: 'Key passage on watchkeeping.',
+      available_locally: true,
+      unavailable_reason: null,
+      preview_text: 'Local preview text shown only on this computer.',
+      char_count: 46,
+      block_count: 1,
+      locator: { kind: 'page', value: '14', display: 'p. 14' },
+      attribution: 'Mira Vance',
+      warnings: ['Check printed page against copy.'],
+      read_url: '/read/pass_local_1',
+      bookshare_reader_url: null,
+      bookshare_id: null,
+      selection_id: null,
+      receipt_id: null,
+      selection_url: null,
+      citation_url: null,
+      provenance: null,
+      dismiss_reason: null,
+      work_record_entry_id: 'wre_1',
+      work_record_seq: 4,
+      created_at: '2026-12-07T12:00:00Z',
+      decided_at: null,
+    };
+
+    const { rerender } = render(
+      <MemoryRouter>
+        <ChatSuggestedSelections
+          turnId="turn_1"
+          suggestions={[pendingSugg]}
+          onConfirm={onConfirm}
+          onDismiss={onDismiss}
+          buildReturnState={() => null}
+          onBeforeOpenPassage={() => {}}
+        />
+      </MemoryRouter>,
+    );
+
+    expect(
+      screen.getByText(/Local only — previewed on this computer only \(never sent to AI\)/i),
+    ).toBeInTheDocument();
+    expect(screen.getByText('Local preview text shown only on this computer.')).toBeInTheDocument();
+    expect(screen.getByText('Check printed page against copy.')).toBeInTheDocument();
+
+    const confirmBtn = screen.getByRole('button', {
+      name: /Confirm selection: Harbor Ethics, p\. 14/i,
+    });
+    await user.click(confirmBtn);
+    expect(onConfirm).toHaveBeenCalledWith(pendingSugg);
+
+    // Transition to confirmed transfers focus to card heading and displays provenance & Zotero export.
+    const confirmedSugg: ChatSelectionSuggestion = {
+      ...pendingSugg,
+      status: 'confirmed',
+      selection_id: 'sel_abc123',
+      selection_url: '/selections/sel_abc123',
+      citation_url: '/cite/selection/sel_abc123',
+      provenance: 'suggested by the assistant, accepted by the author',
+    };
+    rerender(
+      <MemoryRouter>
+        <ChatSuggestedSelections
+          turnId="turn_1"
+          suggestions={[confirmedSugg]}
+          onConfirm={onConfirm}
+          onDismiss={onDismiss}
+          buildReturnState={() => null}
+          onBeforeOpenPassage={() => {}}
+        />
+      </MemoryRouter>,
+    );
+
+    const cardHeading = screen.getByRole('heading', {
+      name: /Suggested selection: Harbor Ethics, p\. 14/i,
+    });
+    expect(document.activeElement).toBe(cardHeading);
+    expect(
+      screen.getByText('suggested by the assistant, accepted by the author'),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('link', { name: /Open saved selection: Harbor Ethics, p\. 14/i }),
+    ).toHaveAttribute('href', '/selections/sel_abc123');
+    expect(
+      screen.getByRole('button', { name: /Send to Zotero: Harbor Ethics, p\. 14/i }),
+    ).toBeInTheDocument();
+  });
+
+  it('renders Chicago 18 citation drafts with warnings, zero Bookshare links, and Send to Zotero fallback', async () => {
+    const user = userEvent.setup();
+    const announceStatus = vi.fn();
+    const sendSpy = vi.spyOn(apiModule, 'apiSendToZotero').mockResolvedValueOnce({
+      sent: false,
+      zotero_running: false,
+      status: 'not_running',
+      endpoint: 'http://127.0.0.1:23119',
+      message: 'Zotero desktop was not detected. Download CSL-JSON instead.',
+      items_sent: 0,
+      target_id: 'pass_local_1',
+      target_scope: 'passage',
+      verification_state: 'needs_review',
+      ready: false,
+      needs_review: true,
+      missing_fields: ['publisher'],
+      review_fields: ['year'],
+      warnings: ['Verify year against copyright page.'],
+      unverified_fields: [],
+      filename: 'harbor-ethics.csl.json',
+      csl_item_count: 1,
+      session_id: null,
+    });
+
+    const draft: ChatCitationDraft = {
+      citation_id: 'citation_1',
+      style: 'chicago-18-notes-bibliography',
+      style_name: 'Chicago 18th edition (Notes and Bibliography)',
+      target_scope: 'passage',
+      target_id: 'pass_local_1',
+      segment_id: 'seg_2',
+      work_id: 'work_local_1',
+      work_title: 'Harbor Ethics',
+      pointer_handle: 'pp_111111111111111111111111',
+      pointer_only: true,
+      full_note: 'Mira Vance, Harbor Ethics, p. 14.',
+      short_note: 'Vance, Harbor Ethics, 14.',
+      bibliography: 'Vance, Mira. Harbor Ethics.',
+      ready: false,
+      needs_review: true,
+      missing_fields: ['publisher'],
+      review_fields: ['year'],
+      warnings: ['Verify year against copyright page.'],
+      locator: { kind: 'page', value: '14', display: 'p. 14' },
+      local_citation_url: '/cite/pass_local_1',
+      components: [],
+    };
+
+    const { container } = render(
+      <MemoryRouter>
+        <ChatCitationDrafts
+          turnId="turn_cite_1"
+          drafts={[draft]}
+          buildReturnState={() => null}
+          onBeforeOpenPassage={() => {}}
+          announceStatus={announceStatus}
+        />
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByText('Needs verification')).toBeInTheDocument();
+    expect(screen.getByText('Mira Vance, Harbor Ethics, p. 14.')).toBeInTheDocument();
+    expect(screen.getByText('Verify year against copyright page.')).toBeInTheDocument();
+    expect(container.innerHTML.toLowerCase()).not.toContain('bookshare.org');
+
+    await user.click(
+      screen.getByRole('button', { name: /Send to Zotero: Harbor Ethics, p\. 14/i }),
+    );
+    expect(sendSpy).toHaveBeenCalledWith(
+      'pass_local_1',
+      { scope: 'passage', segment: 'seg_2' },
+      expect.any(AbortSignal),
+    );
+    expect(
+      await screen.findByText('Zotero desktop was not detected. Download CSL-JSON instead.'),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: /Download CSL-JSON: Harbor Ethics, p\. 14/i }),
+    ).toBeInTheDocument();
+    expect(announceStatus).toHaveBeenCalledWith(
+      'Zotero desktop was not detected. Download CSL-JSON instead.',
+    );
   });
 });

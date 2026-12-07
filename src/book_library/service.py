@@ -2867,9 +2867,9 @@ class Library:
         from .unit_reading import read_unit
         return read_unit(self,unit_id,anchor,cursor,max_chars,match=match,anchor_offset=anchor_offset)
 
-    def create_selection(self,unit_id,source_ranges,*,project_id=None,actor=None,producer='reading_room'):
+    def create_selection(self,unit_id,source_ranges,*,project_id=None,actor=None,producer='reading_room',provenance=None):
         from .unit_citations import create_selection
-        return create_selection(self,unit_id,source_ranges,project_id=project_id,actor=actor,producer=producer)
+        return create_selection(self,unit_id,source_ranges,project_id=project_id,actor=actor,producer=producer,provenance=provenance)
 
     def selection(self,selection_id):
         from .unit_citations import selection

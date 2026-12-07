@@ -760,6 +760,87 @@ async def testing_studio_proofread_prompts():
     return {"prompts": list(_captured_proofread_prompts)}
 
 
+_zotero_mock_lock = threading.Lock()
+_zotero_mock_server = None
+_zotero_mock_thread = None
+_zotero_mock_items: list[dict] = []
+_zotero_closed_url = library._zotero_url
+
+
+@app.post("/__testing/zotero")
+async def testing_configure_zotero(payload: dict):
+    """Toggle a local loopback Zotero Connector stub for browser tests (zero external network)."""
+    global _zotero_mock_server, _zotero_mock_thread
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    running = bool(payload.get("running", False))
+    clear = bool(payload.get("clear", False))
+
+    with _zotero_mock_lock:
+        if clear:
+            _zotero_mock_items.clear()
+        if not running:
+            if _zotero_mock_server is not None:
+                _zotero_mock_server.shutdown()
+                _zotero_mock_server.server_close()
+                _zotero_mock_server = None
+                _zotero_mock_thread = None
+            library._zotero_url = _zotero_closed_url
+            return {"ok": True, "running": False, "url": library._zotero_url}
+
+        if _zotero_mock_server is None:
+            class _ZoteroStubHandler(BaseHTTPRequestHandler):
+                def log_message(self, format, *args):
+                    return
+
+                def do_GET(self):
+                    if self.path.startswith("/connector/ping"):
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/html; charset=utf-8")
+                        self.end_headers()
+                        self.wfile.write(b"Zotero is running")
+                        return
+                    self.send_response(404)
+                    self.end_headers()
+
+                def do_POST(self):
+                    length = int(self.headers.get("Content-Length", "0") or "0")
+                    body = self.rfile.read(length) if length > 0 else b""
+                    if self.path.startswith("/connector/saveItems"):
+                        try:
+                            parsed = json.loads(body.decode("utf-8"))
+                        except Exception:
+                            parsed = {"raw": body.decode("utf-8", errors="replace")}
+                        with _zotero_mock_lock:
+                            _zotero_mock_items.append(parsed)
+                        self.send_response(201)
+                        self.send_header("Content-Type", "application/json")
+                        self.end_headers()
+                        self.wfile.write(b'{"saved":true}')
+                        return
+                    self.send_response(404)
+                    self.end_headers()
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), _ZoteroStubHandler)
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            _zotero_mock_server = srv
+            _zotero_mock_thread = th
+        port = _zotero_mock_server.server_address[1]
+        library._zotero_url = f"http://127.0.0.1:{port}"
+        return {"ok": True, "running": True, "url": library._zotero_url}
+
+
+@app.get("/__testing/zotero")
+async def testing_get_zotero():
+    with _zotero_mock_lock:
+        return {
+            "running": _zotero_mock_server is not None,
+            "url": library._zotero_url,
+            "received_items": list(_zotero_mock_items),
+        }
+
+
 @app.get("/__testing/state")
 def observations():
     books_by_title = {b["title"]: b for b in library.books()}

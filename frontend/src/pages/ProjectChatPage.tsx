@@ -13,8 +13,10 @@ import type { AssistantBudgetMeterData } from '../api';
 import {
   ChatApiError,
   apiCancelProjectChatRequest,
+  apiConfirmProjectChatSuggestion,
   apiCreateProjectChat,
   apiDeleteProjectChat,
+  apiDismissProjectChatSuggestion,
   apiGetProjectChat,
   apiGetProjectChatWorkspace,
   apiRenameProjectChat,
@@ -25,6 +27,7 @@ import {
   type ChatContinueAction,
   type ChatLevelOptionKind,
   type ChatOutgoingPrompt,
+  type ChatSelectionSuggestion,
   type OutgoingDecision,
   type ProjectChatDetail,
   type ProjectChatPolicyInfo,
@@ -44,7 +47,9 @@ import {
 import { matchChatShortcut } from '../chatShortcuts';
 import { AssistantBudgetMeter } from '../components/AssistantBudgetMeter';
 import {
+  ChatCitationDrafts,
   ChatStepCapPrompt,
+  ChatSuggestedSelections,
   ChatTurnSources,
   ChatTurnToolActivity,
   readableReplyTextForSpeech,
@@ -319,6 +324,9 @@ export function ProjectChatPage() {
   const layoutSelectId = useId();
   const deliverySelectId = useId();
 
+  const [pendingSuggestionIds, setPendingSuggestionIds] = useState<Set<string>>(() => new Set());
+  const suggestionPendingRef = useRef<Set<string>>(new Set());
+
   const announceStatus = useCallback((message: string) => {
     if (statusTimerRef.current !== null) {
       window.clearTimeout(statusTimerRef.current);
@@ -333,6 +341,107 @@ export function ProjectChatPage() {
   }, []);
 
   const readAloud = useChatReadAloud(announceStatus);
+
+  const handleConfirmSuggestion = useCallback(
+    async (sugg: ChatSelectionSuggestion) => {
+      const targetProjectId = projectId ?? sugg.project_id;
+      const targetChatId = activeChat?.id ?? sugg.chat_id;
+      if (!targetProjectId || !targetChatId || suggestionPendingRef.current.has(sugg.id)) return;
+      suggestionPendingRef.current.add(sugg.id);
+      setPendingSuggestionIds(new Set(suggestionPendingRef.current));
+      setErrorMessage('');
+      announceStatus(`Saving suggested selection from ${sugg.work_title || sugg.work_id}…`);
+      try {
+        const result = await apiConfirmProjectChatSuggestion(
+          targetProjectId,
+          targetChatId,
+          sugg.id,
+        );
+        if (!mountedRef.current || currentProjectIdRef.current !== targetProjectId) return;
+        if (currentRouteChatIdRef.current === targetChatId || activeChat?.id === targetChatId) {
+          setActiveChat(result.chat);
+        }
+        setWorkspace((prev) => {
+          if (!prev) return prev;
+          const seq = result.suggestion.work_record_seq ?? 0;
+          const nextCount = Math.max(prev.project.work_record_entry_count, seq);
+          return {
+            ...prev,
+            project: {
+              ...prev.project,
+              work_record_entry_count: nextCount,
+              work_record_status: nextCount > 0 ? 'verified' : prev.project.work_record_status,
+            },
+            chats: mergeProjectChatIntoList(prev.chats, result.chat),
+          };
+        });
+        announceStatus(
+          result.message ||
+            'Saved Selection as yours (suggested by the assistant, accepted by the author).',
+        );
+      } catch (err) {
+        if (!mountedRef.current) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        setErrorMessage(msg);
+        announceStatus(msg);
+      } finally {
+        suggestionPendingRef.current.delete(sugg.id);
+        if (mountedRef.current) {
+          setPendingSuggestionIds(new Set(suggestionPendingRef.current));
+        }
+      }
+    },
+    [activeChat?.id, announceStatus, projectId],
+  );
+
+  const handleDismissSuggestion = useCallback(
+    async (sugg: ChatSelectionSuggestion) => {
+      const targetProjectId = projectId ?? sugg.project_id;
+      const targetChatId = activeChat?.id ?? sugg.chat_id;
+      if (!targetProjectId || !targetChatId || suggestionPendingRef.current.has(sugg.id)) return;
+      suggestionPendingRef.current.add(sugg.id);
+      setPendingSuggestionIds(new Set(suggestionPendingRef.current));
+      setErrorMessage('');
+      announceStatus(`Dismissing suggested selection from ${sugg.work_title || sugg.work_id}…`);
+      try {
+        const result = await apiDismissProjectChatSuggestion(
+          targetProjectId,
+          targetChatId,
+          sugg.id,
+        );
+        if (!mountedRef.current || currentProjectIdRef.current !== targetProjectId) return;
+        if (currentRouteChatIdRef.current === targetChatId || activeChat?.id === targetChatId) {
+          setActiveChat(result.chat);
+        }
+        setWorkspace((prev) => {
+          if (!prev) return prev;
+          const seq = result.suggestion.work_record_seq ?? 0;
+          const nextCount = Math.max(prev.project.work_record_entry_count, seq);
+          return {
+            ...prev,
+            project: {
+              ...prev.project,
+              work_record_entry_count: nextCount,
+              work_record_status: nextCount > 0 ? 'verified' : prev.project.work_record_status,
+            },
+            chats: mergeProjectChatIntoList(prev.chats, result.chat),
+          };
+        });
+        announceStatus(result.message || 'Dismissed suggested selection.');
+      } catch (err) {
+        if (!mountedRef.current) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        setErrorMessage(msg);
+        announceStatus(msg);
+      } finally {
+        suggestionPendingRef.current.delete(sugg.id);
+        if (mountedRef.current) {
+          setPendingSuggestionIds(new Set(suggestionPendingRef.current));
+        }
+      }
+    },
+    [activeChat?.id, announceStatus, projectId],
+  );
   const readAloudStopRef = useRef(readAloud.stopReading);
   readAloudStopRef.current = readAloud.stopReading;
   const readAloudActiveTurnRef = useRef(readAloud.activeTurnId);
@@ -1279,7 +1388,16 @@ export function ProjectChatPage() {
                 .join(', ');
               announceStatus(`Assistant declined under ${rulesList} and replied.`);
             } else {
-              announceStatus('Assistant replied.');
+              const pendingSuggCount = (ev.assistant_turn.suggested_selections ?? []).filter(
+                (s) => s.status === 'pending',
+              ).length;
+              announceStatus(
+                pendingSuggCount > 0
+                  ? `Assistant replied with ${pendingSuggCount} suggested ${
+                      pendingSuggCount === 1 ? 'selection' : 'selections'
+                    } awaiting your confirmation.`
+                  : 'Assistant replied.',
+              );
             }
           } else if (ev.type === 'stopped') {
             sawTerminalEvent = true;
@@ -1537,7 +1655,16 @@ export function ProjectChatPage() {
                 .join(', ');
               announceStatus(`Assistant declined under ${rulesList} and replied.`);
             } else {
-              announceStatus('Assistant replied.');
+              const pendingSuggCount = (ev.assistant_turn.suggested_selections ?? []).filter(
+                (s) => s.status === 'pending',
+              ).length;
+              announceStatus(
+                pendingSuggCount > 0
+                  ? `Assistant replied with ${pendingSuggCount} suggested ${
+                      pendingSuggCount === 1 ? 'selection' : 'selections'
+                    } awaiting your confirmation.`
+                  : 'Assistant replied.',
+              );
             }
           } else if (ev.type === 'stopped') {
             sawTerminalEvent = true;
@@ -1725,7 +1852,16 @@ export function ProjectChatPage() {
                 .join(', ');
               announceStatus(`Assistant declined under ${rulesList} and replied.`);
             } else {
-              announceStatus('Assistant replied.');
+              const pendingSuggCount = (ev.assistant_turn.suggested_selections ?? []).filter(
+                (s) => s.status === 'pending',
+              ).length;
+              announceStatus(
+                pendingSuggCount > 0
+                  ? `Assistant replied with ${pendingSuggCount} suggested ${
+                      pendingSuggCount === 1 ? 'selection' : 'selections'
+                    } awaiting your confirmation.`
+                  : 'Assistant replied.',
+              );
             }
           } else if (ev.type === 'stopped') {
             sawTerminalEvent = true;
@@ -2622,11 +2758,31 @@ export function ProjectChatPage() {
                           {turn.role === 'assistant' && (
                             <>
                               <ChatTurnToolActivity toolCalls={turn.tool_calls} />
+                              <ChatSuggestedSelections
+                                turnId={turn.id}
+                                suggestions={turn.suggested_selections}
+                                busy={isSending}
+                                archived={Boolean(project?.archived)}
+                                pendingSuggestionIds={pendingSuggestionIds}
+                                onConfirm={handleConfirmSuggestion}
+                                onDismiss={handleDismissSuggestion}
+                                buildReturnState={buildReturnState(turn.id)}
+                                onBeforeOpenPassage={handleBeforeOpenPassage(turn.id)}
+                                announceStatus={announceStatus}
+                              />
+                              <ChatCitationDrafts
+                                turnId={turn.id}
+                                drafts={turn.citation_drafts}
+                                buildReturnState={buildReturnState(turn.id)}
+                                onBeforeOpenPassage={handleBeforeOpenPassage(turn.id)}
+                                announceStatus={announceStatus}
+                              />
                               <ChatTurnSources
                                 turnId={turn.id}
                                 pointers={turn.passage_pointers}
                                 buildReturnState={buildReturnState(turn.id)}
                                 onBeforeOpenPassage={handleBeforeOpenPassage(turn.id)}
+                                announceStatus={announceStatus}
                               />
                             </>
                           )}
@@ -2860,6 +3016,7 @@ export function ProjectChatPage() {
                   onAction={(action) => void handleContinueAction(action)}
                   buildReturnState={buildReturnState(pendingContinuation.id)}
                   onBeforeOpenPassage={handleBeforeOpenPassage(pendingContinuation.id)}
+                  announceStatus={announceStatus}
                 />
               )}
 

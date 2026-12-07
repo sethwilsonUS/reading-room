@@ -4,7 +4,7 @@ const CHAT_POS_PREFIX = 'reading-room-chat-pos:';
 const SAFE_PRIVATE_CHAT_PATH_RE = /^\/chat(?:\/[A-Za-z0-9_.:-]+)?$/;
 const SAFE_PROJECT_CHAT_PATH_RE = /^\/projects\/[A-Za-z0-9_.:-]+\/chat(?:\/[A-Za-z0-9_.:-]+)?$/;
 const SAFE_LOCAL_READER_PATH_RE =
-  /^\/(?:read|units|books|selections)\/(?:[A-Za-z0-9_.:-]|%[0-9A-Fa-f]{2})+(?:[?#][^\s]*)?$/;
+  /^\/(?:(?:read|units|books|selections)\/|cite\/(?:(?:unit|selection)\/)?)(?:[A-Za-z0-9_.:-]|%[0-9A-Fa-f]{2})+(?:[?#][^\s]*)?$/;
 const ENCODED_TRAVERSAL_RE = /%(?:2e|2f|5c)/i;
 
 export interface ChatReturnSnapshot {
