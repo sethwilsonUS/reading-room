@@ -1073,6 +1073,20 @@ def main():
         print(f"Exported Record packet ({result.get('file_count', 0)} files) to {', '.join(targets)}")
         if result.get('active_redaction_count'):
             print(f"Visible redactions applied: {result['active_redaction_count']} (redacted content withheld)")
+    elif args.command=='work-record' and wr_action=='sample-packet':
+        targets=[]
+        if result.get('output_dir'):
+            targets.append(f"directory {result['output_dir']} ({result.get('dir_bytes_written', 0):,} bytes)")
+        if result.get('output_zip'):
+            targets.append(f"zip {result['output_zip']} ({result.get('zip_bytes_written', 0):,} bytes)")
+        if result.get('tampered_dir'):
+            targets.append(f"tampered copy {result['tampered_dir']} ({result.get('tampered_bytes_written', 0):,} bytes)")
+        print(f"Generated 100% synthetic sample Record packet ({result.get('file_count', 0)} files) to {', '.join(targets)}")
+        print(f"Visible redactions applied: {result.get('active_redaction_count', 0)} ({result.get('redacted_entry_count', 0)} entry, {result.get('redacted_attachment_count', 0)} attachment)")
+        print(f"Withheld Local-only quotations during Studio proofreading: {result.get('withheld_quotation_count', 0)}")
+        print(f"Earlier milestone Record stamp: {result['early_stamp']}")
+        print(f"Paper AI disclosure line: {result['disclosure_reference_line']}")
+        print(f"Post-seal Record stamp: {result['post_seal_stamp']}")
     elif args.command=='work-record' and wr_action=='verify-bundle':
         from .work_record import format_bundle_verification_text
         print(format_bundle_verification_text(result))

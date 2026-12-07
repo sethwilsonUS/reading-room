@@ -90,6 +90,7 @@ If you want immediate local exact indexing without queuing an intake record, run
 ## Next steps
 
 - [Learn everyday search, reading, citations, and work records](using-the-library.md).
+- [Read the student and instructor guide to work records and try the sample Record packet](work-record-guide.md).
 - [Understand optional AI features, privacy, and spending limits](ai-and-privacy.md) before turning on any cloud AI assistant or semantic search.
 - [Set up the Agent CLI and skills](codex.md) if you use Antigravity, Codex, or Claude Code.
 - [Back up your library](operations.md#back-up-and-restore) or [configure start at login](operations.md#start-at-login).

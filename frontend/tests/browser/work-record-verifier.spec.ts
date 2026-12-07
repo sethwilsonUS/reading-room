@@ -470,3 +470,84 @@ test('file:// bundle verifier HTML passes CSP, accessibility, pure-JS SHA-256 fa
   expect(consoleErrors).toEqual([]);
   expect(networkRequests).toEqual([]);
 });
+
+test('file:// verifier HTML verifies checked-in synthetic sample Record packet and tampered copy', async ({
+  page,
+}, testInfo) => {
+  const sampleDir = path.join(REPO_ROOT, 'examples', 'work-record-sample-packet');
+  const guideText = fs.readFileSync(path.join(REPO_ROOT, 'docs', 'work-record-guide.md'), 'utf-8');
+  const stampMatches = guideText.match(
+    /RRFP1 rec=[0-9a-f]{16} seq=[1-9][0-9]* sha256=[0-9a-f]{64} utc=\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z/g,
+  );
+  const sampleStamps = Array.from(new Set(stampMatches || []));
+  expect(sampleStamps.length).toBe(2);
+  const [earlyStamp, disclosureStamp] = sampleStamps;
+
+  const fileUrl = pathToFileURL(VERIFIER_HTML_PATH).href;
+  const pageErrors: string[] = [];
+  const consoleErrors: string[] = [];
+  const networkRequests: string[] = [];
+  page.on('pageerror', (err) => pageErrors.push(err.message));
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') consoleErrors.push(msg.text());
+  });
+  page.on('request', (req) => {
+    const u = req.url();
+    if (!u.startsWith('file://')) {
+      networkRequests.push(u);
+    }
+  });
+
+  await page.goto(fileUrl, { waitUntil: 'load' });
+  const liveRegion = page.locator('#status-banner[role="status"][aria-live="polite"]');
+  const folderInput = page.locator('#bundle-folder-input');
+  const fpInput = page.locator('#fingerprint-input');
+
+  // 1. Earlier milestone Record stamp -> clean append-only PASS with withheld items listed in Section 6.
+  await fpInput.fill(earlyStamp);
+  await folderInput.setInputFiles(sampleDir);
+  await expect(liveRegion).toContainText('PASS — Record packet verified intact');
+  await expect(page.locator('#results-root')).toContainText('Append-only since sequence #');
+  await expect(page.locator('#results-root')).toContainText(
+    'present in the record; content withheld in this Record packet; not checkable here',
+  );
+
+  // 2. Paper AI disclosure work record reference -> qualified PASS across 1 redacted gap.
+  await fpInput.fill(disclosureStamp);
+  await page.locator('#verify-button').click();
+  await expect(liveRegion).toContainText('PASS — Record packet verified intact');
+  await expect(page.locator('#results-root')).toContainText('across 1 redacted');
+
+  // 3. Tampered copy of checked-in sample Record packet -> FAIL (altered).
+  const tamperedDir = testInfo.outputPath('sample-packet-tampered');
+  fs.cpSync(sampleDir, tamperedDir, { recursive: true });
+  const manifestPath = path.join(tamperedDir, 'manifest.json');
+  const manifestObj = JSON.parse(fs.readFileSync(manifestPath, 'utf-8'));
+  manifestObj.chain.entries[0].entry.summary += ' (tampered)';
+  fs.writeFileSync(manifestPath, `${JSON.stringify(manifestObj, null, 2)}\n`, 'utf-8');
+
+  await fpInput.fill(earlyStamp);
+  await folderInput.setInputFiles(tamperedDir);
+  await expect(liveRegion).toContainText('FAIL');
+  await expect(page.locator('#results-root')).toContainText('altered');
+
+  // 4. Verified sample report (index.html) and how-to-check.html open cleanly with zero scripts/network and pass axe-core.
+  for (const rel of ['index.html', 'how-to-check.html'] as const) {
+    await page.goto(pathToFileURL(path.join(sampleDir, rel)).href, { waitUntil: 'load' });
+    await expect(page.locator('h1')).toHaveCount(1);
+    await expect(page.locator('script')).toHaveCount(0);
+    const axe = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa', 'wcag21aa'])
+      .analyze();
+    expect(axe.violations, `sample-packet-${rel}`).toEqual([]);
+  }
+  await page.goto(pathToFileURL(path.join(sampleDir, 'index.html')).href, { waitUntil: 'load' });
+  await expect(page.locator('body')).toContainText('Linked after the fact');
+  await expect(page.locator('body')).toContainText(
+    'suggested by the assistant, accepted by the author',
+  );
+
+  expect(pageErrors).toEqual([]);
+  expect(consoleErrors).toEqual([]);
+  expect(networkRequests).toEqual([]);
+});

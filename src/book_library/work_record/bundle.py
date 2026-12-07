@@ -1045,6 +1045,17 @@ def _render_bundle_markdown(
         )
         + ')',
         *(
+            [
+                f'- **In-app assistant library tools:** {int(tallies.get("in_app_tool_action_count", 0))} '
+                f'(search: {(tallies.get("in_app_tool_breakdown") or {}).get("search", 0)}, '
+                f'read: {(tallies.get("in_app_tool_breakdown") or {}).get("read", 0)}, '
+                f'citation: {(tallies.get("in_app_tool_breakdown") or {}).get("citation", 0)}, '
+                f'suggested selection: {(tallies.get("in_app_tool_breakdown") or {}).get("selection_suggested", 0)})'
+            ]
+            if tallies.get('in_app_tool_action_count')
+            else []
+        ),
+        *(
             [f'- **Policy refusals & activity-rule declines:** {tallies.get("agent_policy_refusal_count", 0)}']
             if tallies.get('agent_policy_refusal_count')
             else []
@@ -1797,6 +1808,8 @@ def _render_bundle_html(
                 f'{ps_det.get("quotation_open_discrepancies", 0)} open discrepancy/ies — {ready_word}'
             )
 
+    in_app_tool_count = int(tallies.get('in_app_tool_action_count', 0))
+    in_app_bd = tallies.get('in_app_tool_breakdown') or {}
     ai_tally_rows = [
         (
             'Agent CLI source lookups & actions',
@@ -1830,6 +1843,17 @@ def _render_bundle_html(
                 else ''
             )
             + ')',
+        ),
+        *(
+            [(
+                'In-app assistant library tools',
+                f'{in_app_tool_count} total '
+                f'(search: {in_app_bd.get("search", 0)}, read: {in_app_bd.get("read", 0)}, '
+                f'citation: {in_app_bd.get("citation", 0)}, '
+                f'suggested selection: {in_app_bd.get("selection_suggested", 0)})',
+            )]
+            if in_app_tool_count > 0
+            else []
         ),
         *(
             [('Policy refusals & activity-rule declines', str(tallies.get('agent_policy_refusal_count', 0)))]

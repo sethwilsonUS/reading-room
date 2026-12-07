@@ -2,7 +2,7 @@
 
 This specification documents the public **Project work record** hash-chain format (`schema_version = 1`), **Record stamp** / **Record fingerprint** line format (`RRFP1`), **Submission seal** metadata, and offline **Record packet** / **submission bundle** format (`bundle_format_version = 1`). It pairs with the self-contained no-install browser verifier ([`examples/work-record-verifier.html`](../examples/work-record-verifier.html)) and the shared synthetic test vectors ([`tests/vectors/work_record_bundle_vectors.json`](../tests/vectors/work_record_bundle_vectors.json)).
 
-For domain terminology and trust boundaries, see [the glossary](../GLOSSARY.md), [ADR 0011](adr/0011-project-work-records.md), and [known limitations](limitations.md).
+For domain terminology and trust boundaries, see [the glossary](../GLOSSARY.md), [ADR 0011](adr/0011-project-work-records.md), [the student and instructor guide](work-record-guide.md), the [synthetic sample Record packet](../examples/work-record-sample-packet/index.html), and [known limitations](limitations.md).
 
 ## Plain-language terminology mapping
 
