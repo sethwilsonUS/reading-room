@@ -273,6 +273,12 @@ export const router = createBrowserRouter([
       { path: '/series/:seriesId', lazy: projectsPages('SeriesDetailPage') },
       { path: '/projects/:projectId', lazy: projectsPages('ProjectDetailPage') },
       {
+        path: '/projects/:projectId/studio',
+        lazy: async () => ({
+          Component: (await import('./pages/StudioPage')).StudioPage,
+        }),
+      },
+      {
         path: '/projects/:projectId/quotation-check',
         lazy: async () => ({
           Component: (await import('./pages/QuotationCheckPage')).QuotationCheckPage,

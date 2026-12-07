@@ -805,3 +805,258 @@ export async function apiScripturePassage(
   if (signal?.aborted) throw new DOMException('The request was aborted.', 'AbortError');
   return parseScripturePassageResponse(payload, 500);
 }
+
+export interface StudioDownloadCandidate {
+  filename: string;
+  draft_format: 'docx' | 'md';
+  byte_size: number;
+  size_limit_bytes: number;
+  oversized: boolean;
+  modified_at: string;
+  mtime_ns: string;
+}
+
+export type StudioLatestDownloadStatus =
+  'found' | 'empty' | 'permission_denied' | 'folder_missing' | 'unreadable';
+
+export interface StudioLatestDownloadResult {
+  status: StudioLatestDownloadStatus;
+  message: string;
+  explanation: string;
+  candidate: StudioDownloadCandidate | null;
+}
+
+export interface StudioQuotationCheckResult {
+  ok: boolean;
+  message: string;
+  report: JsonObject;
+  acknowledgments: JsonObject[];
+  acknowledgments_unavailable: boolean;
+  acknowledgments_error: string;
+}
+
+export interface StudioSnapshotResult {
+  ok: boolean;
+  message: string;
+  snapshot_id: string;
+  draft_format: 'docx' | 'md' | 'txt';
+  filename: string;
+  byte_size: number;
+  content_sha256: string;
+  captured_at: string;
+  snapshot_date: string;
+  body_paragraph_count: number;
+  footnote_count: number;
+  already_archived: boolean;
+  replayed: boolean;
+  refresh_failed: boolean;
+  entry: JsonObject;
+  draft_snapshots: JsonObject[];
+}
+
+function isStudioDownloadStatus(value: unknown): value is StudioLatestDownloadStatus {
+  return (
+    value === 'found' ||
+    value === 'empty' ||
+    value === 'permission_denied' ||
+    value === 'folder_missing' ||
+    value === 'unreadable'
+  );
+}
+
+function isStudioDownloadFormat(value: unknown): value is 'docx' | 'md' {
+  return value === 'docx' || value === 'md';
+}
+
+function isStudioDraftFormat(value: unknown): value is 'docx' | 'md' | 'txt' {
+  return value === 'docx' || value === 'md' || value === 'txt';
+}
+
+function parsePlainRecordList(value: unknown): JsonObject[] | null {
+  if (!Array.isArray(value)) return null;
+  const result: JsonObject[] = [];
+  for (const item of value) {
+    if (!isPlainRecord(item)) return null;
+    result.push(item);
+  }
+  return result;
+}
+
+export function parseStudioLatestDownloadResponse(
+  raw: unknown,
+  status: number,
+): StudioLatestDownloadResult {
+  if (!isPlainRecord(raw)) {
+    throw new ApiError('Unexpected Downloads response from the library.', status);
+  }
+  if (
+    !isStudioDownloadStatus(raw.status) ||
+    typeof raw.message !== 'string' ||
+    (raw.explanation !== undefined && typeof raw.explanation !== 'string')
+  ) {
+    throw new ApiError('Incomplete Downloads response from the library.', status);
+  }
+  let candidate: StudioDownloadCandidate | null = null;
+  if (raw.candidate !== null && raw.candidate !== undefined) {
+    if (!isPlainRecord(raw.candidate)) {
+      throw new ApiError('Invalid Downloads candidate payload from the library.', status);
+    }
+    const c = raw.candidate;
+    if (
+      typeof c.filename !== 'string' ||
+      !isStudioDownloadFormat(c.draft_format) ||
+      !isFiniteNumber(c.byte_size) ||
+      !isFiniteNumber(c.size_limit_bytes) ||
+      typeof c.oversized !== 'boolean' ||
+      typeof c.modified_at !== 'string' ||
+      typeof c.mtime_ns !== 'string'
+    ) {
+      throw new ApiError('Invalid Downloads candidate payload from the library.', status);
+    }
+    candidate = {
+      filename: c.filename,
+      draft_format: c.draft_format,
+      byte_size: c.byte_size,
+      size_limit_bytes: c.size_limit_bytes,
+      oversized: c.oversized,
+      modified_at: c.modified_at,
+      mtime_ns: c.mtime_ns,
+    };
+  }
+  if (raw.status === 'found' && candidate === null) {
+    throw new ApiError('Missing draft details in Downloads response.', status);
+  }
+  return {
+    status: raw.status,
+    message: raw.message,
+    explanation: typeof raw.explanation === 'string' ? raw.explanation : '',
+    candidate,
+  };
+}
+
+export async function apiStudioLatestDownload(
+  projectId: string,
+  signal?: AbortSignal,
+): Promise<StudioLatestDownloadResult> {
+  const response = await fetch(
+    `/api/projects/${encodeURIComponent(projectId)}/studio/latest-download`,
+    {
+      signal,
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json' },
+    },
+  );
+  if (!response.ok) return failure(response);
+  const raw: unknown = await response.json().catch(() => null);
+  if (signal?.aborted) {
+    throw new DOMException('The request was aborted.', 'AbortError');
+  }
+  return parseStudioLatestDownloadResponse(raw, response.status);
+}
+
+export function parseStudioQuotationCheckResponse(
+  raw: unknown,
+  status: number,
+): StudioQuotationCheckResult {
+  if (!isPlainRecord(raw)) {
+    throw new ApiError('Unexpected quotation-check response from the library.', status);
+  }
+  const acks = parsePlainRecordList(raw.acknowledgments);
+  if (
+    typeof raw.ok !== 'boolean' ||
+    typeof raw.message !== 'string' ||
+    !isPlainRecord(raw.report) ||
+    !acks ||
+    typeof raw.acknowledgments_unavailable !== 'boolean' ||
+    typeof raw.acknowledgments_error !== 'string'
+  ) {
+    throw new ApiError('Incomplete quotation-check response from the library.', status);
+  }
+  return {
+    ok: raw.ok,
+    message: raw.message,
+    report: raw.report,
+    acknowledgments: acks,
+    acknowledgments_unavailable: raw.acknowledgments_unavailable,
+    acknowledgments_error: raw.acknowledgments_error,
+  };
+}
+
+export async function apiStudioCheckQuotations(
+  projectId: string,
+  fields: Fields,
+  signal?: AbortSignal,
+): Promise<StudioQuotationCheckResult> {
+  const response = await actionResponse(
+    `/api/projects/${encodeURIComponent(projectId)}/studio/check-quotations`,
+    fields,
+    signal,
+  );
+  const raw: unknown = await response.json().catch(() => null);
+  if (signal?.aborted) {
+    throw new DOMException('The request was aborted.', 'AbortError');
+  }
+  return parseStudioQuotationCheckResponse(raw, response.status);
+}
+
+export function parseStudioSnapshotResponse(raw: unknown, status: number): StudioSnapshotResult {
+  if (!isPlainRecord(raw)) {
+    throw new ApiError('Unexpected draft snapshot response from the library.', status);
+  }
+  const snapshots = parsePlainRecordList(raw.draft_snapshots);
+  if (
+    typeof raw.ok !== 'boolean' ||
+    typeof raw.message !== 'string' ||
+    typeof raw.snapshot_id !== 'string' ||
+    !isStudioDraftFormat(raw.draft_format) ||
+    typeof raw.filename !== 'string' ||
+    !isFiniteNumber(raw.byte_size) ||
+    typeof raw.content_sha256 !== 'string' ||
+    typeof raw.captured_at !== 'string' ||
+    typeof raw.snapshot_date !== 'string' ||
+    !isFiniteNumber(raw.body_paragraph_count) ||
+    !isFiniteNumber(raw.footnote_count) ||
+    typeof raw.already_archived !== 'boolean' ||
+    typeof raw.replayed !== 'boolean' ||
+    typeof raw.refresh_failed !== 'boolean' ||
+    !isPlainRecord(raw.entry) ||
+    !snapshots
+  ) {
+    throw new ApiError('Incomplete draft snapshot response from the library.', status);
+  }
+  return {
+    ok: raw.ok,
+    message: raw.message,
+    snapshot_id: raw.snapshot_id,
+    draft_format: raw.draft_format,
+    filename: raw.filename,
+    byte_size: raw.byte_size,
+    content_sha256: raw.content_sha256,
+    captured_at: raw.captured_at,
+    snapshot_date: raw.snapshot_date,
+    body_paragraph_count: raw.body_paragraph_count,
+    footnote_count: raw.footnote_count,
+    already_archived: raw.already_archived,
+    replayed: raw.replayed,
+    refresh_failed: raw.refresh_failed,
+    entry: raw.entry,
+    draft_snapshots: snapshots,
+  };
+}
+
+export async function apiStudioSaveSnapshot(
+  projectId: string,
+  fields: Fields,
+  signal?: AbortSignal,
+): Promise<StudioSnapshotResult> {
+  const response = await actionResponse(
+    `/api/projects/${encodeURIComponent(projectId)}/studio/snapshot`,
+    fields,
+    signal,
+  );
+  const raw: unknown = await response.json().catch(() => null);
+  if (signal?.aborted) {
+    throw new DOMException('The request was aborted.', 'AbortError');
+  }
+  return parseStudioSnapshotResponse(raw, response.status);
+}

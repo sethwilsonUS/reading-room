@@ -2307,6 +2307,20 @@ function ProjectDetailContent({
         </form>
       </section>
 
+      <section className="projects-section" aria-labelledby="project-studio-heading">
+        <h2 id="project-studio-heading">Check &amp; Proofread Studio</h2>
+        <p>
+          Bring in an exported <code>.docx</code> or <code>.md</code> draft (drop, file picker, or
+          latest draft in Downloads) to run a quotation check, save a private draft snapshot, and
+          review earlier proofreading passes in one local workspace.
+        </p>
+        <p>
+          <Link className="button" to={`/projects/${encodeURIComponent(projectId)}/studio`}>
+            Open Check &amp; Proofread Studio
+          </Link>
+        </p>
+      </section>
+
       <section className="projects-section" aria-labelledby="project-quotation-check-heading">
         <h2 id="project-quotation-check-heading">Quotation check</h2>
         <p>

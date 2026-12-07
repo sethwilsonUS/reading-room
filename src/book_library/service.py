@@ -2986,6 +2986,70 @@ class Library:
             request_id=request_id,
         )
 
+    def studio_page_data(self, project_id):
+        from .studio import studio_page_data
+        return studio_page_data(self, project_id)
+
+    def studio_latest_download(self):
+        from .studio import find_latest_download_draft
+        return find_latest_download_draft(self)
+
+    def studio_check_quotations(
+        self,
+        project_id,
+        *,
+        draft_source='upload',
+        raw_bytes=None,
+        filename='',
+        draft_format=None,
+        download_filename=None,
+        expected_mtime_ns=None,
+        expected_size=None,
+    ):
+        from .studio import run_studio_quotation_check
+        return run_studio_quotation_check(
+            self,
+            project_id,
+            draft_source=draft_source,
+            raw_bytes=raw_bytes,
+            filename=filename,
+            draft_format=draft_format,
+            download_filename=download_filename,
+            expected_mtime_ns=expected_mtime_ns,
+            expected_size=expected_size,
+        )
+
+    def studio_save_draft_snapshot(
+        self,
+        project_id,
+        *,
+        draft_source='upload',
+        raw_bytes=None,
+        filename='',
+        draft_format=None,
+        download_filename=None,
+        expected_mtime_ns=None,
+        expected_size=None,
+        note='',
+        request_id=None,
+        producer='reading_room_ui',
+    ):
+        from .studio import save_studio_draft_snapshot
+        return save_studio_draft_snapshot(
+            self,
+            project_id,
+            draft_source=draft_source,
+            raw_bytes=raw_bytes,
+            filename=filename,
+            draft_format=draft_format,
+            download_filename=download_filename,
+            expected_mtime_ns=expected_mtime_ns,
+            expected_size=expected_size,
+            note=note,
+            request_id=request_id,
+            producer=producer,
+        )
+
     def bibliography_record(self,target_id):
         works,edits=self._effective(self._catalog())
         is_passage=False;section_id=None

@@ -35,7 +35,7 @@ HERE = Path(__file__).parent
 COOKIE = "book_library_csrf"
 MAX_BODY = 32_768
 _QUOTATION_CHECK_UPLOAD_PATH_RE = re.compile(
-    r"^/(?:api(?:/ui)?/)?projects/[A-Za-z0-9_.:-]+/(?:quotation-check|work-record/(?:pre-submission-check|seal-submission))$"
+    r"^/(?:api(?:/ui)?/)?projects/[A-Za-z0-9_.:-]+/(?:quotation-check|studio/(?:check-quotations|snapshot)|work-record/(?:pre-submission-check|seal-submission))$"
 )
 MODES = ("focused", "balanced", "exploratory")
 FACET_FIELDS = {"subjects", "disciplines", "themes", "motifs", "questions", "forms", "people", "places", "works", "artworks", "biblical_references", "periods", "cultures", "traditions", "media", "approaches"}
@@ -883,6 +883,8 @@ def create_app(library: Library | None = None, *, enable_intake_worker: bool | N
     register_project_routes(app, library, page, form, call, _identifier)
     from .quotation_check_web import register_quotation_check_routes
     register_quotation_check_routes(app, library, page, form, call, _identifier)
+    from .studio_web import register_studio_routes
+    register_studio_routes(app, library, page, form, call, _identifier)
     from .work_record_web import register_work_record_routes
     register_work_record_routes(app, library, page, form, call, _identifier)
     from .evaluation_web import register_evaluation_routes

@@ -203,7 +203,7 @@ def _detail_str(details: dict[str, Any], key: str, fallback: str = '') -> str:
     return fallback
 
 
-_INTERNAL_DETAIL_KEYS: frozenset[str] = frozenset({'request_fingerprint', 'span_sha256'})
+_INTERNAL_DETAIL_KEYS: frozenset[str] = frozenset({'request_fingerprint', 'span_sha256', 'source_mtime_ns'})
 
 ARCHIVE_ONLY_ISSUE_CODES: frozenset[str] = frozenset({
     'conversation_archive_corrupt',
@@ -1546,6 +1546,28 @@ def _entry_summary_segments(
                     summary_len=summary_len,
                 )
             )
+
+    if has_detail_redaction and entry.entry_type == 'draft_snapshot':
+        details = entry.details
+        raw_fmt = normalize_redactable_text(str(details.get('draft_format') or ''))
+        raw_fn = normalize_redactable_text(str(details.get('filename') or ''))
+        raw_size = details.get('byte_size')
+        size_str = f'{raw_size:,}' if is_strict_int(raw_size) else ''
+        if raw_fmt and raw_fn and size_str:
+            matched_snap = _project_template_parts(
+                summary_text,
+                [
+                    (None, 'Saved .'),
+                    ('draft_format', raw_fmt),
+                    (None, ' draft snapshot “'),
+                    ('filename', raw_fn),
+                    (None, f'” ({size_str} bytes) in Check & Proofread Studio.'),
+                ],
+                entry.entry_id,
+                entry_map,
+            )
+            if matched_snap:
+                combined.extend(matched_snap)
 
     if has_detail_redaction and entry.entry_type in (
         'work_note',

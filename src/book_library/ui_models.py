@@ -362,6 +362,24 @@ class QuotationCheckData(Record):
     error: str = ""
 
 
+class StudioData(Record):
+    project: dict[str, JsonValue]
+    work_record_enabled: bool = False
+    work_record_valid: bool = True
+    work_record_status: str = "empty"
+    work_record_verification_unavailable: bool = False
+    work_record_error: str = ""
+    acknowledgments: list[dict[str, JsonValue]] = Field(default_factory=list)
+    acknowledgments_unavailable: bool = False
+    acknowledgments_error: str = ""
+    draft_snapshots: list[dict[str, JsonValue]] = Field(default_factory=list)
+    proofreading_passes: list[dict[str, JsonValue]] = Field(default_factory=list)
+    upload_limits: dict[str, int] = Field(default_factory=dict)
+    report: dict[str, JsonValue] | None = None
+    message: str = ""
+    error: str = ""
+
+
 class StatusData(Record):
     status: dict[str, JsonValue]
     synced: bool
@@ -529,6 +547,11 @@ class ProjectPage(Page):
 class QuotationCheckPage(Page):
     page: Literal["quotation_check"]
     data: QuotationCheckData
+
+
+class StudioPage(Page):
+    page: Literal["studio"]
+    data: StudioData
 
 
 class ScriptureLocator(Record):
@@ -805,7 +828,7 @@ UiPage = Annotated[Union[
     IntakeListPage, IntakeDetailPage, TaxonomyPage, TaxonomyBooksPage,
     TaxonomyTermPage, FocusesPage, FocusPage, FocusBooksPage, MetadataPage,
     HistoryPage, ProjectsPage, CoursePage, SeriesPage, ProjectPage,
-    QuotationCheckPage, ScripturePage, AiSettingsPage,
+    QuotationCheckPage, StudioPage, ScripturePage, AiSettingsPage,
     StatusPage, EvaluationPage, IllustrationPage, ErrorPage,
 ], Field(discriminator="page")]
 PAGE_ADAPTER = TypeAdapter(UiPage)
@@ -845,6 +868,51 @@ class QuotationCheckAckResponse(BaseModel):
     acknowledgment: dict[str, JsonValue] | None = None
     acknowledgments: list[dict[str, JsonValue]] = Field(default_factory=list)
     work_record_entry: dict[str, JsonValue] | None = None
+
+
+class StudioDownloadCandidate(BaseModel):
+    filename: str
+    draft_format: Literal["docx", "md"]
+    byte_size: int
+    size_limit_bytes: int
+    oversized: bool
+    modified_at: str
+    mtime_ns: str
+
+
+class StudioLatestDownloadResponse(BaseModel):
+    status: Literal["found", "empty", "permission_denied", "folder_missing", "unreadable"]
+    message: str
+    explanation: str = ""
+    candidate: StudioDownloadCandidate | None = None
+
+
+class StudioQuotationCheckResponse(BaseModel):
+    ok: bool
+    message: str
+    report: dict[str, JsonValue]
+    acknowledgments: list[dict[str, JsonValue]] = Field(default_factory=list)
+    acknowledgments_unavailable: bool = False
+    acknowledgments_error: str = ""
+
+
+class StudioSnapshotResponse(BaseModel):
+    ok: bool
+    message: str
+    snapshot_id: str
+    draft_format: Literal["docx", "md", "txt"]
+    filename: str
+    byte_size: int
+    content_sha256: str
+    captured_at: str
+    snapshot_date: str
+    body_paragraph_count: int
+    footnote_count: int
+    already_archived: bool = False
+    replayed: bool = False
+    refresh_failed: bool = False
+    entry: dict[str, JsonValue]
+    draft_snapshots: list[dict[str, JsonValue]] = Field(default_factory=list)
 
 
 class PreSubmissionCheckResponse(Record):

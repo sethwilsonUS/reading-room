@@ -127,6 +127,17 @@ Open **Check draft quotations** from any Project page (`/projects/PROJECT_ID/quo
 
 Matching runs strictly locally without paid API calls, tolerates permitted scholarly alterations (smart quotes, ellipses, and bracketed insertions), and reports any other wording differences precisely. Locators are checked against the citation locator ladder (`printed page` → `standard reference` → `chapter/section`, with recorded same-edition **page witnesses** labelled distinctly and extraction ordinals/PDF page indices rejected). Embedded quotations detected from a source's own quotation and attribution evidence are reported as `"quoted in"` cases. Results are ordered worst-first (`not in library`, `embedded quotation`, `locator mismatch`, `wording drift`, `verified`). Recording a reason-carrying acknowledgment closes a discrepancy against the Project without verifying it and expires automatically whenever the quoted text or cited locator changes.
 
+## Check & Proofread Studio
+
+Open **Open Check & Proofread Studio** from any Project page (`/projects/PROJECT_ID/studio`) to bring an exported draft into one local workspace without leaving your writing editor:
+
+- **Bring in a draft** by dragging and dropping a `.docx`, `.md`, or `.txt` file, using the keyboard-accessible file picker, or choosing **Latest draft in Downloads** to preview the newest `.docx` or `.md` export (showing its name, format, size, and modified time before use). On macOS, if folder permission for Downloads is declined, the Studio explains how to grant access in **System Settings → Privacy & Security → Files and Folders** while keeping the drop zone and file picker available.
+- **Run the quotation check** on the chosen file using the same upload size limits (up to 20 MiB for `.docx`, 5 MiB for `.md` or `.txt`), labels, and expiring project discrepancy acknowledgments.
+- **Save draft snapshot** stores a byte-identical private copy (`0o600`) in `.library/work-records/_snapshots/` and appends a hash-chained `draft_snapshot` entry to the project work record (when recording is active).
+- **Review earlier proofreading passes and reconciliations** for the project—including bring-your-own-agent passes recorded via the Agent CLI—together with their current confirmation status.
+
+Everything in this Studio runs locally on this computer; no AI calls or external network requests are made.
+
 ## Correct information and verify evidence
 
 Use **Review and edit information** from a book, section, or citation. The review explains what a change affects and shows its evidence. Book publication details belong to the book review; a section's contributor belongs to that section's scope.
