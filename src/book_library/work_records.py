@@ -21,6 +21,7 @@ import contextlib
 import copy
 import datetime as dt
 import errno
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -86,7 +87,7 @@ from .work_record import (
     validate_timestamp,
 )
 from .work_record.conversations import validate_conversation_title, validate_link_note
-from .work_record.models import validate_hex64
+from .work_record.models import DRAFT_FORMATS, validate_hex64, validate_preserved_line
 
 WORK_RECORDS_DIRNAME = 'work-records'
 PENDING_ACTIVITIES_PREFIX = '.pending-activities.'
@@ -5639,21 +5640,32 @@ def record_proofread_pass(
     }
 
 
-def reconcile_proofread_pass(
+def reconcile_proofread_pass_bytes(
     lib,
     project_id: str,
     *,
-    draft_path: Path | str,
+    raw_bytes: bytes,
+    draft_format: str,
+    filename: str,
     pass_id: str | None = None,
     agent_name: str | None = None,
     producer: str = 'reading_room',
+    extracted: Any | None = None,
+    source_origin: str = '',
 ) -> dict[str, Any]:
-    """Compare snapshot, proposed edits, and current draft text and append a reconciled summary."""
+    """Compare snapshot, proposed edits, and in-memory draft bytes and append a reconciled summary."""
     from .agent_checkpoint import resolve_agent_cli_checkpoint
 
     cleaned_pid = _clean_id(project_id, 'project')
     cleaned_producer = validate_producer(producer)
     cleaned_pass_id = validate_identifier(pass_id, 'proofread pass') if pass_id is not None else None
+    cur_filename = validate_preserved_line(filename, 'Draft filename', maximum=300, required=True)
+    if draft_format not in DRAFT_FORMATS:
+        raise ValueError("Unsupported draft format. Expected 'docx', 'md', or 'txt'.")
+    if not isinstance(raw_bytes, (bytes, bytearray)) or len(raw_bytes) == 0:
+        raise ValueError('Draft file bytes cannot be empty.')
+    cur_bytes = bytes(raw_bytes)
+    cur_sha = hashlib.sha256(cur_bytes).hexdigest()
 
     checkpoint = resolve_agent_cli_checkpoint(
         lib,
@@ -5676,8 +5688,8 @@ def reconcile_proofread_pass(
     )
     assert pre_project is not None
 
-    cur_bytes, cur_sha, _, cur_format, _, cur_filename = read_draft_source_file(draft_path)
-    cur_extracted = extract_draft_text(cur_bytes, cur_format)
+    cur_extracted = extracted if extracted is not None else extract_draft_text(cur_bytes, draft_format)
+    cur_format = draft_format
 
     wr_store = work_record_store(lib)
     # Prepare snapshot extraction and expensive SequenceMatcher diff OUTSIDE _work_records_writer(lib).
@@ -5773,6 +5785,8 @@ def reconcile_proofread_pass(
             'ambiguity_notice': reconciled['ambiguity_notice'],
             'outcomes': compact_outcomes,
         }
+        if source_origin:
+            details['source_origin'] = source_origin
         if is_agent:
             entry_type = 'ai_revision'
             category = 'ai_assistance'
@@ -5820,6 +5834,56 @@ def reconcile_proofread_pass(
     if checkpoint is not None:
         return checkpoint.apply_proofread_reconciliation_bounds(result_payload)
     return result_payload
+
+
+def reconcile_proofread_pass(
+    lib,
+    project_id: str,
+    *,
+    draft_path: Path | str,
+    pass_id: str | None = None,
+    agent_name: str | None = None,
+    producer: str = 'reading_room',
+) -> dict[str, Any]:
+    """Compare snapshot, proposed edits, and current draft text and append a reconciled summary."""
+    from .agent_checkpoint import resolve_agent_cli_checkpoint
+
+    cleaned_pid = _clean_id(project_id, 'project')
+    cleaned_producer = validate_producer(producer)
+    cleaned_pass_id = validate_identifier(pass_id, 'proofread pass') if pass_id is not None else None
+
+    checkpoint = resolve_agent_cli_checkpoint(
+        lib,
+        project_id=cleaned_pid,
+        agent_name=agent_name,
+        command_name='reconcile-proofread',
+    )
+    if checkpoint is not None:
+        checkpoint.enforce_project_policy('reconcile-proofread')
+        actor = checkpoint.actor
+    else:
+        actor = Actor.user()
+
+    pre_project = preflight_project_activity(
+        lib,
+        cleaned_pid,
+        actor=actor,
+        producer=cleaned_producer,
+        require_enabled=True,
+    )
+    assert pre_project is not None
+
+    cur_bytes, _, _, cur_format, _, cur_filename = read_draft_source_file(draft_path)
+    return reconcile_proofread_pass_bytes(
+        lib,
+        cleaned_pid,
+        raw_bytes=cur_bytes,
+        draft_format=cur_format,
+        filename=cur_filename,
+        pass_id=cleaned_pass_id,
+        agent_name=agent_name,
+        producer=cleaned_producer,
+    )
 
 
 def confirm_proofread_decisions(

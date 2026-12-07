@@ -3074,6 +3074,118 @@ class Library:
             producer=producer,
         )
 
+    def studio_proofread_draft(
+        self,
+        project_id,
+        *,
+        draft_source='upload',
+        raw_bytes=None,
+        filename='',
+        draft_format=None,
+        download_filename=None,
+        expected_mtime_ns=None,
+        expected_size=None,
+        level='careful',
+        note='',
+        request_id=None,
+        keychain=None,
+        adapter=None,
+        budget_gate=None,
+        max_chunk_tokens=None,
+    ):
+        from .studio_proofread import run_studio_proofread_pass
+        return run_studio_proofread_pass(
+            self,
+            project_id,
+            draft_source=draft_source,
+            raw_bytes=raw_bytes,
+            filename=filename,
+            draft_format=draft_format,
+            download_filename=download_filename,
+            expected_mtime_ns=expected_mtime_ns,
+            expected_size=expected_size,
+            level=level,
+            note=note,
+            request_id=request_id,
+            keychain=keychain,
+            adapter=adapter,
+            budget_gate=budget_gate,
+            max_chunk_tokens=max_chunk_tokens,
+        )
+
+    def studio_record_proofread_decision(
+        self,
+        project_id,
+        *,
+        pass_id,
+        edit_id=None,
+        comment_id=None,
+        decision,
+        note='',
+        request_id=None,
+        producer='reading_room_ui',
+    ):
+        from .studio_proofread import record_studio_proofread_decision
+        return record_studio_proofread_decision(
+            self,
+            project_id,
+            pass_id=pass_id,
+            edit_id=edit_id,
+            comment_id=comment_id,
+            decision=decision,
+            note=note,
+            request_id=request_id,
+            producer=producer,
+        )
+
+    def studio_reconcile_proofread(
+        self,
+        project_id,
+        *,
+        pass_id,
+        draft_source='upload',
+        raw_bytes=None,
+        filename='',
+        draft_format=None,
+        download_filename=None,
+        expected_mtime_ns=None,
+        expected_size=None,
+        producer='reading_room_ui',
+    ):
+        from .studio_proofread import reconcile_studio_proofread
+        return reconcile_studio_proofread(
+            self,
+            project_id,
+            pass_id=pass_id,
+            draft_source=draft_source,
+            raw_bytes=raw_bytes,
+            filename=filename,
+            draft_format=draft_format,
+            download_filename=download_filename,
+            expected_mtime_ns=expected_mtime_ns,
+            expected_size=expected_size,
+            producer=producer,
+        )
+
+    def studio_confirm_proofread(
+        self,
+        project_id,
+        *,
+        pass_id,
+        decisions,
+        note='',
+        producer='reading_room_ui',
+    ):
+        from .studio_proofread import confirm_studio_proofread
+        return confirm_studio_proofread(
+            self,
+            project_id,
+            pass_id=pass_id,
+            decisions=decisions,
+            note=note,
+            producer=producer,
+        )
+
     def check_outgoing_text(
         self,
         file_path=None,

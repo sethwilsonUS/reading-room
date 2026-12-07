@@ -1401,6 +1401,74 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/projects/{project_id}/studio/proofread": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Api Studio Proofread */
+        post: operations["api_studio_proofread_api_projects__project_id__studio_proofread_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{project_id}/studio/proofread/decision": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Api Studio Proofread Decision */
+        post: operations["api_studio_proofread_decision_api_projects__project_id__studio_proofread_decision_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{project_id}/studio/proofread/reconcile": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Api Studio Proofread Reconcile */
+        post: operations["api_studio_proofread_reconcile_api_projects__project_id__studio_proofread_reconcile_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{project_id}/studio/proofread/confirm": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Api Studio Proofread Confirm */
+        post: operations["api_studio_proofread_confirm_api_projects__project_id__studio_proofread_confirm_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/outgoing-check/check": {
         parameters: {
             query?: never;
@@ -7767,6 +7835,17 @@ export interface components {
             proofreading_passes?: {
                 [key: string]: components["schemas"]["JsonValue"];
             }[];
+            /** Assistant Status */
+            assistant_status?: {
+                [key: string]: components["schemas"]["JsonValue"];
+            };
+            /**
+             * Citation Style Profile
+             * @default null
+             */
+            citation_style_profile: {
+                [key: string]: components["schemas"]["JsonValue"];
+            } | null;
             /** Upload Limits */
             upload_limits?: {
                 [key: string]: number;
@@ -7849,6 +7928,154 @@ export interface components {
              */
             page: "studio";
             data: components["schemas"]["StudioData"];
+        };
+        /** StudioProofreadConfirmResponse */
+        StudioProofreadConfirmResponse: {
+            /** Ok */
+            ok: boolean;
+            /** Message */
+            message: string;
+            /** Pass Id */
+            pass_id: string;
+            /** Confirmed Count */
+            confirmed_count: number;
+            /** Unresolved Count */
+            unresolved_count: number;
+            /** Proofread Pass */
+            proofread_pass: {
+                [key: string]: components["schemas"]["JsonValue"];
+            };
+            /** Entry */
+            entry: {
+                [key: string]: components["schemas"]["JsonValue"];
+            };
+            /**
+             * Refresh Failed
+             * @default false
+             */
+            refresh_failed: boolean;
+            /** Proofreading Passes */
+            proofreading_passes?: {
+                [key: string]: components["schemas"]["JsonValue"];
+            }[];
+        };
+        /** StudioProofreadDecisionResponse */
+        StudioProofreadDecisionResponse: {
+            /** Ok */
+            ok: boolean;
+            /** Message */
+            message: string;
+            /** Pass Id */
+            pass_id: string;
+            /** Proofread Pass */
+            proofread_pass: {
+                [key: string]: components["schemas"]["JsonValue"];
+            };
+            /** Entry */
+            entry: {
+                [key: string]: components["schemas"]["JsonValue"];
+            };
+            /**
+             * Replayed
+             * @default false
+             */
+            replayed: boolean;
+            /**
+             * Refresh Failed
+             * @default false
+             */
+            refresh_failed: boolean;
+            /** Proofreading Passes */
+            proofreading_passes?: {
+                [key: string]: components["schemas"]["JsonValue"];
+            }[];
+        };
+        /** StudioProofreadReconcileResponse */
+        StudioProofreadReconcileResponse: {
+            /** Ok */
+            ok: boolean;
+            /** Message */
+            message: string;
+            /** Pass Id */
+            pass_id: string;
+            /** Reconciliation */
+            reconciliation: {
+                [key: string]: components["schemas"]["JsonValue"];
+            };
+            /** Proofread Pass */
+            proofread_pass: {
+                [key: string]: components["schemas"]["JsonValue"];
+            };
+            /** Entry */
+            entry: {
+                [key: string]: components["schemas"]["JsonValue"];
+            };
+            /**
+             * Refresh Failed
+             * @default false
+             */
+            refresh_failed: boolean;
+            /** Proofreading Passes */
+            proofreading_passes?: {
+                [key: string]: components["schemas"]["JsonValue"];
+            }[];
+        };
+        /** StudioProofreadResponse */
+        StudioProofreadResponse: {
+            /** Ok */
+            ok: boolean;
+            /** Message */
+            message: string;
+            /** Pass Id */
+            pass_id: string;
+            /** Proofread Pass */
+            proofread_pass: {
+                [key: string]: components["schemas"]["JsonValue"];
+            };
+            /**
+             * Withheld Quotation Count
+             * @default 0
+             */
+            withheld_quotation_count: number;
+            /**
+             * Dropped Quotation Edits Count
+             * @default 0
+             */
+            dropped_quotation_edits_count: number;
+            /**
+             * Chunk Count
+             * @default 1
+             */
+            chunk_count: number;
+            /** Warnings */
+            warnings?: string[];
+            /** Token Usage */
+            token_usage?: {
+                [key: string]: components["schemas"]["JsonValue"];
+            };
+            /**
+             * Cost Usd
+             * @default
+             */
+            cost_usd: string;
+            /**
+             * Replayed
+             * @default false
+             */
+            replayed: boolean;
+            /**
+             * Refresh Failed
+             * @default false
+             */
+            refresh_failed: boolean;
+            /** Draft Snapshots */
+            draft_snapshots?: {
+                [key: string]: components["schemas"]["JsonValue"];
+            }[];
+            /** Proofreading Passes */
+            proofreading_passes?: {
+                [key: string]: components["schemas"]["JsonValue"];
+            }[];
         };
         /** StudioQuotationCheckResponse */
         StudioQuotationCheckResponse: {
@@ -11134,6 +11361,372 @@ export interface operations {
             };
             /** @description Submitted draft exceeds safety size limit */
             413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Unsupported request content type */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+        };
+    };
+    api_studio_proofread_api_projects__project_id__studio_proofread_post: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-CSRF-Token": string;
+            };
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** Fields */
+                    fields?: {
+                        [key: string]: string | string[];
+                    };
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StudioProofreadResponse"];
+                };
+            };
+            /** @description Invalid draft, paused work record, assistant off, or request conflict */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description CSRF/origin failure, Project AI policy refusal, or Downloads permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Unknown project or draft missing from Downloads */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Tampered work record, assistant budget not accepted or limit reached, permission check failed, or Downloads draft changed */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Submitted draft exceeds safety size limit */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Unsupported request content type */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description AI provider rate limit reached */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description AI provider rejected or failed the proofreading request */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description AI provider network or macOS Keychain unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description AI provider request timed out */
+            504: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+        };
+    };
+    api_studio_proofread_decision_api_projects__project_id__studio_proofread_decision_post: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-CSRF-Token": string;
+            };
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** Fields */
+                    fields?: {
+                        [key: string]: string | string[];
+                    };
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StudioProofreadDecisionResponse"];
+                };
+            };
+            /** @description Invalid pass, proposal ID, decision, archived project, paused work record, or request conflict */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description CSRF/origin check failed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Unknown project */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Tampered Project work record */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Unsupported request content type */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+        };
+    };
+    api_studio_proofread_reconcile_api_projects__project_id__studio_proofread_reconcile_post: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-CSRF-Token": string;
+            };
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** Fields */
+                    fields?: {
+                        [key: string]: string | string[];
+                    };
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StudioProofreadReconcileResponse"];
+                };
+            };
+            /** @description Invalid draft, unknown pass, archived project, or paused work record */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description CSRF/origin failure or Downloads folder permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Unknown project or draft missing from Downloads */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Tampered Project work record or Downloads draft changed since preview */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Submitted draft exceeds safety size limit */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Unsupported request content type */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+        };
+    };
+    api_studio_proofread_confirm_api_projects__project_id__studio_proofread_confirm_post: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-CSRF-Token": string;
+            };
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** Fields */
+                    fields?: {
+                        [key: string]: string | string[];
+                    };
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StudioProofreadConfirmResponse"];
+                };
+            };
+            /** @description Invalid pass, decisions JSON, archived project, or paused work record */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description CSRF/origin check failed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Unknown project */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Tampered Project work record */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

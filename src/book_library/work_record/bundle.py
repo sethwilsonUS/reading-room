@@ -1197,6 +1197,17 @@ def _render_bundle_markdown(
                     f'- **Snapshot ID / SHA-256:** {_md_code_span(snap_id)} / '
                     f'{_md_code_span(str(p.get("content_sha256") or ""))}'
                 )
+                if p.get('provider') or p.get('model'):
+                    meta_bits = []
+                    if p.get('provider'):
+                        meta_bits.append(f'provider={_md_inline(str(p["provider"]))}')
+                    if p.get('model'):
+                        meta_bits.append(f'model={_md_inline(str(p["model"]))}')
+                    if p.get('level'):
+                        meta_bits.append(f'level={_md_inline(str(p["level"]))}')
+                    if p.get('instruction_version'):
+                        meta_bits.append(f'instructions={_md_inline(str(p["instruction_version"]))}')
+                    lines.append(f'- **In-app AI proofreading:** {", ".join(meta_bits)}')
             edits = p.get('edits') or []
             if edits:
                 lines.append('- **Proposed mechanics edits & decisions:**')
@@ -1208,8 +1219,10 @@ def _render_bundle_markdown(
                     cat_txt = _apply_entry_field_text(eid, 'details.category', str(ed.get('category') or ''), entry_redactions)
                     before_txt = _apply_entry_field_text(eid, 'details.before', str(ed.get('before') or ''), entry_redactions)
                     after_txt = _apply_entry_field_text(eid, 'details.after', str(ed.get('after') or ''), entry_redactions)
+                    rev_dec = str(ed.get('review_decision') or '').strip()
+                    rev_suffix = f' (review: {_md_inline(rev_dec)})' if rev_dec else ''
                     lines.append(
-                        f'  - `{_md_inline(cat_txt)}` [{_md_inline(str(ed.get("classification") or "pending"))}]: '
+                        f'  - `{_md_inline(cat_txt)}` [{_md_inline(str(ed.get("classification") or "pending"))}]{rev_suffix}: '
                         f'"{_md_inline(before_txt)}" -> "{_md_inline(after_txt)}"'
                     )
             comments = p.get('comments') or []
@@ -1859,9 +1872,11 @@ def _render_bundle_html(
                     cat_txt = _apply_entry_field_text(eid, 'details.category', str(ed.get('category') or ''), entry_redactions)
                     before_txt = _apply_entry_field_text(eid, 'details.before', str(ed.get('before') or ''), entry_redactions)
                     after_txt = _apply_entry_field_text(eid, 'details.after', str(ed.get('after') or ''), entry_redactions)
+                    rev_dec = str(ed.get('review_decision') or '').strip()
+                    rev_html = f' (review: {_esc(rev_dec)})' if rev_dec else ''
                     edits_html_list.append(
                         f'<li><strong>{_esc(cat_txt)}</strong> '
-                        f'[{_esc(str(ed.get("classification") or "pending"))}]: '
+                        f'[{_esc(str(ed.get("classification") or "pending"))}]{rev_html}: '
                         f'<del>{_esc(before_txt)}</del> → <ins>{_esc(after_txt)}</ins></li>'
                     )
             comments_html_list: list[str] = []
@@ -1899,13 +1914,27 @@ def _render_bundle_html(
                 snap_fn = _apply_entry_field_text(snap_eid, 'details.filename', str(p.get('filename') or 'draft'), entry_redactions)
                 snap_id = _apply_entry_field_text(snap_eid, 'details.snapshot_id', str(p.get('snapshot_id') or ''), entry_redactions)
                 snap_date = _apply_entry_field_text(snap_eid, 'details.snapshot_date', str(p.get('snapshot_date') or ''), entry_redactions)
+                meta_pairs: list[tuple[str, str | _TrustedHtml]] = [
+                    ('Snapshot ID', _html_code(snap_id)),
+                    ('Snapshot SHA-256', _html_code(str(p.get('content_sha256') or ''))),
+                    ('Snapshot date', snap_date),
+                ]
+                if p.get('provider') or p.get('model'):
+                    model_summary = ' · '.join(
+                        bit
+                        for bit in (
+                            str(p.get('provider') or '').strip(),
+                            str(p.get('model') or '').strip(),
+                            str(p.get('level') or '').strip(),
+                            str(p.get('instruction_version') or '').strip(),
+                        )
+                        if bit
+                    )
+                    if model_summary:
+                        meta_pairs.append(('In-app AI pass', model_summary))
                 pass_cards.append(
                     f'<li><article class="entry-card"><h4>Pass {_html_code(str(p.get("pass_id") or "")).html} — {_esc(snap_fn)}</h4>'
-                    + _html_dl([
-                        ('Snapshot ID', _html_code(snap_id)),
-                        ('Snapshot SHA-256', _html_code(str(p.get('content_sha256') or ''))),
-                        ('Snapshot date', snap_date),
-                    ])
+                    + _html_dl(meta_pairs)
                     + edits_block
                     + comments_block
                     + '</article></li>'

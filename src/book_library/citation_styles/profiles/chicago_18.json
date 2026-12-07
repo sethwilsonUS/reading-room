@@ -1,0 +1,104 @@
+{
+  "schema_version": 1,
+  "id": "chicago_18",
+  "name": "Chicago 18 notes-bibliography",
+  "short_name": "Chicago 18",
+  "edition": "18th edition",
+  "system": "notes-bibliography",
+  "description": "Chicago Manual of Style (18th ed.), notes and bibliography.",
+  "profile_version": "2026-12-07.1",
+  "official_rule_links": [
+    {
+      "title": "Chicago-Style Citation Quick Guide (Notes and Bibliography)",
+      "url": "https://www.chicagomanualofstyle.org/tools_citationguide.html",
+      "description": "Official public quick-reference examples for notes and bibliography entries."
+    },
+    {
+      "title": "What’s New in the 18th Edition",
+      "url": "https://www.chicagomanualofstyle.org/help-tools/whats-new.html",
+      "description": "Official summary of 18th-edition documentation changes, including place-of-publication omission and updated author-count limits."
+    }
+  ],
+  "style_check_guidance": [
+    {
+      "rule_id": "cmos18_place_of_publication",
+      "title": "Omit place of publication for standard books",
+      "guidance": "In Chicago 18 notes and bibliography entries for ordinary books, omit the city/place of publication and give only the publisher and year (for example, Northshore Press, 2025). Flag included publication cities as a reviewable style note rather than silently rewriting.",
+      "severity": "note",
+      "rule_url": "https://www.chicagomanualofstyle.org/help-tools/whats-new.html"
+    },
+    {
+      "rule_id": "cmos18_shortened_notes_not_ibid",
+      "title": "Use shortened notes instead of ibid.",
+      "guidance": "Prefer shortened subsequent notes (Author Last Name, Short Title, page) rather than ibid. for consecutive references to the same source.",
+      "severity": "note",
+      "rule_url": "https://www.chicagomanualofstyle.org/tools_citationguide.html"
+    },
+    {
+      "rule_id": "cmos18_note_author_limit",
+      "title": "Note author limit (two in full; three or more use et al.)",
+      "guidance": "In notes, list up to two authors in full; for works with three or more authors, give only the first author followed by et al.",
+      "severity": "note",
+      "rule_url": "https://www.chicagomanualofstyle.org/help-tools/whats-new.html"
+    },
+    {
+      "rule_id": "cmos18_bibliography_author_limit",
+      "title": "Bibliography author limit (up to six in full; seven or more use first three + et al.)",
+      "guidance": "In bibliography entries, list up to six authors in full (first author inverted Last, First); for seven or more authors, list the first three followed by et al.",
+      "severity": "note",
+      "rule_url": "https://www.chicagomanualofstyle.org/help-tools/whats-new.html"
+    },
+    {
+      "rule_id": "cmos18_note_vs_bibliography_punctuation",
+      "title": "Note versus bibliography punctuation and name order",
+      "guidance": "Full notes use First Last author order, commas between elements, and parentheses around publisher and year; bibliography entries invert the first author (Last, First), separate major elements with periods, and omit parentheses around publication details.",
+      "severity": "note",
+      "rule_url": "https://www.chicagomanualofstyle.org/tools_citationguide.html"
+    },
+    {
+      "rule_id": "cmos18_chapter_page_ranges",
+      "title": "Edited-book chapter page ranges in bibliography",
+      "guidance": "In Chicago 18 bibliography entries for chapters in edited volumes, full chapter page ranges are generally omitted unless specifically helpful, while notes cite the exact page or locator referenced.",
+      "severity": "note",
+      "rule_url": "https://www.chicagomanualofstyle.org/help-tools/whats-new.html"
+    },
+    {
+      "rule_id": "cmos18_note_callouts_and_quotations",
+      "title": "Note callout placement and untouched quotations",
+      "guidance": "Place footnote or endnote callout numbers after closing punctuation (such as periods, commas, and closing quotation marks). Never alter wording inside direct quotations; report citation or quotation formatting questions as reviewable notes only.",
+      "severity": "note",
+      "rule_url": "https://www.chicagomanualofstyle.org/tools_citationguide.html"
+    }
+  ],
+  "prompt_guidance_summary": "Check footnotes, endnotes, in-text note callouts, and bibliography entries against Chicago 18 notes-bibliography conventions (omit standard book publication cities; prefer shortened subsequent notes over ibid.; list up to 2 authors in notes and 3+ as first author + et al.; list up to 6 authors in bibliography and 7+ as first 3 + et al.; use First Last and commas/parentheses in notes vs. Last, First and periods in bibliography; place note callouts after closing punctuation). Emit EVERY citation-style finding strictly as a reviewable non-rewriting note in citation_style_notes, never as a mechanics edit or silent rewrite, and never modify text inside quotations.",
+  "synthetic_test_examples": [
+    {
+      "example_id": "cmos18_ex_place",
+      "label": "Synthetic book note including publication city",
+      "input_sample": "[Footnote 1] Clara Fenwick, Lanterns on the Salt Marsh (Boston: Northshore Press, 2025), 44.",
+      "expected_note_focus": "Flag that Chicago 18 normally omits the place of publication (Boston) and formats the imprint as (Northshore Press, 2025).",
+      "rule_id": "cmos18_place_of_publication"
+    },
+    {
+      "example_id": "cmos18_ex_ibid",
+      "label": "Synthetic consecutive note using ibid.",
+      "input_sample": "[Footnote 2] Ibid., 47.",
+      "expected_note_focus": "Suggest replacing ibid. with a Chicago 18 shortened note (Fenwick, Lanterns on the Salt Marsh, 47).",
+      "rule_id": "cmos18_shortened_notes_not_ibid"
+    },
+    {
+      "example_id": "cmos18_ex_authors",
+      "label": "Synthetic note listing three authors in full",
+      "input_sample": "[Footnote 3] Tomas Alverez, Mira Okafor, and Runa Lindholm, Harbor Essays (Meadow Press, 2024), 19.",
+      "expected_note_focus": "Flag that Chicago 18 notes compress three or more authors to the first author followed by et al. (Tomas Alverez et al.).",
+      "rule_id": "cmos18_note_author_limit"
+    },
+    {
+      "example_id": "cmos18_ex_bib_order",
+      "label": "Synthetic bibliography entry using note-style punctuation",
+      "input_sample": "Clara Fenwick, Lanterns on the Salt Marsh (Northshore Press, 2025).",
+      "expected_note_focus": "Flag that Chicago 18 bibliography entries invert the first author (Fenwick, Clara), use periods between main elements, and omit parentheses around Northshore Press, 2025.",
+      "rule_id": "cmos18_note_vs_bibliography_punctuation"
+    }
+  ]
+}
