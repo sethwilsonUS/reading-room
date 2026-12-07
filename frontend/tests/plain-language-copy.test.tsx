@@ -41,12 +41,24 @@ function extractEverydayText(root: HTMLElement): string[] {
   return chunks;
 }
 
+interface VerifierDomResult {
+  valid: boolean;
+  issues: Array<{ code: string; cause: string; message: string }>;
+  report: {
+    overall: { verdict: string; headline: string };
+  } | null;
+}
+
 interface VerifierDomApi {
   verifyBundleFiles: (
     files: Map<string, Uint8Array>,
     opts?: { fingerprint?: string | null },
-  ) => Promise<unknown>;
-  renderReportDom: (rootEl: HTMLElement, result: unknown) => void;
+  ) => Promise<VerifierDomResult>;
+  verifyBundleManifest: (
+    manifest: unknown,
+    opts?: { fingerprint?: string | null },
+  ) => Promise<VerifierDomResult>;
+  renderReportDom: (rootEl: HTMLElement, result: VerifierDomResult) => void;
 }
 
 interface BundleVectorsSubset {
@@ -66,6 +78,8 @@ function isVerifierDomApi(val: unknown): val is VerifierDomApi {
     val !== null &&
     'verifyBundleFiles' in val &&
     typeof val.verifyBundleFiles === 'function' &&
+    'verifyBundleManifest' in val &&
+    typeof val.verifyBundleManifest === 'function' &&
     'renderReportDom' in val &&
     typeof val.renderReportDom === 'function'
   );
@@ -436,16 +450,9 @@ describe('plain-language everyday UI copy hygiene', () => {
     }
     const vectors = vectorsRaw;
 
-    const checkedIds = new Set([
-      'valid_multi_entry_with_seal_att_and_earlier_fp',
-      'valid_redacted_entry_and_attachment',
-      'fingerprint_other_record',
-      'tampered_entry_content',
-      'missing_attachment_file',
-    ]);
-
+    // Run ALL shared vectors through verifyBundleFiles + renderReportDom and assert zero everyday jargon
+    // both in the rendered DOM (outside technical details) and in report.overall.headline (live announcement).
     for (const vec of vectors.bundle_vectors) {
-      if (!checkedIds.has(vec.id)) continue;
       const base = vectors.base_bundles[vec.base];
       const omit = new Set(vec.omit || []);
       const files = new Map<string, Uint8Array>();
@@ -458,6 +465,11 @@ describe('plain-language everyday UI copy hygiene', () => {
         files.set(rel, new Uint8Array(Buffer.from(b64, 'base64')));
       }
       const res = await api.verifyBundleFiles(files, { fingerprint: vec.fingerprint });
+      if (res.report) {
+        expect(res.report.overall.headline, `verifier-headline-${vec.id}`).not.toMatch(
+          FORBIDDEN_EVERYDAY_RE,
+        );
+      }
       const resultsRoot = document.createElement('div');
       api.renderReportDom(resultsRoot, res);
       assertZeroForbiddenEverydayTerms(resultsRoot, `verifier-report-${vec.id}`);
@@ -467,5 +479,229 @@ describe('plain-language everyday UI copy hygiene', () => {
         expect(d.hasAttribute('open')).toBe(false);
       }
     }
+
+    // Explicit synthetic broken-link (chain_link_broken), checkpoint failure (checkpoint_hash_mismatch),
+    // post_seal_fingerprint_mismatch, and non-object manifest (!report) diagnostics stay plain-language
+    // in visible report copy while keeping raw technical diagnostics inside <details class="technical-details">.
+    const defaultFiles = () => {
+      const files = new Map<string, Uint8Array>();
+      for (const [rel, b64] of Object.entries(vectors.base_bundles.default)) {
+        files.set(rel, new Uint8Array(Buffer.from(b64, 'base64')));
+      }
+      return files;
+    };
+    const defaultManifestText = Buffer.from(
+      vectors.base_bundles.default['manifest.json'],
+      'base64',
+    ).toString('utf-8');
+
+    // 1. Broken link on entry #3 (chain_link_broken with prev_hash/content_hash wire diagnostic).
+    const brokenManifest = JSON.parse(defaultManifestText);
+    brokenManifest.chain.entries[2].prev_hash = '0'.repeat(64);
+    brokenManifest.chain.entries[2].entry.prev_hash = '0'.repeat(64);
+    const brokenFiles = defaultFiles();
+    brokenFiles.set('manifest.json', new TextEncoder().encode(JSON.stringify(brokenManifest)));
+    const brokenRes = await api.verifyBundleFiles(brokenFiles);
+    expect(brokenRes.valid).toBe(false);
+    expect(brokenRes.issues.some((i) => i.code === 'chain_link_broken')).toBe(true);
+    expect(brokenRes.report?.overall.headline).not.toMatch(FORBIDDEN_EVERYDAY_RE);
+    const brokenRoot = document.createElement('div');
+    api.renderReportDom(brokenRoot, brokenRes);
+    assertZeroForbiddenEverydayTerms(brokenRoot, 'verifier-broken-link');
+    expect(extractEverydayText(brokenRoot).join(' ')).toContain(
+      'Entry #3 no longer matches the entry before it.',
+    );
+    const brokenTechText = Array.from(brokenRoot.querySelectorAll('details.technical-details'))
+      .map((d) => d.textContent ?? '')
+      .join(' ');
+    expect(brokenTechText).toContain('chain_link_broken');
+    expect(brokenTechText).toContain('prev_hash');
+
+    // 2. Checkpoint hash failure (checkpoint_hash_mismatch).
+    const cpManifest = JSON.parse(defaultManifestText);
+    cpManifest.chain.head.checkpoint_hash = 'f'.repeat(64);
+    const cpFiles = defaultFiles();
+    cpFiles.set('manifest.json', new TextEncoder().encode(JSON.stringify(cpManifest)));
+    const cpRes = await api.verifyBundleFiles(cpFiles);
+    expect(cpRes.valid).toBe(false);
+    expect(cpRes.issues.some((i) => i.code === 'checkpoint_hash_mismatch')).toBe(true);
+    expect(cpRes.report?.overall.headline).not.toMatch(FORBIDDEN_EVERYDAY_RE);
+    const cpRoot = document.createElement('div');
+    api.renderReportDom(cpRoot, cpRes);
+    assertZeroForbiddenEverydayTerms(cpRoot, 'verifier-checkpoint-failure');
+    const cpTechText = Array.from(cpRoot.querySelectorAll('details.technical-details'))
+      .map((d) => d.textContent ?? '')
+      .join(' ');
+    expect(cpTechText).toContain('checkpoint_hash_mismatch');
+    expect(cpTechText).toContain('checkpoint_hash');
+
+    // 3. Post-seal stamp mismatch (post_seal_fingerprint_mismatch).
+    const postSealManifest = JSON.parse(defaultManifestText);
+    if (Array.isArray(postSealManifest.submission_seals) && postSealManifest.submission_seals[0]) {
+      postSealManifest.submission_seals[0].post_seal_fingerprint = {
+        ...postSealManifest.submission_seals[0].post_seal_fingerprint,
+        fingerprint: 'tampered',
+      };
+      postSealManifest.submission_seal = postSealManifest.submission_seals[0];
+    }
+    const postSealFiles = defaultFiles();
+    postSealFiles.set('manifest.json', new TextEncoder().encode(JSON.stringify(postSealManifest)));
+    const postSealRes = await api.verifyBundleFiles(postSealFiles);
+    expect(postSealRes.valid).toBe(false);
+    expect(postSealRes.issues.some((i) => i.code === 'post_seal_fingerprint_mismatch')).toBe(true);
+    expect(postSealRes.report?.overall.headline).not.toMatch(FORBIDDEN_EVERYDAY_RE);
+    const postSealRoot = document.createElement('div');
+    api.renderReportDom(postSealRoot, postSealRes);
+    assertZeroForbiddenEverydayTerms(postSealRoot, 'verifier-post-seal-mismatch');
+    const postSealTechText = Array.from(postSealRoot.querySelectorAll('details.technical-details'))
+      .map((d) => d.textContent ?? '')
+      .join(' ');
+    expect(postSealTechText).toContain('post_seal_fingerprint_mismatch');
+    expect(postSealTechText).toContain('post_seal_fingerprint');
+
+    // 4. Non-object manifest (!report fallback card with "Bundle manifest" wire message).
+    const nonObjRes = await api.verifyBundleManifest([]);
+    expect(nonObjRes.valid).toBe(false);
+    expect(nonObjRes.report).toBeNull();
+    const nonObjRoot = document.createElement('div');
+    api.renderReportDom(nonObjRoot, nonObjRes);
+    assertZeroForbiddenEverydayTerms(nonObjRoot, 'verifier-non-object-manifest');
+    const nonObjTechText = Array.from(nonObjRoot.querySelectorAll('details.technical-details'))
+      .map((d) => d.textContent ?? '')
+      .join(' ');
+    expect(nonObjTechText).toContain('invalid_manifest');
+    expect(nonObjTechText).toContain('Bundle manifest');
+  });
+
+  it('hardens attachment integrity labels and redaction field labels against prototype keys, collisions, and technical keys', () => {
+    const protoDetails: Record<string, string> = JSON.parse(
+      JSON.stringify({
+        summary: 'Custom details summary value',
+        entry_summary: 'Custom entry_summary detail',
+        constructor: 'Custom constructor detail',
+        toString: 'Custom toString detail',
+        request_fingerprint: 'req-fp-1',
+        quotation_sha256: '1'.repeat(64),
+        extracted_text_sha256: '2'.repeat(64),
+        current_sha256: '3'.repeat(64),
+        confirmed_draft_sha256: '4'.repeat(64),
+        target_sha256: '5'.repeat(64),
+        quote_sha256: '6'.repeat(64),
+        locator_sha256: '7'.repeat(64),
+        custom_sha256: '8'.repeat(64),
+        custom_hash: '9'.repeat(64),
+        custom_fingerprint: 'custom-fp',
+      }),
+    );
+    Object.defineProperty(protoDetails, '__proto__', {
+      value: 'Custom proto detail',
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+
+    const { container } = render(
+      <MemoryRouter>
+        <WorkRecordSection
+          project={{
+            id: 'project_hardening',
+            title: 'Hardening Essay',
+            archived: false,
+            work_record_enabled: true,
+          }}
+          workRecord={{
+            project_id: 'project_hardening',
+            enabled: true,
+            source: 'project',
+            verification: { valid: true, status: 'valid', entry_count: 1, head_seq: 1, issues: [] },
+            evidence_attachments: [
+              {
+                attachment_id: 'att_000000000000000000000010',
+                kind: 'process_evidence',
+                source_label: 'Valid PDF',
+                raw_filename: 'valid.pdf',
+                extension: '.pdf',
+                event_date: '2026-12-01',
+                byte_size: 100,
+                content_sha256: 'a'.repeat(64),
+                integrity_valid: true,
+              },
+              {
+                attachment_id: 'att_000000000000000000000011',
+                kind: 'process_evidence',
+                source_label: 'Damaged PDF',
+                raw_filename: 'damaged.pdf',
+                extension: '.pdf',
+                event_date: '2026-12-01',
+                byte_size: 100,
+                content_sha256: 'b'.repeat(64),
+                integrity_valid: false,
+                integrity_error: 'Archived file missing from disk.',
+              },
+            ],
+            entries: [
+              {
+                entry_id: 'wre_hardening_1',
+                seq: 1,
+                entry_type: 'author_note',
+                category: 'author_work',
+                attestation: 'user_attested',
+                timestamp: '2026-12-06T03:00:00Z',
+                actor: { kind: 'user', name: 'Author' },
+                summary: 'Top-level entry summary text.',
+                content_hash: 'c'.repeat(64),
+                details: protoDetails,
+              },
+            ],
+            linked_conversations: [],
+            active_redactions: [],
+            export_scopes: [],
+            available_conversations: [],
+            work_notes: [],
+            pending_work_notes: [],
+            proofreading_passes: [],
+          }}
+          busy={false}
+          runAction={vi.fn(async () => undefined)}
+          runDownload={vi.fn(async () => true)}
+        />
+      </MemoryRouter>,
+    );
+
+    // Non-inline attachment badges: Verified only when integrity_valid !== false.
+    const cards = Array.from(container.querySelectorAll('article.work-record-attachment'));
+    expect(cards).toHaveLength(2);
+    expect(cards[0]?.textContent).toContain('.pdf · Verified file reference');
+    expect(cards[1]?.textContent).toContain('.pdf · File reference');
+    expect(cards[1]?.textContent).not.toContain('Verified file reference');
+    expect(cards[1]?.textContent).toContain('Integrity issue');
+
+    // Redaction field picker options: prototype-safe, collision-free, zero technical jargon.
+    const fieldSelect = container.querySelector('select#redaction-entry-field');
+    expect(fieldSelect).not.toBeNull();
+    const options = Array.from(fieldSelect?.querySelectorAll('option') ?? []);
+    const labels = options.map((opt) => (opt.textContent ?? '').trim());
+    const values = options.map((opt) => opt.getAttribute('value') ?? '');
+
+    // Top-level summary vs details.summary vs details.entry_summary stay distinct.
+    expect(values).toContain('summary');
+    expect(values).toContain('details.summary');
+    expect(values).toContain('details.entry_summary');
+    expect(labels[values.indexOf('summary')]).toBe('Entry summary');
+    expect(labels[values.indexOf('details.summary')]).toBe('Details: summary');
+    expect(labels[values.indexOf('details.entry_summary')]).toBe('Details: Entry summary');
+
+    // Prototype keys never resolve to Object.prototype functions/objects.
+    expect(labels[values.indexOf('details.constructor')]).toBe('Constructor');
+    expect(labels[values.indexOf('details.__proto__')]).toBe('Proto');
+    expect(labels[values.indexOf('details.toString')]).toBe('ToString');
+    for (const label of labels) {
+      expect(label).not.toContain('function ');
+      expect(label).not.toContain('[object');
+    }
+
+    // Zero duplicate labels and zero forbidden technical words across all options and everyday UI.
+    expect(new Set(labels.map((l) => l.toLowerCase())).size).toBe(labels.length);
+    assertZeroForbiddenEverydayTerms(container, 'WorkRecordSection-hardened');
   });
 });

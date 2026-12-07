@@ -434,14 +434,16 @@ def verify_fingerprint_against_chain(
     if added_since == 0:
         success_msg = (
             f'Full current work record verified ({verification.entry_count} {total_unit}). '
-            f'Entry #{parsed_fp.head_seq} matches the Record stamp exactly; '
-            '0 entries currently follow it.'
+            f"The record through entry #{parsed_fp.head_seq} matches the Record stamp's "
+            'verification code; 0 entries currently follow it '
+            '(the time of sharing still requires independent evidence).'
         )
     else:
         success_msg = (
             f'Full current work record verified ({verification.entry_count} {total_unit}). '
-            f'Entry #{parsed_fp.head_seq} matches the Record stamp exactly, '
-            f'with {added_since} {added_unit} currently following it.'
+            f"The record through entry #{parsed_fp.head_seq} matches the Record stamp's "
+            f'verification code, with {added_since} {added_unit} currently following it '
+            '(the time of sharing still requires independent evidence).'
         )
     return FingerprintVerificationResult(
         record_id=cleaned_record_id,

@@ -1977,6 +1977,258 @@ const WorkRecordVerifier = (() => {
     return cause === 'not in this bundle' ? 'not in this Record packet' : String(cause || 'altered');
   }
 
+  function sanitizePlainDiagnostic(text) {
+    return String(text || '')
+      .replace(/\bpre-submission\b/gi, 'ready-to-submit')
+      .replace(/\bBundle manifest\b/g, 'Record packet manifest')
+      .replace(/\bbundle manifest\b/gi, 'Record packet manifest')
+      .replace(/\bRecord fingerprint\b/gi, 'Record stamp')
+      .replace(/\bpost_seal_fingerprint\b/g, 'post-seal Record stamp')
+      .replace(/\bfingerprint\w*\b/gi, 'Record stamp')
+      .replace(/\bbundled?\b/gi, 'Record packet')
+      .replace(/\bSHA-?256\b/gi, 'verification code')
+      .replace(
+        /\b(?:prev_hash|content_hash|checkpoint_hash|head_hash|genesis_hash|sealed_head_hash)\b/g,
+        'verification code',
+      )
+      .replace(/\bhash\w*\b/gi, 'verification code');
+  }
+
+  function plainLanguageIssueMessage(issue) {
+    if (!issue || typeof issue !== 'object') {
+      return 'Record packet verification failed.';
+    }
+    const code = String(issue.code || '');
+    const rawMsg = String(issue.message || '');
+    const seqNum = typeof issue.seq === 'number' && Number.isInteger(issue.seq) ? issue.seq : null;
+    const seqLabel = seqNum !== null ? `#${seqNum}` : '';
+    switch (code) {
+      case 'invalid_manifest':
+        return 'This Record packet manifest is not a valid data object.';
+      case 'invalid_manifest_number':
+        return 'This Record packet manifest contains an unsupported or invalid number.';
+      case 'unsupported_bundle_version':
+        return 'This Record packet uses an unsupported packet format version.';
+      case 'unsupported_schema_version':
+        return 'This Record packet uses an unsupported work-record schema version.';
+      case 'invalid_record_id':
+        return 'This Record packet does not have a valid work-record identifier.';
+      case 'missing_chain':
+        return 'This Record packet is missing its work-record entry list.';
+      case 'invalid_chain_entries':
+        return 'The work-record entries in this Record packet are not stored as a valid list.';
+      case 'invalid_genesis_hash':
+        return 'The starting marker for this work record does not match the expected initial state.';
+      case 'invalid_entry_item':
+        return seqLabel
+          ? `Entry ${seqLabel} in this Record packet is malformed.`
+          : 'An entry in this Record packet is malformed.';
+      case 'sequence_gap':
+        return seqLabel
+          ? `Entry numbering is out of order at entry ${seqLabel}.`
+          : 'Entry numbering in this work record is out of order.';
+      case 'invalid_hash':
+        return seqLabel
+          ? `Entry ${seqLabel} is missing a valid verification code.`
+          : 'An entry is missing a valid verification code.';
+      case 'chain_link_broken':
+        return seqLabel
+          ? `Entry ${seqLabel} no longer matches the entry before it.`
+          : 'An entry no longer matches the entry before it.';
+      case 'redacted_content_leaked':
+        return seqLabel
+          ? `Redacted entry ${seqLabel} unexpectedly includes withheld entry content.`
+          : 'A redacted entry unexpectedly includes withheld entry content.';
+      case 'missing_redaction_notice':
+        return seqLabel
+          ? `Redacted entry ${seqLabel} is missing its required withholding notice.`
+          : 'A redacted entry is missing its required withholding notice.';
+      case 'invalid_redacted_flag':
+        return seqLabel
+          ? `Entry ${seqLabel} has an invalid redaction marker.`
+          : 'An entry has an invalid redaction marker.';
+      case 'invalid_entry_payload':
+        return seqLabel
+          ? `Entry ${seqLabel} has an invalid structure.`
+          : 'An entry has an invalid structure.';
+      case 'record_id_mismatch':
+        return seqLabel
+          ? `Entry ${seqLabel} belongs to a different work record.`
+          : 'An entry belongs to a different work record.';
+      case 'entry_metadata_mismatch':
+        return seqLabel
+          ? `Entry ${seqLabel} header details do not match its recorded contents.`
+          : 'An entry header does not match its recorded contents.';
+      case 'invalid_entry_id':
+        return seqLabel
+          ? `Redacted entry ${seqLabel} is missing a valid entry identifier.`
+          : 'An entry is missing a valid entry identifier.';
+      case 'duplicate_entry_id':
+        return seqLabel
+          ? `Entry ${seqLabel} repeats an entry identifier already used earlier in the record.`
+          : 'An entry repeats an identifier already used earlier in the record.';
+      case 'entry_hash_mismatch':
+        return seqLabel
+          ? `Entry ${seqLabel} failed integrity verification (altered).`
+          : 'An entry failed integrity verification (altered).';
+      case 'head_count_mismatch':
+        return 'The recorded entry count does not match the entries present in this Record packet.';
+      case 'head_hash_mismatch':
+        return 'The latest record summary does not match the last entry in this Record packet.';
+      case 'missing_head':
+        return 'This Record packet is missing its latest work-record checkpoint summary.';
+      case 'checkpoint_hash_mismatch':
+        return 'The latest work-record checkpoint failed integrity verification (altered).';
+      case 'head_timestamp_mismatch':
+        return 'The latest work-record checkpoint timestamp does not match the last entry.';
+      case 'invalid_head':
+        return 'The latest work-record checkpoint in this Record packet is invalid.';
+      case 'invalid_files_list':
+        return 'The included-files list in this Record packet is invalid.';
+      case 'invalid_file_entry':
+        return 'An included-file record in this Record packet is invalid.';
+      case 'invalid_file_size':
+        return 'An included file in this Record packet lists an invalid file size.';
+      case 'duplicate_file_entry':
+        return 'This Record packet lists the same included file more than once.';
+      case 'unsafe_bundle_html':
+        return 'The included index.html report contains disallowed HTML, script, style, or external-link content.';
+      case 'missing_bundle_html':
+        return 'This Record packet is missing its required index.html report.';
+      case 'missing_bundle_markdown':
+        return 'This Record packet is missing its required index.md report.';
+      case 'unexpected_bundle_files':
+        return 'This Record packet contains unexpected files that are not listed in manifest.json.';
+      case 'invalid_export_scope':
+        return 'This Record packet has an invalid export scope.';
+      case 'unjustified_redaction_gap':
+        return seqLabel
+          ? `Redacted entry ${seqLabel} does not match an active redaction in the verified record.`
+          : 'A redacted item does not match an active redaction in the verified record.';
+      case 'redaction_ids_mismatch':
+        return seqLabel
+          ? `Redacted entry ${seqLabel} does not match the active redactions recorded in this work record.`
+          : 'A redacted entry does not match the active redactions recorded in this work record.';
+      case 'unapplied_entry_redaction':
+        return seqLabel
+          ? `Entry ${seqLabel} has an active redaction in the record but was left unredacted in this Record packet.`
+          : 'An entry has an active redaction in the record but was left unredacted in this Record packet.';
+      case 'unreadable_bundle':
+        return 'This Record packet could not be read.';
+      case 'invalid_attachments_list':
+        return 'The attachments list in this Record packet is invalid.';
+      case 'invalid_attachment_entry':
+        return 'An attachment record in this Record packet is invalid.';
+      case 'duplicate_attachment_metadata':
+        return 'This Record packet lists the same attachment more than once.';
+      case 'invalid_redacted_attachment':
+        return 'A redacted attachment record in this Record packet is invalid.';
+      case 'attachment_chain_mismatch':
+        return 'An attachment record disagrees with the verified work record.';
+      case 'unapplied_attachment_redaction':
+        return 'An attachment has an active redaction in the record but was left unredacted in this Record packet.';
+      case 'unexpected_attachment_metadata':
+        return 'An attachment listed in this Record packet does not match a linked entry in the verified record.';
+      case 'missing_attachment_in_files':
+        return 'A listed attachment is missing from the Record packet included-files table.';
+      case 'attachment_manifest_mismatch':
+        return 'An attachment entry does not match the included-files table in manifest.json.';
+      case 'missing_attachment_metadata':
+        return seqLabel
+          ? `A linked attachment from entry ${seqLabel} is missing from this Record packet.`
+          : 'A linked attachment is missing from this Record packet.';
+      case 'invalid_submission_seals_list':
+        return 'The Submission seals list in this Record packet is invalid.';
+      case 'invalid_submission_seal':
+        return 'A Submission seal record in this Record packet is invalid.';
+      case 'duplicate_submission_seal':
+        return 'This Record packet lists the same Submission seal more than once.';
+      case 'invalid_redacted_seal':
+        return 'A redacted Submission seal in this Record packet is invalid.';
+      case 'unexpected_submission_seal':
+        return 'A Submission seal listed in this Record packet is not present as an unredacted entry in the verified record.';
+      case 'missing_submission_seal_metadata':
+        return seqLabel
+          ? `Submission seal ${seqLabel} is missing from the Record packet summary.`
+          : 'A Submission seal is missing from the Record packet summary.';
+      case 'seal_redacted_mismatch':
+        return seqLabel
+          ? `Unredacted Submission seal ${seqLabel} is marked as redacted in the Record packet summary.`
+          : 'An unredacted Submission seal is marked as redacted in the Record packet summary.';
+      case 'invalid_submission_seal_chain_entry':
+        return seqLabel
+          ? `Submission seal ${seqLabel} failed structural verification.`
+          : 'A Submission seal failed structural verification.';
+      case 'submission_seal_chain_mismatch':
+        return seqLabel
+          ? `Submission seal ${seqLabel} does not match the verified work record.`
+          : 'A Submission seal does not match the verified work record.';
+      case 'unverified_submission_archive':
+        return seqLabel
+          ? `The submitted file for Submission seal ${seqLabel} could not be verified.`
+          : 'The submitted file for a Submission seal could not be verified.';
+      case 'missing_submitted_file_in_bundle':
+        return seqLabel
+          ? `The sealed submitted file for Submission seal ${seqLabel} is missing from this Record packet.`
+          : 'A sealed submitted file is missing from this Record packet.';
+      case 'submitted_file_manifest_mismatch':
+        return seqLabel
+          ? `The sealed submitted file for Submission seal ${seqLabel} does not match its recorded file details.`
+          : 'A sealed submitted file does not match its recorded file details.';
+      case 'unexpected_submitted_file_path':
+        return seqLabel
+          ? `No-file Submission seal ${seqLabel} unexpectedly includes file metadata.`
+          : 'A no-file Submission seal unexpectedly includes file metadata.';
+      case 'post_seal_fingerprint_mismatch':
+        return seqLabel
+          ? `The post-seal Record stamp for Submission seal ${seqLabel} does not match the verified work record.`
+          : 'A post-seal Record stamp does not match the verified work record.';
+      case 'submission_seal_head_mismatch':
+        return 'The latest Submission seal summary does not match the list of Submission seals.';
+      case 'record_tag_mismatch':
+        return 'Record stamp belongs to a different work record (not in this Record packet).';
+      default:
+        return sanitizePlainDiagnostic(rawMsg || 'Record packet verification failed.');
+    }
+  }
+
+  const SEAL_ISSUE_CODES = new Set([
+    'invalid_submission_seals_list',
+    'invalid_submission_seal',
+    'duplicate_submission_seal',
+    'invalid_redacted_seal',
+    'unexpected_submission_seal',
+    'missing_submission_seal_metadata',
+    'seal_redacted_mismatch',
+    'invalid_submission_seal_chain_entry',
+    'submission_seal_chain_mismatch',
+    'unverified_submission_archive',
+    'missing_submitted_file_in_bundle',
+    'submitted_file_manifest_mismatch',
+    'unexpected_submitted_file_path',
+    'post_seal_fingerprint_mismatch',
+    'submission_seal_head_mismatch',
+  ]);
+  const ATT_ISSUE_CODES = new Set([
+    'invalid_attachments_list',
+    'invalid_attachment_entry',
+    'duplicate_attachment_metadata',
+    'invalid_redacted_attachment',
+    'attachment_chain_mismatch',
+    'unapplied_attachment_redaction',
+    'unexpected_attachment_metadata',
+    'missing_attachment_in_files',
+    'attachment_manifest_mismatch',
+    'missing_attachment_metadata',
+  ]);
+  const FP_ISSUE_CODES = new Set([
+    'record_tag_mismatch',
+    'fingerprint_seq_missing',
+    'fingerprint_hash_mismatch',
+    'fingerprint_chain_tampered',
+    'invalid_fingerprint',
+  ]);
+
   function buildMissingManifestResult(message) {
     const issues = [{ code: 'missing_manifest', cause: 'missing', message }];
     return {
@@ -3025,7 +3277,7 @@ const WorkRecordVerifier = (() => {
       }
     } else {
       const chainCauses = [...new Set(chainIssues.map((i) => displayCause(i.cause)))].sort().join(', ');
-      chainSummary = `FAIL (${chainCauses}) — ${chainIssues[0].message}`;
+      chainSummary = `FAIL (${chainCauses}) — ${plainLanguageIssueMessage(chainIssues[0])}`;
     }
 
     const unredactedSealById = new Map(unredactedSeals.map((e) => [e.entry_id, e]));
@@ -3047,7 +3299,7 @@ const WorkRecordVerifier = (() => {
         const itemCause = sealIssuesForItem.length > 0 ? sealIssuesForItem[0].cause : 'not in this bundle';
         const itemSummary =
           sealIssuesForItem.length > 0
-            ? `FAIL (${displayCause(itemCause)}) — ${sealIssuesForItem[0].message}`
+            ? `FAIL (${displayCause(itemCause)}) — ${plainLanguageIssueMessage(sealIssuesForItem[0])}`
             : `WITHHELD — Submission seal ${subId || seid} (#${sealSeqNum ?? '?'}): present in the record; content withheld in this Record packet; not checkable here.`;
         sealReports.push({
           submission_id: subId,
@@ -3080,7 +3332,7 @@ const WorkRecordVerifier = (() => {
       } else if (sealIssuesForItem.length > 0) {
         itemCause = sealIssuesForItem[0].cause;
         itemStatus = 'fail';
-        itemMsg = `FAIL (${displayCause(itemCause)}) — ${sealIssuesForItem[0].message}`;
+        itemMsg = `FAIL (${displayCause(itemCause)}) — ${plainLanguageIssueMessage(sealIssuesForItem[0])}`;
       } else if (!hasFile) {
         itemStatus = 'pass';
         itemMsg = `PASS — Submission seal ${subId} (#${sealSeqNum ?? '?'}): submitted without an attached file (no_file_attached).`;
@@ -3130,7 +3382,7 @@ const WorkRecordVerifier = (() => {
         const attCause = attIssues.length > 0 ? attIssues[0].cause : 'not in this bundle';
         const attSummary =
           attIssues.length > 0
-            ? `FAIL (${displayCause(attCause)}) — ${attIssues[0].message}`
+            ? `FAIL (${displayCause(attCause)}) — ${plainLanguageIssueMessage(attIssues[0])}`
             : `WITHHELD — Attachment ${aid}: present in the record; content withheld in this Record packet; not checkable here.`;
         attReports.push({
           attachment_id: aid,
@@ -3158,7 +3410,7 @@ const WorkRecordVerifier = (() => {
       } else if (attIssues.length > 0) {
         attCause = attIssues[0].cause;
         attStatus = 'fail';
-        attMsg = `FAIL (${displayCause(attCause)}) — ${attIssues[0].message}`;
+        attMsg = `FAIL (${displayCause(attCause)}) — ${plainLanguageIssueMessage(attIssues[0])}`;
       } else if (fileState === 'verified') {
         attStatus = 'pass';
         attMsg = `PASS — Attachment ${aid} (${att.raw_filename}, ${toSafeNumberInt(att.byte_size)} bytes) verified.`;
@@ -3217,7 +3469,7 @@ const WorkRecordVerifier = (() => {
         append_only: false,
         entries_added_since: null,
         cause: fpResult.cause,
-        summary: `FAIL (${displayCause(fpResult.cause)}) — ${fpResult.message}`,
+        summary: `FAIL (${displayCause(fpResult.cause)}) — ${sanitizePlainDiagnostic(fpResult.message)}`,
       };
     }
 
@@ -3292,7 +3544,7 @@ const WorkRecordVerifier = (() => {
         headline = `PASS — Record packet verified intact (${expectedCount} ${eWord}).`;
       }
     } else {
-      headline = `FAIL — Verification failed (${allCauses.map(displayCause).join(', ')}): ${finalIssues[0].message}`;
+      headline = `FAIL — Verification failed (${allCauses.map(displayCause).join(', ')}): ${plainLanguageIssueMessage(finalIssues[0])}`;
     }
 
     const report = {
@@ -3528,8 +3780,26 @@ const WorkRecordVerifier = (() => {
       const sec = document.createElement('section');
       sec.appendChild(el('h2', null, '1. Overall result'));
       const card = el('div', 'result-card is-fail');
-      card.appendChild(makeBadge('FAIL'));
-      card.appendChild(document.createTextNode(result.issues && result.issues[0] ? result.issues[0].message : 'Invalid Record packet manifest.'));
+      const pFail = document.createElement('p');
+      pFail.appendChild(makeBadge('FAIL'));
+      const firstIssue = Array.isArray(result.issues) && result.issues[0] ? result.issues[0] : null;
+      pFail.appendChild(
+        document.createTextNode(
+          firstIssue
+            ? plainLanguageIssueMessage(firstIssue)
+            : 'This Record packet manifest is not a valid data object.',
+        ),
+      );
+      card.appendChild(pFail);
+      if (Array.isArray(result.issues) && result.issues.length > 0) {
+        const techRows = [];
+        for (const iss of result.issues) {
+          techRows.push(['Issue code', `${iss.code} (${iss.cause || 'altered'})`, true]);
+          if (iss.message) techRows.push(['Technical diagnostic', iss.message, false]);
+        }
+        const techFail = makeTechnicalDetails(techRows);
+        if (techFail) card.appendChild(techFail);
+      }
       sec.appendChild(card);
       rootEl.appendChild(sec);
 
@@ -3558,9 +3828,10 @@ const WorkRecordVerifier = (() => {
       for (const iss of result.issues) {
         const li = document.createElement('li');
         li.appendChild(makeBadge(displayCause(iss.cause).toUpperCase()));
-        li.appendChild(document.createTextNode(iss.message));
+        li.appendChild(document.createTextNode(plainLanguageIssueMessage(iss)));
         ul.appendChild(li);
         techIssueRows.push(['Issue code', `${iss.code} (${iss.cause || 'altered'})`, true]);
+        if (iss.message) techIssueRows.push(['Technical diagnostic', iss.message, false]);
       }
       card1.appendChild(ul);
       const tech1 = makeTechnicalDetails(techIssueRows);
@@ -3589,6 +3860,12 @@ const WorkRecordVerifier = (() => {
     const techRows2 = [];
     if (result.record_id) techRows2.push(['Record ID', result.record_id, true]);
     if (report.chain.head_hash) techRows2.push(['Head SHA-256', report.chain.head_hash, true]);
+    if (!report.chain.valid && Array.isArray(report.chain.issues)) {
+      for (const iss of report.chain.issues) {
+        techRows2.push(['Issue code', `${iss.code} (${iss.cause || 'altered'})`, true]);
+        if (iss.message) techRows2.push(['Technical diagnostic', iss.message, false]);
+      }
+    }
     const tech2 = makeTechnicalDetails(techRows2);
     if (tech2) card2.appendChild(tech2);
     sec2.appendChild(card2);
@@ -3621,6 +3898,21 @@ const WorkRecordVerifier = (() => {
         const techRows3 = [];
         if (seal.submission_id) techRows3.push(['Submission seal ID', seal.submission_id, true]);
         if (seal.file_sha256) techRows3.push(['Submitted SHA-256', seal.file_sha256, true]);
+        if (seal.status === 'fail' && Array.isArray(result.issues)) {
+          let matchedSealIssues = result.issues.filter(
+            (iss) =>
+              (seal.seal_seq !== null && seal.seal_seq !== undefined && iss.seq === seal.seal_seq) ||
+              (seal.submission_id && String(iss.message || '').includes(seal.submission_id)) ||
+              (seal.bundle_path && String(iss.message || '').includes(seal.bundle_path)),
+          );
+          if (matchedSealIssues.length === 0) {
+            matchedSealIssues = result.issues.filter((iss) => SEAL_ISSUE_CODES.has(iss.code));
+          }
+          for (const iss of matchedSealIssues) {
+            techRows3.push(['Issue code', `${iss.code} (${iss.cause || 'altered'})`, true]);
+            if (iss.message) techRows3.push(['Technical diagnostic', iss.message, false]);
+          }
+        }
         const tech3 = makeTechnicalDetails(techRows3);
         if (tech3) card3.appendChild(tech3);
         sec3.appendChild(card3);
@@ -3654,6 +3946,20 @@ const WorkRecordVerifier = (() => {
         const techRows4 = [];
         if (att.attachment_id) techRows4.push(['Attachment ID', att.attachment_id, true]);
         if (att.content_sha256) techRows4.push(['Content SHA-256', att.content_sha256, true]);
+        if (att.status === 'fail' && Array.isArray(result.issues)) {
+          let matchedAttIssues = result.issues.filter(
+            (iss) =>
+              (att.attachment_id && (iss.attachment_id === att.attachment_id || String(iss.message || '').includes(att.attachment_id))) ||
+              (att.bundle_path && String(iss.message || '').includes(att.bundle_path)),
+          );
+          if (matchedAttIssues.length === 0) {
+            matchedAttIssues = result.issues.filter((iss) => ATT_ISSUE_CODES.has(iss.code));
+          }
+          for (const iss of matchedAttIssues) {
+            techRows4.push(['Issue code', `${iss.code} (${iss.cause || 'altered'})`, true]);
+            if (iss.message) techRows4.push(['Technical diagnostic', iss.message, false]);
+          }
+        }
         const tech4 = makeTechnicalDetails(techRows4);
         if (tech4) card4.appendChild(tech4);
         sec4.appendChild(card4);
@@ -3684,6 +3990,14 @@ const WorkRecordVerifier = (() => {
       if (fp.utc_time) addMetaRow(dl5, 'Record stamp UTC time', fp.utc_time, true);
       if (fp.spoken_summary) addMetaRow(dl5, 'Spoken summary', fp.spoken_summary, false);
       card5.appendChild(dl5);
+    } else if (fp.provided && !fp.valid && Array.isArray(result.issues)) {
+      const techRows5 = [];
+      for (const iss of result.issues.filter((i) => FP_ISSUE_CODES.has(i.code))) {
+        techRows5.push(['Issue code', `${iss.code} (${iss.cause || 'altered'})`, true]);
+        if (iss.message) techRows5.push(['Technical diagnostic', iss.message, false]);
+      }
+      const tech5 = makeTechnicalDetails(techRows5);
+      if (tech5) card5.appendChild(tech5);
     }
     sec5.appendChild(card5);
     rootEl.appendChild(sec5);
@@ -3786,7 +4100,12 @@ const WorkRecordVerifier = (() => {
         const result = await verifyBundleHandles(loadedHandleMap, { fingerprint: fpArg });
         if (myRun !== activeRunId) return;
         renderReportDom(resultsRoot, result);
-        let headline = result.report && result.report.overall ? result.report.overall.headline : 'Verification finished.';
+        let headline =
+          result.report && result.report.overall
+            ? result.report.overall.headline
+            : Array.isArray(result.issues) && result.issues[0]
+              ? `FAIL — ${plainLanguageIssueMessage(result.issues[0])}`
+              : 'Verification finished.';
         if (
           loadedSourceKind === 'flat-files' &&
           !result.valid &&
@@ -3803,7 +4122,7 @@ const WorkRecordVerifier = (() => {
       } catch (err) {
         if (myRun !== activeRunId) return;
         resetResultsRoot();
-        announceStatus(`Verification error: ${err && err.message ? err.message : String(err)}`, 'is-fail');
+        announceStatus(`Verification error: ${sanitizePlainDiagnostic(err && err.message ? err.message : String(err))}`, 'is-fail');
       } finally {
         if (myRun === activeRunId) {
           setBusy(false);
@@ -3828,7 +4147,7 @@ const WorkRecordVerifier = (() => {
         loadedHandleMap = null;
         resetResultsRoot();
         setBusy(false);
-        announceStatus(`Could not load Record packet: ${err && err.message ? err.message : String(err)}`, 'is-fail');
+        announceStatus(`Could not load Record packet: ${sanitizePlainDiagnostic(err && err.message ? err.message : String(err))}`, 'is-fail');
       }
     }
 
@@ -3884,7 +4203,7 @@ const WorkRecordVerifier = (() => {
         loadedHandleMap = null;
         resetResultsRoot();
         setBusy(false);
-        announceStatus(`Could not read dropped Record packet: ${err && err.message ? err.message : String(err)}`, 'is-fail');
+        announceStatus(`Could not read dropped Record packet: ${sanitizePlainDiagnostic(err && err.message ? err.message : String(err))}`, 'is-fail');
       }
     });
 

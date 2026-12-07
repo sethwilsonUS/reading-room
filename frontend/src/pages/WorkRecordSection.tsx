@@ -163,35 +163,77 @@ function entryHeading(entry: JsonObject): string {
   return `Entry #${seq}: ${typeLabel}`;
 }
 
-const ENTRY_DETAIL_FIELD_LABELS: Record<string, string> = {
-  fingerprint: 'Work record reference (Record stamp)',
-  fingerprinted_hash: 'Stamped verification code',
-  content_sha256: 'File verification code',
-  file_sha256: 'Submitted file verification code',
-  span_sha256: 'Redacted span verification code',
-  sealed_head_hash: 'Pre-seal verification code',
-  draft_sha256: 'Draft verification code',
-  post_seal_fingerprint: 'Post-seal work record reference',
-};
+const ENTRY_DETAIL_FIELD_LABELS = new Map<string, string>([
+  ['summary', 'Details: summary'],
+  ['fingerprint', 'Work record reference (Record stamp)'],
+  ['fingerprinted_hash', 'Stamped verification code'],
+  ['fingerprinted_utc', 'Stamped UTC time'],
+  ['fingerprinted_record_tag', 'Stamped record label'],
+  ['content_sha256', 'File verification code'],
+  ['file_sha256', 'Submitted file verification code'],
+  ['span_sha256', 'Redacted span verification code'],
+  ['sealed_head_hash', 'Pre-seal verification code'],
+  ['draft_sha256', 'Draft verification code'],
+  ['post_seal_fingerprint', 'Post-seal work record reference'],
+  ['request_fingerprint', 'Request verification code'],
+  ['quotation_sha256', 'Quotation verification code'],
+  ['extracted_text_sha256', 'Extracted text verification code'],
+  ['current_sha256', 'Current draft verification code'],
+  ['confirmed_draft_sha256', 'Confirmed draft verification code'],
+  ['target_sha256', 'Finding target verification code'],
+  ['quote_sha256', 'Quote verification code'],
+  ['locator_sha256', 'Locator verification code'],
+  ['head_hash', 'Latest record verification code'],
+  ['prev_hash', 'Previous entry verification code'],
+  ['content_hash', 'Entry verification code'],
+]);
+
+function formatEntryDetailFieldLabel(key: string): string {
+  const mapped = ENTRY_DETAIL_FIELD_LABELS.get(key);
+  if (mapped) return mapped;
+  const cleaned = key
+    .replace(/pre[_-]?submission/gi, 'ready_to_submit')
+    .replace(/bundle\w*/gi, 'packet')
+    .replace(/(?:^|[_-])(?:sha-?256|sha|hash\w*|fingerprint\w*)(?=[_-]|$)/gi, '_verification_code')
+    .replace(/^[_-]+|[_-]+$/g, '')
+    .replace(/[_-]+/g, '_');
+  return humanize(cleaned || 'detail');
+}
 
 function entryTextFields(entry: JsonObject): { field: string; label: string; value: string }[] {
   const fields: { field: string; label: string; value: string }[] = [];
   const summaryVal = text(entry.summary).replace(/\r\n?/g, '\n');
   if (summaryVal) {
-    fields.push({ field: 'summary', label: 'Summary', value: summaryVal });
+    fields.push({ field: 'summary', label: 'Entry summary', value: summaryVal });
   }
   const details = object(entry.details);
   for (const key of Object.keys(details).sort()) {
     const val = details[key];
     if (typeof val === 'string' && val.length > 0) {
+      let label = formatEntryDetailFieldLabel(key);
+      if (label.toLowerCase() === 'entry summary') {
+        label = `Details: ${label}`;
+      }
       fields.push({
         field: `details.${key}`,
-        label: ENTRY_DETAIL_FIELD_LABELS[key] ?? humanize(key),
+        label,
         value: val.replace(/\r\n?/g, '\n'),
       });
     }
   }
-  return fields;
+  const labelCounts = new Map<string, number>();
+  for (const item of fields) {
+    const norm = item.label.toLowerCase();
+    labelCounts.set(norm, (labelCounts.get(norm) ?? 0) + 1);
+  }
+  const seenLabels = new Map<string, number>();
+  return fields.map((item) => {
+    const norm = item.label.toLowerCase();
+    if ((labelCounts.get(norm) ?? 0) <= 1) return item;
+    const index = (seenLabels.get(norm) ?? 0) + 1;
+    seenLabels.set(norm, index);
+    return { ...item, label: `${item.label} (${index})` };
+  });
 }
 
 function turnTextFields(turn: ParsedTurn): { field: string; label: string; value: string }[] {
@@ -2563,7 +2605,9 @@ export function WorkRecordSection({
                         {ext || 'file'} ·{' '}
                         {INLINE_ATTACHMENT_EXTENSIONS.has(ext)
                           ? 'Inline in export'
-                          : 'Verified file reference'}
+                          : integrityValid
+                            ? 'Verified file reference'
+                            : 'File reference'}
                       </span>
                       {!integrityValid && (
                         <span className="status-badge status-badge-error">Integrity issue</span>

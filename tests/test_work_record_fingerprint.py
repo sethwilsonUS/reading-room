@@ -769,3 +769,47 @@ def test_fingerprint_regression_bounds_readonly_verify_archive_failure_and_entry
     inspected_snapshot = lib.project_work_record(clean_proj['id'])
     assert inspected_snapshot['latest_fingerprint'] is not None
     assert inspected_snapshot['latest_fingerprint']['fingerprint'] == valid_fp
+
+
+def test_fingerprint_verification_message_does_not_imply_timestamp_authentication(tmp_path: Path) -> None:
+    """Verification messages report verification-code match and note time of sharing needs independent evidence."""
+    store = WorkRecordStore(tmp_path / 'records')
+    rec_id = 'proj_ts_honesty'
+    e1 = store.append(
+        rec_id,
+        actor=Actor.user(),
+        entry_type='work_record_enabled',
+        category='record_event',
+        summary='Enabled Project work record.',
+        details={'enabled': True, 'source': 'project'},
+        timestamp='2026-12-01T10:00:00+00:00',
+    )
+    # Build a synthetic tip stamp (added_since == 0) with a different valid UTC timestamp.
+    tip_stamp = (
+        f'RRFP1 rec={compute_record_tag(rec_id)} seq=1 '
+        f'sha256={e1.content_hash} utc=2026-12-05T15:30:00Z'
+    )
+    tip_res = store.verify_fingerprint(rec_id, tip_stamp)
+    assert tip_res.valid is True
+    assert tip_res.entries_added_since == 0
+    assert "matches the Record stamp's verification code" in tip_res.message
+    assert '0 entries currently follow it' in tip_res.message
+    assert 'independent evidence' in tip_res.message
+    assert 'matches the Record stamp exactly' not in tip_res.message
+
+    # Append a follow-up entry (added_since == 1) and verify the non-zero branch too.
+    store.append(
+        rec_id,
+        actor=Actor.user(),
+        entry_type='author_note',
+        category='author_work',
+        summary='Added follow-up note.',
+        timestamp='2026-12-01T11:00:00+00:00',
+    )
+    later_res = store.verify_fingerprint(rec_id, tip_stamp)
+    assert later_res.valid is True
+    assert later_res.entries_added_since == 1
+    assert "matches the Record stamp's verification code" in later_res.message
+    assert '1 entry currently following it' in later_res.message
+    assert 'independent evidence' in later_res.message
+    assert 'matches the Record stamp exactly' not in later_res.message

@@ -126,7 +126,10 @@ describe('SubmissionSealSection', () => {
 
     expect(screen.getByText('Submitted')).toBeInTheDocument();
     expect(screen.getByText('final-essay.docx')).toBeInTheDocument();
-    expect(screen.getByText(/Meant for your paper’s AI disclosure or email/i)).toBeInTheDocument();
+    expect(
+      screen.getByText(/Meant for a separately timestamped submission comment or email/i),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/create a pre-seal Record stamp first/i)).toBeInTheDocument();
 
     const statusRegion = screen.getByRole('status');
     expect(statusRegion).toHaveAttribute('aria-live', 'polite');
@@ -238,7 +241,9 @@ describe('SubmissionSealSection', () => {
     expect(
       screen.queryByRole('heading', { name: 'Post-seal Record stamp (work record reference)' }),
     ).toBeNull();
-    expect(screen.queryByText(/Meant for your paper’s AI disclosure or email/i)).toBeNull();
+    expect(
+      screen.queryByText(/Meant for a separately timestamped submission comment or email/i),
+    ).toBeNull();
 
     rerender(
       <SubmissionSealSection

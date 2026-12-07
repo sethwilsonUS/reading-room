@@ -372,8 +372,8 @@ export function SubmissionSealSection({
         100% local and offline. Marking this project submitted archives a byte-identical copy of
         your optional <code>.docx</code> or <code>.pdf</code>, appends a tamper-evident{' '}
         <strong>Submission seal</strong> with your finalized AI disclosure statement, and creates a
-        paste-ready <strong>Record stamp</strong> (work record reference) for your paper’s AI
-        disclosure or email.
+        paste-ready <strong>Record stamp</strong> (work record reference) for a separately
+        timestamped submission comment or email.
       </p>
 
       {localError && (
@@ -473,9 +473,11 @@ export function SubmissionSealSection({
         >
           <h3 id="submission-seal-fp-heading">Post-seal Record stamp (work record reference)</h3>
           <p className="hint">
-            Meant for your paper’s AI disclosure or email: paste this single-line{' '}
+            Meant for a separately timestamped submission comment or email: paste this single-line{' '}
             <strong>work record reference</strong> (<strong>Record stamp</strong>) to establish when
-            your sealed work record existed without revealing private project or source details.
+            your sealed work record existed without revealing private project or source details. Do
+            not edit a sealed paper after sealing to paste this in; if you want a work record
+            reference inside the paper itself, create a pre-seal Record stamp first.
           </p>
           <label htmlFor={fpInputId}>Post-seal work record reference (Record stamp)</label>
           <div className="work-record-unlink-row">

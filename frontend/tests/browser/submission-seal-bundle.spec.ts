@@ -144,7 +144,7 @@ test('submission seal workflow, post-seal fingerprint, exported zip bundle, and 
   await expect(sealSection.getByText('Sealed locally')).toBeVisible();
   await expect(sealSection.getByText('final-submission.docx')).toBeVisible();
   await expect(
-    sealSection.getByText(/Meant for your paper’s AI disclosure or email/i),
+    sealSection.getByText(/Meant for a separately timestamped submission comment or email/i),
   ).toBeVisible();
 
   const fpValue = await sealSection
