@@ -98,9 +98,9 @@ a course syllabus statement or an approved accommodation. It can narrow, but nev
 broaden, what a source's AI processing permission allows.
 
 **Passage pointer**: What an AI assistant receives instead of text from a source
-whose AI processing permission keeps it on this computer: the source, heading, and
-citation locator of a passage, with none of its wording. The author reads the
-passage itself before relying on it.
+whose AI processing permission keeps it on this computer: the source, structural
+heading, and citation locator of a passage, with none of its wording. The author
+reads the passage itself before relying on it.
 _Avoid_: Excerpt, reference (which means a Scripture reference).
 
 **Withheld quotation**: A quoted span from a source that may not be sent to an

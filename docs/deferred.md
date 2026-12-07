@@ -158,9 +158,10 @@ Deferred from the first release of the in-app assistant
   awkward for non-technical users.
 - **Local models as a built-in provider.** On-device models avoid cost and could read
   restricted sources in full, but downloads, memory limits, and research quality make them a
-  poor default. Once the in-app assistant ships, they will be reachable through its planned
-  advanced custom-model setting with an OpenAI-compatible local endpoint. Revisit if local
-  model quality and setup improve enough for non-technical users.
+  poor default. The initial custom-model setting takes a custom model ID on a configured
+  provider; connecting OpenAI-compatible local endpoints is deferred to a later extension of
+  that setting ([ADR 0017](adr/0017-in-app-ai-assistant-byo-provider-keys.md)). Revisit if
+  local model quality and setup improve enough for non-technical users.
 - **Polishing the AI disclosure with AI.** The disclosure draft is filled from recorded facts
   without an AI call. Revisit if authors regularly want wording help.
 

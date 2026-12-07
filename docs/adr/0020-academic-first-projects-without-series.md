@@ -16,9 +16,11 @@ this release; the glossary entry is removed now):
 
 - Remove Series from the data model, web interface, CLI, glossary, and tests.
 - Preserve existing data on migration: each Series' projects become standalone projects with
-  a visible "Formerly in series" note, their work records are untouched, the store validator
-  still reads older Series records so older libraries open, and the legacy project-label
-  migration maps a `series` parent to `standalone`.
+  a visible "Formerly in series" note, migration persists each detached project's effective
+  `work_record_enabled` setting (including settings inherited from its Series) while leaving
+  explicit overrides intact, their work records are untouched, the store validator still
+  reads older Series records so older libraries open, and the legacy project-label migration
+  maps a `series` parent to `standalone`.
 - When a standalone project is created, ask in plain language whether to keep a work record
   for it (default off); course projects keep the record on by default as in
   [ADR 0011](0011-project-work-records.md).

@@ -22,7 +22,8 @@ can export `.docx` or `.md` drafts directly from any writing editor.
 
 Replace the planned Google Docs API `SUGGEST`-mode proofreader and Drive API revision
 scraping with a **local snapshot-and-diff proofreading workflow** via a bring-your-own
-(BYO) local agent (planned; not yet implemented in this release):
+(BYO) local agent (delivered in this release; see the December 2026 amendment below for
+the planned in-app studio lane):
 
 - Keep authoring in the writer's chosen editor (such as Google Docs with its built-in
   Version History, or a local Markdown/Word workflow), with built-in unlogged editor

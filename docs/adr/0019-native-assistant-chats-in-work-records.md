@@ -18,9 +18,10 @@ Planned for future releases (not yet implemented in this release):
 - **Three homes.**
   - A **project chat** follows the effective Course and Project AI policy. When the project's
     work record is enabled, each turn is appended to the record as it happens and is deleted
-    only by explicit deletion of the record; in a standalone project without an enabled work
-    record, project chats stay with the project unrecorded and deletable, and the interface
-    states that plainly.
+    only by explicit deletion of the record; in any project whose work record is disabled
+    (standalone projects by default, or a course project whose work record was explicitly
+    disabled), project chats still follow the effective Course and Project AI policy, stay
+    with the project unrecorded and deletable, and say so plainly in the interface.
   - A **course chat** covers ideation before a project exists. It follows the Course policy,
     is kept privately, cannot be deleted during the course's record retention period, and is
     offered for linking when a project is created in that course.

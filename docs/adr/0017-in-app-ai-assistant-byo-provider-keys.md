@@ -37,9 +37,13 @@ Planned for future releases (not yet implemented in this release):
   the assistant ready, not allowed: enabling it is a separate explicit opt-in.
 - **A separate assistant budget.** Chat and proofreading share a monthly assistant budget kept
   apart from the semantic and review budget, with a suggested $10 that the user accepts or
-  edits. Each request reserves conservatively using its curated prices and maximum response
-  length (or, for a custom model, the entered price or a conservative per-request hold) and
-  settles to actual cost. Each question has a tool-step cap (for example, eight) and asks
+  edits. Each request reserves conservatively from its input estimate, curated prices, and
+  maximum response length (or, for a custom model, the user-entered price or a conservative
+  flat hold). When prices are known and the request finishes cleanly, the reservation settles
+  to actual cost; for an unpriced custom model using a flat hold, the conservative hold is
+  retained as an explicitly labeled estimate, and on an uncertain timeout the reservation is
+  retained as an uncertain cost (as in [ADR 0007](0007-optional-paid-processing.md)). Each
+  question has a tool-step cap (for example, eight) and asks
   before continuing. A plain-language meter announces 80% and 100%; at the limit the chat
   pauses and offers a recorded, never-automatic limit increase. Switching to Careful states
   its relative cost.

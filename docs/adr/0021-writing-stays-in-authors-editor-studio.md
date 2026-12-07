@@ -20,11 +20,15 @@ check, draft snapshots, BYO-agent proofreading reconciliation, Chicago citation 
 Zotero export are already delivered):
 
 - **Studio flow.** The author drops in an exported `.docx` or `.md` (or picks the latest one
-  in Downloads). The studio runs the quotation check, takes a draft snapshot, runs in-app
-  proofreading at the Careful level with Withheld quotations
-  ([ADR 0018](0018-local-only-text-never-sent-by-reading-room.md)), and presents structured
-  proposals one at a time. The final export is reconciled against them before the
-  pre-submission check and seal.
+  in Downloads). The studio runs the local quotation check; when the project's work record is
+  enabled, it can then take a draft snapshot, run in-app proofreading at the Careful level
+  with Withheld quotations ([ADR 0018](0018-local-only-text-never-sent-by-reading-room.md)),
+  and present structured proposals one at a time, reconciling the final export against them
+  before the pre-submission check and seal. Taking a draft snapshot and running recorded
+  proofreading require an enabled work record: when recording is off, the studio offers the
+  local quotation check alone or asks the author to enable the project's work record
+  explicitly before snapshotting or proofreading (dropping a file never implicitly enables
+  recording).
 - **Evidence first, style second.** The studio's citation check combines a deterministic local
   **evidence check**—the existing quotation and locator comparison plus a comparison of each
   note's author, title, year, and edition with the library's verified record—and a **style
