@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import tarfile
 import tomllib
+import zipfile
 
 import pathspec
 import pytest
@@ -201,3 +202,109 @@ def test_frontend_archive_audit_passes_valid_assets_and_rejects_leaks(audit, tmp
     missing_index = tmp_path / 'no-index.tar.gz'
     _write_tar(missing_index, [('frontend_dist/assets/app.js', b'1')])
     assert any('frontend_dist/index.html' in err for err in audit.check_archive(missing_index))
+
+
+def _write_wheel(path: Path, files: list[tuple[str, bytes]]) -> None:
+    with zipfile.ZipFile(path, 'w') as zf:
+        for name, data in files:
+            zf.writestr(name, data)
+
+
+def test_wheel_record_allows_urlsafe_base64_digests_and_fails_closed_on_tampering(audit, tmp_path):
+    base_files = [
+        ('book_library/__init__.py', b'"""pkg"""\n'),
+        ('book_library/frontend_dist/index.html', b'<!doctype html><title>The Reading Room</title>'),
+        ('book_library/frontend_dist/assets/chatReadAloud-Cd83Sckm.js', b'export const ok = 1;\n'),
+        ('reading_room_library-0.1.0.dist-info/METADATA', b'Metadata-Version: 2.3\nName: reading-room-library\n'),
+    ]
+    record_path = 'reading_room_library-0.1.0.dist-info/RECORD'
+    # Includes both a mid-digest `sk-...` substring AND a leading `sha256=sk-...` digest.
+    leading_sk_digest = 'sha256=' + 'sk-' + '0123456789abcdef' * 2 + '01234567'
+    leading_ghp_digest = 'sha256=' + 'ghp_' + '0123456789abcdef' * 2 + '0123456'
+    valid_record = (
+        f'book_library/__init__.py,{leading_sk_digest},10\n'
+        f'book_library/frontend_dist/index.html,{leading_ghp_digest},47\n'
+        'book_library/frontend_dist/assets/chatReadAloud-Cd83Sckm.js,'
+        'sha256=mOhis80OpxYsk-q4nivzh08hgnEVYix-dvITr7oY6Oc,21\n'
+        'reading_room_library-0.1.0.dist-info/METADATA,'
+        'sha256=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA,47\n'
+        f'{record_path},,\n'
+    ).encode('utf-8')
+    good_whl = tmp_path / 'good-0.1.0-py3-none-any.whl'
+    _write_wheel(good_whl, [*base_files, (record_path, valid_record)])
+    assert audit.check_wheel_archive(good_whl) == []
+
+    # Injected credential line in RECORD must fail closed.
+    injected_whl = tmp_path / 'injected-0.1.0-py3-none-any.whl'
+    _write_wheel(
+        injected_whl,
+        [*base_files, (record_path, valid_record + b'OPENAI_API_KEY=sk-' + b'a' * 36 + b'\n')],
+    )
+    assert f'Private content: {record_path}' in audit.check_wheel_archive(injected_whl)
+
+    # Non-existent member referenced in RECORD must fail closed.
+    ghost_whl = tmp_path / 'ghost-0.1.0-py3-none-any.whl'
+    _write_wheel(
+        ghost_whl,
+        [
+            *base_files,
+            (
+                record_path,
+                valid_record
+                + b'book_library/ghost.py,sha256=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB,1\n',
+            ),
+        ],
+    )
+    assert f'Private content: {record_path}' in audit.check_wheel_archive(ghost_whl)
+
+    # Private user path inside an actual wheel member listed in RECORD must fail closed via PRIVATE.
+    private_member = 'book_library/Users/' + 'seth' + 'wilson/secret.txt'
+    private_whl = tmp_path / 'private-member-0.1.0-py3-none-any.whl'
+    _write_wheel(
+        private_whl,
+        [
+            *base_files,
+            (private_member, b'ok'),
+            (
+                record_path,
+                valid_record
+                + f'{private_member},sha256=CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC,2\n'.encode('utf-8'),
+            ),
+        ],
+    )
+    assert f'Private content: {record_path}' in audit.check_wheel_archive(private_whl)
+
+    # Non-UTF-8 bytes in RECORD must fail closed.
+    bad_utf8_whl = tmp_path / 'bad-utf8-0.1.0-py3-none-any.whl'
+    _write_wheel(bad_utf8_whl, [*base_files, (record_path, b'\xff\xfe\x00')])
+    assert f'Private content: {record_path}' in audit.check_wheel_archive(bad_utf8_whl)
+
+    # Nested .dist-info/sub/RECORD is NOT a PEP 376 RECORD and must still be scanned by PRIVATE.
+    nested_record = 'reading_room_library-0.1.0.dist-info/sub/RECORD'
+    nested_whl = tmp_path / 'nested-0.1.0-py3-none-any.whl'
+    _write_wheel(
+        nested_whl,
+        [
+            *base_files,
+            (record_path, valid_record),
+            (nested_record, f'book_library/__init__.py,{leading_sk_digest},10\n'.encode('utf-8')),
+        ],
+    )
+    assert f'Private content: {nested_record}' in audit.check_wheel_archive(nested_whl)
+
+
+@pytest.mark.parametrize(
+    'secret_payload',
+    [
+        b'OPENAI_API_KEY=sk-' + b'a' * 32 + b'\n',
+        b'const k = "sk-proj-' + b'b' * 32 + b'";\n',
+        b'token = "ghp_' + b'c' * 36 + b'"\n',
+    ],
+)
+def test_anchored_private_regex_still_catches_real_credentials_in_regular_files(audit, secret_payload):
+    errors = audit.check(['README.md'], lambda _name: secret_payload)
+    assert errors == ['Private path or credential-shaped content: README.md']
+
+    # Mid-base64 substring inside an ordinary file (preceded by alphanumeric) does not false-positive.
+    benign = b'digest=mOhis80OpxYsk-q4nivzh08hgnEVYix-dvITr7oY6Oc\n'
+    assert audit.check(['README.md'], lambda _name: benign) == []
