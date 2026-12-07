@@ -35,6 +35,7 @@ from .work_record import (
     validate_producer,
 )
 from .work_record.models import _assert_utf8_encodable, is_strict_int
+from .work_record.proofreading import ExtractedDraft
 from .work_records import (
     MAX_NOTE,
     _clip_line,
@@ -94,13 +95,14 @@ def validate_studio_filename(
     filename: str,
     *,
     allowed_extensions: frozenset[str] = ALLOWED_STUDIO_EXTENSIONS,
+    preserve_whitespace: bool = False,
 ) -> tuple[str, Literal['docx', 'md', 'txt']]:
     """Validate a draft filename and return ``(clean_filename, canonical_format)``."""
     if not isinstance(filename, str):
         raise ValueError('Choose a supported draft file (.docx, .md, or .txt).')
     _assert_utf8_encodable(filename, 'Draft filename')
-    cleaned = filename.strip()
-    if not cleaned:
+    cleaned = filename if preserve_whitespace else filename.strip()
+    if not cleaned or not cleaned.strip():
         raise ValueError('Choose a supported draft file (.docx, .md, or .txt).')
     if len(cleaned) > 300:
         raise ValueError('Draft filename must be 300 characters or fewer.')
@@ -187,19 +189,28 @@ def find_latest_download_draft(lib: Any) -> dict[str, Any]:
                 name = entry.name
                 if not name or name.startswith('.') or name.startswith('~$'):
                     continue
-                suffix = Path(name).suffix.lower()
-                if suffix not in DOWNLOADS_DRAFT_EXTENSIONS:
+                try:
+                    valid_name, fmt = validate_studio_filename(
+                        name,
+                        allowed_extensions=DOWNLOADS_DRAFT_EXTENSIONS,
+                        preserve_whitespace=True,
+                    )
+                except ValueError:
                     continue
+                assert fmt in ('docx', 'md')
                 try:
                     st = entry.stat(follow_symlinks=False)
-                except OSError:
+                except FileNotFoundError:
                     continue
+                except OSError as exc:
+                    if exc.errno == errno.ENOENT:
+                        continue
+                    raise
                 if not stat.S_ISREG(st.st_mode):
                     continue
-                fmt: Literal['docx', 'md'] = 'docx' if suffix == '.docx' else 'md'
-                candidate_key = (st.st_mtime_ns, name.casefold(), name)
+                candidate_key = (st.st_mtime_ns, valid_name.casefold(), valid_name)
                 if best is None or candidate_key > (best[0], best[1], best[2]):
-                    best = (st.st_mtime_ns, name.casefold(), name, fmt, st.st_size)
+                    best = (st.st_mtime_ns, valid_name.casefold(), valid_name, fmt, st.st_size)
     except OSError as exc:
         if _is_permission_error(exc):
             return {
@@ -292,7 +303,11 @@ def read_downloads_draft(
     quotation-upload byte caps while streaming, and detects TOCTOU edits when
     ``expected_mtime_ns`` / ``expected_size`` are supplied.
     """
-    clean_name, fmt = validate_studio_filename(filename, allowed_extensions=DOWNLOADS_DRAFT_EXTENSIONS)
+    clean_name, fmt = validate_studio_filename(
+        filename,
+        allowed_extensions=DOWNLOADS_DRAFT_EXTENSIONS,
+        preserve_whitespace=True,
+    )
     if clean_name.startswith('.') or clean_name.startswith('~$'):
         raise ValueError('Choose an ordinary exported .docx or .md draft from Downloads.')
     assert fmt in ('docx', 'md')
@@ -349,7 +364,14 @@ def read_downloads_draft(
                 raise ValueError('Draft file in Downloads must be an ordinary regular file.') from None
             raise ValueError(f'Could not read draft in Downloads ({exc.strerror or "error"}).') from None
 
-        st = os.fstat(fd)
+        try:
+            st = os.fstat(fd)
+        except OSError as exc:
+            if _is_permission_error(exc):
+                raise DownloadsPermissionError() from None
+            raise ValueError(
+                f'Could not inspect draft in Downloads ({exc.strerror or "error"}).'
+            ) from None
         if not stat.S_ISREG(st.st_mode):
             raise ValueError('Draft file in Downloads must be an ordinary regular file.')
         if parsed_mtime is not None and st.st_mtime_ns != parsed_mtime:
@@ -368,17 +390,23 @@ def read_downloads_draft(
         hasher = hashlib.sha256()
         chunks: list[bytes] = []
         total = 0
-        while True:
-            chunk = os.read(fd, _READ_CHUNK_BYTES)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > limit:
-                raise DraftSizeLimitError(f'The selected draft exceeds the {limit:,}-byte safety limit.')
-            hasher.update(chunk)
-            chunks.append(chunk)
-
-        st_after = os.fstat(fd)
+        try:
+            while True:
+                chunk = os.read(fd, _READ_CHUNK_BYTES)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > limit:
+                    raise DraftSizeLimitError(f'The selected draft exceeds the {limit:,}-byte safety limit.')
+                hasher.update(chunk)
+                chunks.append(chunk)
+            st_after = os.fstat(fd)
+        except OSError as exc:
+            if _is_permission_error(exc):
+                raise DownloadsPermissionError() from None
+            raise ValueError(
+                f'Could not read draft in Downloads ({exc.strerror or "error"}).'
+            ) from None
         if total == 0:
             raise ValueError('The selected draft file is empty.')
         if parsed_size is not None and total != parsed_size:
@@ -449,6 +477,7 @@ def derive_draft_snapshots(entries: list[dict[str, Any]]) -> list[dict[str, Any]
         raw_bp = details.get('body_paragraph_count')
         raw_fn = details.get('footnote_count')
         raw_cc = details.get('char_count')
+        managed_archive = details.get('managed_snapshot_archive') is True
         snapshots.append({
             'entry_id': entry_id,
             'seq': seq,
@@ -457,13 +486,14 @@ def derive_draft_snapshots(entries: list[dict[str, Any]]) -> list[dict[str, Any]
             'snapshot_date': snapshot_date,
             'captured_at': captured_at,
             'draft_format': draft_format,
-            'filename': filename or 'draft',
+            'filename': filename,
             'source_origin': source_origin,
             'content_sha256': content_sha256,
-            'byte_size': raw_size if is_strict_int(raw_size) else 0,
-            'body_paragraph_count': raw_bp if is_strict_int(raw_bp) else 0,
-            'footnote_count': raw_fn if is_strict_int(raw_fn) else 0,
-            'char_count': raw_cc if is_strict_int(raw_cc) else 0,
+            'byte_size': raw_size if is_strict_int(raw_size) and raw_size >= 0 else None,
+            'body_paragraph_count': raw_bp if is_strict_int(raw_bp) and raw_bp >= 0 else None,
+            'footnote_count': raw_fn if is_strict_int(raw_fn) and raw_fn >= 0 else None,
+            'char_count': raw_cc if is_strict_int(raw_cc) and raw_cc >= 0 else None,
+            'managed_snapshot_archive': managed_archive,
             'pass_id': pass_id,
             'note': note,
             'summary': summary,
@@ -644,6 +674,7 @@ def _studio_snapshot_fingerprint(
     content_sha256: str,
     byte_size: int,
     source_origin: str,
+    source_mtime_ns: str = '',
     note: str,
 ) -> str:
     payload = json.dumps(
@@ -654,6 +685,7 @@ def _studio_snapshot_fingerprint(
             'content_sha256': content_sha256,
             'byte_size': byte_size,
             'source_origin': source_origin,
+            'source_mtime_ns': source_mtime_ns,
             'note': note,
         },
         ensure_ascii=False,
@@ -751,9 +783,12 @@ def save_studio_draft_snapshot(
     # source file in Downloads changed or was removed after commit.
     payload_bytes: bytes | None = None
     sha256_hex: str | None = None
+    extracted_draft: ExtractedDraft | None = None
+    resolved_mtime_ns_str = ''
     file_fmt: Literal['docx', 'md', 'txt']
     clean_name: str
     deferred_downloads_error: Exception | None = None
+    parsed_expected_mtime_ns = _parse_optional_nonneg_int(expected_mtime_ns, 'expected_mtime_ns')
     parsed_expected_size = _parse_optional_nonneg_int(expected_size, 'expected_size')
 
     if draft_source == 'downloads':
@@ -762,16 +797,17 @@ def save_studio_draft_snapshot(
         clean_name, file_fmt = validate_studio_filename(
             download_filename,
             allowed_extensions=DOWNLOADS_DRAFT_EXTENSIONS,
+            preserve_whitespace=True,
         )
         try:
-            payload_bytes, sha256_hex, dl_fmt, clean_name, _, _ = read_downloads_draft(
+            payload_bytes, sha256_hex, dl_fmt, clean_name, _, resolved_mtime_ns_str = read_downloads_draft(
                 lib,
                 clean_name,
                 expected_mtime_ns=expected_mtime_ns,
                 expected_size=expected_size,
             )
             file_fmt = dl_fmt
-            extract_draft_text(payload_bytes, file_fmt)
+            extracted_draft = extract_draft_text(payload_bytes, file_fmt)
         except (DownloadsNotFoundError, DraftChangedError, DownloadsPermissionError) as exc:
             if entry_id is None:
                 raise
@@ -782,7 +818,7 @@ def save_studio_draft_snapshot(
             filename=filename,
             draft_format=draft_format,
         )
-        extract_draft_text(payload_bytes, file_fmt)
+        extracted_draft = extract_draft_text(payload_bytes, file_fmt)
 
     request_fingerprint: str | None = None
     if cleaned_req_id is not None and payload_bytes is not None and sha256_hex is not None:
@@ -793,6 +829,7 @@ def save_studio_draft_snapshot(
             content_sha256=sha256_hex,
             byte_size=len(payload_bytes),
             source_origin=draft_source,
+            source_mtime_ns=resolved_mtime_ns_str if draft_source == 'downloads' else '',
             note=cleaned_note,
         )
 
@@ -802,6 +839,12 @@ def save_studio_draft_snapshot(
             existing_entry.get('entry_type') != 'draft_snapshot'
             or existing_entry.get('actor') != author_actor.to_dict()
             or not isinstance(existing_details, dict)
+        ):
+            raise ValueError('That request_id was already used for a different draft snapshot.')
+        if (
+            draft_source == 'downloads'
+            and parsed_expected_mtime_ns is not None
+            and existing_details.get('source_mtime_ns') != str(parsed_expected_mtime_ns)
         ):
             raise ValueError('That request_id was already used for a different draft snapshot.')
         saved_fp = existing_details.get('request_fingerprint')
@@ -859,6 +902,7 @@ def save_studio_draft_snapshot(
                 draft_format=file_fmt,
                 filename=clean_name,
                 source_path=f'studio:{draft_source}',
+                extracted=extracted_draft,
             )
             snap = archived['snapshot']
             already_archived = bool(archived['already_archived'])
@@ -883,14 +927,16 @@ def save_studio_draft_snapshot(
                 'footnote_count': snap['footnote_count'],
                 'char_count': snap['char_count'],
             }
+            if draft_source == 'downloads' and resolved_mtime_ns_str:
+                details['source_mtime_ns'] = resolved_mtime_ns_str
             if cleaned_note:
                 details['note'] = cleaned_note
             if request_fingerprint is not None:
                 details['request_fingerprint'] = request_fingerprint
 
             summary = _clip_line(
-                f"Saved .{snap['draft_format']} draft snapshot “{snap['raw_filename']}” "
-                f"({snap['byte_size']:,} bytes) in Check & Proofread Studio."
+                f"Saved .{snap['draft_format']} draft snapshot ({snap['byte_size']:,} bytes) "
+                'in Check & Proofread Studio.'
             )
             written = wr_store.append(
                 project['id'],

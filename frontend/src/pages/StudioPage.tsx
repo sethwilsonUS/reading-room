@@ -68,6 +68,56 @@ const SOURCE_ORIGIN_LABELS: Record<string, string> = {
   downloads: 'Latest draft in Downloads',
 };
 
+const CLI_PRODUCERS = new Set(['reading_room_cli', 'agent_cli', 'reading_room_agent_cli']);
+
+function optionalNonNegativeNumber(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+function formatSnapshotScope(snap: JsonObject): string {
+  const byteSize = optionalNonNegativeNumber(snap.byte_size);
+  const paragraphs = optionalNonNegativeNumber(snap.body_paragraph_count);
+  const footnotes = optionalNonNegativeNumber(snap.footnote_count);
+  const countParts: string[] = [];
+  if (paragraphs !== null) countParts.push(`${paragraphs} paragraphs`);
+  if (footnotes !== null) countParts.push(`${footnotes} footnotes`);
+  if (byteSize !== null && countParts.length > 0) {
+    return `${formatBytes(byteSize)} (${countParts.join(', ')})`;
+  }
+  if (byteSize !== null) return formatBytes(byteSize);
+  if (countParts.length > 0) return countParts.join(', ');
+  return 'Not recorded';
+}
+
+function formatPassOriginBadge(agentName: string, actorKind: string, producer: string): string {
+  const normalized = producer.trim().toLowerCase();
+  if (actorKind === 'agent' && CLI_PRODUCERS.has(normalized)) {
+    return `Agent CLI (${agentName})`;
+  }
+  if (normalized === 'reading_room_ui') {
+    return `Project page (${agentName})`;
+  }
+  return agentName;
+}
+
+function renderDiffValue(value: string, className: string) {
+  if (value === '') {
+    return (
+      <code className={className} aria-label="empty string">
+        (empty)
+      </code>
+    );
+  }
+  if (value.trim() === '') {
+    return (
+      <code className={className} aria-label={`whitespace (${value.length} characters)`}>
+        {JSON.stringify(value)}
+      </code>
+    );
+  }
+  return <code className={className}>{value}</code>;
+}
+
 function detectDraftFormatFromFilename(filename: string): 'docx' | 'md' | 'txt' | null {
   const lower = filename.trim().toLowerCase();
   if (lower.endsWith('.docx')) return 'docx';
@@ -960,6 +1010,7 @@ function StudioContent({
   }
 
   const isBusy = busyAction !== null;
+  const isTampered = !workRecordValid && !workRecordVerificationUnavailable;
   const projectHref = `/projects/${encodeURIComponent(projectId)}`;
 
   return (
@@ -1337,72 +1388,97 @@ function StudioContent({
             {workRecordError ||
               'Saved draft snapshots cannot be listed while work-record verification is unavailable. Reload the page to try again.'}
           </p>
-        ) : draftSnapshots.length > 0 ? (
-          <ol className="studio-snapshot-list">
-            {draftSnapshots.map((snap, idx) => {
-              const entryId = text(snap.entry_id, `snap_entry_${idx + 1}`);
-              const snapId = text(snap.snapshot_id);
-              const fname = text(snap.filename, 'draft');
-              const fmt = text(snap.draft_format);
-              const capturedAt = text(snap.captured_at, text(snap.timestamp));
-              const passId = text(snap.pass_id);
-              const sourceOrigin = text(snap.source_origin);
-              const note = text(snap.note);
-              return (
-                <li key={entryId}>
-                  <article className="project-card studio-snapshot-card">
-                    <div className="project-card-header">
-                      <h3>{fname}</h3>
-                      {fmt ? <span className="status-badge">{fmt.toUpperCase()}</span> : null}
-                      {passId ? (
-                        <span className="status-badge">Linked to pass {passId}</span>
-                      ) : (
-                        <span className="status-badge">Standalone snapshot</span>
-                      )}
-                    </div>
-                    <dl className="work-record-entry-meta">
-                      <div>
-                        <dt>Snapshot ID</dt>
-                        <dd>
-                          <code>{snapId || 'Not recorded'}</code>
-                        </dd>
-                      </div>
-                      <div>
-                        <dt>Captured</dt>
-                        <dd>
-                          {capturedAt ? (
-                            <time dateTime={capturedAt}>{formatDisplayTime(capturedAt)}</time>
-                          ) : (
-                            'Not recorded'
-                          )}
-                        </dd>
-                      </div>
-                      <div>
-                        <dt>Draft scope</dt>
-                        <dd>
-                          {formatBytes(number(snap.byte_size))} ({number(snap.body_paragraph_count)}{' '}
-                          paragraphs, {number(snap.footnote_count)} footnotes)
-                        </dd>
-                      </div>
-                      {sourceOrigin ? (
-                        <div>
-                          <dt>Intake</dt>
-                          <dd>{SOURCE_ORIGIN_LABELS[sourceOrigin] ?? humanize(sourceOrigin)}</dd>
-                        </div>
-                      ) : null}
-                    </dl>
-                    {note ? (
-                      <p>
-                        <strong>Note:</strong> {note}
-                      </p>
-                    ) : null}
-                  </article>
-                </li>
-              );
-            })}
-          </ol>
         ) : (
-          <p className="empty-state">No draft snapshots saved to this project work record yet.</p>
+          <>
+            {isTampered ? (
+              <aside className="notice review-error studio-integrity-warning" role="note">
+                <p>
+                  <strong>Work-record integrity warning:</strong>{' '}
+                  {workRecordError ||
+                    'Hash-chain or archive verification failed for this project work record.'}{' '}
+                  The saved draft snapshots listed below are unverified and may have been altered
+                  outside the library.
+                </p>
+              </aside>
+            ) : null}
+            {draftSnapshots.length > 0 ? (
+              <ol className="studio-snapshot-list">
+                {draftSnapshots.map((snap, idx) => {
+                  const entryId = text(snap.entry_id, `snap_entry_${idx + 1}`);
+                  const snapId = text(snap.snapshot_id);
+                  const rawFilename = text(snap.filename);
+                  const summary = text(snap.summary);
+                  const managedArchive = snap.managed_snapshot_archive === true;
+                  const displayTitle = rawFilename || summary || 'External draft snapshot record';
+                  const fmt = text(snap.draft_format);
+                  const capturedAt = text(snap.captured_at, text(snap.timestamp));
+                  const passId = text(snap.pass_id);
+                  const sourceOrigin = text(snap.source_origin);
+                  const note = text(snap.note);
+                  const scopeDisplay = formatSnapshotScope(snap);
+                  return (
+                    <li key={entryId}>
+                      <article className="project-card studio-snapshot-card">
+                        <div className="project-card-header">
+                          <h3>{displayTitle}</h3>
+                          {fmt ? <span className="status-badge">{fmt.toUpperCase()}</span> : null}
+                          {passId ? (
+                            <span className="status-badge">Linked to pass {passId}</span>
+                          ) : managedArchive ? (
+                            <span className="status-badge">Standalone snapshot</span>
+                          ) : (
+                            <span className="status-badge">External snapshot record</span>
+                          )}
+                        </div>
+                        {!managedArchive && summary && rawFilename ? (
+                          <p className="hint">{summary}</p>
+                        ) : null}
+                        <dl className="work-record-entry-meta">
+                          <div>
+                            <dt>Snapshot ID</dt>
+                            <dd>
+                              <code>{snapId || 'Not recorded'}</code>
+                            </dd>
+                          </div>
+                          <div>
+                            <dt>Captured</dt>
+                            <dd>
+                              {capturedAt ? (
+                                <time dateTime={capturedAt}>{formatDisplayTime(capturedAt)}</time>
+                              ) : (
+                                'Not recorded'
+                              )}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt>Draft scope</dt>
+                            <dd>{scopeDisplay}</dd>
+                          </div>
+                          {sourceOrigin ? (
+                            <div>
+                              <dt>Intake</dt>
+                              <dd>
+                                {SOURCE_ORIGIN_LABELS[sourceOrigin] ?? humanize(sourceOrigin)}
+                              </dd>
+                            </div>
+                          ) : null}
+                        </dl>
+                        {note ? (
+                          <p>
+                            <strong>Note:</strong> {note}
+                          </p>
+                        ) : null}
+                      </article>
+                    </li>
+                  );
+                })}
+              </ol>
+            ) : (
+              <p className="empty-state">
+                No draft snapshots saved to this project work record yet.
+              </p>
+            )}
+          </>
         )}
       </section>
 
@@ -1427,190 +1503,216 @@ function StudioContent({
             {workRecordError ||
               'Earlier proofreading passes cannot be listed while work-record verification is unavailable. Reload the page to try again.'}
           </p>
-        ) : initialProofreadingPasses.length > 0 ? (
-          <ol className="studio-passes-list">
-            {initialProofreadingPasses.map((pass, idx) => {
-              const passId = text(pass.pass_id, `pass_${idx + 1}`);
-              const filename = text(pass.filename, 'draft');
-              const draftFormat = text(pass.draft_format);
-              const snapshotId = text(pass.snapshot_id);
-              const snapshotDate = text(pass.snapshot_date);
-              const timestamp = text(pass.timestamp);
-              const agentName = text(pass.agent_name, 'Agent');
-              const actorObj = object(pass.actor);
-              const actorKind = text(actorObj.kind);
-              const edits = records(pass.edits);
-              const comments = records(pass.comments);
-              const reconciliations = records(pass.reconciliations);
-              const statusSummary = summarizePassStatus(pass);
-
-              return (
-                <li key={passId}>
-                  <article className="project-card studio-pass-card">
-                    <div className="project-card-header">
-                      <h3>
-                        Pass {passId}: {filename}
-                      </h3>
-                      <span className={`status-badge studio-pass-status--${statusSummary.tone}`}>
-                        {statusSummary.label}
-                      </span>
-                      {draftFormat ? (
-                        <span className="status-badge">{draftFormat.toUpperCase()}</span>
-                      ) : null}
-                      <span className="status-badge">
-                        {actorKind === 'agent' ? `Agent CLI (${agentName})` : agentName}
-                      </span>
-                    </div>
-
-                    <p className="hint">{statusSummary.detail}</p>
-
-                    <dl className="work-record-entry-meta">
-                      <div>
-                        <dt>Snapshot</dt>
-                        <dd>
-                          <code>{snapshotId || 'Not recorded'}</code>
-                          {snapshotDate ? ` (${snapshotDate})` : ''}
-                        </dd>
-                      </div>
-                      <div>
-                        <dt>Recorded</dt>
-                        <dd>
-                          {timestamp ? (
-                            <time dateTime={timestamp}>{formatDisplayTime(timestamp)}</time>
-                          ) : (
-                            'Not recorded'
-                          )}
-                        </dd>
-                      </div>
-                      <div>
-                        <dt>Proposals</dt>
-                        <dd>
-                          {edits.length} mechanics {edits.length === 1 ? 'edit' : 'edits'},{' '}
-                          {comments.length} substantive{' '}
-                          {comments.length === 1 ? 'comment' : 'comments'}
-                        </dd>
-                      </div>
-                      <div>
-                        <dt>Reconciliations</dt>
-                        <dd>{reconciliations.length}</dd>
-                      </div>
-                    </dl>
-
-                    {reconciliations.length > 0 ? (
-                      <div className="studio-pass-reconciliations">
-                        <h4>Reconciliations and editorial decisions</h4>
-                        <ul className="studio-reconciliation-list">
-                          {reconciliations.map((rec, rIdx) => {
-                            const recId = text(rec.entry_id, `rec_${rIdx + 1}`);
-                            const recTime = text(rec.timestamp);
-                            const recFile = text(rec.current_filename);
-                            const decisionKind = text(rec.decision_kind);
-                            const isProvisional = rec.provisional === true;
-                            const isConfirmed = rec.confirmed === true;
-                            return (
-                              <li key={recId} className="studio-reconciliation-item">
-                                <p>
-                                  <strong>
-                                    {decisionKind === 'proofread_confirmation'
-                                      ? 'Author confirmation'
-                                      : decisionKind === 'reconciliation_observation'
-                                        ? 'Agent reconciliation observation'
-                                        : 'Draft diff reconciliation'}
-                                  </strong>
-                                  {recFile ? ` against ${recFile}` : ''}{' '}
-                                  {recTime ? (
-                                    <span className="hint">
-                                      (<time dateTime={recTime}>{formatDisplayTime(recTime)}</time>)
-                                    </span>
-                                  ) : null}
-                                </p>
-                                <p className="hint">
-                                  {number(rec.adopted_count)} adopted, {number(rec.rejected_count)}{' '}
-                                  rejected, {number(rec.rewritten_count)} rewritten,{' '}
-                                  {number(rec.ambiguous_count)} ambiguous (
-                                  {number(rec.unresolved_count)} unresolved) —{' '}
-                                  {isConfirmed
-                                    ? 'Author confirmed'
-                                    : isProvisional
-                                      ? 'Provisional until author confirms'
-                                      : 'Recorded'}
-                                  .
-                                </p>
-                              </li>
-                            );
-                          })}
-                        </ul>
-                      </div>
-                    ) : null}
-
-                    {edits.length > 0 || comments.length > 0 ? (
-                      <details className="studio-pass-details">
-                        <summary>
-                          Inspect proposed edits ({edits.length}) and comments ({comments.length})
-                        </summary>
-                        {edits.length > 0 ? (
-                          <div className="proofread-subsection">
-                            <h4>Proposed mechanics edits</h4>
-                            <ul className="proofread-edits-list">
-                              {edits.map((edit, eIdx) => {
-                                const editId = text(edit.edit_id, `edit_${eIdx + 1}`);
-                                const cls = text(edit.classification, 'pending');
-                                return (
-                                  <li key={editId} className="proofread-edit-item">
-                                    <p>
-                                      <strong>{editId}</strong> ({humanize(text(edit.category))}) —{' '}
-                                      {CLASSIFICATION_LABELS[cls] ?? humanize(cls)}
-                                      {edit.confirmed === true ? ' · Author confirmed' : ''}
-                                    </p>
-                                    <p className="proofread-diff-line">
-                                      <span className="proofread-diff-label">Before:</span>{' '}
-                                      <code className="proofread-diff-before">
-                                        {text(edit.before) || '(empty)'}
-                                      </code>{' '}
-                                      <span aria-hidden="true">→</span>{' '}
-                                      <span className="proofread-diff-label">After:</span>{' '}
-                                      <code className="proofread-diff-after">
-                                        {text(edit.after) || '(empty)'}
-                                      </code>
-                                    </p>
-                                  </li>
-                                );
-                              })}
-                            </ul>
-                          </div>
-                        ) : null}
-                        {comments.length > 0 ? (
-                          <div className="proofread-subsection">
-                            <h4>Substantive comments</h4>
-                            <ul className="proofread-comments-list">
-                              {comments.map((commentItem, cIdx) => {
-                                const cid = text(commentItem.comment_id, `comment_${cIdx + 1}`);
-                                return (
-                                  <li key={cid} className="proofread-comment-item">
-                                    <p>
-                                      <strong>{cid}</strong>
-                                      {text(commentItem.topic)
-                                        ? ` (${text(commentItem.topic)})`
-                                        : ''}
-                                      : {text(commentItem.comment)}
-                                    </p>
-                                  </li>
-                                );
-                              })}
-                            </ul>
-                          </div>
-                        ) : null}
-                      </details>
-                    ) : null}
-                  </article>
-                </li>
-              );
-            })}
-          </ol>
         ) : (
-          <p className="empty-state">
-            No earlier proofreading passes recorded for this project yet.
-          </p>
+          <>
+            {isTampered ? (
+              <aside className="notice review-error studio-integrity-warning" role="note">
+                <p>
+                  <strong>Work-record integrity warning:</strong>{' '}
+                  {workRecordError ||
+                    'Hash-chain or archive verification failed for this project work record.'}{' '}
+                  The proofreading passes and reconciliations listed below are unverified and may
+                  have been altered outside the library.
+                </p>
+              </aside>
+            ) : null}
+            {initialProofreadingPasses.length > 0 ? (
+              <ol className="studio-passes-list">
+                {initialProofreadingPasses.map((pass, idx) => {
+                  const passId = text(pass.pass_id, `pass_${idx + 1}`);
+                  const filename = text(pass.filename, 'draft');
+                  const draftFormat = text(pass.draft_format);
+                  const snapshotId = text(pass.snapshot_id);
+                  const snapshotDate = text(pass.snapshot_date);
+                  const timestamp = text(pass.timestamp);
+                  const agentName = text(pass.agent_name, 'Agent');
+                  const actorObj = object(pass.actor);
+                  const actorKind = text(actorObj.kind);
+                  const producer = text(pass.producer);
+                  const edits = records(pass.edits);
+                  const comments = records(pass.comments);
+                  const reconciliations = records(pass.reconciliations);
+                  const statusSummary = summarizePassStatus(pass);
+
+                  return (
+                    <li key={passId}>
+                      <article className="project-card studio-pass-card">
+                        <div className="project-card-header">
+                          <h3>
+                            Pass {passId}: {filename}
+                          </h3>
+                          <span
+                            className={`status-badge studio-pass-status--${statusSummary.tone}`}
+                          >
+                            {statusSummary.label}
+                          </span>
+                          {draftFormat ? (
+                            <span className="status-badge">{draftFormat.toUpperCase()}</span>
+                          ) : null}
+                          <span className="status-badge">
+                            {formatPassOriginBadge(agentName, actorKind, producer)}
+                          </span>
+                        </div>
+
+                        <p className="hint">{statusSummary.detail}</p>
+
+                        <dl className="work-record-entry-meta">
+                          <div>
+                            <dt>Snapshot</dt>
+                            <dd>
+                              <code>{snapshotId || 'Not recorded'}</code>
+                              {snapshotDate ? ` (${snapshotDate})` : ''}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt>Recorded</dt>
+                            <dd>
+                              {timestamp ? (
+                                <time dateTime={timestamp}>{formatDisplayTime(timestamp)}</time>
+                              ) : (
+                                'Not recorded'
+                              )}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt>Proposals</dt>
+                            <dd>
+                              {edits.length} mechanics {edits.length === 1 ? 'edit' : 'edits'},{' '}
+                              {comments.length} substantive{' '}
+                              {comments.length === 1 ? 'comment' : 'comments'}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt>Reconciliations</dt>
+                            <dd>{reconciliations.length}</dd>
+                          </div>
+                        </dl>
+
+                        {reconciliations.length > 0 ? (
+                          <div className="studio-pass-reconciliations">
+                            <h4>Reconciliations and editorial decisions</h4>
+                            <ul className="studio-reconciliation-list">
+                              {reconciliations.map((rec, rIdx) => {
+                                const recId = text(rec.entry_id, `rec_${rIdx + 1}`);
+                                const recTime = text(rec.timestamp);
+                                const recFile = text(rec.current_filename);
+                                const decisionKind = text(rec.decision_kind);
+                                const isProvisional = rec.provisional === true;
+                                const isConfirmed = rec.confirmed === true;
+                                return (
+                                  <li key={recId} className="studio-reconciliation-item">
+                                    <p>
+                                      <strong>
+                                        {decisionKind === 'proofread_confirmation'
+                                          ? 'Author confirmation'
+                                          : decisionKind === 'reconciliation_observation'
+                                            ? 'Agent reconciliation observation'
+                                            : 'Draft diff reconciliation'}
+                                      </strong>
+                                      {recFile ? ` against ${recFile}` : ''}{' '}
+                                      {recTime ? (
+                                        <span className="hint">
+                                          (
+                                          <time dateTime={recTime}>
+                                            {formatDisplayTime(recTime)}
+                                          </time>
+                                          )
+                                        </span>
+                                      ) : null}
+                                    </p>
+                                    <p className="hint">
+                                      {number(rec.adopted_count)} adopted,{' '}
+                                      {number(rec.rejected_count)} rejected,{' '}
+                                      {number(rec.rewritten_count)} rewritten,{' '}
+                                      {number(rec.ambiguous_count)} ambiguous (
+                                      {number(rec.unresolved_count)} unresolved) —{' '}
+                                      {isConfirmed
+                                        ? 'Author confirmed'
+                                        : isProvisional
+                                          ? 'Provisional until author confirms'
+                                          : 'Recorded'}
+                                      .
+                                    </p>
+                                  </li>
+                                );
+                              })}
+                            </ul>
+                          </div>
+                        ) : null}
+
+                        {edits.length > 0 || comments.length > 0 ? (
+                          <details className="studio-pass-details">
+                            <summary>
+                              Inspect proposed edits ({edits.length}) and comments (
+                              {comments.length})
+                            </summary>
+                            {edits.length > 0 ? (
+                              <div className="proofread-subsection">
+                                <h4>Proposed mechanics edits</h4>
+                                <ul className="proofread-edits-list">
+                                  {edits.map((edit, eIdx) => {
+                                    const editId = text(edit.edit_id, `edit_${eIdx + 1}`);
+                                    const cls = text(edit.classification, 'pending');
+                                    return (
+                                      <li key={editId} className="proofread-edit-item">
+                                        <p>
+                                          <strong>{editId}</strong> ({humanize(text(edit.category))}
+                                          ) — {CLASSIFICATION_LABELS[cls] ?? humanize(cls)}
+                                          {edit.confirmed === true ? ' · Author confirmed' : ''}
+                                        </p>
+                                        <p className="proofread-diff-line">
+                                          <span className="proofread-diff-label">Before:</span>{' '}
+                                          {renderDiffValue(
+                                            text(edit.before),
+                                            'proofread-diff-before',
+                                          )}{' '}
+                                          <span aria-hidden="true">→</span>{' '}
+                                          <span className="proofread-diff-label">After:</span>{' '}
+                                          {renderDiffValue(
+                                            text(edit.after),
+                                            'proofread-diff-after',
+                                          )}
+                                        </p>
+                                      </li>
+                                    );
+                                  })}
+                                </ul>
+                              </div>
+                            ) : null}
+                            {comments.length > 0 ? (
+                              <div className="proofread-subsection">
+                                <h4>Substantive comments</h4>
+                                <ul className="proofread-comments-list">
+                                  {comments.map((commentItem, cIdx) => {
+                                    const cid = text(commentItem.comment_id, `comment_${cIdx + 1}`);
+                                    return (
+                                      <li key={cid} className="proofread-comment-item">
+                                        <p>
+                                          <strong>{cid}</strong>
+                                          {text(commentItem.topic)
+                                            ? ` (${text(commentItem.topic)})`
+                                            : ''}
+                                          : {text(commentItem.comment)}
+                                        </p>
+                                      </li>
+                                    );
+                                  })}
+                                </ul>
+                              </div>
+                            ) : null}
+                          </details>
+                        ) : null}
+                      </article>
+                    </li>
+                  );
+                })}
+              </ol>
+            ) : (
+              <p className="empty-state">
+                No earlier proofreading passes recorded for this project yet.
+              </p>
+            )}
+          </>
         )}
       </section>
     </div>

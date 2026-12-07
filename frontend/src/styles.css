@@ -5060,7 +5060,8 @@
     :root[data-theme='high-contrast'] .studio-snapshot-card,
     :root[data-theme='high-contrast'] .studio-pass-card,
     :root[data-theme='high-contrast'] .studio-reconciliation-item,
-    :root[data-theme='high-contrast'] .studio-pass-details {
+    :root[data-theme='high-contrast'] .studio-pass-details,
+    :root[data-theme='high-contrast'] .studio-integrity-warning {
       border: 2px solid var(--control-border);
       box-shadow: none;
     }
@@ -5076,7 +5077,8 @@
     .studio-snapshot-card,
     .studio-pass-card,
     .studio-reconciliation-item,
-    .studio-pass-details {
+    .studio-pass-details,
+    .studio-integrity-warning {
       border: 2px solid ButtonText;
     }
     .studio-dropzone--active {
@@ -5100,11 +5102,18 @@
     .studio-snapshot-card,
     .studio-pass-card,
     .studio-reconciliation-item,
-    .studio-pass-details {
+    .studio-pass-details,
+    .studio-integrity-warning {
       background: #ffffff;
       color: #000000;
       border: 1.5px solid #000000;
       break-inside: avoid;
+    }
+    .studio-integrity-warning {
+      display: block !important;
+      border-width: 2px;
+      padding: 0.75rem 1rem;
+      margin-bottom: 0.75rem;
     }
   }
 }

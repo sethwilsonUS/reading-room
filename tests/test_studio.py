@@ -809,8 +809,415 @@ def test_studio_page_lists_earlier_byo_agent_proofreading_passes_and_reconciliat
     assert len(snaps) == 2
     assert snaps[0]['filename'] == 'studio-standalone.md'
     assert snaps[0]['pass_id'] == ''
+    assert snaps[0]['managed_snapshot_archive'] is True
     assert snaps[1]['filename'] == 'byo-draft-v1.md'
     assert snaps[1]['pass_id'] == recorded['pass_id']
+    assert snaps[1]['managed_snapshot_archive'] is True
 
     # Unknown project returns 404
     assert client.get('/api/ui/projects/proj_unknown/studio').status_code == 404
+
+
+def test_studio_snapshot_redacted_filename_does_not_leak_in_exports(tmp_path: Path) -> None:
+    lib, project, _ = _build_studio_library(tmp_path)
+    client, headers = _studio_client(lib)
+    wr_store = work_record_store(lib)
+
+    secret_name = 'confidential-client-memo.md'
+    res = client.post(
+        f"/api/projects/{project['id']}/studio/snapshot",
+        headers=headers,
+        json={
+            'fields': {
+                'draft_source': 'upload',
+                'draft_filename': secret_name,
+                'draft_base64': base64.b64encode(b'Private seminar draft.\n').decode('ascii'),
+                'request_id': 'stdsnap_redact_1',
+            }
+        },
+    )
+    assert res.status_code == 200
+    entry = res.json()['entry']
+    assert secret_name not in entry['summary']
+
+    lib.redact_work_record_entry(
+        project['id'],
+        entry_id=entry['entry_id'],
+        field='details.filename',
+        start=0,
+        end=len(secret_name),
+        reason='Hide private draft filename from exported record.',
+    )
+
+    # Also verify legacy/historical summary template containing a filename is projected on redaction
+    legacy_name = 'legacy-secret-title.md'
+    legacy_entry = wr_store.append(
+        project['id'],
+        actor=studio.Actor.user(),
+        entry_type='draft_snapshot',
+        category='author_work',
+        attestation='system_recorded',
+        producer='reading_room_ui',
+        summary=f'Saved .md draft snapshot “{legacy_name}” (120 bytes) in Check & Proofread Studio.',
+        details={
+            'draft_format': 'md',
+            'filename': legacy_name,
+            'byte_size': 120,
+        },
+    )
+    lib.redact_work_record_entry(
+        project['id'],
+        entry_id=legacy_entry.entry_id,
+        field='details.filename',
+        start=0,
+        end=len(legacy_name),
+        reason='Hide legacy filename from exported summary and details.',
+    )
+
+    exported_md = wr_store.export_markdown(project['id'])
+    exported_html = wr_store.export_html(project['id'])
+    assert secret_name not in exported_md
+    assert secret_name not in exported_html
+    assert legacy_name not in exported_md
+    assert legacy_name not in exported_html
+
+
+def test_studio_passes_carry_recorded_producer_for_cli_vs_ui(tmp_path: Path) -> None:
+    lib, project, _ = _build_studio_library(tmp_path)
+    client, _ = _studio_client(lib)
+
+    draft_path = tmp_path / 'producer-check.md'
+    draft_path.write_text('Teh quiet harbor awaits morning.\n', encoding='utf-8')
+    edits = {'edits': [{'edit_id': 'edit_001', 'category': 'spelling', 'before': 'Teh', 'after': 'The'}]}
+
+    ui_pass = lib.record_proofread_pass(
+        project['id'],
+        agent_name='local-helper',
+        draft_path=draft_path,
+        edits_payload=edits,
+        producer='reading_room_ui',
+    )
+    cli_pass = lib.record_proofread_pass(
+        project['id'],
+        agent_name='codex-proofreader',
+        draft_path=draft_path,
+        edits_payload=edits,
+        producer='reading_room_cli',
+    )
+
+    page_res = client.get(f"/api/ui/projects/{project['id']}/studio")
+    assert page_res.status_code == 200
+    passes = {item['pass_id']: item for item in page_res.json()['data']['proofreading_passes']}
+    assert passes[ui_pass['pass_id']]['producer'] == 'reading_room_ui'
+    assert passes[cli_pass['pass_id']]['producer'] == 'reading_room_cli'
+
+
+def test_studio_downloads_snapshot_replay_binds_expected_mtime_ns(tmp_path: Path) -> None:
+    lib, project, downloads = _build_studio_library(tmp_path)
+    client, headers = _studio_client(lib)
+
+    dl_md = downloads / 'revision.md'
+    dl_md.write_text('Revision AAA text!\n', encoding='utf-8')
+    os.utime(dl_md, (1_765_000_000, 1_765_000_000))
+    cand1 = client.get(f"/api/projects/{project['id']}/studio/latest-download").json()['candidate']
+
+    first_fields = {
+        'draft_source': 'downloads',
+        'download_filename': cand1['filename'],
+        'expected_mtime_ns': cand1['mtime_ns'],
+        'expected_size': str(cand1['byte_size']),
+        'request_id': 'stdsnap_mtime_bind_1',
+    }
+    res1 = client.post(
+        f"/api/projects/{project['id']}/studio/snapshot",
+        headers=headers,
+        json={'fields': first_fields},
+    )
+    assert res1.status_code == 200
+    assert res1.json()['entry']['details']['source_mtime_ns'] == cand1['mtime_ns']
+
+    # Overwrite with a same-size newer revision, preview it, then remove it (deferred error path)
+    dl_md.write_text('Revision BBB text!\n', encoding='utf-8')
+    os.utime(dl_md, (1_766_000_000, 1_766_000_000))
+    cand2 = client.get(f"/api/projects/{project['id']}/studio/latest-download").json()['candidate']
+    assert cand2['byte_size'] == cand1['byte_size']
+    assert cand2['mtime_ns'] != cand1['mtime_ns']
+    dl_md.unlink()
+
+    # Reusing request_id with newer preview's expected_mtime_ns MUST fail as conflict (400)
+    res_conflict = client.post(
+        f"/api/projects/{project['id']}/studio/snapshot",
+        headers=headers,
+        json={
+            'fields': {
+                **first_fields,
+                'expected_mtime_ns': cand2['mtime_ns'],
+                'expected_size': str(cand2['byte_size']),
+            }
+        },
+    )
+    assert res_conflict.status_code == 400
+    assert 'different draft snapshot' in res_conflict.json()['error']
+
+    # Retrying with original preview's expected_mtime_ns still replays cleanly
+    res_replay = client.post(
+        f"/api/projects/{project['id']}/studio/snapshot",
+        headers=headers,
+        json={'fields': first_fields},
+    )
+    assert res_replay.status_code == 200
+    assert res_replay.json()['replayed'] is True
+    assert res_replay.json()['entry']['entry_id'] == res1.json()['entry']['entry_id']
+
+
+def test_studio_downloads_preserves_leading_whitespace_basename(tmp_path: Path) -> None:
+    lib, project, downloads = _build_studio_library(tmp_path)
+    client, headers = _studio_client(lib)
+
+    spaced_name = ' paper.md'
+    spaced_file = downloads / spaced_name
+    spaced_file.write_text(
+        'Verified quote: "Silver bells mark the morning." (Jane Doe, chap. 2).\n',
+        encoding='utf-8',
+    )
+
+    res_latest = client.get(f"/api/projects/{project['id']}/studio/latest-download")
+    assert res_latest.status_code == 200
+    cand = res_latest.json()['candidate']
+    assert cand['filename'] == spaced_name
+
+    res_check = client.post(
+        f"/api/projects/{project['id']}/studio/check-quotations",
+        headers=headers,
+        json={
+            'fields': {
+                'draft_source': 'downloads',
+                'download_filename': cand['filename'],
+                'expected_mtime_ns': cand['mtime_ns'],
+                'expected_size': str(cand['byte_size']),
+            }
+        },
+    )
+    assert res_check.status_code == 200
+    assert res_check.json()['report']['draft_name'] == spaced_name
+    assert res_check.json()['report']['total_quotations'] == 1
+
+    res_snap = client.post(
+        f"/api/projects/{project['id']}/studio/snapshot",
+        headers=headers,
+        json={
+            'fields': {
+                'draft_source': 'downloads',
+                'download_filename': cand['filename'],
+                'expected_mtime_ns': cand['mtime_ns'],
+                'expected_size': str(cand['byte_size']),
+                'request_id': 'stdsnap_spaced_1',
+            }
+        },
+    )
+    assert res_snap.status_code == 200
+    assert res_snap.json()['filename'] == spaced_name
+    assert res_snap.json()['entry']['details']['filename'] == spaced_name
+
+
+def test_studio_downloads_surfaces_entry_stat_fstat_and_read_oserrors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import errno as _errno
+
+    lib, project, downloads = _build_studio_library(tmp_path)
+    client, headers = _studio_client(lib)
+
+    draft = downloads / 'draft.md'
+    draft.write_text('Ordinary draft paragraph.\n', encoding='utf-8')
+    os.utime(draft, (1_760_000_000, 1_760_000_000))
+
+    class _FakeDirEntry:
+        def __init__(self, name: str, err: OSError | None, st_res: os.stat_result | None = None) -> None:
+            self.name = name
+            self._err = err
+            self._st = st_res
+
+        def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:
+            assert follow_symlinks is False
+            if self._err is not None:
+                raise self._err
+            assert self._st is not None
+            return self._st
+
+    class _FakeScanCtx:
+        def __init__(self, items: list[_FakeDirEntry]) -> None:
+            self._items = items
+
+        def __enter__(self):
+            return iter(self._items)
+
+        def __exit__(self, *_exc):
+            return False
+
+    # 1. entry.stat() raising PermissionError surfaces permission_denied (never empty/older draft)
+    monkeypatch.setattr(
+        studio.os,
+        'scandir',
+        lambda _p: _FakeScanCtx([_FakeDirEntry('draft.md', PermissionError(_errno.EACCES, 'Permission denied'))]),
+    )
+    res_stat_perm = client.get(f"/api/projects/{project['id']}/studio/latest-download")
+    assert res_stat_perm.status_code == 200
+    assert res_stat_perm.json()['status'] == 'permission_denied'
+
+    # 2. entry.stat() raising EIO surfaces unreadable
+    monkeypatch.setattr(
+        studio.os,
+        'scandir',
+        lambda _p: _FakeScanCtx([_FakeDirEntry('draft.md', OSError(_errno.EIO, 'Input/output error'))]),
+    )
+    res_stat_eio = client.get(f"/api/projects/{project['id']}/studio/latest-download")
+    assert res_stat_eio.status_code == 200
+    assert res_stat_eio.json()['status'] == 'unreadable'
+
+    # 3. entry.stat() raising FileNotFoundError (ENOENT) skips vanished file and still finds valid draft
+    valid_stat = draft.stat()
+    monkeypatch.setattr(
+        studio.os,
+        'scandir',
+        lambda _p: _FakeScanCtx(
+            [
+                _FakeDirEntry('vanished.md', FileNotFoundError(_errno.ENOENT, 'No such file')),
+                _FakeDirEntry('draft.md', None, valid_stat),
+            ]
+        ),
+    )
+    res_stat_enoent = client.get(f"/api/projects/{project['id']}/studio/latest-download")
+    assert res_stat_enoent.status_code == 200
+    assert res_stat_enoent.json()['status'] == 'found'
+    assert res_stat_enoent.json()['candidate']['filename'] == 'draft.md'
+    monkeypatch.undo()
+
+    # 4. os.fstat() EIO during read_downloads_draft maps to HTTP 400 (never HTTP 500)
+    draft_ino = draft.stat().st_ino
+    real_fstat = studio.os.fstat
+    real_read = studio.os.read
+
+    def _fail_fstat(fd: int):
+        st = real_fstat(fd)
+        if st.st_ino == draft_ino:
+            raise OSError(_errno.EIO, 'Input/output error')
+        return st
+
+    monkeypatch.setattr(studio.os, 'fstat', _fail_fstat)
+    res_fstat = client.post(
+        f"/api/projects/{project['id']}/studio/check-quotations",
+        headers=headers,
+        json={'fields': {'draft_source': 'downloads', 'download_filename': 'draft.md'}},
+    )
+    assert res_fstat.status_code == 400
+    assert 'Input/output error' in res_fstat.json()['error']
+    monkeypatch.undo()
+
+    # 5. os.read() PermissionError maps to HTTP 403 and EIO maps to HTTP 400
+    def _fail_read_perm(fd: int, n: int) -> bytes:
+        if real_fstat(fd).st_ino == draft_ino:
+            raise PermissionError(_errno.EACCES, 'Operation not permitted')
+        return real_read(fd, n)
+
+    monkeypatch.setattr(studio.os, 'read', _fail_read_perm)
+    res_read_perm = client.post(
+        f"/api/projects/{project['id']}/studio/check-quotations",
+        headers=headers,
+        json={'fields': {'draft_source': 'downloads', 'download_filename': 'draft.md'}},
+    )
+    assert res_read_perm.status_code == 403
+    assert 'System Settings' in res_read_perm.json()['error']
+    monkeypatch.undo()
+
+    def _fail_read_eio(fd: int, n: int) -> bytes:
+        if real_fstat(fd).st_ino == draft_ino:
+            raise OSError(_errno.EIO, 'Input/output error')
+        return real_read(fd, n)
+
+    monkeypatch.setattr(studio.os, 'read', _fail_read_eio)
+    res_read_eio = client.post(
+        f"/api/projects/{project['id']}/studio/check-quotations",
+        headers=headers,
+        json={'fields': {'draft_source': 'downloads', 'download_filename': 'draft.md'}},
+    )
+    assert res_read_eio.status_code == 400
+    assert 'Input/output error' in res_read_eio.json()['error']
+
+
+def test_studio_external_draft_snapshot_preserves_none_scope_and_extracts_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from book_library.work_record import store as wr_store_mod
+
+    lib, project, downloads = _build_studio_library(tmp_path)
+    client, headers = _studio_client(lib)
+    wr_store = work_record_store(lib)
+
+    # 1. External/manual draft_snapshot without byte/paragraph/footnote metrics preserves None
+    wr_store.append(
+        project['id'],
+        actor=studio.Actor.user(),
+        entry_type='draft_snapshot',
+        category='author_work',
+        attestation='user_attested',
+        producer='external_tool',
+        summary='Saved external seminar draft milestone in Word.',
+        details={},
+    )
+    page_data = client.get(f"/api/ui/projects/{project['id']}/studio").json()['data']
+    assert len(page_data['draft_snapshots']) == 1
+    ext_snap = page_data['draft_snapshots'][0]
+    assert ext_snap['managed_snapshot_archive'] is False
+    assert ext_snap['filename'] == ''
+    assert ext_snap['summary'] == 'Saved external seminar draft milestone in Word.'
+    assert ext_snap['byte_size'] is None
+    assert ext_snap['body_paragraph_count'] is None
+    assert ext_snap['footnote_count'] is None
+    assert ext_snap['char_count'] is None
+
+    # 2. save_studio_draft_snapshot extracts draft text ONCE outside the writer lock
+    real_extract = studio.extract_draft_text
+    calls = [0]
+
+    def _counting_extract(raw_bytes: bytes, draft_format: str):
+        calls[0] += 1
+        return real_extract(raw_bytes, draft_format)
+
+    monkeypatch.setattr(studio, 'extract_draft_text', _counting_extract)
+    monkeypatch.setattr(wr_store_mod, 'extract_draft_text', _counting_extract)
+
+    res_up = client.post(
+        f"/api/projects/{project['id']}/studio/snapshot",
+        headers=headers,
+        json={
+            'fields': {
+                'draft_source': 'upload',
+                'draft_filename': 'single-parse.md',
+                'draft_base64': base64.b64encode(b'Single extraction test.\n').decode('ascii'),
+                'request_id': 'stdsnap_once_upload',
+            }
+        },
+    )
+    assert res_up.status_code == 200
+    assert calls[0] == 1
+
+    dl_file = downloads / 'single-parse-dl.md'
+    dl_file.write_text('Downloads single extraction test.\n', encoding='utf-8')
+    cand = client.get(f"/api/projects/{project['id']}/studio/latest-download").json()['candidate']
+    calls[0] = 0
+    res_dl = client.post(
+        f"/api/projects/{project['id']}/studio/snapshot",
+        headers=headers,
+        json={
+            'fields': {
+                'draft_source': 'downloads',
+                'download_filename': cand['filename'],
+                'expected_mtime_ns': cand['mtime_ns'],
+                'expected_size': str(cand['byte_size']),
+                'request_id': 'stdsnap_once_dl',
+            }
+        },
+    )
+    assert res_dl.status_code == 200
+    assert calls[0] == 1

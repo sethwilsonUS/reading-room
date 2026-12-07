@@ -246,6 +246,7 @@ describe('StudioPage', () => {
                   body_paragraph_count: 5,
                   footnote_count: 2,
                   char_count: 850,
+                  managed_snapshot_archive: true,
                   pass_id: '',
                   note: 'Pre-proofread export',
                   summary: 'Saved .docx draft snapshot.',
@@ -423,6 +424,7 @@ describe('StudioPage', () => {
           filename: 'chapter-1.docx',
           agent_name: 'codex-proofreader',
           actor: { kind: 'agent', name: 'codex-proofreader' },
+          producer: 'reading_room_cli',
           timestamp: '2026-12-06T18:00:00Z',
           clean_pass: false,
           incomplete_batch: false,
@@ -634,5 +636,117 @@ describe('StudioPage', () => {
     );
     await Promise.resolve();
     expect(screen.queryByText(/Quotation check report — draft-a\.md/i)).not.toBeInTheDocument();
+  });
+
+  it('distinguishes producer origin, external snapshot scope, tampered warnings, and whitespace-only edits', () => {
+    const page = makeBaseStudioPage({
+      work_record_valid: false,
+      work_record_status: 'tampered',
+      work_record_verification_unavailable: false,
+      work_record_error: 'Entry 2 hash does not match previous link.',
+      draft_snapshots: [
+        {
+          entry_id: 'wre_ext_1',
+          seq: 1,
+          timestamp: '2026-12-06T17:00:00Z',
+          snapshot_id: '',
+          snapshot_date: '2026-12-06',
+          captured_at: '2026-12-06T17:00:00Z',
+          draft_format: '',
+          filename: '',
+          source_origin: '',
+          content_sha256: '',
+          byte_size: null,
+          body_paragraph_count: null,
+          footnote_count: null,
+          char_count: null,
+          managed_snapshot_archive: false,
+          pass_id: '',
+          note: '',
+          summary: 'External Word milestone archived outside the library.',
+        },
+      ],
+      proofreading_passes: [
+        {
+          pass_id: 'prpass_ui_1',
+          snapshot_id: 'snap_222222222222222222222222',
+          snapshot_date: '2026-12-06',
+          draft_format: 'md',
+          filename: 'essay-ui.md',
+          agent_name: 'local-helper',
+          actor: { kind: 'agent', name: 'local-helper' },
+          producer: 'reading_room_ui',
+          timestamp: '2026-12-06T18:10:00Z',
+          clean_pass: false,
+          incomplete_batch: false,
+          edits: [
+            {
+              edit_id: 'edit_ws',
+              category: 'punctuation',
+              before: '  ',
+              after: '',
+              classification: 'pending',
+              needs_author_confirmation: false,
+              confirmed: false,
+            },
+          ],
+          comments: [],
+          reconciliations: [],
+          latest_reconciliation: null,
+        },
+        {
+          pass_id: 'prpass_unknown_1',
+          snapshot_id: 'snap_333333333333333333333333',
+          snapshot_date: '2026-12-06',
+          draft_format: 'md',
+          filename: 'essay-other.md',
+          agent_name: 'custom-reviewer',
+          actor: { kind: 'agent', name: 'custom-reviewer' },
+          producer: 'external_script',
+          timestamp: '2026-12-06T18:20:00Z',
+          clean_pass: true,
+          incomplete_batch: false,
+          edits: [],
+          comments: [],
+          reconciliations: [],
+          latest_reconciliation: null,
+        },
+      ],
+    });
+
+    renderStudioPage(<StudioPage />, page, '/projects/proj_1/studio');
+
+    // Tampered integrity warning appears beside BOTH snapshot and proofreading-pass lists
+    const integrityWarnings = document.querySelectorAll('.studio-integrity-warning');
+    expect(integrityWarnings).toHaveLength(2);
+    expect(integrityWarnings[0]).toHaveTextContent(
+      /saved draft snapshots listed below are unverified/i,
+    );
+    expect(integrityWarnings[1]).toHaveTextContent(
+      /proofreading passes and reconciliations listed below are unverified/i,
+    );
+
+    // External snapshot uses summary, honest badge, and "Not recorded" instead of 0 bytes (0 paragraphs, 0 footnotes)
+    expect(
+      screen.getByRole('heading', {
+        name: 'External Word milestone archived outside the library.',
+      }),
+    ).toBeInTheDocument();
+    expect(screen.getByText('External snapshot record')).toBeInTheDocument();
+    expect(screen.queryByText(/0 bytes/i)).not.toBeInTheDocument();
+    const scopeLabel = screen.getByText('Draft scope');
+    expect(scopeLabel.nextElementSibling).toHaveTextContent('Not recorded');
+
+    // UI-recorded pass and unknown-producer pass are NOT mislabeled as Agent CLI
+    expect(screen.getByText('Project page (local-helper)')).toBeInTheDocument();
+    expect(screen.getByText('custom-reviewer')).toBeInTheDocument();
+    expect(screen.queryByText(/Agent CLI \(local-helper\)/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Agent CLI \(custom-reviewer\)/)).not.toBeInTheDocument();
+
+    // Whitespace-only edit before/after renders visibly with accessible labels
+    const beforeCode = screen.getByLabelText('whitespace (2 characters)');
+    expect(beforeCode.textContent).toBe('"  "');
+    const afterCode = screen.getByLabelText('empty string');
+    expect(afterCode).toHaveTextContent('(empty)');
   });
 });

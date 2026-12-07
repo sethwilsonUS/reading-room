@@ -67,8 +67,8 @@ def _extract_studio_draft_fields(data: dict[str, str]) -> dict[str, Any]:
         raise HTTPException(400, 'Choose a valid draft source (upload or downloads).')
 
     if draft_source == 'downloads':
-        download_filename = data.get('download_filename', '').strip()
-        if not download_filename:
+        download_filename = data.get('download_filename', '')
+        if not download_filename.strip():
             raise HTTPException(400, 'Select a draft from Downloads before continuing.')
         expected_mtime_ns = data.get('expected_mtime_ns', '').strip() or None
         expected_size = data.get('expected_size', '').strip() or None

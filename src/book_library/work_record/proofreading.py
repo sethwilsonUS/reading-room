@@ -1286,6 +1286,7 @@ def derive_proofreading_passes(entries: Sequence[WorkRecordEntry]) -> list[dict[
             'snapshot_entry_id': None,
             'agent_name': '',
             'actor': None,
+            'producer': '',
             'timestamp': '',
             'conversation_id': None,
             'attachment_id': None,
@@ -1329,6 +1330,8 @@ def derive_proofreading_passes(entries: Sequence[WorkRecordEntry]) -> list[dict[
                 item['_expected_revision_count'] = raw_exp
             item['snapshot_seq'] = entry.seq
             item['snapshot_entry_id'] = entry.entry_id
+            if not item['producer'] and entry.producer:
+                item['producer'] = entry.producer
             if not item['timestamp']:
                 item['timestamp'] = entry.timestamp
             continue
@@ -1339,6 +1342,12 @@ def derive_proofreading_passes(entries: Sequence[WorkRecordEntry]) -> list[dict[
             if not item['agent_name']:
                 item['agent_name'] = entry.actor.name
                 item['actor'] = entry.actor.to_dict()
+            if rev_kind in ('mechanics_edit', 'substantive_comment', 'clean_pass'):
+                if not item.get('_has_revision_producer') and entry.producer:
+                    item['producer'] = entry.producer
+                    item['_has_revision_producer'] = True
+            elif not item['producer'] and entry.producer:
+                item['producer'] = entry.producer
             if not item['timestamp'] or rev_kind in ('mechanics_edit', 'substantive_comment', 'clean_pass'):
                 if rev_kind in ('mechanics_edit', 'substantive_comment', 'clean_pass') and not item.get('_has_pass_ts'):
                     item['timestamp'] = entry.timestamp
@@ -1433,6 +1442,7 @@ def derive_proofreading_passes(entries: Sequence[WorkRecordEntry]) -> list[dict[
     for pid in pass_order:
         item = passes_by_id[pid]
         item.pop('_has_pass_ts', None)
+        item.pop('_has_revision_producer', None)
         expected_rev = item.pop('_expected_revision_count', None)
         actual_rev = len(item['edits']) + len(item['comments']) + (1 if item['clean_pass'] else 0)
         if expected_rev is not None and actual_rev < expected_rev:
