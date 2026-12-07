@@ -73,6 +73,9 @@ const ENTRY_TYPE_LABELS: Record<string, string> = {
   quotation_verified: 'Quotation verified',
   quotation_check_acknowledged: 'Quotation-check discrepancy acknowledged',
   quotation_check_acknowledgment_revoked: 'Quotation-check acknowledgment reopened',
+  pre_submission_check: 'Ready-to-submit check',
+  pre_submission_acknowledged: 'Ready-to-submit finding acknowledged',
+  pre_submission_acknowledgment_revoked: 'Ready-to-submit acknowledgment reopened',
   citation_verified: 'Citation details verified',
   draft_snapshot: 'Draft snapshot',
   editorial_decision: 'Editorial decision',
@@ -93,7 +96,7 @@ const ENTRY_TYPE_LABELS: Record<string, string> = {
   redaction: 'Visible export redaction',
   redaction_removed: 'Visible export redaction removed',
   submission_seal: 'Submission seal',
-  record_fingerprint_shared: 'Record fingerprint',
+  record_fingerprint_shared: 'Record stamp',
   record_event: 'Record event',
 };
 
@@ -160,11 +163,22 @@ function entryHeading(entry: JsonObject): string {
   return `Entry #${seq}: ${typeLabel}`;
 }
 
+const ENTRY_DETAIL_FIELD_LABELS: Record<string, string> = {
+  fingerprint: 'Work record reference (Record stamp)',
+  fingerprinted_hash: 'Stamped verification code',
+  content_sha256: 'File verification code',
+  file_sha256: 'Submitted file verification code',
+  span_sha256: 'Redacted span verification code',
+  sealed_head_hash: 'Pre-seal verification code',
+  draft_sha256: 'Draft verification code',
+  post_seal_fingerprint: 'Post-seal work record reference',
+};
+
 function entryTextFields(entry: JsonObject): { field: string; label: string; value: string }[] {
   const fields: { field: string; label: string; value: string }[] = [];
   const summaryVal = text(entry.summary).replace(/\r\n?/g, '\n');
   if (summaryVal) {
-    fields.push({ field: 'summary', label: 'Summary (summary)', value: summaryVal });
+    fields.push({ field: 'summary', label: 'Summary', value: summaryVal });
   }
   const details = object(entry.details);
   for (const key of Object.keys(details).sort()) {
@@ -172,7 +186,7 @@ function entryTextFields(entry: JsonObject): { field: string; label: string; val
     if (typeof val === 'string' && val.length > 0) {
       fields.push({
         field: `details.${key}`,
-        label: `${humanize(key)} (details.${key})`,
+        label: ENTRY_DETAIL_FIELD_LABELS[key] ?? humanize(key),
         value: val.replace(/\r\n?/g, '\n'),
       });
     }
@@ -1074,7 +1088,7 @@ export function WorkRecordSection({
       }
       await navigator.clipboard.writeText(latestFingerprintValue);
       if (!mountedRef.current || copyReqIdRef.current !== reqId) return;
-      announceCopyFeedback('Fingerprint copied.');
+      announceCopyFeedback('Work record reference copied.');
     } catch {
       if (!mountedRef.current || copyReqIdRef.current !== reqId) return;
       const active = document.activeElement;
@@ -1086,7 +1100,9 @@ export function WorkRecordSection({
       } else {
         fingerprintInputRef.current?.select();
       }
-      announceCopyFeedback('Fingerprint selected. Press Command+C or Control+C to copy it.');
+      announceCopyFeedback(
+        'Work record reference selected. Press Command+C or Control+C to copy it.',
+      );
     } finally {
       if (mountedRef.current && copyReqIdRef.current === reqId) {
         setCopyingFingerprint(false);
@@ -1131,19 +1147,19 @@ export function WorkRecordSection({
       ? activeFpVer.current_head_seq
       : null;
   const fpVerHeading = fpVerValid
-    ? 'Fingerprint verified — matching prefix intact'
+    ? 'Record stamp verified — matching entries intact'
     : fpVerFailureCode === 'malformed_fingerprint'
-      ? 'Verification failed — Malformed fingerprint'
+      ? 'Verification failed — Malformed work record reference'
       : fpVerFailureCode === 'unknown_or_other_record'
         ? 'Verification failed — Unknown or other record'
         : fpVerFailureCode === 'sequence_beyond_head'
           ? 'Verification failed — Sequence beyond current head'
           : fpVerFailureCode === 'hash_mismatch'
-            ? 'Verification failed — Hash mismatch (rebuilt or altered)'
+            ? 'Verification failed — Record mismatch (rebuilt or altered)'
             : fpVerFailureCode === 'archive_verification_failed'
               ? 'Verification failed — Linked conversation archive check failed'
               : fpVerFailureCode === 'chain_tampering'
-                ? 'Verification failed — Chain tampering detected'
+                ? 'Verification failed — Record tampering detected'
                 : 'Verification failed';
 
   const manualAiCount = number(summary.manual_ai_count);
@@ -1168,8 +1184,8 @@ export function WorkRecordSection({
             Project work record
           </h2>
           <p className="hint">
-            Append-only, hash-chained account of the author’s own work and AI assistance, stored in
-            private <code>.library</code> state and never deleted automatically.
+            Append-only, tamper-evident account of the author’s own work and AI assistance, stored
+            in private <code>.library</code> state and never deleted automatically.
           </p>
         </div>
         <div className="work-record-badges">
@@ -1191,19 +1207,32 @@ export function WorkRecordSection({
           className="notice review-error work-record-tamper-alert"
           aria-labelledby="work-record-tamper-heading"
         >
-          <h3 id="work-record-tamper-heading">Hash-chain verification failed</h3>
+          <h3 id="work-record-tamper-heading">Work-record integrity verification failed</h3>
           <p>
             One or more entries or archived transcripts in this project work record may have been
             altered, removed, inserted, or reordered.
           </p>
           {issues.length > 0 && (
-            <ul>
-              {issues.map((issue, idx) => (
-                <li key={`${text(issue.code)}-${idx}`}>
-                  <code>{text(issue.code, 'integrity_issue')}</code>: {text(issue.message)}
-                </li>
-              ))}
-            </ul>
+            <>
+              <ul>
+                {issues.map((issue, idx) => (
+                  <li key={`${text(issue.code)}-${idx}`}>{text(issue.message)}</li>
+                ))}
+              </ul>
+              <details className="technical-details">
+                <summary>Technical details</summary>
+                <dl className="work-record-entry-meta">
+                  {issues.map((issue, idx) => (
+                    <div key={`${text(issue.code)}-${idx}`}>
+                      <dt>Issue code</dt>
+                      <dd>
+                        <code>{text(issue.code, 'integrity_issue')}</code>
+                      </dd>
+                    </div>
+                  ))}
+                </dl>
+              </details>
+            </>
           )}
         </aside>
       )}
@@ -1302,18 +1331,23 @@ export function WorkRecordSection({
             <dd>{retentionSummary}</dd>
           </div>
           <div>
-            <dt>Total chained entries</dt>
+            <dt>Total recorded entries</dt>
             <dd>{verificationUnavailable ? 'Unavailable (refresh needed)' : entryCount}</dd>
           </div>
-          {headHash && (
-            <div>
-              <dt>Head SHA-256 hash</dt>
-              <dd>
-                <code className="work-record-hash">{headHash}</code>
-              </dd>
-            </div>
-          )}
         </dl>
+        {headHash && (
+          <details className="technical-details">
+            <summary>Technical details</summary>
+            <dl className="work-record-summary">
+              <div>
+                <dt>Head SHA-256 hash</dt>
+                <dd>
+                  <code className="work-record-hash">{headHash}</code>
+                </dd>
+              </div>
+            </dl>
+          </details>
+        )}
 
         <div className="work-record-actions">
           {!archived && (
@@ -1362,7 +1396,7 @@ export function WorkRecordSection({
               )
             }
           >
-            Verify chain
+            Verify work record
           </button>
         </div>
 
@@ -1428,7 +1462,7 @@ export function WorkRecordSection({
             </div>
             <p className="hint">
               Exports place a process summary of the author’s own work first, followed by AI
-              assistance, any linked agent conversations in full, and the complete hash-chained
+              assistance, any linked agent conversations in full, and the complete tamper-evident
               timeline. Active redactions for the selected scope appear as visible labelled markers
               while original bytes remain intact.
             </p>
@@ -1437,35 +1471,37 @@ export function WorkRecordSection({
       </div>
 
       <div className="projects-subform work-record-fingerprint-panel">
-        <h3 id="work-record-fingerprint-heading">Record fingerprint</h3>
+        <h3 id="work-record-fingerprint-heading">Record stamp</h3>
         <p className="hint">
-          Produce a short, paste-safe single-line fingerprint of the current chain head (containing
-          only an opaque record label, sequence number, SHA-256 head hash, and UTC time—never your
-          project title, course name, or book text). Paste it into a Canvas comment or email to
-          establish when the record existed; later, verify the record against that fingerprint to
-          confirm the full current chain verifies intact and starts with that exact fingerprinted
-          prefix.
+          Produce a short, paste-safe single-line <strong>work record reference</strong> (
+          <strong>Record stamp</strong>) for the current work record (containing only an opaque
+          record label, sequence number, verification code, and UTC time—never your project title,
+          course name, or book text). Paste it into your paper’s AI disclosure or email to establish
+          when the record existed; later, verify the record against that work record reference to
+          confirm the full current record verifies intact and starts with those exact stamped
+          entries.
         </p>
 
         {archived ? (
           <p className="hint">
-            Restore this archived project before producing a new Record fingerprint. Existing
-            fingerprints remain verifiable below.
+            Restore this archived project before producing a new Record stamp. Existing Record
+            stamps remain verifiable below.
           </p>
         ) : !enabled ? (
           <p className="hint">
-            Enable the Project work record above before producing a Record fingerprint.
+            Enable the Project work record above before producing a Record stamp.
           </p>
         ) : verificationUnavailable ? (
           <p className="hint">
-            Reload the page to refresh the work record before producing a Record fingerprint.
+            Reload the page to refresh the work record before producing a Record stamp.
           </p>
         ) : tampered ? (
           <p className="hint">
-            New Record fingerprints cannot be produced while hash-chain verification is failing.
+            New Record stamps cannot be produced while work-record integrity verification is
+            failing.
           </p>
         ) : entryCount === 0 ? (
-          <p className="hint">Record at least one entry before producing a Record fingerprint.</p>
+          <p className="hint">Record at least one entry before producing a Record stamp.</p>
         ) : (
           <form
             className="editor-form work-record-produce-fingerprint-form"
@@ -1494,8 +1530,8 @@ export function WorkRecordSection({
             <label htmlFor="work-record-fingerprint-note">
               Sharing note{' '}
               <span className="optional">
-                (optional — excluded from the copied fingerprint; included in work-record exports
-                unless redacted)
+                (optional — excluded from the copied work record reference; included in work-record
+                exports unless redacted)
               </span>
             </label>
             <div className="work-record-unlink-row">
@@ -1506,12 +1542,12 @@ export function WorkRecordSection({
                 maxLength={1000}
                 value={fingerprintNote}
                 onChange={(event) => setFingerprintNote(event.target.value)}
-                placeholder="e.g., Canvas comment, Paper 1 outline"
+                placeholder="e.g., Paper 1 AI disclosure, Paper 1 outline"
               />
               <button ref={produceFpButtonRef} type="submit" aria-disabled={busy}>
                 {activeConvAction?.kind === 'produce_fingerprint'
                   ? 'Producing…'
-                  : 'Produce Record fingerprint'}
+                  : 'Produce Record stamp'}
               </button>
             </div>
           </form>
@@ -1519,7 +1555,9 @@ export function WorkRecordSection({
 
         {latestFingerprintValue && (
           <div className="work-record-fingerprint-output">
-            <label htmlFor="latest-record-fingerprint-value">Latest Record fingerprint</label>
+            <label htmlFor="latest-record-fingerprint-value">
+              Latest work record reference (Record stamp)
+            </label>
             <div className="work-record-unlink-row">
               <input
                 ref={fingerprintInputRef}
@@ -1537,7 +1575,7 @@ export function WorkRecordSection({
                 aria-disabled={copyingFingerprint}
                 onClick={() => void handleCopyFingerprint()}
               >
-                {copyingFingerprint ? 'Copying…' : 'Copy fingerprint'}
+                {copyingFingerprint ? 'Copying…' : 'Copy work record reference'}
               </button>
             </div>
             <p id="latest-record-fingerprint-spoken" className="hint">
@@ -1551,7 +1589,7 @@ export function WorkRecordSection({
             </p>
             {latestFingerprintConcurrentNotice && (
               <p className="hint">
-                Showing the fingerprint produced by this request (another entry was also recorded).
+                Showing the Record stamp produced by this request (another entry was also recorded).
               </p>
             )}
             {latestFingerprintNote && (
@@ -1577,7 +1615,7 @@ export function WorkRecordSection({
         <div className="work-record-verify-fingerprint-block">
           {verificationUnavailable ? (
             <p className="hint">
-              Reload the page to refresh the work record before verifying a Record fingerprint.
+              Reload the page to refresh the work record before verifying a Record stamp.
             </p>
           ) : (
             <form
@@ -1608,7 +1646,7 @@ export function WorkRecordSection({
               }}
             >
               <label htmlFor="verify-fingerprint-against">
-                Verify against a Record fingerprint
+                Verify against a Record stamp (work record reference)
               </label>
               <div className="work-record-unlink-row">
                 <input
@@ -1624,7 +1662,7 @@ export function WorkRecordSection({
                       setSupersededFpVer(fpVerObj);
                     }
                   }}
-                  placeholder="Paste RRFP1 rec=... seq=... sha256=... utc=..."
+                  placeholder="Paste work record reference (starts with RRFP1)"
                 />
                 <button
                   ref={verifyFpSubmitRef}
@@ -1634,7 +1672,7 @@ export function WorkRecordSection({
                 >
                   {activeConvAction?.kind === 'verify_fingerprint'
                     ? 'Verifying…'
-                    : 'Verify fingerprint'}
+                    : 'Verify Record stamp'}
                 </button>
               </div>
             </form>
@@ -1653,7 +1691,7 @@ export function WorkRecordSection({
               <p>{fpVerMessage}</p>
               <dl className="work-record-entry-meta">
                 <div>
-                  <dt>Checked fingerprint</dt>
+                  <dt>Checked work record reference</dt>
                   <dd>
                     <code className="work-record-hash">
                       {fpVerTargetInput.trim() || '(empty input)'}
@@ -1662,25 +1700,21 @@ export function WorkRecordSection({
                 </div>
                 <div>
                   <dt>Verification outcome</dt>
-                  <dd>
-                    {fpVerValid
-                      ? 'Passed (verified intact)'
-                      : `Failed (${fpVerFailureCode || 'error'})`}
-                  </dd>
+                  <dd>{fpVerValid ? 'Passed (verified intact)' : 'Failed'}</dd>
                 </div>
                 <div>
-                  <dt>Entry hash chain</dt>
+                  <dt>Work-record integrity</dt>
                   <dd>
                     {activeFpVer.chain_valid === true
                       ? fpVerFailureCode === 'archive_verification_failed'
-                        ? 'Entry chain intact (linked conversation archive failed verification)'
+                        ? 'Entries intact (linked conversation archive failed verification)'
                         : 'Verified intact'
-                      : 'Failed (chain tampering)'}
+                      : 'Failed (record tampering)'}
                   </dd>
                 </div>
                 {fpVerSeq !== null && (
                   <div>
-                    <dt>Fingerprinted sequence</dt>
+                    <dt>Stamped sequence</dt>
                     <dd>Sequence #{fpVerSeq}</dd>
                   </div>
                 )}
@@ -1692,7 +1726,7 @@ export function WorkRecordSection({
                 )}
                 {fpVerAddedSince !== null && (
                   <div>
-                    <dt>Chained entries following fingerprint</dt>
+                    <dt>Entries following Record stamp</dt>
                     <dd>
                       {fpVerAddedSince} {fpVerAddedSince === 1 ? 'entry' : 'entries'}
                     </dd>
@@ -1700,11 +1734,24 @@ export function WorkRecordSection({
                 )}
                 {fpVerHeadSeq !== null && (
                   <div>
-                    <dt>Current chain head</dt>
+                    <dt>Current record head</dt>
                     <dd>Sequence #{fpVerHeadSeq}</dd>
                   </div>
                 )}
               </dl>
+              {!fpVerValid && fpVerFailureCode && (
+                <details className="technical-details">
+                  <summary>Technical details</summary>
+                  <dl className="work-record-entry-meta">
+                    <div>
+                      <dt>Failure code</dt>
+                      <dd>
+                        <code>{fpVerFailureCode}</code>
+                      </dd>
+                    </div>
+                  </dl>
+                </details>
+              )}
             </aside>
           )}
         </div>
@@ -1716,7 +1763,7 @@ export function WorkRecordSection({
         </h3>
         <p className="hint">
           Record reading, drafting, research, and discussion milestones directly into the
-          hash-chained work record. Notes added directly in the UI or author CLI are{' '}
+          tamper-evident work record. Notes added directly in the UI or author CLI are{' '}
           <strong>attested by author</strong>; agent-dictated notes remain{' '}
           <strong>pending author confirmation</strong> under AI assistance until confirmed, edited,
           or dismissed here.
@@ -2479,8 +2526,9 @@ export function WorkRecordSection({
         <p className="hint">
           Archive supporting files (<code>.md</code>, <code>.txt</code>, <code>.json</code>,{' '}
           <code>.html</code>, <code>.pdf</code>) byte-identically into private <code>.library</code>{' '}
-          storage with SHA-256 verification. Markdown and plain-text files are escaped and included
-          inline in exports; JSON, HTML, and PDF attachments are listed by SHA-256 fingerprint.
+          storage with integrity verification. Markdown and plain-text files are escaped and
+          included inline in exports; JSON, HTML, and PDF attachments are listed with a verified
+          file reference.
         </p>
 
         {linkedAttachments.length > 0 ? (
@@ -2515,7 +2563,7 @@ export function WorkRecordSection({
                         {ext || 'file'} ·{' '}
                         {INLINE_ATTACHMENT_EXTENSIONS.has(ext)
                           ? 'Inline in export'
-                          : 'SHA-256 referenced'}
+                          : 'Verified file reference'}
                       </span>
                       {!integrityValid && (
                         <span className="status-badge status-badge-error">Integrity issue</span>
@@ -2551,14 +2599,6 @@ export function WorkRecordSection({
                         <dt>Byte size</dt>
                         <dd>{byteSize.toLocaleString()} bytes</dd>
                       </div>
-                      {sha && (
-                        <div>
-                          <dt>SHA-256</dt>
-                          <dd>
-                            <code className="work-record-hash">{sha}</code>
-                          </dd>
-                        </div>
-                      )}
                       {srcPath && (
                         <div>
                           <dt>Original path</dt>
@@ -2574,6 +2614,19 @@ export function WorkRecordSection({
                         </div>
                       )}
                     </dl>
+                    {sha && (
+                      <details className="technical-details">
+                        <summary>Technical details</summary>
+                        <dl className="work-record-entry-meta">
+                          <div>
+                            <dt>SHA-256</dt>
+                            <dd>
+                              <code className="work-record-hash">{sha}</code>
+                            </dd>
+                          </div>
+                        </dl>
+                      </details>
+                    )}
                     {!archived && enabled && valid && (
                       <form
                         className="work-record-unlink-form"
@@ -2834,8 +2887,8 @@ export function WorkRecordSection({
         </h3>
         <p className="hint">
           Redact an exact character span for one export scope or all exports without altering the
-          record. Each redaction and removal is appended as a hash-chained audit entry; original
-          bytes stay intact in the chain and archived transcripts.
+          record. Each redaction and removal is appended as a tamper-evident audit entry; original
+          bytes stay intact in the record and archived transcripts.
         </p>
 
         {localHelperStatus ? <p className="hint">{localHelperStatus}</p> : null}
@@ -2892,15 +2945,20 @@ export function WorkRecordSection({
                           <dd>{reason}</dd>
                         </div>
                       )}
-                      {spanDigest && (
-                        <div>
-                          <dt>Redacted span SHA-256</dt>
-                          <dd>
-                            <code className="work-record-hash">{spanDigest}</code>
-                          </dd>
-                        </div>
-                      )}
                     </dl>
+                    {spanDigest && (
+                      <details className="technical-details">
+                        <summary>Technical details</summary>
+                        <dl className="work-record-entry-meta">
+                          <div>
+                            <dt>Redacted span SHA-256</dt>
+                            <dd>
+                              <code className="work-record-hash">{spanDigest}</code>
+                            </dd>
+                          </div>
+                        </dl>
+                      </details>
+                    )}
                     {!archived && enabled && valid && (
                       <form
                         className="work-record-remove-redaction-form"
@@ -3008,7 +3066,7 @@ export function WorkRecordSection({
             </p>
           ) : tampered ? (
             <p className="hint">
-              New redactions cannot be appended while hash-chain verification is failing.
+              New redactions cannot be appended while work-record integrity verification is failing.
             </p>
           ) : redactableEntries.length === 0 &&
             linkedConversations.length === 0 &&
@@ -3493,16 +3551,6 @@ export function WorkRecordSection({
                           )}
                         </dd>
                       </div>
-                      <div>
-                        <dt>Content SHA-256</dt>
-                        <dd>
-                          {contentSha256 ? (
-                            <code className="work-record-hash">{contentSha256}</code>
-                          ) : (
-                            'Not recorded'
-                          )}
-                        </dd>
-                      </div>
                       {importedAt && (
                         <div>
                           <dt>Imported (UTC)</dt>
@@ -3527,6 +3575,19 @@ export function WorkRecordSection({
                         </div>
                       )}
                     </dl>
+                    {contentSha256 && (
+                      <details className="technical-details">
+                        <summary>Technical details</summary>
+                        <dl className="work-record-entry-meta">
+                          <div>
+                            <dt>Content SHA-256</dt>
+                            <dd>
+                              <code className="work-record-hash">{contentSha256}</code>
+                            </dd>
+                          </div>
+                        </dl>
+                      </details>
+                    )}
                     {!archived && enabled && !tampered && !verificationUnavailable && (
                       <form
                         className="work-record-unlink-form"
@@ -3623,8 +3684,9 @@ export function WorkRecordSection({
             </p>
           ) : tampered ? (
             <p className="hint">
-              Conversation linking and unlinking are disabled while hash-chain verification reports
-              tampering or corruption. Inspect the integrity issues above before making changes.
+              Conversation linking and unlinking are disabled while work-record integrity
+              verification reports tampering or corruption. Inspect the integrity issues above
+              before making changes.
             </p>
           ) : verificationUnavailable ? (
             <p className="hint">
@@ -3988,6 +4050,16 @@ export function WorkRecordSection({
               const updatedFields = Array.isArray(details.fields)
                 ? details.fields.map((item) => text(item)).filter(Boolean)
                 : [];
+              const entryTechDigest = isAttachmentEvent
+                ? { label: 'File SHA-256', value: text(details.content_sha256) }
+                : isConversationEvent
+                  ? { label: 'Transcript SHA-256', value: text(details.content_sha256) }
+                  : isRedactionEvent
+                    ? { label: 'Redacted span SHA-256', value: text(details.span_sha256) }
+                    : isFingerprintEvent
+                      ? { label: 'Stamped head SHA-256', value: text(details.fingerprinted_hash) }
+                      : null;
+              const hasEntryTechnicalDetails = Boolean(contentHash || entryTechDigest?.value);
               return (
                 <li key={`${text(entry.entry_id, 'entry')}-${idx}`}>
                   <article className="project-card work-record-entry">
@@ -4147,16 +4219,6 @@ export function WorkRecordSection({
                               </dd>
                             </div>
                           )}
-                          {text(details.content_sha256) && (
-                            <div>
-                              <dt>File SHA-256</dt>
-                              <dd>
-                                <code className="work-record-hash">
-                                  {text(details.content_sha256)}
-                                </code>
-                              </dd>
-                            </div>
-                          )}
                           {text(details.reason) && (
                             <div>
                               <dt>Unlink reason</dt>
@@ -4196,16 +4258,6 @@ export function WorkRecordSection({
                               <dd>
                                 <code className="work-record-hash">
                                   {text(details.source_path)}
-                                </code>
-                              </dd>
-                            </div>
-                          )}
-                          {text(details.content_sha256) && (
-                            <div>
-                              <dt>Transcript SHA-256</dt>
-                              <dd>
-                                <code className="work-record-hash">
-                                  {text(details.content_sha256)}
                                 </code>
                               </dd>
                             </div>
@@ -4257,16 +4309,6 @@ export function WorkRecordSection({
                               <dd>{text(details.reason)}</dd>
                             </div>
                           )}
-                          {text(details.span_sha256) && (
-                            <div>
-                              <dt>Redacted span SHA-256</dt>
-                              <dd>
-                                <code className="work-record-hash">
-                                  {text(details.span_sha256)}
-                                </code>
-                              </dd>
-                            </div>
-                          )}
                         </>
                       ) : isFingerprintEvent ? (
                         <>
@@ -4276,7 +4318,7 @@ export function WorkRecordSection({
                           </div>
                           {text(details.fingerprint) && (
                             <div>
-                              <dt>Record fingerprint</dt>
+                              <dt>Work record reference (Record stamp)</dt>
                               <dd>
                                 <code className="work-record-hash">
                                   {text(details.fingerprint)}
@@ -4292,18 +4334,8 @@ export function WorkRecordSection({
                           )}
                           {typeof details.fingerprinted_seq === 'number' && (
                             <div>
-                              <dt>Fingerprinted sequence</dt>
+                              <dt>Stamped sequence</dt>
                               <dd>Sequence #{details.fingerprinted_seq}</dd>
-                            </div>
-                          )}
-                          {text(details.fingerprinted_hash) && (
-                            <div>
-                              <dt>Fingerprinted head SHA-256</dt>
-                              <dd>
-                                <code className="work-record-hash">
-                                  {text(details.fingerprinted_hash)}
-                                </code>
-                              </dd>
                             </div>
                           )}
                           {text(details.note) && (
@@ -4507,15 +4539,30 @@ export function WorkRecordSection({
                           )}
                         </>
                       )}
-                      {contentHash && (
-                        <div>
-                          <dt>Content hash</dt>
-                          <dd>
-                            <code className="work-record-hash">{contentHash}</code>
-                          </dd>
-                        </div>
-                      )}
                     </dl>
+                    {hasEntryTechnicalDetails && (
+                      <details className="technical-details">
+                        <summary>Technical details</summary>
+                        <dl className="work-record-entry-meta">
+                          {entryTechDigest?.value && (
+                            <div>
+                              <dt>{entryTechDigest.label}</dt>
+                              <dd>
+                                <code className="work-record-hash">{entryTechDigest.value}</code>
+                              </dd>
+                            </div>
+                          )}
+                          {contentHash && (
+                            <div>
+                              <dt>Content hash</dt>
+                              <dd>
+                                <code className="work-record-hash">{contentHash}</code>
+                              </dd>
+                            </div>
+                          )}
+                        </dl>
+                      </details>
+                    )}
                   </article>
                 </li>
               );
@@ -4586,7 +4633,7 @@ export function WorkRecordSection({
               Permanently delete work record for “{projectTitle}”?
             </h3>
             <p id="delete-work-record-dialog-desc">
-              This permanently removes this project’s hash-chained work-record files ({entryCount}{' '}
+              This permanently removes this project’s tamper-evident work-record files ({entryCount}{' '}
               {entryCount === 1 ? 'entry' : 'entries'}). The Project itself, your source books,
               research-use history, and any shared archived conversations remain intact in private
               storage.

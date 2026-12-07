@@ -143,16 +143,18 @@ test('submission seal workflow, post-seal fingerprint, exported zip bundle, and 
 
   await expect(sealSection.getByText('Sealed locally')).toBeVisible();
   await expect(sealSection.getByText('final-submission.docx')).toBeVisible();
-  await expect(sealSection.getByText(/Meant for your LMS submission comment/i)).toBeVisible();
+  await expect(
+    sealSection.getByText(/Meant for your paper’s AI disclosure or email/i),
+  ).toBeVisible();
 
   const fpValue = await sealSection
-    .getByLabel('Post-seal Record fingerprint for LMS comment')
+    .getByLabel('Post-seal work record reference (Record stamp)')
     .inputValue();
   expect(fpValue).toMatch(/^RRFP1 /);
 
-  await sealSection.getByRole('button', { name: 'Copy Record fingerprint' }).click();
+  await sealSection.getByRole('button', { name: 'Copy work record reference' }).click();
   await expect(
-    sealSection.getByText('Post-seal Record fingerprint copied for LMS comment.'),
+    sealSection.getByText('Post-seal work record reference (Record stamp) copied.'),
   ).toBeVisible();
 
   // Verify Project page axe-core across themes and 320px/200% zoom reflow.
@@ -178,7 +180,7 @@ test('submission seal workflow, post-seal fingerprint, exported zip bundle, and 
 
   // Download self-contained bundle zip and test extracted offline index.html!
   const downloadPromise = page.waitForEvent('download');
-  await sealSection.getByRole('button', { name: 'Export submission bundle (.zip)' }).click();
+  await sealSection.getByRole('button', { name: 'Export Record packet (.zip)' }).click();
   const download = await downloadPromise;
   expect(download.suggestedFilename()).toMatch(/^submission-bundle-.*\.zip$/);
   const zipSavePath = testInfo.outputPath(path.basename(download.suggestedFilename()));

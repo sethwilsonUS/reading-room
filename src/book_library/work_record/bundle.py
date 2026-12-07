@@ -111,12 +111,13 @@ SUBMITTED_BUNDLE_DIR = 'submitted'
 MAX_BUNDLE_FILE_BYTES = 100 * 1024 * 1024
 MAX_MANIFEST_BYTES = 32 * 1024 * 1024
 FIXED_BUNDLE_LIMITATIONS_STATEMENT = (
-    'A valid bundle shows that its unredacted entries and bundled files match their recorded SHA-256 hashes '
-    'and chain links—and, when matched against a previously shared Record fingerprint, that the fingerprinted '
-    'prefix existed in that state by the time it was shared and still anchors this chain. It does not prove '
-    'that no AI was used outside the record, where ideas originated, that the record is complete, that entries '
-    'appended after a shared Record fingerprint were never replaced, or (without an externally timestamped '
-    'Record fingerprint) when the record was created or that the entire chain was not rebuilt from scratch.'
+    'A valid Record packet shows that its unredacted entries and included files match their recorded '
+    'integrity checks—and, when matched against a previously shared Record stamp (work record reference), '
+    'that the stamped entries existed in that state by the time the stamp was shared and still start this '
+    'record. It does not prove that no AI was used outside the record, where ideas originated, that the '
+    'record is complete, that entries added after a shared Record stamp were never replaced, or (without '
+    'an externally timestamped Record stamp) when the record was created or that the entire record was '
+    'not rebuilt from scratch.'
 )
 BUNDLE_FAILURE_CAUSES: tuple[str, ...] = ('altered', 'missing', 'rebuilt', 'not in this bundle')
 
@@ -893,7 +894,7 @@ def _render_bundle_markdown(
 ) -> str:
     title = ctx.project_title.strip() or ctx.project_id
     lines: list[str] = [
-        f'# Submission Process & Evidence Bundle: {_md_inline(title)}',
+        f'# Record Packet: {_md_inline(title)}',
         '',
         f'- **Project ID:** {_md_code_span(ctx.project_id)}',
     ]
@@ -903,7 +904,7 @@ def _render_bundle_markdown(
         f'- **Author:** {_md_inline(ctx.author_label.strip() or "Author")}',
         f'- **Generated (UTC):** {_md_inline(generated_at)}',
         f'- **Integrity status:** {_md_inline(_verification_label(verification))}',
-        f'- **Bundle schema / format version:** `v{BUNDLE_FORMAT_VERSION}` (chain `v{SCHEMA_VERSION}`)',
+        f'- **Packet format version:** `v{BUNDLE_FORMAT_VERSION}` (record `v{SCHEMA_VERSION}`)',
     ])
     if resolved_scope != GLOBAL_EXPORT_SCOPE or matching_redactions:
         lines.append(f'- **Export scope:** {_md_inline(_export_scope_label(resolved_scope))}')
@@ -992,7 +993,7 @@ def _render_bundle_markdown(
     if latest_pre_sub is not None:
         ps_eid = str(latest_pre_sub['entry_id'])
         if withhold_content or ps_eid in redacted_entry_ids:
-            lines.append(f'- **Pre-submission quotation check:** {REDACTED_BUNDLE_NOTICE}')
+            lines.append(f'- **Ready-to-submit quotation check:** {REDACTED_BUNDLE_NOTICE}')
         else:
             ps_det = latest_pre_sub['details']
             draft_fn = _apply_entry_field_text(
@@ -1003,12 +1004,12 @@ def _render_bundle_markdown(
             )
             ready_text = 'Ready (soft gate)' if ps_det.get('ready') else f'{ps_det.get("blocking_count", 0)} unacknowledged blocking item(s)'
             lines.append(
-                f'- **Pre-submission quotation check ({_md_inline(draft_fn)}):** '
+                f'- **Ready-to-submit quotation check ({_md_inline(draft_fn)}):** '
                 f'{ps_det.get("quotation_count", 0)} quotation(s) checked, '
                 f'{ps_det.get("quotation_open_discrepancies", 0)} open discrepancy/ies, status: {_md_inline(ready_text)}'
             )
     else:
-        lines.append('- **Pre-submission quotation check:** No recorded pre-submission check entry.')
+        lines.append('- **Ready-to-submit quotation check:** No recorded ready-to-submit check entry.')
     lines.extend([
         f'- **Proofreading passes:** {proof_totals["passes"]} pass(es), {proof_totals["proposed_edits"]} proposed edit(s) '
         f'(adopted: {proof_totals["adopted"]}, rejected: {proof_totals["rejected"]}, '
@@ -1055,10 +1056,10 @@ def _render_bundle_markdown(
         fp = latest_seal.get('post_seal_fingerprint')
         if isinstance(fp, dict):
             if fp.get('redacted'):
-                lines.append(f'- **Post-seal Record fingerprint:** {REDACTED_BUNDLE_NOTICE}')
+                lines.append(f'- **Post-seal Record stamp (work record reference):** {REDACTED_BUNDLE_NOTICE}')
             else:
                 lines.append(
-                    f'- **Post-seal Record fingerprint (for LMS submission comment):** {_md_code_span(str(fp.get("fingerprint") or ""))}'
+                    f'- **Post-seal Record stamp (work record reference):** {_md_code_span(str(fp.get("fingerprint") or ""))}'
                 )
         lines.extend(['', '**Finalized disclosure statement:**', '', _md_escaped_blockquote(str(latest_seal.get('disclosure_text') or ''))])
 
@@ -1100,17 +1101,17 @@ def _render_bundle_markdown(
             fp = seal.get('post_seal_fingerprint')
             if isinstance(fp, dict):
                 if fp.get('redacted'):
-                    lines.append(f'- **Post-seal Record fingerprint:** {REDACTED_BUNDLE_NOTICE}')
+                    lines.append(f'- **Post-seal Record stamp:** {REDACTED_BUNDLE_NOTICE}')
                 else:
-                    lines.append(f'- **Post-seal Record fingerprint:** {_md_code_span(str(fp.get("fingerprint") or ""))}')
+                    lines.append(f'- **Post-seal Record stamp (work record reference):** {_md_code_span(str(fp.get("fingerprint") or ""))}')
                     if fp.get('spoken_summary'):
                         lines.append(f'- **Spoken verification summary:** {_md_inline(str(fp["spoken_summary"]))}')
             lines.append('')
     lines.append('')
 
-    # 2.2 Pre-submission check & quotation reports
+    # 2.2 Ready-to-submit check & quotation reports
     lines.extend([
-        '### 2.2 Pre-Submission Check & Quotation Report Details',
+        '### 2.2 Ready-to-Submit Check & Quotation Report Details',
         '',
     ])
     pre_sub_entries = [e for e in entries if e.entry_type == 'pre_submission_check']
@@ -1119,11 +1120,11 @@ def _render_bundle_markdown(
         if e.entry_type in ('quotation_verified', 'citation_verified', 'quotation_check_acknowledged', 'pre_submission_acknowledged')
     ]
     if not pre_sub_entries and not quotation_entries:
-        lines.append('No pre-submission check or quotation verification records present.')
+        lines.append('No ready-to-submit check or quotation verification records present.')
     else:
         for e in pre_sub_entries:
             if withhold_content or e.entry_id in redacted_entry_ids:
-                lines.append(f'- Pre-submission check #{e.seq} ({_md_code_span(e.entry_id)}): {REDACTED_BUNDLE_NOTICE}')
+                lines.append(f'- Ready-to-submit check #{e.seq} ({_md_code_span(e.entry_id)}): {REDACTED_BUNDLE_NOTICE}')
                 continue
             det = e.details
             draft_fn = _apply_entry_field_text(
@@ -1266,9 +1267,9 @@ def _render_bundle_markdown(
             lines.append(f'- **[Pending confirmation] {_md_inline(cat_text)}** ({_md_inline(date_text)}): {_md_inline(body_text)}')
     lines.append('')
 
-    # 2.5 Evidence attachments (bundled + inline)
+    # 2.5 Evidence attachments (included + inline)
     lines.extend([
-        '### 2.5 Evidence Attachments (Inline & Bundled Files)',
+        '### 2.5 Evidence Attachments (Inline & Included Files)',
         '',
     ])
     att_by_id = {att.attachment_id: att for att in linked_attachments}
@@ -1421,13 +1422,13 @@ def _render_bundle_markdown(
 
     # 2.8 Verification & Manifest summary
     lines.extend([
-        '### 2.8 Chain, Redaction & Bundle Verification Summary',
+        '### 2.8 Integrity, Redaction & Record Packet Verification Summary',
         '',
         f'- **Verification status:** {_md_inline(_verification_label(verification))}',
         f'- **Entry count:** {verification.entry_count}',
         f'- **Head sequence:** #{verification.head_seq}',
         f'- **Head hash:** {_md_code_span(verification.head_hash)}',
-        f'- **Bundled non-manifest files:** {len(planned_file_digests)} (listed with SHA-256 in `manifest.json`)',
+        f'- **Included non-manifest files:** {len(planned_file_digests)} (listed with SHA-256 in `manifest.json`)',
         '',
     ])
     if planned_file_digests:
@@ -1484,7 +1485,7 @@ def _render_bundle_html(
         ('Generated (UTC)', _html_time(generated_at)),
         ('Integrity status', _verification_label(verification)),
         ('Recorded entries', str(verification.entry_count)),
-        ('Bundle format', _html_code(f'v{BUNDLE_FORMAT_VERSION}')),
+        ('Packet format', _html_code(f'v{BUNDLE_FORMAT_VERSION}')),
     ])
     if resolved_scope != GLOBAL_EXPORT_SCOPE or matching_redactions:
         header_pairs.append(('Export scope', _export_scope_label(resolved_scope)))
@@ -1632,7 +1633,7 @@ def _render_bundle_html(
     # 1.2 Compact AI tallies
     breakdown = tallies.get('agent_cli_breakdown') or {}
     proof_totals = _format_proofread_totals(passes)
-    pre_sub_summary = 'No recorded pre-submission check.'
+    pre_sub_summary = 'No recorded ready-to-submit check.'
     if latest_pre_sub is not None:
         ps_eid = str(latest_pre_sub['entry_id'])
         if withhold_content or ps_eid in redacted_entry_ids:
@@ -1660,7 +1661,7 @@ def _render_bundle_html(
             f'selection: {breakdown.get("selection", 0)}, citation: {breakdown.get("citation", 0)}, '
             f'action: {breakdown.get("action", 0)})',
         ),
-        ('Pre-submission quotation check', pre_sub_summary),
+        ('Ready-to-submit quotation check', pre_sub_summary),
         (
             'Proofreading edits (proposed vs. adopted)',
             f'{proof_totals["passes"]} pass(es), {proof_totals["proposed_edits"]} proposed '
@@ -1726,11 +1727,11 @@ def _render_bundle_html(
         fp = latest_seal.get('post_seal_fingerprint')
         if isinstance(fp, dict):
             if fp.get('redacted'):
-                fp_html = f'<div class="withheld-box">Post-seal Record fingerprint: {_esc(REDACTED_BUNDLE_NOTICE)}</div>'
+                fp_html = f'<div class="withheld-box">Post-seal Record stamp: {_esc(REDACTED_BUNDLE_NOTICE)}</div>'
             else:
                 fp_html = (
                     '<div class="fingerprint-box">'
-                    '<p><strong>Post-seal Record fingerprint (for LMS submission comment):</strong></p>'
+                    '<p><strong>Post-seal Record stamp (work record reference):</strong></p>'
                     f'<p>{_html_code(str(fp.get("fingerprint") or "")).html}</p>'
                     '</div>'
                 )
@@ -1776,9 +1777,9 @@ def _render_bundle_html(
             fp = seal.get('post_seal_fingerprint')
             if isinstance(fp, dict):
                 if fp.get('redacted'):
-                    spairs.append(('Post-seal Record fingerprint', REDACTED_BUNDLE_NOTICE))
+                    spairs.append(('Post-seal Record stamp', REDACTED_BUNDLE_NOTICE))
                 else:
-                    spairs.append(('Post-seal Record fingerprint', _html_code(str(fp.get('fingerprint') or ''))))
+                    spairs.append(('Post-seal Record stamp (work record reference)', _html_code(str(fp.get('fingerprint') or ''))))
                     if fp.get('spoken_summary'):
                         spairs.append(('Spoken verification summary', str(fp['spoken_summary'])))
             seal_cards.append(
@@ -1786,20 +1787,20 @@ def _render_bundle_html(
             )
         part2_seals_html = f'<ol class="entry-list">{"".join(seal_cards)}</ol>'
 
-    # Part 2.2 Pre-submission checks & quotations
+    # Part 2.2 Ready-to-submit checks & quotations
     pre_sub_entries = [e for e in entries if e.entry_type == 'pre_submission_check']
     quotation_entries = [
         e for e in entries
         if e.entry_type in ('quotation_verified', 'citation_verified', 'quotation_check_acknowledged', 'pre_submission_acknowledged')
     ]
     if not pre_sub_entries and not quotation_entries:
-        part2_presub_html = '<p class="muted">No pre-submission check or quotation verification records present.</p>'
+        part2_presub_html = '<p class="muted">No ready-to-submit check or quotation verification records present.</p>'
     else:
         ps_items: list[str] = []
         for e in pre_sub_entries:
             if withhold_content or e.entry_id in redacted_entry_ids:
                 ps_items.append(
-                    f'<li><div class="withheld-box">Pre-submission check #{e.seq} ({_html_code(e.entry_id).html}): {_esc(REDACTED_BUNDLE_NOTICE)}</div></li>'
+                    f'<li><div class="withheld-box">Ready-to-submit check #{e.seq} ({_html_code(e.entry_id).html}): {_esc(REDACTED_BUNDLE_NOTICE)}</div></li>'
                 )
             else:
                 det = e.details
@@ -1810,7 +1811,7 @@ def _render_bundle_html(
                     entry_redactions,
                 )
                 ps_items.append(
-                    f'<li><article class="entry-card"><h4>Pre-submission check #{e.seq}</h4>'
+                    f'<li><article class="entry-card"><h4>Ready-to-submit check #{e.seq}</h4>'
                     + _html_dl([
                         ('Checked draft', draft_fn),
                         ('Draft SHA-256', _html_code(str(det.get('draft_sha256') or ''))),
@@ -2042,7 +2043,7 @@ def _render_bundle_html(
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
-<title>Submission Process &amp; Evidence Bundle: {_esc(title)}</title>
+<title>Record Packet: {_esc(title)}</title>
 <style>
 {_HTML_STYLES}
 {_BUNDLE_EXTRA_CSS}
@@ -2051,13 +2052,13 @@ def _render_bundle_html(
 <body>
 <a class="skip-link" href="#main-content">Skip to main content</a>
 <header>
-<h1>Submission Process &amp; Evidence Bundle: {_esc(title)}</h1>
+<h1>Record Packet: {_esc(title)}</h1>
 {_html_dl(header_pairs)}
 {alert_html}
 {redaction_notice_html}
 {policy_html}
 </header>
-<nav class="bundle-toc" aria-label="Bundle sections">
+<nav class="bundle-toc" aria-label="Record packet sections">
 <ul>
 <li><a href="#part-1-summary">1. Hybrid Process Summary</a></li>
 <li><a href="#part-2-appendix">2. Full Evidence Appendix</a></li>
@@ -2095,7 +2096,7 @@ def _render_bundle_html(
 {part2_seals_html}
 </section>
 <section id="appendix-presub" aria-labelledby="appendix-presub-heading">
-<h3 id="appendix-presub-heading">2.2 Pre-Submission Check &amp; Quotation Report Details</h3>
+<h3 id="appendix-presub-heading">2.2 Ready-to-Submit Check &amp; Quotation Report Details</h3>
 {part2_presub_html}
 </section>
 <section id="appendix-proofreading" aria-labelledby="appendix-proofreading-heading">
@@ -2107,7 +2108,7 @@ def _render_bundle_html(
 {part2_notes_html}
 </section>
 <section id="appendix-attachments" aria-labelledby="appendix-attachments-heading">
-<h3 id="appendix-attachments-heading">2.5 Evidence Attachments (Inline &amp; Bundled Files)</h3>
+<h3 id="appendix-attachments-heading">2.5 Evidence Attachments (Inline &amp; Included Files)</h3>
 {part2_atts_html}
 </section>
 <section id="appendix-conversations" aria-labelledby="appendix-conversations-heading">
@@ -2119,7 +2120,7 @@ def _render_bundle_html(
 {part2_timeline_html}
 </section>
 <section id="appendix-verification" aria-labelledby="appendix-verification-heading">
-<h3 id="appendix-verification-heading">2.8 Chain, Redaction &amp; Bundle Verification Summary</h3>
+<h3 id="appendix-verification-heading">2.8 Integrity, Redaction &amp; Record Packet Verification Summary</h3>
 {_html_dl(verify_pairs)}
 {manifest_table_html}
 {issues_html}
@@ -2488,6 +2489,10 @@ def _attach_issue_causes(issues: Sequence[Mapping[str, Any]]) -> list[dict[str, 
     return out
 
 
+def _display_cause(cause: str) -> str:
+    return 'not in this Record packet' if cause == 'not in this bundle' else cause
+
+
 def build_bundle_failure_result(
     code: str,
     cause: str,
@@ -2497,6 +2502,7 @@ def build_bundle_failure_result(
 ) -> dict[str, Any]:
     """Build a structured 7-section FAIL verification result for missing or unreadable bundles."""
     issues = [{'code': code, 'cause': cause, 'message': message}]
+    cause_label = _display_cause(cause)
     not_checked = (
         [dict(item) for item in not_checked_items]
         if not_checked_items is not None
@@ -2511,7 +2517,7 @@ def build_bundle_failure_result(
     report = {
         'overall': {
             'verdict': 'FAIL',
-            'headline': f'FAIL — Verification failed ({cause}): {message}',
+            'headline': f'FAIL — Verification failed ({cause_label}): {message}',
             'causes': [cause],
             'has_redactions': False,
             'files_checked': False,
@@ -2523,7 +2529,7 @@ def build_bundle_failure_result(
             'redacted_entry_count': 0,
             'head_seq': 0,
             'head_hash': GENESIS_HASH,
-            'summary': f'FAIL ({cause}) — {message}',
+            'summary': f'FAIL ({cause_label}) — {message}',
             'issues': list(issues),
         },
         'seals': [],
@@ -2536,7 +2542,7 @@ def build_bundle_failure_result(
             'crossed_redacted_gaps': None,
             'crossed_redacted_count': None,
             'cause': None,
-            'summary': 'No Record fingerprint was provided.',
+            'summary': 'No Record stamp was provided.',
         },
         'not_checked': not_checked,
         'cannot_prove': FIXED_BUNDLE_LIMITATIONS_STATEMENT,
@@ -2580,12 +2586,12 @@ def format_bundle_verification_text(result: Mapping[str, Any]) -> str:
         verdict = 'PASS' if result.get('valid') else 'FAIL'
         lines = [
             f'1. Overall result: {verdict}',
-            '2. Chain: ' + ('Verified intact' if result.get('valid') else 'Verification failed'),
+            '2. Record integrity: ' + ('Verified intact' if result.get('valid') else 'Verification failed'),
             '3. Seal and submitted file: Not available',
             '4. Each attachment: Not available',
-            '5. Optional pasted Record fingerprint: Not checked',
+            '5. Optional pasted Record stamp: Not checked',
             '6. What could not be checked: None',
-            f'7. What this bundle cannot prove: {FIXED_BUNDLE_LIMITATIONS_STATEMENT}',
+            f'7. What this Record packet cannot prove: {FIXED_BUNDLE_LIMITATIONS_STATEMENT}',
         ]
         return '\n'.join(lines)
 
@@ -2606,37 +2612,37 @@ def format_bundle_verification_text(result: Mapping[str, Any]) -> str:
         lines.append('   Reported issues:')
         for iss in raw_issues:
             if isinstance(iss, Mapping):
-                cause = str(iss.get('cause') or 'altered')
+                cause = _display_cause(str(iss.get('cause') or 'altered'))
                 msg = str(iss.get('message') or '')
                 lines.append(f'   - [{cause}] {msg}')
     lines.extend([
-        '2. Chain',
+        '2. Record integrity',
         f'   {chain.get("summary", "")}',
         '3. Seal and submitted file',
     ])
     if not seals:
-        lines.append('   No Submission seal is recorded in this bundle (not in this bundle).')
+        lines.append('   No Submission seal is recorded in this Record packet.')
     else:
         for seal in seals:
             lines.append(f'   - {seal.get("summary", "")}')
     lines.append('4. Each attachment')
     if not attachments:
-        lines.append('   No linked Evidence attachments are listed in this bundle.')
+        lines.append('   No linked Evidence attachments are listed in this Record packet.')
     else:
         for att in attachments:
             lines.append(f'   - {att.get("summary", "")}')
     lines.extend([
-        '5. Optional pasted Record fingerprint',
+        '5. Optional pasted Record stamp',
         f'   {fp.get("summary", "")}',
         '6. What could not be checked',
     ])
     if not not_checked:
-        lines.append('   Nothing was withheld or missing inside this bundle.')
+        lines.append('   Nothing was withheld or missing inside this Record packet.')
     else:
         for item in not_checked:
             lines.append(f'   - {item.get("reason", "")}')
     lines.extend([
-        '7. What this bundle cannot prove',
+        '7. What this Record packet cannot prove',
         f'   {cannot_prove}',
     ])
     return '\n'.join(lines)
@@ -2856,7 +2862,7 @@ def verify_bundle_manifest(
         if recomputed != content_hash:
             issues.append({
                 'code': 'entry_hash_mismatch',
-                'message': f'Entry #{idx} content_hash failed SHA-256 recomputation.',
+                'message': f'Entry #{idx} failed integrity verification (altered).',
                 'seq': idx,
                 'entry_id': parsed_entry.entry_id,
             })
@@ -2943,7 +2949,7 @@ def verify_bundle_manifest(
             raw_bytes = file_reader(rel)
             if raw_bytes is None:
                 file_statuses[rel] = 'missing'
-                issues.append({'code': 'missing_bundled_file', 'message': f'Bundled file missing: {rel!r}.'})
+                issues.append({'code': 'missing_bundled_file', 'message': f'Included file missing: {rel!r}.'})
                 continue
             if len(raw_bytes) != bsize:
                 file_statuses[rel] = 'altered'
@@ -2952,7 +2958,7 @@ def verify_bundle_manifest(
             actual_sha = hashlib.sha256(raw_bytes).hexdigest()
             if actual_sha != expected_sha:
                 file_statuses[rel] = 'altered'
-                issues.append({'code': 'bundled_file_hash_mismatch', 'message': f'SHA-256 mismatch for {rel!r}.'})
+                issues.append({'code': 'bundled_file_hash_mismatch', 'message': f'Integrity mismatch for {rel!r} (altered).'})
                 continue
             if rel == BUNDLE_HTML_FILENAME:
                 html_str = raw_bytes.decode('utf-8', errors='replace')
@@ -3355,7 +3361,7 @@ def verify_bundle_manifest(
                     'utc_time': parsed_fp.utc_time,
                     'spoken_summary': parsed_fp.spoken_summary,
                     'entries_added_since': None,
-                    'message': 'Record fingerprint belongs to a different work record (not in this bundle).',
+                    'message': 'Record stamp belongs to a different work record (not in this Record packet).',
                 }
                 issues.append({'code': 'record_tag_mismatch', 'cause': 'not in this bundle', 'message': fp_result['message']})
             elif chain_failed or source_tampered:
@@ -3369,7 +3375,7 @@ def verify_bundle_manifest(
                     'utc_time': parsed_fp.utc_time,
                     'spoken_summary': parsed_fp.spoken_summary,
                     'entries_added_since': None,
-                    'message': 'Bundle hash chain failed verification, so append-only continuity since this Record fingerprint cannot be verified (altered).',
+                    'message': 'Record integrity verification failed, so continuity since this Record stamp cannot be verified (altered).',
                 }
                 issues.append({'code': 'fingerprint_chain_tampered', 'cause': 'altered', 'message': fp_result['message']})
             elif recorded_hash is None:
@@ -3383,7 +3389,7 @@ def verify_bundle_manifest(
                     'utc_time': parsed_fp.utc_time,
                     'spoken_summary': parsed_fp.spoken_summary,
                     'entries_added_since': None,
-                    'message': f'Fingerprinted sequence #{parsed_fp.head_seq} is missing from this bundle (truncated or rebuilt).',
+                    'message': f'Stamped sequence #{parsed_fp.head_seq} is missing from this Record packet (truncated or rebuilt).',
                 }
                 issues.append({'code': 'fingerprint_seq_missing', 'cause': 'missing', 'message': fp_result['message']})
             elif recorded_hash != parsed_fp.head_hash:
@@ -3397,7 +3403,7 @@ def verify_bundle_manifest(
                     'utc_time': parsed_fp.utc_time,
                     'spoken_summary': parsed_fp.spoken_summary,
                     'entries_added_since': None,
-                    'message': f'Fingerprint hash mismatch at sequence #{parsed_fp.head_seq}: the record was rebuilt or altered.',
+                    'message': f'Record stamp mismatch at sequence #{parsed_fp.head_seq}: the record was rebuilt or altered.',
                 }
                 issues.append({'code': 'fingerprint_hash_mismatch', 'cause': 'rebuilt', 'message': fp_result['message']})
             else:
@@ -3410,7 +3416,7 @@ def verify_bundle_manifest(
                 if crossed_redacted:
                     gap_entry_word = 'entry' if crossed_redacted_count == 1 else 'entries'
                     fp_msg = (
-                        f'Hash links and recorded digest match sequence #{parsed_fp.head_seq} ({parsed_fp.utc_time}) '
+                        f'Integrity links match sequence #{parsed_fp.head_seq} ({parsed_fp.utc_time}) '
                         f'across {crossed_redacted_count} redacted {gap_entry_word} whose payloads were withheld; '
                         f'{added_since} {unit} added since then.'
                     )
@@ -3448,7 +3454,7 @@ def verify_bundle_manifest(
         issues.append({
             'code': 'source_record_tampered',
             'cause': 'altered',
-            'message': 'Source work record failed integrity verification at export; bundle content was withheld.',
+            'message': 'Source work record failed integrity verification at export; Record packet content was withheld.',
         })
     issues = _attach_issue_causes(issues)
 
@@ -3470,19 +3476,19 @@ def verify_bundle_manifest(
     chain_valid = len(chain_issues) == 0
     if chain_valid:
         if expected_count == 0:
-            chain_summary = 'PASS — Chain verified intact (0 entries).'
+            chain_summary = 'PASS — Record verified intact (0 entries).'
         elif redacted_chain_items:
             u_count = verified_unredacted_count
             chain_summary = (
                 f'PASS (with redacted gaps) — Verified {u_count} unredacted '
-                f'{"entry" if u_count == 1 else "entries"} and hash links across '
+                f'{"entry" if u_count == 1 else "entries"} and integrity links across '
                 f'{len(redacted_chain_items)} redacted {"entry" if len(redacted_chain_items) == 1 else "entries"} '
                 f'(total {expected_count}, head #{expected_count}).'
             )
         else:
-            chain_summary = f'PASS — Verified all {expected_count} {"entry" if expected_count == 1 else "entries"} from genesis to head #{expected_count}.'
+            chain_summary = f'PASS — Verified all {expected_count} {"entry" if expected_count == 1 else "entries"} from entry #1 to #{expected_count}.'
     else:
-        chain_causes = ', '.join(sorted({str(i.get('cause') or 'altered') for i in chain_issues}))
+        chain_causes = ', '.join(sorted({_display_cause(str(i.get('cause') or 'altered')) for i in chain_issues}))
         chain_summary = f'FAIL ({chain_causes}) — {chain_issues[0]["message"]}'
 
     unredacted_seal_by_id = {e.entry_id: e for e in unredacted_seals}
@@ -3508,11 +3514,11 @@ def verify_bundle_manifest(
             if seal_issues_for_item:
                 item_cause = str(seal_issues_for_item[0].get('cause') or 'altered')
                 item_status = 'fail'
-                item_msg = f'FAIL ({item_cause}) — {seal_issues_for_item[0]["message"]}'
+                item_msg = f'FAIL ({_display_cause(item_cause)}) — {seal_issues_for_item[0]["message"]}'
             else:
                 item_cause = 'not in this bundle'
                 item_status = 'withheld'
-                item_msg = f'WITHHELD (not in this bundle) — Submission seal {sub_id or seid} (#{seal_seq}): {REDACTED_BUNDLE_NOTICE}.'
+                item_msg = f'WITHHELD — Submission seal {sub_id or seid} (#{seal_seq}): present in the record; content withheld in this Record packet; not checkable here.'
             seal_reports.append({
                 'submission_id': sub_id,
                 'seal_seq': seal_seq,
@@ -3543,7 +3549,7 @@ def verify_bundle_manifest(
         elif seal_issues_for_item:
             item_cause = str(seal_issues_for_item[0].get('cause') or 'altered')
             item_status = 'fail'
-            item_msg = f'FAIL ({item_cause}) — {seal_issues_for_item[0]["message"]}'
+            item_msg = f'FAIL ({_display_cause(item_cause)}) — {seal_issues_for_item[0]["message"]}'
         elif not has_file:
             item_cause = None
             item_status = 'pass'
@@ -3553,14 +3559,14 @@ def verify_bundle_manifest(
             item_status = 'pass'
             item_msg = (
                 f'PASS — Submission seal {sub_id} (#{seal_seq}): submitted file '
-                f'{m_seal.get("raw_filename")} ({m_seal.get("byte_size")} bytes, SHA-256 {m_seal.get("file_sha256")}) verified.'
+                f'{m_seal.get("raw_filename")} ({m_seal.get("byte_size")} bytes) verified.'
             )
         else:
             item_cause = None
             item_status = 'pass'
             item_msg = (
                 f'PASS (metadata only) — Submission seal {sub_id} (#{seal_seq}): '
-                f'{m_seal.get("raw_filename")} SHA-256 {m_seal.get("file_sha256")}.'
+                f'{m_seal.get("raw_filename")}.'
             )
         seal_reports.append({
             'submission_id': sub_id,
@@ -3603,11 +3609,11 @@ def verify_bundle_manifest(
             if att_related_issues:
                 att_cause = str(att_related_issues[0].get('cause') or 'altered')
                 att_status = 'fail'
-                att_msg = f'FAIL ({att_cause}) — {att_related_issues[0]["message"]}'
+                att_msg = f'FAIL ({_display_cause(att_cause)}) — {att_related_issues[0]["message"]}'
             else:
                 att_cause = 'not in this bundle'
                 att_status = 'withheld'
-                att_msg = f'WITHHELD (not in this bundle) — Attachment {aid} (SHA-256 {att.get("content_sha256")}): {REDACTED_BUNDLE_NOTICE}.'
+                att_msg = f'WITHHELD — Attachment {aid}: present in the record; content withheld in this Record packet; not checkable here.'
             att_reports.append({
                 'attachment_id': aid,
                 'kind': att.get('kind'),
@@ -3630,15 +3636,15 @@ def verify_bundle_manifest(
         elif att_related_issues:
             att_cause = str(att_related_issues[0].get('cause') or 'altered')
             att_status = 'fail'
-            att_msg = f'FAIL ({att_cause}) — {att_related_issues[0]["message"]}'
+            att_msg = f'FAIL ({_display_cause(att_cause)}) — {att_related_issues[0]["message"]}'
         elif file_state == 'verified':
             att_cause = None
             att_status = 'pass'
-            att_msg = f'PASS — Attachment {aid} ({att.get("raw_filename")}, {att.get("byte_size")} bytes, SHA-256 {att.get("content_sha256")}) verified.'
+            att_msg = f'PASS — Attachment {aid} ({att.get("raw_filename")}, {att.get("byte_size")} bytes) verified.'
         else:
             att_cause = None
             att_status = 'pass'
-            att_msg = f'PASS (metadata only) — Attachment {aid} ({att.get("raw_filename")}, SHA-256 {att.get("content_sha256")}).'
+            att_msg = f'PASS (metadata only) — Attachment {aid} ({att.get("raw_filename")}).'
         att_reports.append({
             'attachment_id': aid,
             'kind': att.get('kind'),
@@ -3660,7 +3666,7 @@ def verify_bundle_manifest(
             'append_only': None,
             'entries_added_since': None,
             'cause': None,
-            'summary': 'No Record fingerprint was provided. Paste an RRFP1 fingerprint to verify append-only continuity.',
+            'summary': 'No Record stamp was provided. Paste a work record reference (Record stamp) to verify continuity.',
         }
     elif fp_result['valid']:
         crossed_count = int(fp_result.get('crossed_redacted_count') or 0)
@@ -3689,7 +3695,7 @@ def verify_bundle_manifest(
             'append_only': False,
             'entries_added_since': None,
             'cause': fp_cause,
-            'summary': f'FAIL ({fp_cause}) — {fp_result["message"]}',
+            'summary': f'FAIL ({_display_cause(fp_cause)}) — {fp_result["message"]}',
         }
 
     not_checked: list[dict[str, Any]] = []
@@ -3701,7 +3707,7 @@ def verify_bundle_manifest(
                 'entry_id': gap.get('entry_id'),
                 'content_hash': gap.get('content_hash'),
                 'cause': 'not in this bundle',
-                'reason': f'Entry #{gap.get("seq")} ({gap.get("entry_id")}) — {REDACTED_BUNDLE_NOTICE} (SHA-256 {gap.get("content_hash")}).',
+                'reason': f'Entry #{gap.get("seq")} ({gap.get("entry_id")}) — present in the record; content withheld in this Record packet; not checkable here.',
             })
         elif gap.get('kind') == 'attachment':
             not_checked.append({
@@ -3709,7 +3715,7 @@ def verify_bundle_manifest(
                 'attachment_id': gap.get('attachment_id'),
                 'content_sha256': gap.get('content_sha256'),
                 'cause': 'not in this bundle',
-                'reason': f'Attachment {gap.get("attachment_id")} — {REDACTED_BUNDLE_NOTICE} (SHA-256 {gap.get("content_sha256")}).',
+                'reason': f'Attachment {gap.get("attachment_id")} — present in the record; content withheld in this Record packet; not checkable here.',
             })
     for rel, state in sorted(file_statuses.items()):
         if state == 'missing':
@@ -3717,20 +3723,20 @@ def verify_bundle_manifest(
                 'kind': 'missing_file',
                 'path': rel,
                 'cause': 'missing',
-                'reason': f'Bundled file {rel} is missing from this bundle and could not be hashed.',
+                'reason': f'Included file {rel} is missing from this Record packet and could not be checked.',
             })
         elif state == 'unchecked':
             not_checked.append({
                 'kind': 'unchecked_file',
                 'path': rel,
                 'cause': 'not in this bundle',
-                'reason': f'Bundled file {rel} bytes were not supplied to manifest-only verification.',
+                'reason': f'Included file {rel} bytes were not supplied to manifest-only verification.',
             })
     if fp_result is None:
         not_checked.append({
             'kind': 'no_external_fingerprint',
             'cause': 'not in this bundle',
-            'reason': 'No pasted Record fingerprint was supplied, so append-only continuity against an externally shared timestamp was not checked.',
+            'reason': 'No pasted Record stamp was supplied, so continuity against an externally shared timestamp was not checked.',
         })
 
     files_checked = file_reader is not None and all(state == 'verified' for state in file_statuses.values())
@@ -3739,25 +3745,25 @@ def verify_bundle_manifest(
         if not files_checked:
             if redacted_gaps:
                 headline = (
-                    f'PASS (manifest and chain only — bundled files not checked) — '
-                    f'Manifest and chain verified ({expected_count} {e_word}, '
+                    f'PASS (manifest and record only — included files not checked) — '
+                    f'Manifest and record verified ({expected_count} {e_word}, '
                     f'{len(redacted_gaps)} redacted {"item" if len(redacted_gaps) == 1 else "items"} '
-                    f'withheld and not checkable here; bundled file bytes were not supplied).'
+                    f'withheld and not checkable here; included file bytes were not supplied).'
                 )
             else:
                 headline = (
-                    f'PASS (manifest and chain only — bundled files not checked) — '
-                    f'Manifest and chain verified ({expected_count} {e_word}; bundled file bytes were not supplied).'
+                    f'PASS (manifest and record only — included files not checked) — '
+                    f'Manifest and record verified ({expected_count} {e_word}; included file bytes were not supplied).'
                 )
         elif redacted_gaps:
             headline = (
-                f'PASS — Bundle verified intact ({expected_count} {e_word}, '
+                f'PASS — Record packet verified intact ({expected_count} {e_word}, '
                 f'{len(redacted_gaps)} redacted {"item" if len(redacted_gaps) == 1 else "items"} withheld and not checkable here).'
             )
         else:
-            headline = f'PASS — Bundle verified intact ({expected_count} {e_word}).'
+            headline = f'PASS — Record packet verified intact ({expected_count} {e_word}).'
     else:
-        headline = f'FAIL — Verification failed ({", ".join(all_causes)}): {issues[0]["message"]}'
+        headline = f'FAIL — Verification failed ({", ".join(_display_cause(c) for c in all_causes)}): {issues[0]["message"]}'
 
     report = {
         'overall': {
@@ -3883,7 +3889,7 @@ def verify_bundle_directory(
     present_paths = _walk_bundle_files(root)
     raw_manifest = _read_regular_file_under(root, BUNDLE_MANIFEST_FILENAME)
     if raw_manifest is None:
-        return _build_missing_manifest_result('Bundle directory is missing manifest.json.')
+        return _build_missing_manifest_result('Record packet folder is missing manifest.json.')
     if len(raw_manifest) > MAX_MANIFEST_BYTES:
         raise ValueError(f'Bundle manifest exceeds maximum supported size of {MAX_MANIFEST_BYTES:,} bytes.')
     manifest_obj = parse_strict_json(raw_manifest.decode('utf-8'))
@@ -3931,7 +3937,7 @@ def _verify_open_zipfile(zf: zipfile.ZipFile, *, fingerprint: str | None = None)
         names.append(clean_name)
         info_by_name[clean_name] = info
     if BUNDLE_MANIFEST_FILENAME not in info_by_name:
-        return _build_missing_manifest_result('Bundle zip is missing manifest.json.')
+        return _build_missing_manifest_result('Record packet zip is missing manifest.json.')
     manifest_info = info_by_name[BUNDLE_MANIFEST_FILENAME]
     if manifest_info.file_size > MAX_MANIFEST_BYTES:
         raise ValueError(f'Bundle manifest exceeds maximum supported size of {MAX_MANIFEST_BYTES:,} bytes.')

@@ -4646,7 +4646,7 @@ class WorkRecordStore:
         record_dir = self._record_dir(cleaned)
         _assert_ordinary_dir(record_dir, 'Work-record directory')
         if _lstat_optional(record_dir) is None or not _has_record_files(record_dir):
-            raise ValueError('Record at least one work-record entry before producing a Record fingerprint.')
+            raise ValueError('Record at least one work-record entry before creating a Record stamp.')
 
         with self._write_lock(record_dir):
             verification, parsed = self._recover_pending_unlocked(cleaned, record_dir)
@@ -4654,14 +4654,14 @@ class WorkRecordStore:
                 first_msg = (
                     verification.issues[0].message
                     if verification.issues
-                    else 'Hash-chain verification failed.'
+                    else 'Work-record integrity verification failed.'
                 )
                 raise WorkRecordIntegrityError(
-                    f'Cannot produce a Record fingerprint on a tampered work record {cleaned!r}: {first_msg}',
+                    f'Cannot create a Record stamp on a tampered work record {cleaned!r}: {first_msg}',
                     verification=verification,
                 )
             if verification.head_seq < 1 or not parsed:
-                raise ValueError('Record at least one work-record entry before producing a Record fingerprint.')
+                raise ValueError('Record at least one work-record entry before creating a Record stamp.')
 
             head_seq = verification.head_seq
             head_hash = verification.head_hash
@@ -4689,12 +4689,12 @@ class WorkRecordStore:
                 details['note'] = cleaned_note
             if resolved_actor.kind == 'agent':
                 summary = (
-                    f'Generated Record fingerprint for sequence #{head_seq} ({utc_time}) '
+                    f'Generated Record stamp for sequence #{head_seq} ({utc_time}) '
                     'for author to share (not delivered by agent).'
                 )
                 category = 'ai_assistance'
             else:
-                summary = f'Produced Record fingerprint for sequence #{head_seq} ({utc_time}).'
+                summary = f'Created Record stamp for sequence #{head_seq} ({utc_time}).'
                 category = 'record_event'
 
             entry = self._append_entry_unlocked(
@@ -5528,7 +5528,7 @@ class WorkRecordStore:
                         seal_details['source_path'] = recorded_source_path
                     seal_details['archived_at'] = seal_ts
                     summary_text = (
-                        f'Sealed submission ({raw_filename}, SHA-256 {file_sha256[:12]}…) '
+                        f'Sealed submission ({raw_filename}) '
                         f'at record sequence #{pre_seal_seq}.'
                     )
                 else:
@@ -5581,7 +5581,7 @@ class WorkRecordStore:
                     prev_hash=seal_candidate.content_hash,
                     actor=resolved_actor,
                     entry_type='record_fingerprint_shared',
-                    summary=f'Produced post-seal Record fingerprint for sequence #{seal_candidate.seq} ({utc_time}).',
+                    summary=f'Created post-seal Record stamp for sequence #{seal_candidate.seq} ({utc_time}).',
                     category='record_event',
                     details=fp_details,
                     producer=cleaned_producer,

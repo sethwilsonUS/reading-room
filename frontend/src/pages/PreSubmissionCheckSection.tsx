@@ -210,7 +210,7 @@ function recomputeReportReadiness(
   const totalQuotations = number(prevCounts.total_quotations);
   const discWord = openQuotationDisc === 1 ? 'discrepancy' : 'discrepancies';
   const spokenParts: string[] = [
-    `Pre-submission check for ${draftName}: ${ready ? 'Ready' : 'Review recommended'} (soft gate; never blocks submission).`,
+    `Ready-to-submit check for ${draftName}: ${ready ? 'Ready' : 'Review recommended'} (soft gate; never blocks submission).`,
     `Quotations: ${totalQuotations} checked, ${openQuotationDisc} open ${discWord}.`,
   ];
   if (nextPasses.length > 0) {
@@ -700,7 +700,7 @@ export function PreSubmissionCheckSection({
       setDraftBase64(encodeBase64(bytes));
       setDraftFilename(file.name);
       setDraftFormat(isDocx ? 'docx' : isMd ? 'md' : 'txt');
-      const statusMsg = `Loaded ${file.name} (${file.size.toLocaleString()} bytes) for pre-submission check.`;
+      const statusMsg = `Loaded ${file.name} (${file.size.toLocaleString()} bytes) for ready-to-submit check.`;
       setLocalStatus(statusMsg);
       announceStatus(statusMsg);
     } catch {
@@ -1206,7 +1206,7 @@ export function PreSubmissionCheckSection({
       aria-labelledby="pre-submission-check-heading"
     >
       <h2 id="pre-submission-check-heading" ref={sectionHeadingRef} tabIndex={-1}>
-        Pre-submission check
+        Ready-to-submit check
       </h2>
       <p>
         Review your final exported <code>.docx</code>, <code>.md</code>, or <code>.txt</code> draft
@@ -1241,7 +1241,7 @@ export function PreSubmissionCheckSection({
 
       {archived ? (
         <p className="hint">
-          This project is archived. Restore it before running a new pre-submission check.
+          This project is archived. Restore it before running a new ready-to-submit check.
         </p>
       ) : (
         <form className="editor-form pre-submission-form" onSubmit={handleRunSubmit}>
@@ -1287,7 +1287,7 @@ export function PreSubmissionCheckSection({
                 ? 'Reading file…'
                 : effectiveBusy
                   ? 'Checking draft…'
-                  : 'Run pre-submission check'}
+                  : 'Run ready-to-submit check'}
             </button>
             {lastSubmittedFields ? (
               <button
@@ -1311,7 +1311,7 @@ export function PreSubmissionCheckSection({
             className={`pre-submission-gate-banner ${isReportStale ? 'pre-submission-gate-banner--review' : ready ? 'pre-submission-gate-banner--ready' : 'pre-submission-gate-banner--review'}`}
           >
             <h3 ref={reportHeadingRef} id="pre-submission-report-heading" tabIndex={-1}>
-              Pre-submission report: {text(object(reportObj.draft).filename, 'Draft')}
+              Ready-to-submit report: {text(object(reportObj.draft).filename, 'Draft')}
             </h3>
             <p className="pre-submission-gate-status">
               <span className="status-badge">
@@ -1449,7 +1449,7 @@ export function PreSubmissionCheckSection({
             {isReportStale ? (
               <p className="notice review-error">
                 Disclosure draft may be outdated because the work record changed — re-run the
-                pre-submission check before copying.
+                ready-to-submit check before copying.
               </p>
             ) : null}
             {courseAiLevel ? (

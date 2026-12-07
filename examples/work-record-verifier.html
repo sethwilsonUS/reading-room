@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'none'; font-src 'none'; connect-src 'none'; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'">
-<title>Verify a Work-Record Submission Bundle</title>
+<title>Verify a Record Packet</title>
 <style>
 :root {
   --bg: #fbfaf7;
@@ -77,6 +77,7 @@ a { color: var(--accent); text-underline-offset: 0.18em; }
 a:focus-visible,
 button:focus-visible,
 input:focus-visible,
+summary:focus-visible,
 main:focus-visible,
 h2:focus-visible,
 .dropzone:focus-visible {
@@ -236,6 +237,24 @@ code {
   white-space: pre-wrap;
   word-break: break-all;
 }
+.technical-details {
+  margin-top: 0.75rem;
+  padding: 0.45rem 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--ink);
+}
+.technical-details summary {
+  cursor: pointer;
+  font-weight: 600;
+  min-height: 2.25rem;
+  padding: 0.3rem 0;
+  color: var(--ink);
+}
+.technical-details[open] summary {
+  margin-bottom: 0.35rem;
+}
 footer {
   border-top: 2px solid var(--line);
   color: var(--muted);
@@ -255,6 +274,7 @@ footer {
   .result-card,
   .verdict-badge,
   .dropzone,
+  .technical-details,
   button,
   input {
     border: 1px solid CanvasText;
@@ -262,60 +282,62 @@ footer {
 }
 @media print {
   .controls-section, .skip-link { display: none; }
-  .result-card { break-inside: avoid; }
+  .result-card, .technical-details { break-inside: avoid; }
+  .technical-details { background: #ffffff; color: #000000; border: 1px solid #000000; }
+  .technical-details summary { color: #000000; }
 }
 </style>
 </head>
 <body>
 <a class="skip-link" href="#main-content">Skip to main content</a>
 <header>
-  <h1>Verify a Work-Record Submission Bundle</h1>
-  <p class="muted">Offline local verifier. Choose an unzipped submission bundle folder to check its hash chain, Submission seal, submitted file, and Evidence attachments in your browser. Nothing is uploaded or sent over a network.</p>
+  <h1>Verify a Record Packet</h1>
+  <p class="muted">Offline local verifier. Choose an unzipped Record packet folder to check its record integrity, Submission seal, submitted file, and Evidence attachments in your browser. Nothing is uploaded or sent over a network.</p>
 </header>
 <main id="main-content" tabindex="-1">
   <section class="controls-section panel" aria-labelledby="controls-heading">
-    <h2 id="controls-heading">Select a bundle and optional Record fingerprint</h2>
+    <h2 id="controls-heading">Select a Record packet and optional Record stamp</h2>
     <form id="verifier-form" novalidate>
       <div class="field-group">
-        <label for="bundle-folder-input">Unzipped bundle folder</label>
+        <label for="bundle-folder-input">Unzipped Record packet folder</label>
         <input id="bundle-folder-input" type="file" webkitdirectory multiple aria-describedby="folder-hint">
-        <p id="folder-hint" class="field-hint">Unzip the <code>.zip</code> bundle first, then select the unzipped folder containing <code>manifest.json</code>.</p>
+        <p id="folder-hint" class="field-hint">Unzip the <code>.zip</code> Record packet first, then select the unzipped folder containing <code>manifest.json</code>.</p>
       </div>
       <div class="field-group">
-        <label for="bundle-files-input">Or select files from a flat bundle (no <code>attachments/</code> or <code>submitted/</code> subfolders)</label>
+        <label for="bundle-files-input">Or select files from a flat Record packet (no <code>attachments/</code> or <code>submitted/</code> subfolders)</label>
         <input id="bundle-files-input" type="file" multiple aria-describedby="files-hint">
-        <p id="files-hint" class="field-hint">Fallback for flat bundles containing only top-level files (<code>manifest.json</code>, <code>index.html</code>, <code>index.md</code>). Bundles with <code>submitted/</code> or <code>attachments/</code> subfolders must use folder selection above or drag-and-drop so subfolder paths stay intact.</p>
+        <p id="files-hint" class="field-hint">Fallback for flat Record packets containing only top-level files (<code>manifest.json</code>, <code>index.html</code>, <code>index.md</code>). Record packets with <code>submitted/</code> or <code>attachments/</code> subfolders must use folder selection above or drag-and-drop so subfolder paths stay intact.</p>
       </div>
-      <div id="bundle-dropzone" class="dropzone" aria-label="Drop an unzipped bundle folder here">
-        <p><strong>Drag and drop option:</strong> drop an unzipped bundle folder (or its files) here.</p>
+      <div id="bundle-dropzone" class="dropzone" aria-label="Drop an unzipped Record packet folder here">
+        <p><strong>Drag and drop option:</strong> drop an unzipped Record packet folder (or its files) here.</p>
       </div>
       <div class="field-group">
-        <label for="fingerprint-input">Optional pasted Record fingerprint (<code>RRFP1</code>)</label>
-        <input id="fingerprint-input" type="text" autocomplete="off" spellcheck="false" placeholder="RRFP1 rec=... seq=... sha256=... utc=..." aria-describedby="fp-hint">
-        <p id="fp-hint" class="field-hint">Paste the single-line Record fingerprint from an earlier LMS comment or email to check append-only continuity since that moment.</p>
+        <label for="fingerprint-input">Optional pasted Record stamp (work record reference)</label>
+        <input id="fingerprint-input" type="text" autocomplete="off" spellcheck="false" placeholder="Paste work record reference (starts with RRFP1)" aria-describedby="fp-hint">
+        <p id="fp-hint" class="field-hint">Paste the single-line Record stamp (work record reference) from an earlier paper disclosure or email to check append-only continuity since that moment.</p>
       </div>
       <div class="button-row">
-        <button id="verify-button" type="submit" class="primary">Verify bundle</button>
+        <button id="verify-button" type="submit" class="primary">Verify Record packet</button>
         <button id="clear-button" type="button" class="secondary">Clear</button>
       </div>
     </form>
   </section>
 
   <div id="status-banner" class="status-banner" role="status" aria-live="polite" aria-atomic="true">
-    No bundle loaded yet. Choose an unzipped bundle folder to verify it offline.
+    No Record packet loaded yet. Choose an unzipped Record packet folder to verify it offline.
   </div>
 
   <div id="results-root">
     <section aria-labelledby="sec-7-heading-initial">
-      <h2 id="sec-7-heading-initial">What this bundle cannot prove</h2>
+      <h2 id="sec-7-heading-initial">What this Record packet cannot prove</h2>
       <div class="result-card">
-        <p id="initial-cannot-prove">A valid bundle shows that its unredacted entries and bundled files match their recorded SHA-256 hashes and chain links—and, when matched against a previously shared Record fingerprint, that the fingerprinted prefix existed in that state by the time it was shared and still anchors this chain. It does not prove that no AI was used outside the record, where ideas originated, that the record is complete, that entries appended after a shared Record fingerprint were never replaced, or (without an externally timestamped Record fingerprint) when the record was created or that the entire chain was not rebuilt from scratch.</p>
+        <p id="initial-cannot-prove">A valid Record packet shows that its unredacted entries and included files match their recorded integrity checks—and, when matched against a previously shared Record stamp (work record reference), that the stamped entries existed in that state by the time the stamp was shared and still start this record. It does not prove that no AI was used outside the record, where ideas originated, that the record is complete, that entries added after a shared Record stamp were never replaced, or (without an externally timestamped Record stamp) when the record was created or that the entire record was not rebuilt from scratch.</p>
       </div>
     </section>
   </div>
 </main>
 <footer>
-  <p>Self-contained offline Reading Room work-record bundle verifier. Runs locally under a strict no-network Content Security Policy.</p>
+  <p>Self-contained offline Reading Room Record packet verifier. Runs locally under a strict no-network Content Security Policy.</p>
 </footer>
 <script>
 const WorkRecordVerifier = (() => {
@@ -327,12 +349,13 @@ const WorkRecordVerifier = (() => {
   const GLOBAL_EXPORT_SCOPE = 'all';
   const REDACTED_BUNDLE_NOTICE = 'present in the record; content withheld in this bundle; not checkable here';
   const FIXED_CANNOT_PROVE_STATEMENT =
-    'A valid bundle shows that its unredacted entries and bundled files match their recorded SHA-256 hashes ' +
-    'and chain links—and, when matched against a previously shared Record fingerprint, that the fingerprinted ' +
-    'prefix existed in that state by the time it was shared and still anchors this chain. It does not prove ' +
-    'that no AI was used outside the record, where ideas originated, that the record is complete, that entries ' +
-    'appended after a shared Record fingerprint were never replaced, or (without an externally timestamped ' +
-    'Record fingerprint) when the record was created or that the entire chain was not rebuilt from scratch.';
+    'A valid Record packet shows that its unredacted entries and included files match their recorded ' +
+    'integrity checks—and, when matched against a previously shared Record stamp (work record reference), ' +
+    'that the stamped entries existed in that state by the time the stamp was shared and still start this ' +
+    'record. It does not prove that no AI was used outside the record, where ideas originated, that the ' +
+    'record is complete, that entries added after a shared Record stamp were never replaced, or (without ' +
+    'an externally timestamped Record stamp) when the record was created or that the entire record was ' +
+    'not rebuilt from scratch.';
 
   const MAX_JSON_DEPTH = 64;
   const MAX_DETAIL_DEPTH = 8;
@@ -1873,50 +1896,50 @@ const WorkRecordVerifier = (() => {
   // --- Record fingerprint parser matching fingerprint.py ---
   function parseRecordFingerprint(raw) {
     if (typeof raw !== 'string') {
-      throw new Error('Malformed Record fingerprint: fingerprint must be plain text.');
+      throw new Error('Malformed work record reference (Record stamp): reference must be plain text.');
     }
-    assertNoUnpairedSurrogates(raw, 'Record fingerprint');
+    assertNoUnpairedSurrogates(raw, 'Record stamp');
     const cleaned = raw.trim();
-    if (!cleaned) throw new Error('Malformed Record fingerprint: fingerprint is empty.');
+    if (!cleaned) throw new Error('Malformed work record reference (Record stamp): reference is empty.');
     if (cleaned.length > MAX_FINGERPRINT_LENGTH) {
-      throw new Error('Malformed Record fingerprint: exceeds maximum length.');
+      throw new Error('Malformed work record reference (Record stamp): exceeds maximum length.');
     }
     for (let i = 0; i < cleaned.length; i += 1) {
       const code = cleaned.charCodeAt(i);
       if (code > 127 || code < 32 || code === 127) {
-        throw new Error('Malformed Record fingerprint: must contain printable ASCII characters only.');
+        throw new Error('Malformed work record reference (Record stamp): must contain printable ASCII characters only.');
       }
     }
     const tokens = cleaned.split(' ').filter(Boolean);
     if (tokens.length !== 5 || tokens[0] !== 'RRFP1') {
-      throw new Error('Malformed Record fingerprint: expected RRFP1 rec=... seq=... sha256=... utc=....');
+      throw new Error('Malformed work record reference (Record stamp): expected a valid RRFP1 line.');
     }
     const expectedKeys = ['rec', 'seq', 'sha256', 'utc'];
     const fields = {};
     for (let i = 0; i < 4; i += 1) {
       const tok = tokens[i + 1];
       const eq = tok.indexOf('=');
-      if (eq === -1) throw new Error(`Malformed Record fingerprint: expected ${expectedKeys[i]}=... in canonical order.`);
+      if (eq === -1) throw new Error('Malformed work record reference (Record stamp): fields are missing or out of order.');
       const key = tok.slice(0, eq);
       const val = tok.slice(eq + 1);
       if (key !== expectedKeys[i] || !val) {
-        throw new Error(`Malformed Record fingerprint: expected ${expectedKeys[i]}=... in canonical order.`);
+        throw new Error('Malformed work record reference (Record stamp): fields are missing or out of order.');
       }
       fields[key] = val;
     }
     if (!RECORD_TAG_RE.test(fields.rec)) {
-      throw new Error('Malformed Record fingerprint: invalid record label.');
+      throw new Error('Malformed work record reference (Record stamp): invalid record label.');
     }
     if (!SEQ_RE.test(fields.seq)) {
-      throw new Error('Malformed Record fingerprint: sequence number must be a positive integer.');
+      throw new Error('Malformed work record reference (Record stamp): sequence number must be a positive integer.');
     }
     const headSeq = Number(fields.seq);
     if (!HEX64_RE.test(fields.sha256)) {
-      throw new Error('Malformed Record fingerprint: sha256 digest must be 64 lowercase hex characters.');
+      throw new Error('Malformed work record reference (Record stamp): verification code must be 64 lowercase hex characters.');
     }
     const um = UTC_FP_RE.exec(fields.utc);
     if (!um) {
-      throw new Error('Malformed Record fingerprint: utc timestamp must use YYYY-MM-DDTHH:MM:SSZ format.');
+      throw new Error('Malformed work record reference (Record stamp): timestamp must use YYYY-MM-DDTHH:MM:SSZ format.');
     }
     const year = Number(um[1]);
     const month = Number(um[2]);
@@ -1925,7 +1948,7 @@ const WorkRecordVerifier = (() => {
     const minute = Number(um[5]);
     const second = Number(um[6]);
     if (!isValidCalendarDate(year, month, day) || hour > 23 || minute > 59 || second > 59) {
-      throw new Error('Malformed Record fingerprint: utc timestamp is not a valid calendar date and time.');
+      throw new Error('Malformed work record reference (Record stamp): timestamp is not a valid calendar date and time.');
     }
     const spokenSummary = `Sequence ${headSeq}, ${MONTH_NAMES[month - 1]} ${day}, ${year} at ${um[4]}:${um[5]}:${um[6]} UTC`;
     return {
@@ -1948,6 +1971,10 @@ const WorkRecordVerifier = (() => {
   function issueWithCause(issue) {
     const cause = issue.cause || ISSUE_CAUSE_MAP.get(issue.code) || 'altered';
     return { ...issue, cause };
+  }
+
+  function displayCause(cause) {
+    return cause === 'not in this bundle' ? 'not in this Record packet' : String(cause || 'altered');
   }
 
   function buildMissingManifestResult(message) {
@@ -1979,7 +2006,7 @@ const WorkRecordVerifier = (() => {
           redacted_entry_count: 0,
           head_seq: 0,
           head_hash: GENESIS_HASH,
-          summary: 'FAIL (missing) — manifest.json is missing; chain could not be checked.',
+          summary: 'FAIL (missing) — manifest.json is missing; record integrity could not be checked.',
           issues: [...issues],
         },
         seals: [],
@@ -1992,7 +2019,7 @@ const WorkRecordVerifier = (() => {
           crossed_redacted_gaps: null,
           crossed_redacted_count: null,
           cause: null,
-          summary: 'No Record fingerprint was provided.',
+          summary: 'No Record stamp was provided.',
         },
         not_checked: [
           {
@@ -2253,7 +2280,7 @@ const WorkRecordVerifier = (() => {
       if (recomputed !== contentHash) {
         issues.push({
           code: 'entry_hash_mismatch',
-          message: `Entry #${idx} content_hash failed SHA-256 recomputation.`,
+          message: `Entry #${idx} failed integrity verification (altered).`,
           seq: idx,
           entry_id: parsedEntry.entry_id,
         });
@@ -2372,7 +2399,7 @@ const WorkRecordVerifier = (() => {
         const rawBytes = await fileReader(rel);
         if (rawBytes === null || rawBytes === undefined) {
           fileStatuses.set(rel, 'missing');
-          issues.push({ code: 'missing_bundled_file', message: `Bundled file missing: '${rel}'.` });
+          issues.push({ code: 'missing_bundled_file', message: `Included file missing: '${rel}'.` });
           continue;
         }
         if (rawBytes.length !== bsize) {
@@ -2383,7 +2410,7 @@ const WorkRecordVerifier = (() => {
         const actualSha = await sha256Hex(rawBytes, hashOpts);
         if (actualSha !== expectedSha) {
           fileStatuses.set(rel, 'altered');
-          issues.push({ code: 'bundled_file_hash_mismatch', message: `SHA-256 mismatch for '${rel}'.` });
+          issues.push({ code: 'bundled_file_hash_mismatch', message: `Integrity mismatch for '${rel}' (altered).` });
           continue;
         }
         if (rel === BUNDLE_HTML_FILENAME) {
@@ -2871,7 +2898,7 @@ const WorkRecordVerifier = (() => {
             utc_time: parsedFp.utc_time,
             spoken_summary: parsedFp.spoken_summary,
             entries_added_since: null,
-            message: 'Record fingerprint belongs to a different work record (not in this bundle).',
+            message: 'Record stamp belongs to a different work record (not in this Record packet).',
           };
           issues.push({ code: 'record_tag_mismatch', cause: 'not in this bundle', message: fpResult.message });
         } else if (chainFailed || sourceTampered) {
@@ -2885,7 +2912,7 @@ const WorkRecordVerifier = (() => {
             utc_time: parsedFp.utc_time,
             spoken_summary: parsedFp.spoken_summary,
             entries_added_since: null,
-            message: "Bundle hash chain failed verification, so append-only continuity since this Record fingerprint cannot be verified (altered).",
+            message: 'Record integrity verification failed, so continuity since this Record stamp cannot be verified (altered).',
           };
           issues.push({ code: 'fingerprint_chain_tampered', cause: 'altered', message: fpResult.message });
         } else if (recordedHash === undefined) {
@@ -2899,7 +2926,7 @@ const WorkRecordVerifier = (() => {
             utc_time: parsedFp.utc_time,
             spoken_summary: parsedFp.spoken_summary,
             entries_added_since: null,
-            message: `Fingerprinted sequence #${parsedFp.head_seq} is missing from this bundle (truncated or rebuilt).`,
+            message: `Stamped sequence #${parsedFp.head_seq} is missing from this Record packet (truncated or rebuilt).`,
           };
           issues.push({ code: 'fingerprint_seq_missing', cause: 'missing', message: fpResult.message });
         } else if (recordedHash !== parsedFp.head_hash) {
@@ -2913,7 +2940,7 @@ const WorkRecordVerifier = (() => {
             utc_time: parsedFp.utc_time,
             spoken_summary: parsedFp.spoken_summary,
             entries_added_since: null,
-            message: `Fingerprint hash mismatch at sequence #${parsedFp.head_seq}: the record was rebuilt or altered.`,
+            message: `Record stamp mismatch at sequence #${parsedFp.head_seq}: the record was rebuilt or altered.`,
           };
           issues.push({ code: 'fingerprint_hash_mismatch', cause: 'rebuilt', message: fpResult.message });
         } else {
@@ -2927,7 +2954,7 @@ const WorkRecordVerifier = (() => {
           let fpMsg;
           if (crossedRedacted) {
             const gapEntryWord = crossedRedactedCount === 1 ? 'entry' : 'entries';
-            fpMsg = `Hash links and recorded digest match sequence #${parsedFp.head_seq} (${parsedFp.utc_time}) across ${crossedRedactedCount} redacted ${gapEntryWord} whose payloads were withheld; ${addedSince} ${unit} added since then.`;
+            fpMsg = `Integrity links match sequence #${parsedFp.head_seq} (${parsedFp.utc_time}) across ${crossedRedactedCount} redacted ${gapEntryWord} whose payloads were withheld; ${addedSince} ${unit} added since then.`;
           } else {
             fpMsg = `Append-only since sequence #${parsedFp.head_seq} (${parsedFp.utc_time}); ${addedSince} ${unit} added since then.`;
           }
@@ -2964,7 +2991,7 @@ const WorkRecordVerifier = (() => {
       finalIssues.push({
         code: 'source_record_tampered',
         cause: 'altered',
-        message: 'Source work record failed integrity verification at export; bundle content was withheld.',
+        message: 'Source work record failed integrity verification at export; Record packet content was withheld.',
       });
     }
 
@@ -2987,17 +3014,17 @@ const WorkRecordVerifier = (() => {
     let chainSummary;
     if (chainValid) {
       if (expectedCount === 0) {
-        chainSummary = 'PASS — Chain verified intact (0 entries).';
+        chainSummary = 'PASS — Record verified intact (0 entries).';
       } else if (redactedChainItems.length > 0) {
         const uWord = verifiedUnredactedCount === 1 ? 'entry' : 'entries';
         const rWord = redactedChainItems.length === 1 ? 'entry' : 'entries';
-        chainSummary = `PASS (with redacted gaps) — Verified ${verifiedUnredactedCount} unredacted ${uWord} and hash links across ${redactedChainItems.length} redacted ${rWord} (total ${expectedCount}, head #${expectedCount}).`;
+        chainSummary = `PASS (with redacted gaps) — Verified ${verifiedUnredactedCount} unredacted ${uWord} and integrity links across ${redactedChainItems.length} redacted ${rWord} (total ${expectedCount}, head #${expectedCount}).`;
       } else {
         const eWord = expectedCount === 1 ? 'entry' : 'entries';
-        chainSummary = `PASS — Verified all ${expectedCount} ${eWord} from genesis to head #${expectedCount}.`;
+        chainSummary = `PASS — Verified all ${expectedCount} ${eWord} from entry #1 to #${expectedCount}.`;
       }
     } else {
-      const chainCauses = [...new Set(chainIssues.map((i) => i.cause))].sort().join(', ');
+      const chainCauses = [...new Set(chainIssues.map((i) => displayCause(i.cause)))].sort().join(', ');
       chainSummary = `FAIL (${chainCauses}) — ${chainIssues[0].message}`;
     }
 
@@ -3020,8 +3047,8 @@ const WorkRecordVerifier = (() => {
         const itemCause = sealIssuesForItem.length > 0 ? sealIssuesForItem[0].cause : 'not in this bundle';
         const itemSummary =
           sealIssuesForItem.length > 0
-            ? `FAIL (${itemCause}) — ${sealIssuesForItem[0].message}`
-            : `WITHHELD (not in this bundle) — Submission seal ${subId || seid} (#${sealSeqNum ?? '?'}): ${REDACTED_BUNDLE_NOTICE}.`;
+            ? `FAIL (${displayCause(itemCause)}) — ${sealIssuesForItem[0].message}`
+            : `WITHHELD — Submission seal ${subId || seid} (#${sealSeqNum ?? '?'}): present in the record; content withheld in this Record packet; not checkable here.`;
         sealReports.push({
           submission_id: subId,
           seal_seq: sealSeqNum,
@@ -3049,20 +3076,20 @@ const WorkRecordVerifier = (() => {
       if (bpath && (fileState === 'missing' || fileState === 'altered')) {
         itemCause = fileState;
         itemStatus = 'fail';
-        itemMsg = `FAIL (${itemCause}) — Submission seal ${subId} (#${sealSeqNum ?? '?'}) submitted file ${mSeal.raw_filename || bpath} is ${itemCause}.`;
+        itemMsg = `FAIL (${displayCause(itemCause)}) — Submission seal ${subId} (#${sealSeqNum ?? '?'}) submitted file ${mSeal.raw_filename || bpath} is ${itemCause}.`;
       } else if (sealIssuesForItem.length > 0) {
         itemCause = sealIssuesForItem[0].cause;
         itemStatus = 'fail';
-        itemMsg = `FAIL (${itemCause}) — ${sealIssuesForItem[0].message}`;
+        itemMsg = `FAIL (${displayCause(itemCause)}) — ${sealIssuesForItem[0].message}`;
       } else if (!hasFile) {
         itemStatus = 'pass';
         itemMsg = `PASS — Submission seal ${subId} (#${sealSeqNum ?? '?'}): submitted without an attached file (no_file_attached).`;
       } else if (fileState === 'verified') {
         itemStatus = 'pass';
-        itemMsg = `PASS — Submission seal ${subId} (#${sealSeqNum ?? '?'}): submitted file ${mSeal.raw_filename} (${toSafeNumberInt(mSeal.byte_size)} bytes, SHA-256 ${mSeal.file_sha256}) verified.`;
+        itemMsg = `PASS — Submission seal ${subId} (#${sealSeqNum ?? '?'}): submitted file ${mSeal.raw_filename} (${toSafeNumberInt(mSeal.byte_size)} bytes) verified.`;
       } else {
         itemStatus = 'pass';
-        itemMsg = `PASS (metadata only) — Submission seal ${subId} (#${sealSeqNum ?? '?'}): ${mSeal.raw_filename} SHA-256 ${mSeal.file_sha256}.`;
+        itemMsg = `PASS (metadata only) — Submission seal ${subId} (#${sealSeqNum ?? '?'}): ${mSeal.raw_filename}.`;
       }
       sealReports.push({
         submission_id: subId,
@@ -3103,8 +3130,8 @@ const WorkRecordVerifier = (() => {
         const attCause = attIssues.length > 0 ? attIssues[0].cause : 'not in this bundle';
         const attSummary =
           attIssues.length > 0
-            ? `FAIL (${attCause}) — ${attIssues[0].message}`
-            : `WITHHELD (not in this bundle) — Attachment ${aid} (SHA-256 ${att.content_sha256}): ${REDACTED_BUNDLE_NOTICE}.`;
+            ? `FAIL (${displayCause(attCause)}) — ${attIssues[0].message}`
+            : `WITHHELD — Attachment ${aid}: present in the record; content withheld in this Record packet; not checkable here.`;
         attReports.push({
           attachment_id: aid,
           kind: typeof att.kind === 'string' ? att.kind : null,
@@ -3127,17 +3154,17 @@ const WorkRecordVerifier = (() => {
       if (fileState === 'missing' || fileState === 'altered') {
         attCause = fileState;
         attStatus = 'fail';
-        attMsg = `FAIL (${attCause}) — Attachment ${aid} (${att.raw_filename || bpath}) is ${attCause}.`;
+        attMsg = `FAIL (${displayCause(attCause)}) — Attachment ${aid} (${att.raw_filename || bpath}) is ${attCause}.`;
       } else if (attIssues.length > 0) {
         attCause = attIssues[0].cause;
         attStatus = 'fail';
-        attMsg = `FAIL (${attCause}) — ${attIssues[0].message}`;
+        attMsg = `FAIL (${displayCause(attCause)}) — ${attIssues[0].message}`;
       } else if (fileState === 'verified') {
         attStatus = 'pass';
-        attMsg = `PASS — Attachment ${aid} (${att.raw_filename}, ${toSafeNumberInt(att.byte_size)} bytes, SHA-256 ${att.content_sha256}) verified.`;
+        attMsg = `PASS — Attachment ${aid} (${att.raw_filename}, ${toSafeNumberInt(att.byte_size)} bytes) verified.`;
       } else {
         attStatus = 'pass';
-        attMsg = `PASS (metadata only) — Attachment ${aid} (${att.raw_filename}, SHA-256 ${att.content_sha256}).`;
+        attMsg = `PASS (metadata only) — Attachment ${aid} (${att.raw_filename}).`;
       }
       attReports.push({
         attachment_id: aid,
@@ -3162,7 +3189,7 @@ const WorkRecordVerifier = (() => {
         append_only: null,
         entries_added_since: null,
         cause: null,
-        summary: 'No Record fingerprint was provided. Paste an RRFP1 fingerprint to verify append-only continuity.',
+        summary: 'No Record stamp was provided. Paste a work record reference (Record stamp) to verify continuity.',
       };
     } else if (fpResult.valid) {
       const crossedCount = Number(fpResult.crossed_redacted_count || 0);
@@ -3190,7 +3217,7 @@ const WorkRecordVerifier = (() => {
         append_only: false,
         entries_added_since: null,
         cause: fpResult.cause,
-        summary: `FAIL (${fpResult.cause}) — ${fpResult.message}`,
+        summary: `FAIL (${displayCause(fpResult.cause)}) — ${fpResult.message}`,
       };
     }
 
@@ -3203,7 +3230,7 @@ const WorkRecordVerifier = (() => {
           entry_id: gap.entry_id,
           content_hash: gap.content_hash,
           cause: 'not in this bundle',
-          reason: `Entry #${gap.seq} (${gap.entry_id}) — ${REDACTED_BUNDLE_NOTICE} (SHA-256 ${gap.content_hash}).`,
+          reason: `Entry #${gap.seq} (${gap.entry_id}) — present in the record; content withheld in this Record packet; not checkable here.`,
         });
       } else if (gap.kind === 'attachment') {
         notChecked.push({
@@ -3211,7 +3238,7 @@ const WorkRecordVerifier = (() => {
           attachment_id: gap.attachment_id,
           content_sha256: gap.content_sha256,
           cause: 'not in this bundle',
-          reason: `Attachment ${gap.attachment_id} — ${REDACTED_BUNDLE_NOTICE} (SHA-256 ${gap.content_sha256}).`,
+          reason: `Attachment ${gap.attachment_id} — present in the record; content withheld in this Record packet; not checkable here.`,
         });
       }
     }
@@ -3221,14 +3248,14 @@ const WorkRecordVerifier = (() => {
           kind: 'missing_file',
           path: rel,
           cause: 'missing',
-          reason: `Bundled file ${rel} is missing from this bundle and could not be hashed.`,
+          reason: `Included file ${rel} is missing from this Record packet and could not be checked.`,
         });
       } else if (state === 'unchecked') {
         notChecked.push({
           kind: 'unchecked_file',
           path: rel,
           cause: 'not in this bundle',
-          reason: `Bundled file ${rel} bytes were not supplied to manifest-only verification.`,
+          reason: `Included file ${rel} bytes were not supplied to manifest-only verification.`,
         });
       }
     }
@@ -3236,7 +3263,7 @@ const WorkRecordVerifier = (() => {
       notChecked.push({
         kind: 'no_external_fingerprint',
         cause: 'not in this bundle',
-        reason: 'No pasted Record fingerprint was supplied, so append-only continuity against an externally shared timestamp was not checked.',
+        reason: 'No pasted Record stamp was supplied, so continuity against an externally shared timestamp was not checked.',
       });
     }
 
@@ -3255,17 +3282,17 @@ const WorkRecordVerifier = (() => {
       const gWord = redactedGaps.length === 1 ? 'item' : 'items';
       if (!filesChecked) {
         if (redactedGaps.length > 0) {
-          headline = `PASS (manifest and chain only — bundled files not checked) — Manifest and chain verified (${expectedCount} ${eWord}, ${redactedGaps.length} redacted ${gWord} withheld and not checkable here; bundled file bytes were not supplied).`;
+          headline = `PASS (manifest and record only — included files not checked) — Manifest and record verified (${expectedCount} ${eWord}, ${redactedGaps.length} redacted ${gWord} withheld and not checkable here; included file bytes were not supplied).`;
         } else {
-          headline = `PASS (manifest and chain only — bundled files not checked) — Manifest and chain verified (${expectedCount} ${eWord}; bundled file bytes were not supplied).`;
+          headline = `PASS (manifest and record only — included files not checked) — Manifest and record verified (${expectedCount} ${eWord}; included file bytes were not supplied).`;
         }
       } else if (redactedGaps.length > 0) {
-        headline = `PASS — Bundle verified intact (${expectedCount} ${eWord}, ${redactedGaps.length} redacted ${gWord} withheld and not checkable here).`;
+        headline = `PASS — Record packet verified intact (${expectedCount} ${eWord}, ${redactedGaps.length} redacted ${gWord} withheld and not checkable here).`;
       } else {
-        headline = `PASS — Bundle verified intact (${expectedCount} ${eWord}).`;
+        headline = `PASS — Record packet verified intact (${expectedCount} ${eWord}).`;
       }
     } else {
-      headline = `FAIL — Verification failed (${allCauses.join(', ')}): ${finalIssues[0].message}`;
+      headline = `FAIL — Verification failed (${allCauses.map(displayCause).join(', ')}): ${finalIssues[0].message}`;
     }
 
     const report = {
@@ -3319,12 +3346,12 @@ const WorkRecordVerifier = (() => {
     }
     const rawManifestBytes = filesMap.get(BUNDLE_MANIFEST_FILENAME);
     if (!rawManifestBytes) {
-      return buildMissingManifestResult('Bundle directory is missing manifest.json.');
+      return buildMissingManifestResult('Record packet folder is missing manifest.json.');
     }
     if (rawManifestBytes.length > MAX_MANIFEST_BYTES) {
-      throw new Error(`Bundle manifest exceeds maximum supported size of ${MAX_MANIFEST_BYTES} bytes.`);
+      throw new Error(`Record packet manifest exceeds maximum supported size of ${MAX_MANIFEST_BYTES} bytes.`);
     }
-    const manifestText = decodeUtf8Strict(rawManifestBytes, 'Bundle manifest');
+    const manifestText = decodeUtf8Strict(rawManifestBytes, 'Record packet manifest');
     const manifestObj = parseStrictJson(manifestText);
     return verifyBundleManifest(manifestObj, {
       fileReader: async (rel) => filesMap.get(rel) || null,
@@ -3337,13 +3364,13 @@ const WorkRecordVerifier = (() => {
   // --- Safe folder / file-list ingestion ---
   function normalizeDroppedOrPickedEntries(items) {
     if (!items || items.length === 0) {
-      throw new Error('No files were selected. Choose an unzipped submission bundle folder.');
+      throw new Error('No files were selected. Choose an unzipped Record packet folder.');
     }
     if (items.length > MAX_BUNDLE_FILE_COUNT) {
-      throw new Error(`Bundle exceeds maximum supported file count (${MAX_BUNDLE_FILE_COUNT}).`);
+      throw new Error(`Record packet exceeds maximum supported file count (${MAX_BUNDLE_FILE_COUNT}).`);
     }
     if (items.length === 1 && items[0].rawPath.toLowerCase().endsWith('.zip')) {
-      throw new Error('Selected a .zip archive. Please unzip the submission bundle first and choose the unzipped folder.');
+      throw new Error('Selected a .zip archive. Please unzip the Record packet first and choose the unzipped folder.');
     }
     const rawNormalized = items.map((item) => {
       const cleaned = item.rawPath.replace(/\\/g, '/').replace(/^\/+/, '');
@@ -3361,7 +3388,7 @@ const WorkRecordVerifier = (() => {
       const finalRel = stripPrefix ? it.rel.slice(it.rel.indexOf('/') + 1) : it.rel;
       validateRelativeBundlePath(finalRel);
       if (dedup.has(finalRel)) {
-        throw new Error(`Duplicate relative path in selected bundle: ${finalRel}`);
+        throw new Error(`Duplicate relative path in selected Record packet: ${finalRel}`);
       }
       dedup.set(finalRel, it.file);
     }
@@ -3371,17 +3398,17 @@ const WorkRecordVerifier = (() => {
   async function readSingleBundleFile(rel, file) {
     const maxCap = rel === BUNDLE_MANIFEST_FILENAME ? MAX_MANIFEST_BYTES : MAX_BUNDLE_FILE_BYTES;
     if (typeof file.size === 'number' && file.size > maxCap) {
-      throw new Error(`Bundle file '${rel}' exceeds maximum supported size (${maxCap} bytes).`);
+      throw new Error(`Record packet file '${rel}' exceeds maximum supported size (${maxCap} bytes).`);
     }
     let buf;
     try {
       buf = await file.arrayBuffer();
     } catch (_err) {
-      throw new Error(`Could not read bundle file '${rel}'. Symbolic links and unreadable files are rejected.`);
+      throw new Error(`Could not read Record packet file '${rel}'. Symbolic links and unreadable files are rejected.`);
     }
     const bytes = new Uint8Array(buf);
     if (bytes.length > maxCap) {
-      throw new Error(`Bundle file '${rel}' exceeds maximum supported size (${maxCap} bytes).`);
+      throw new Error(`Record packet file '${rel}' exceeds maximum supported size (${maxCap} bytes).`);
     }
     return bytes;
   }
@@ -3392,14 +3419,14 @@ const WorkRecordVerifier = (() => {
     const hashOpts = opts.hashOptions || undefined;
 
     if (!entriesMap || typeof entriesMap.get !== 'function') {
-      throw new Error('Bundle file handles must be provided as a Map.');
+      throw new Error('Record packet file handles must be provided as a Map.');
     }
     const manifestHandle = entriesMap.get(BUNDLE_MANIFEST_FILENAME);
     if (!manifestHandle) {
-      return buildMissingManifestResult('Bundle directory is missing manifest.json.');
+      return buildMissingManifestResult('Record packet folder is missing manifest.json.');
     }
     const rawManifestBytes = await readSingleBundleFile(BUNDLE_MANIFEST_FILENAME, manifestHandle);
-    const manifestText = decodeUtf8Strict(rawManifestBytes, 'Bundle manifest');
+    const manifestText = decodeUtf8Strict(rawManifestBytes, 'Record packet manifest');
     const manifestObj = parseStrictJson(manifestText);
     return verifyBundleManifest(manifestObj, {
       fileReader: async (rel) => {
@@ -3423,7 +3450,7 @@ const WorkRecordVerifier = (() => {
       const collected = [];
       async function walkEntry(entry, prefix) {
         if (collected.length > MAX_BUNDLE_FILE_COUNT) {
-          throw new Error(`Bundle exceeds maximum supported file count (${MAX_BUNDLE_FILE_COUNT}).`);
+          throw new Error(`Record packet exceeds maximum supported file count (${MAX_BUNDLE_FILE_COUNT}).`);
         }
         const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
         if (entry.isFile) {
@@ -3482,6 +3509,18 @@ const WorkRecordVerifier = (() => {
     dl.appendChild(dd);
   }
 
+  function makeTechnicalDetails(rows) {
+    if (!rows || rows.length === 0) return null;
+    const details = el('details', 'technical-details');
+    details.appendChild(el('summary', null, 'Technical details'));
+    const dl = el('dl', 'meta-list');
+    for (const [label, value, isCode] of rows) {
+      addMetaRow(dl, label, value, isCode);
+    }
+    details.appendChild(dl);
+    return details;
+  }
+
   function renderReportDom(rootEl, result) {
     rootEl.textContent = '';
     const report = result.report;
@@ -3490,12 +3529,12 @@ const WorkRecordVerifier = (() => {
       sec.appendChild(el('h2', null, '1. Overall result'));
       const card = el('div', 'result-card is-fail');
       card.appendChild(makeBadge('FAIL'));
-      card.appendChild(document.createTextNode(result.issues && result.issues[0] ? result.issues[0].message : 'Invalid bundle manifest.'));
+      card.appendChild(document.createTextNode(result.issues && result.issues[0] ? result.issues[0].message : 'Invalid Record packet manifest.'));
       sec.appendChild(card);
       rootEl.appendChild(sec);
 
       const sec7 = document.createElement('section');
-      sec7.appendChild(el('h2', null, '7. What this bundle cannot prove'));
+      sec7.appendChild(el('h2', null, '7. What this Record packet cannot prove'));
       sec7.appendChild(el('div', 'result-card', FIXED_CANNOT_PROVE_STATEMENT));
       rootEl.appendChild(sec7);
       return;
@@ -3515,21 +3554,25 @@ const WorkRecordVerifier = (() => {
     card1.appendChild(p1);
     if (!overallPass && Array.isArray(result.issues) && result.issues.length > 0) {
       const ul = el('ul', 'plain-list');
+      const techIssueRows = [];
       for (const iss of result.issues) {
         const li = document.createElement('li');
-        li.appendChild(makeBadge(String(iss.cause || 'altered').toUpperCase()));
+        li.appendChild(makeBadge(displayCause(iss.cause).toUpperCase()));
         li.appendChild(document.createTextNode(iss.message));
         ul.appendChild(li);
+        techIssueRows.push(['Issue code', `${iss.code} (${iss.cause || 'altered'})`, true]);
       }
       card1.appendChild(ul);
+      const tech1 = makeTechnicalDetails(techIssueRows);
+      if (tech1) card1.appendChild(tech1);
     }
     sec1.appendChild(card1);
     rootEl.appendChild(sec1);
 
-    // 2. Chain
+    // 2. Record integrity
     const sec2 = document.createElement('section');
     sec2.setAttribute('aria-labelledby', 'sec-2-heading');
-    const h2 = el('h2', null, '2. Chain');
+    const h2 = el('h2', null, '2. Record integrity');
     h2.id = 'sec-2-heading';
     sec2.appendChild(h2);
     const card2 = el('div', `result-card ${report.chain.valid ? 'is-pass' : 'is-fail'}`);
@@ -3538,13 +3581,16 @@ const WorkRecordVerifier = (() => {
     p2.appendChild(document.createTextNode(report.chain.summary));
     card2.appendChild(p2);
     const dl2 = el('dl', 'meta-list');
-    if (result.record_id) addMetaRow(dl2, 'Record ID', result.record_id, true);
     addMetaRow(dl2, 'Total entries', String(report.chain.entry_count), false);
     addMetaRow(dl2, 'Unredacted entries verified', String(report.chain.verified_unredacted_count), false);
     addMetaRow(dl2, 'Redacted entries', String(report.chain.redacted_entry_count), false);
-    addMetaRow(dl2, 'Head sequence', `#${report.chain.head_seq}`, false);
-    addMetaRow(dl2, 'Head SHA-256', report.chain.head_hash, true);
+    addMetaRow(dl2, 'Latest sequence', `#${report.chain.head_seq}`, false);
     card2.appendChild(dl2);
+    const techRows2 = [];
+    if (result.record_id) techRows2.push(['Record ID', result.record_id, true]);
+    if (report.chain.head_hash) techRows2.push(['Head SHA-256', report.chain.head_hash, true]);
+    const tech2 = makeTechnicalDetails(techRows2);
+    if (tech2) card2.appendChild(tech2);
     sec2.appendChild(card2);
     rootEl.appendChild(sec2);
 
@@ -3555,7 +3601,7 @@ const WorkRecordVerifier = (() => {
     h3.id = 'sec-3-heading';
     sec3.appendChild(h3);
     if (report.seals.length === 0) {
-      sec3.appendChild(el('div', 'result-card', 'No Submission seal is recorded in this bundle (not in this bundle).'));
+      sec3.appendChild(el('div', 'result-card', 'No Submission seal is recorded in this Record packet (not in this Record packet).'));
     } else {
       for (const seal of report.seals) {
         const cls = seal.status === 'pass' ? 'is-pass' : seal.status === 'withheld' ? 'is-withheld' : 'is-fail';
@@ -3566,14 +3612,17 @@ const WorkRecordVerifier = (() => {
         p3.appendChild(document.createTextNode(seal.summary));
         card3.appendChild(p3);
         const dl3 = el('dl', 'meta-list');
-        if (seal.submission_id) addMetaRow(dl3, 'Submission seal ID', seal.submission_id, true);
         if (seal.seal_seq !== null && seal.seal_seq !== undefined) addMetaRow(dl3, 'Seal sequence', `#${seal.seal_seq}`, false);
         if (seal.raw_filename) addMetaRow(dl3, 'Submitted filename', seal.raw_filename, true);
-        if (seal.bundle_path) addMetaRow(dl3, 'Bundled path', seal.bundle_path, true);
-        if (seal.file_sha256) addMetaRow(dl3, 'Submitted SHA-256', seal.file_sha256, true);
-        if (seal.byte_size !== null && seal.byte_size !== undefined) addMetaRow(dl3, 'Byte size', `${seal.byte_size} bytes`, false);
+        if (seal.bundle_path) addMetaRow(dl3, 'Included file path', seal.bundle_path, true);
+        if (seal.byte_size !== null && seal.byte_size !== undefined) addMetaRow(dl3, 'File size', `${seal.byte_size} bytes`, false);
         if (seal.disclosure_text) addMetaRow(dl3, 'Finalized AI disclosure', seal.disclosure_text, false);
         card3.appendChild(dl3);
+        const techRows3 = [];
+        if (seal.submission_id) techRows3.push(['Submission seal ID', seal.submission_id, true]);
+        if (seal.file_sha256) techRows3.push(['Submitted SHA-256', seal.file_sha256, true]);
+        const tech3 = makeTechnicalDetails(techRows3);
+        if (tech3) card3.appendChild(tech3);
         sec3.appendChild(card3);
       }
     }
@@ -3586,7 +3635,7 @@ const WorkRecordVerifier = (() => {
     h4.id = 'sec-4-heading';
     sec4.appendChild(h4);
     if (report.attachments.length === 0) {
-      sec4.appendChild(el('div', 'result-card', 'No linked Evidence attachments are listed in this bundle.'));
+      sec4.appendChild(el('div', 'result-card', 'No linked Evidence attachments are listed in this Record packet.'));
     } else {
       for (const att of report.attachments) {
         const cls = att.status === 'pass' ? 'is-pass' : att.status === 'withheld' ? 'is-withheld' : 'is-fail';
@@ -3597,22 +3646,25 @@ const WorkRecordVerifier = (() => {
         p4.appendChild(document.createTextNode(att.summary));
         card4.appendChild(p4);
         const dl4 = el('dl', 'meta-list');
-        addMetaRow(dl4, 'Attachment ID', att.attachment_id, true);
         if (att.kind) addMetaRow(dl4, 'Kind', att.kind, false);
         if (att.raw_filename) addMetaRow(dl4, 'Filename', att.raw_filename, true);
-        if (att.bundle_path) addMetaRow(dl4, 'Bundled path', att.bundle_path, true);
-        if (att.content_sha256) addMetaRow(dl4, 'Content SHA-256', att.content_sha256, true);
-        if (att.byte_size !== null && att.byte_size !== undefined) addMetaRow(dl4, 'Byte size', `${att.byte_size} bytes`, false);
+        if (att.bundle_path) addMetaRow(dl4, 'Included file path', att.bundle_path, true);
+        if (att.byte_size !== null && att.byte_size !== undefined) addMetaRow(dl4, 'File size', `${att.byte_size} bytes`, false);
         card4.appendChild(dl4);
+        const techRows4 = [];
+        if (att.attachment_id) techRows4.push(['Attachment ID', att.attachment_id, true]);
+        if (att.content_sha256) techRows4.push(['Content SHA-256', att.content_sha256, true]);
+        const tech4 = makeTechnicalDetails(techRows4);
+        if (tech4) card4.appendChild(tech4);
         sec4.appendChild(card4);
       }
     }
     rootEl.appendChild(sec4);
 
-    // 5. Optional pasted Record fingerprint
+    // 5. Optional pasted Record stamp
     const sec5 = document.createElement('section');
     sec5.setAttribute('aria-labelledby', 'sec-5-heading');
-    const h5 = el('h2', null, '5. Optional pasted Record fingerprint');
+    const h5 = el('h2', null, '5. Optional pasted Record stamp');
     h5.id = 'sec-5-heading';
     sec5.appendChild(h5);
     const fp = report.fingerprint;
@@ -3628,8 +3680,8 @@ const WorkRecordVerifier = (() => {
       const dl5 = el('dl', 'meta-list');
       addMetaRow(dl5, 'Append-only since then', 'Yes', false);
       addMetaRow(dl5, 'Entries added since then', String(fp.entries_added_since), false);
-      addMetaRow(dl5, 'Fingerprinted sequence', `#${fp.seq}`, false);
-      if (fp.utc_time) addMetaRow(dl5, 'Fingerprint UTC time', fp.utc_time, true);
+      addMetaRow(dl5, 'Stamped sequence', `#${fp.seq}`, false);
+      if (fp.utc_time) addMetaRow(dl5, 'Record stamp UTC time', fp.utc_time, true);
       if (fp.spoken_summary) addMetaRow(dl5, 'Spoken summary', fp.spoken_summary, false);
       card5.appendChild(dl5);
     }
@@ -3643,25 +3695,33 @@ const WorkRecordVerifier = (() => {
     h6.id = 'sec-6-heading';
     sec6.appendChild(h6);
     if (report.not_checked.length === 0) {
-      sec6.appendChild(el('div', 'result-card', 'Nothing was withheld or missing inside this bundle.'));
+      sec6.appendChild(el('div', 'result-card', 'Nothing was withheld or missing inside this Record packet.'));
     } else {
       const hasWithheld = report.not_checked.some((it) => it.kind === 'redacted_entry' || it.kind === 'redacted_attachment');
       const card6 = el('div', `result-card ${hasWithheld ? 'is-withheld' : ''}`);
       const ul6 = el('ul', 'plain-list');
+      const techRows6 = [];
       for (const item of report.not_checked) {
         const li = document.createElement('li');
         li.appendChild(document.createTextNode(item.reason));
         ul6.appendChild(li);
+        if (item.kind === 'redacted_entry' && item.content_hash) {
+          techRows6.push([`Entry #${item.seq} SHA-256`, item.content_hash, true]);
+        } else if (item.kind === 'redacted_attachment' && item.content_sha256) {
+          techRows6.push([`Attachment ${item.attachment_id} SHA-256`, item.content_sha256, true]);
+        }
       }
       card6.appendChild(ul6);
+      const tech6 = makeTechnicalDetails(techRows6);
+      if (tech6) card6.appendChild(tech6);
       sec6.appendChild(card6);
     }
     rootEl.appendChild(sec6);
 
-    // 7. Fixed statement of what the bundle cannot prove
+    // 7. Fixed statement of what the Record packet cannot prove
     const sec7 = document.createElement('section');
     sec7.setAttribute('aria-labelledby', 'sec-7-heading');
-    const h7 = el('h2', null, '7. What this bundle cannot prove');
+    const h7 = el('h2', null, '7. What this Record packet cannot prove');
     h7.id = 'sec-7-heading';
     sec7.appendChild(h7);
     sec7.appendChild(el('div', 'result-card', report.cannot_prove));
@@ -3700,7 +3760,7 @@ const WorkRecordVerifier = (() => {
     function resetResultsRoot() {
       resultsRoot.textContent = '';
       const sec7 = document.createElement('section');
-      const h7 = el('h2', null, 'What this bundle cannot prove');
+      const h7 = el('h2', null, 'What this Record packet cannot prove');
       sec7.appendChild(h7);
       sec7.appendChild(el('div', 'result-card', FIXED_CANNOT_PROVE_STATEMENT));
       resultsRoot.appendChild(sec7);
@@ -3715,13 +3775,13 @@ const WorkRecordVerifier = (() => {
       const myRun = ++activeRunId;
       if (!loadedHandleMap) {
         resetResultsRoot();
-        announceStatus('Choose an unzipped bundle folder first.', 'is-fail');
+        announceStatus('Choose an unzipped Record packet folder first.', 'is-fail');
         return;
       }
       const rawFp = fpInput.value.trim();
       const fpArg = rawFp ? rawFp : null;
       setBusy(true);
-      announceStatus('Verifying bundle locally…', '');
+      announceStatus('Verifying Record packet locally…', '');
       try {
         const result = await verifyBundleHandles(loadedHandleMap, { fingerprint: fpArg });
         if (myRun !== activeRunId) return;
@@ -3757,7 +3817,7 @@ const WorkRecordVerifier = (() => {
       loadedSourceKind = sourceKind || 'folder';
       resetResultsRoot();
       setBusy(true);
-      announceStatus('Inspecting selected bundle files locally…', '');
+      announceStatus('Inspecting selected Record packet files locally…', '');
       try {
         const normalizedMap = normalizeDroppedOrPickedEntries(items);
         if (myRun !== activeRunId) return;
@@ -3768,7 +3828,7 @@ const WorkRecordVerifier = (() => {
         loadedHandleMap = null;
         resetResultsRoot();
         setBusy(false);
-        announceStatus(`Could not load bundle: ${err && err.message ? err.message : String(err)}`, 'is-fail');
+        announceStatus(`Could not load Record packet: ${err && err.message ? err.message : String(err)}`, 'is-fail');
       }
     }
 
@@ -3806,7 +3866,7 @@ const WorkRecordVerifier = (() => {
       loadedHandleMap = null;
       resetResultsRoot();
       setBusy(true);
-      announceStatus('Inspecting dropped bundle files locally…', '');
+      announceStatus('Inspecting dropped Record packet files locally…', '');
       try {
         const items = await collectDroppedItems(event.dataTransfer);
         if (myRun !== activeRunId) return;
@@ -3824,7 +3884,7 @@ const WorkRecordVerifier = (() => {
         loadedHandleMap = null;
         resetResultsRoot();
         setBusy(false);
-        announceStatus(`Could not read dropped bundle: ${err && err.message ? err.message : String(err)}`, 'is-fail');
+        announceStatus(`Could not read dropped Record packet: ${err && err.message ? err.message : String(err)}`, 'is-fail');
       }
     });
 
@@ -3843,7 +3903,7 @@ const WorkRecordVerifier = (() => {
       filesInput.value = '';
       fpInput.value = '';
       resetResultsRoot();
-      announceStatus('Cleared. Choose an unzipped bundle folder to verify it offline.', '');
+      announceStatus('Cleared. Choose an unzipped Record packet folder to verify it offline.', '');
     });
   }
 
@@ -3863,6 +3923,7 @@ const WorkRecordVerifier = (() => {
     verifyBundleFiles,
     verifyBundleHandles,
     normalizeDroppedOrPickedEntries,
+    renderReportDom,
   };
 })();
 

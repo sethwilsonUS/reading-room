@@ -242,7 +242,7 @@ test('file:// bundle verifier HTML passes CSP, accessibility, pure-JS SHA-256 fa
   await expect(page.locator('h1')).toHaveCount(1);
   const liveRegion = page.locator('#status-banner[role="status"][aria-live="polite"]');
   await expect(liveRegion).toBeVisible();
-  await expect(liveRegion).toContainText('No bundle loaded yet');
+  await expect(liveRegion).toContainText('No Record packet loaded yet');
 
   for (const colorScheme of ['light', 'dark'] as const) {
     await page.emulateMedia({ colorScheme });
@@ -259,16 +259,16 @@ test('file:// bundle verifier HTML passes CSP, accessibility, pure-JS SHA-256 fa
   await fpInput.fill(bundles.earlyFingerprint);
   await folderInput.setInputFiles(bundles.validDir);
 
-  await expect(liveRegion).toContainText('PASS — Bundle verified intact');
+  await expect(liveRegion).toContainText('PASS — Record packet verified intact');
   const resultsText = await page.locator('#results-root').innerText();
   const expectedHeadings = [
     '1. Overall result',
-    '2. Chain',
+    '2. Record integrity',
     '3. Seal and submitted file',
     '4. Each attachment',
-    '5. Optional pasted Record fingerprint',
+    '5. Optional pasted Record stamp',
     '6. What could not be checked',
-    '7. What this bundle cannot prove',
+    '7. What this Record packet cannot prove',
   ];
   let prevIdx = -1;
   for (const heading of expectedHeadings) {
@@ -319,7 +319,7 @@ test('file:// bundle verifier HTML passes CSP, accessibility, pure-JS SHA-256 fa
   await fpInput.fill(bundles.otherRecordFingerprint);
   await fpInput.press('Enter');
   await expect(liveRegion).toContainText('FAIL');
-  await expect(page.locator('#results-root')).toContainText('not in this bundle');
+  await expect(page.locator('#results-root')).toContainText('not in this Record packet');
   const cliWrongFp = runCliVerifyBundle(bundles.validDir, bundles.otherRecordFingerprint);
   expect(cliWrongFp.valid).toBe(false);
 
@@ -328,7 +328,7 @@ test('file:// bundle verifier HTML passes CSP, accessibility, pure-JS SHA-256 fa
   await folderInput.setInputFiles(bundles.redactedDir);
   await expect(liveRegion).toContainText('PASS');
   await expect(page.locator('#results-root')).toContainText(
-    'present in the record; content withheld in this bundle; not checkable here',
+    'present in the record; content withheld in this Record packet; not checkable here',
   );
   await expect(page.locator('#results-root')).not.toContainText('secret-redacted-span');
   const cliRed = runCliVerifyBundle(bundles.redactedDir);
@@ -391,14 +391,16 @@ test('file:// bundle verifier HTML passes CSP, accessibility, pure-JS SHA-256 fa
   // 6b. Selecting a corrupt/non-UTF-8 manifest after a valid bundle clears stale results and rejects verify button bypass.
   await fpInput.fill('');
   await folderInput.setInputFiles(bundles.validDir);
-  await expect(liveRegion).toContainText('PASS — Bundle verified intact');
+  await expect(liveRegion).toContainText('PASS — Record packet verified intact');
   const badUtf8Dir = path.join(workDir, 'bad-utf8-bundle');
   fs.mkdirSync(badUtf8Dir, { recursive: true });
   fs.writeFileSync(path.join(badUtf8Dir, 'manifest.json'), Buffer.from([0xff, 0xfe, 0x00]));
   await folderInput.setInputFiles(badUtf8Dir);
   await expect(liveRegion).toContainText('Verification error:');
-  await expect(page.locator('#results-root')).not.toContainText('PASS — Bundle verified intact');
-  await expect(page.locator('#files-hint')).toContainText('flat bundles');
+  await expect(page.locator('#results-root')).not.toContainText(
+    'PASS — Record packet verified intact',
+  );
+  await expect(page.locator('#files-hint')).toContainText('flat Record packets');
 
   // 6c. Stale drag-and-drop interrupted by Clear aborts cleanly on both success and failure paths.
   for (const shouldReject of [false, true]) {
@@ -434,11 +436,11 @@ test('file:// bundle verifier HTML passes CSP, accessibility, pure-JS SHA-256 fa
       dz.dispatchEvent(dropEvt);
     }, shouldReject);
     await expect(liveRegion).toContainText(
-      'Cleared. Choose an unzipped bundle folder to verify it offline.',
+      'Cleared. Choose an unzipped Record packet folder to verify it offline.',
     );
     await page.waitForTimeout(80);
     await expect(liveRegion).toContainText(
-      'Cleared. Choose an unzipped bundle folder to verify it offline.',
+      'Cleared. Choose an unzipped Record packet folder to verify it offline.',
     );
     await expect(page.locator('#verify-button')).toBeEnabled();
   }
@@ -457,7 +459,7 @@ test('file:// bundle verifier HTML passes CSP, accessibility, pure-JS SHA-256 fa
   await fallbackPage.locator('#fingerprint-input').fill(bundles.earlyFingerprint);
   await fallbackPage.locator('#bundle-folder-input').setInputFiles(bundles.validDir);
   await expect(fallbackPage.locator('#status-banner')).toContainText(
-    'PASS — Bundle verified intact',
+    'PASS — Record packet verified intact',
   );
   expect(fbErrors).toEqual([]);
   await fallbackPage.close();

@@ -126,28 +126,28 @@ describe('SubmissionSealSection', () => {
 
     expect(screen.getByText('Submitted')).toBeInTheDocument();
     expect(screen.getByText('final-essay.docx')).toBeInTheDocument();
-    expect(screen.getByText(/Meant for your LMS submission comment/i)).toBeInTheDocument();
+    expect(screen.getByText(/Meant for your paper’s AI disclosure or email/i)).toBeInTheDocument();
 
     const statusRegion = screen.getByRole('status');
     expect(statusRegion).toHaveAttribute('aria-live', 'polite');
 
-    fireEvent.click(screen.getByRole('button', { name: 'Copy Record fingerprint' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Copy work record reference' }));
     await waitFor(() => expect(writeText).toHaveBeenCalledWith(fp));
     await waitFor(() =>
       expect(statusRegion).toHaveTextContent(
-        'Post-seal Record fingerprint copied for LMS comment.',
+        'Post-seal work record reference (Record stamp) copied.',
       ),
     );
 
-    fireEvent.change(screen.getByLabelText(/Bundle redaction scope/i), {
+    fireEvent.change(screen.getByLabelText(/Record packet redaction scope/i), {
       target: { value: 'instructor-share' },
     });
-    fireEvent.click(screen.getByRole('button', { name: 'Export submission bundle (.zip)' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Export Record packet (.zip)' }));
     await waitFor(() =>
       expect(runDownload).toHaveBeenCalledWith(
         '/projects/project_1/work-record/export-bundle',
         { export_scope: 'instructor-share' },
-        'Exported self-contained submission bundle (.zip) (scope: instructor-share).',
+        'Exported self-contained Record packet (.zip) (scope: instructor-share).',
       ),
     );
   });
@@ -235,8 +235,10 @@ describe('SubmissionSealSection', () => {
       />,
     );
 
-    expect(screen.queryByRole('heading', { name: 'Post-seal Record fingerprint' })).toBeNull();
-    expect(screen.queryByText(/Meant for your LMS submission comment/i)).toBeNull();
+    expect(
+      screen.queryByRole('heading', { name: 'Post-seal Record stamp (work record reference)' }),
+    ).toBeNull();
+    expect(screen.queryByText(/Meant for your paper’s AI disclosure or email/i)).toBeNull();
 
     rerender(
       <SubmissionSealSection
@@ -272,7 +274,7 @@ describe('SubmissionSealSection', () => {
     );
 
     expect(
-      screen.getByRole('heading', { name: 'Post-seal Record fingerprint' }),
+      screen.getByRole('heading', { name: 'Post-seal Record stamp (work record reference)' }),
     ).toBeInTheDocument();
   });
 });

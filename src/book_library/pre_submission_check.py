@@ -433,7 +433,7 @@ def _record_pre_sub_ack_wr_locked(
     entry_id: str,
 ) -> dict[str, Any] | None:
     label = ack_event.get('finding_label') or ack_event['finding_kind']
-    summary = f'Acknowledged pre-submission finding ({label}).'
+    summary = f'Acknowledged ready-to-submit finding ({label}).'
     details: dict[str, Any] = {
         'acknowledgment_id': ack_event['acknowledgment_id'],
         'finding_kind': ack_event['finding_kind'],
@@ -476,7 +476,7 @@ def _record_pre_sub_revoke_wr_locked(
         project_id,
         actor=actor,
         entry_type='pre_submission_acknowledgment_revoked',
-        summary=f'Reopened pre-submission acknowledgment ({target_ack_id}).',
+        summary=f'Reopened ready-to-submit acknowledgment ({target_ack_id}).',
         details={
             'acknowledgment_id': target_ack_id,
             **({'reason': reason} if reason else {}),
@@ -507,7 +507,7 @@ def acknowledge_pre_submission_finding(
     """Record a durable, reason-carrying acknowledgment for a non-quotation pre-submission finding."""
     resolved_actor = Actor.from_dict(actor) if actor is not None else Actor.user()
     if resolved_actor.kind != 'user':
-        raise ValueError('Acknowledging a pre-submission finding requires a user actor, not an agent.')
+        raise ValueError('Acknowledging a ready-to-submit finding requires a user actor, not an agent.')
     cleaned_pid = _clean_id(project_id, 'project')
     cleaned_kind = _validate_finding_kind(finding_kind)
     cleaned_key = validate_line(target_key, 'Target key', maximum=MAX_TARGET_KEY_CHARS, required=True)
@@ -559,7 +559,7 @@ def acknowledge_pre_submission_finding(
             )
             if prior is not None:
                 if prior.get('request_fingerprint') != req_fp:
-                    raise ValueError('That request_id was already used for a different pre-submission acknowledgment.')
+                    raise ValueError('That request_id was already used for a different ready-to-submit acknowledgment.')
                 project = _decorate_project(store, raw_project)
                 wr_entry: dict[str, Any] | None = None
                 if _should_recover_ack_wr_locked(lib, project, event_record=prior):
@@ -584,7 +584,7 @@ def acknowledge_pre_submission_finding(
                     'duplicate': True,
                     'acknowledgment': ack_obj,
                     'work_record_entry': wr_entry,
-                    'message': 'Acknowledged pre-submission finding.',
+                    'message': 'Acknowledged ready-to-submit finding.',
                 }
 
         project = _preflight_project_activity_locked(
@@ -598,7 +598,7 @@ def acknowledge_pre_submission_finding(
         if not project.get('work_record_enabled'):
             ver = wr_store.verify(project['id'])
             if not ver.valid:
-                first_msg = ver.issues[0].message if ver.issues else 'Hash-chain verification failed.'
+                first_msg = ver.issues[0].message if ver.issues else 'Work-record integrity verification failed.'
                 raise WorkRecordIntegrityError(
                     f"Project work record for “{project['title']}” failed integrity verification: {first_msg}",
                     verification=ver,
@@ -643,7 +643,7 @@ def acknowledge_pre_submission_finding(
                 'already_acknowledged': True,
                 'acknowledgment': dup_active,
                 'work_record_entry': wr_entry,
-                'message': 'This pre-submission finding is already acknowledged for the current state.',
+                'message': 'This ready-to-submit finding is already acknowledged for the current state.',
             }
 
         ack_id = (
@@ -693,7 +693,7 @@ def acknowledge_pre_submission_finding(
             'ok': True,
             'acknowledgment': ack_obj,
             'work_record_entry': wr_entry,
-            'message': f'Acknowledged pre-submission finding ({cleaned_label or cleaned_kind}).',
+            'message': f'Acknowledged ready-to-submit finding ({cleaned_label or cleaned_kind}).',
         }
 
 
@@ -710,7 +710,7 @@ def revoke_pre_submission_acknowledgment(
     """Reopen an active pre-submission non-quotation acknowledgment."""
     resolved_actor = Actor.from_dict(actor) if actor is not None else Actor.user()
     if resolved_actor.kind != 'user':
-        raise ValueError('Reopening a pre-submission acknowledgment requires a user actor, not an agent.')
+        raise ValueError('Reopening a ready-to-submit acknowledgment requires a user actor, not an agent.')
     cleaned_pid = _clean_id(project_id, 'project')
     cleaned_ack_id = validate_identifier(acknowledgment_id, 'acknowledgment')
     cleaned_reason = validate_multiline(reason or '', 'Reopen reason', maximum=MAX_REASON_CHARS, required=False)
@@ -755,7 +755,7 @@ def revoke_pre_submission_acknowledgment(
             )
             if prior is not None:
                 if prior.get('request_fingerprint') != req_fp:
-                    raise ValueError('That request_id was already used for a different pre-submission reopen request.')
+                    raise ValueError('That request_id was already used for a different ready-to-submit reopen request.')
                 project = _decorate_project(store, raw_project)
                 wr_entry: dict[str, Any] | None = None
                 if _should_recover_ack_wr_locked(lib, project, event_record=prior):
@@ -780,7 +780,7 @@ def revoke_pre_submission_acknowledgment(
                     'duplicate': True,
                     'acknowledgment': ack_obj,
                     'work_record_entry': wr_entry,
-                    'message': 'Reopened pre-submission finding.',
+                    'message': 'Reopened ready-to-submit finding.',
                 }
 
         project = _preflight_project_activity_locked(
@@ -794,7 +794,7 @@ def revoke_pre_submission_acknowledgment(
         if not project.get('work_record_enabled'):
             ver = wr_store.verify(project['id'])
             if not ver.valid:
-                first_msg = ver.issues[0].message if ver.issues else 'Hash-chain verification failed.'
+                first_msg = ver.issues[0].message if ver.issues else 'Work-record integrity verification failed.'
                 raise WorkRecordIntegrityError(
                     f"Project work record for “{project['title']}” failed integrity verification: {first_msg}",
                     verification=ver,
@@ -803,7 +803,7 @@ def revoke_pre_submission_acknowledgment(
         materialized = _materialize_acks(events, project_id=cleaned_pid)
         target = next((it for it in materialized if it['acknowledgment_id'] == cleaned_ack_id), None)
         if target is None:
-            raise ValueError(f'Unknown pre-submission acknowledgment {cleaned_ack_id!r} for this project.')
+            raise ValueError(f'Unknown ready-to-submit acknowledgment {cleaned_ack_id!r} for this project.')
         if not target['active']:
             wr_entry = None
             prior_rev = next(
@@ -832,7 +832,7 @@ def revoke_pre_submission_acknowledgment(
                 'already_revoked': True,
                 'acknowledgment': target,
                 'work_record_entry': wr_entry,
-                'message': 'This pre-submission acknowledgment was already reopened.',
+                'message': 'This ready-to-submit acknowledgment was already reopened.',
             }
 
         revoke_id = (
@@ -1081,14 +1081,14 @@ def run_pre_submission_check(
     # 2. Verify project exists, is active (not archived), and work record hash chain is intact.
     project = get_project(lib, cleaned_pid)
     if project.get('archived'):
-        raise ValueError('Cannot run pre-submission check on an archived project. Restore the project first.')
+        raise ValueError('Cannot run ready-to-submit check on an archived project. Restore the project first.')
 
     wr_store = work_record_store(lib)
     pre_ver = wr_store.verify(project['id'])
     if not pre_ver.valid:
-        first_msg = pre_ver.issues[0].message if pre_ver.issues else 'Hash-chain verification failed.'
+        first_msg = pre_ver.issues[0].message if pre_ver.issues else 'Work-record integrity verification failed.'
         raise WorkRecordIntegrityError(
-            f"Cannot run pre-submission check on a tampered Project work record for “{project['title']}”: {first_msg}",
+            f"Cannot run ready-to-submit check on a tampered Project work record for “{project['title']}”: {first_msg}",
             verification=pre_ver,
         )
 
@@ -1150,7 +1150,7 @@ def run_pre_submission_check(
         check_bytes = None
         check_text = text
     else:
-        raise ValueError('Provide --draft (or draft file/text) for pre-submission check.')
+        raise ValueError('Provide --draft (or draft file/text) for ready-to-submit check.')
 
     # 4. Run quotation and locator check on the exact same draft bytes/text.
     quotation_report = check_quotations(
@@ -1188,9 +1188,9 @@ def run_pre_submission_check(
         assert live_project is not None
         live_ver = wr_store.verify(live_project['id'])
         if not live_ver.valid:
-            first_msg = live_ver.issues[0].message if live_ver.issues else 'Hash-chain verification failed.'
+            first_msg = live_ver.issues[0].message if live_ver.issues else 'Work-record integrity verification failed.'
             raise WorkRecordIntegrityError(
-                f"Cannot run pre-submission check on a tampered Project work record for “{live_project['title']}”: {first_msg}",
+                f"Cannot run ready-to-submit check on a tampered Project work record for “{live_project['title']}”: {first_msg}",
                 verification=live_ver,
             )
         if checkpoint is not None:
@@ -1286,7 +1286,7 @@ def run_pre_submission_check(
                 attestation='system_recorded',
                 producer=cleaned_producer,
                 summary=(
-                    f'Ran pre-submission check on “{draft_filename}”: '
+                    f'Ran ready-to-submit check on “{draft_filename}”: '
                     f'{status_word}, {counts["total_quotations"]} quotation(s) checked.'
                 ),
                 details=entry_details,

@@ -179,12 +179,12 @@ def test_shared_bundle_vectors_directory_and_cli_verify_bundle(
     assert code_txt == (0 if vec['expected_valid'] else 1), err_txt
     for marker in (
         '1. Overall result',
-        '2. Chain',
+        '2. Record integrity',
         '3. Seal and submitted file',
         '4. Each attachment',
-        '5. Optional pasted Record fingerprint',
+        '5. Optional pasted Record stamp',
         '6. What could not be checked',
-        '7. What this bundle cannot prove',
+        '7. What this Record packet cannot prove',
         FIXED_BUNDLE_LIMITATIONS_STATEMENT,
     ):
         assert marker in out_txt
@@ -347,12 +347,12 @@ def test_real_synthetic_seal_and_export_bundle_verified_by_cli_and_excludes_veri
             assert ver['fingerprint_verification']['entries_added_since'] == 1
             assert ver['report']['overall']['verdict'] == 'PASS'
             assert ver['report']['overall']['files_checked'] is True
-            assert '7. What this bundle cannot prove' in format_bundle_verification_text(ver)
+            assert '7. What this Record packet cannot prove' in format_bundle_verification_text(ver)
 
     manifest_only = verify_bundle_manifest(json.loads((out_dir / BUNDLE_MANIFEST_FILENAME).read_text(encoding='utf-8')))
     assert manifest_only['valid'] is True
     assert manifest_only['report']['overall']['files_checked'] is False
-    assert 'manifest and chain only' in manifest_only['report']['overall']['headline']
+    assert 'manifest and record only' in manifest_only['report']['overall']['headline']
 
 
 def test_verify_bundle_cli_enforces_agent_policy_and_handles_corrupt_zip_structurally(

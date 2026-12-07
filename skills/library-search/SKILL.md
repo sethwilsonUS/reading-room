@@ -107,7 +107,7 @@ local agent host:
    `mark-read`, `verify-quotation`, `confirm-note`, `edit-note`, `dismiss-note`,
    `attach-evidence`, `unlink-evidence`, `add-manual`, `add-entry`,
    `import-conversation`, `link-conversation`, `unlink-conversation`,
-   `redact`, `unredact`, `confirm-proofread`, `acknowledge-pre-submission`, `unacknowledge-pre-submission`, `delete`, `export`), `ai-permission set`,
+   `redact`, `unredact`, `confirm-proofread`, `acknowledge-ready-to-submit`, `acknowledge-pre-submission`, `unacknowledge-ready-to-submit`, `unacknowledge-pre-submission`, `seal-submission`, `export-packet`, `export-bundle`, `delete`, `export`), `ai-permission set`,
    `budget configure`, `semantic enable|disable`, `review enable|disable`,
    `intake` mutations (`add`, `review`, `pause`, `resume`, `undo`),
    `sync` without `--exact`, `focus set`, `taxonomy set`, `usage import`,

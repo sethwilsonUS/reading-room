@@ -880,7 +880,7 @@ def register_work_record_routes(app, library, page, form, call, identifier):
         return await render_after_saved(
             request,
             cleaned_project_id,
-            message=f"Archived and attached {att['raw_filename']} ({att['attachment_id']}, SHA-256 {att['content_sha256'][:12]}…).",
+            message=f"Archived and attached {att['raw_filename']} ({att['attachment_id']}).",
             saved_entry=result['entry'],
         )
 
@@ -918,12 +918,12 @@ def register_work_record_routes(app, library, page, form, call, identifier):
                 msg = 'Project work record verified intact (no entries recorded yet).'
             else:
                 unit = 'entry' if count == 1 else 'entries'
-                msg = f"Project work record verified intact ({count} {unit}, head {verification['head_hash'][:12]}…)."
+                msg = f"Project work record verified intact ({count} {unit})."
             return await render_project_view(request, identifier(project_id), message=msg)
         first_issue = (
             verification['issues'][0]['message']
             if verification.get('issues')
-            else 'Hash-chain verification failed.'
+            else 'Work-record integrity verification failed.'
         )
         return await render_project_view(
             request,
@@ -965,7 +965,7 @@ def register_work_record_routes(app, library, page, form, call, identifier):
         return await render_after_saved(
             request,
             cleaned_project_id,
-            message=str(produced.get('message') or 'Produced Record fingerprint.'),
+            message=str(produced.get('message') or 'Created Record stamp (work record reference).'),
             saved_entry=produced.get('entry'),
             produced_fingerprint=produced_fp,
             fallback_latest_fingerprint=produced_fp,
@@ -980,9 +980,9 @@ def register_work_record_routes(app, library, page, form, call, identifier):
         data = await form(request)
         against = data.get('against', '')
         if not isinstance(against, str):
-            raise HTTPException(400, 'Record fingerprint must be text.')
+            raise HTTPException(400, 'Work record reference must be text.')
         if len(against) > 2000:
-            raise HTTPException(400, 'Please keep the Record fingerprint to 2,000 characters or fewer.')
+            raise HTTPException(400, 'Please keep the work record reference to 2,000 characters or fewer.')
         cleaned_project_id = identifier(project_id)
         raw_fp_result = await run_mutation(
             'verify_work_record',
@@ -994,14 +994,14 @@ def register_work_record_routes(app, library, page, form, call, identifier):
             return await render_project_view(
                 request,
                 cleaned_project_id,
-                message=str(fp_result.get('message') or 'Record fingerprint verified.'),
+                message=str(fp_result.get('message') or 'Work record reference verified.'),
                 fingerprint_verification=fp_result,
             )
         status_code = 409 if fp_result.get('failure_code') == 'chain_tampering' else 400
         return await render_project_view(
             request,
             cleaned_project_id,
-            error=str(fp_result.get('message') or 'Record fingerprint verification failed.'),
+            error=str(fp_result.get('message') or 'Work record reference verification failed.'),
             status_code=status_code,
             fingerprint_verification=fp_result,
         )
@@ -1169,7 +1169,7 @@ def register_work_record_routes(app, library, page, form, call, identifier):
             identifier(project_id),
             message=(
                 f"Recorded visible export redaction (Entry #{entry['seq']}) for {scope_label}. "
-                'Original bytes remain intact in the private hash chain.'
+                'Original bytes remain intact in the private work record.'
             ),
             saved_entry=entry,
         )
@@ -1195,7 +1195,7 @@ def register_work_record_routes(app, library, page, form, call, identifier):
             identifier(project_id),
             message=(
                 f'Removed export redaction {redaction_id}. '
-                'The prior redaction entry remains in the hash chain.'
+                'The prior redaction entry remains in the work record.'
             ),
             saved_entry=removed_entry,
         )
@@ -1557,7 +1557,7 @@ def register_work_record_routes(app, library, page, form, call, identifier):
             clean_pid,
             pre_submission_report=report,
             message=(
-                f"Pre-submission check complete for {report['draft']['filename']}: "
+                f"Ready-to-submit check complete for {report['draft']['filename']}: "
                 f"{status_phrase}. Never blocks export or submission."
             ),
         )
@@ -1648,7 +1648,7 @@ def register_work_record_routes(app, library, page, form, call, identifier):
         )
         return {
             'ok': True,
-            'message': str(result.get('message') or 'Acknowledged pre-submission finding.'),
+            'message': str(result.get('message') or 'Acknowledged ready-to-submit finding.'),
             'acknowledgment': result.get('acknowledgment'),
             'acknowledgments': acknowledgments,
             'work_record_entry': result.get('work_record_entry'),
@@ -1682,7 +1682,7 @@ def register_work_record_routes(app, library, page, form, call, identifier):
         )
         return {
             'ok': True,
-            'message': str(result.get('message') or 'Reopened pre-submission finding.'),
+            'message': str(result.get('message') or 'Reopened ready-to-submit finding.'),
             'acknowledgment': result.get('acknowledgment'),
             'acknowledgments': acknowledgments,
             'work_record_entry': result.get('work_record_entry'),

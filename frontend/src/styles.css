@@ -5139,4 +5139,43 @@
       margin-bottom: 0.75rem;
     }
   }
+
+  .technical-details {
+    margin-top: 0.75rem;
+    padding: 0.4rem 0.75rem;
+    border: 1px solid var(--soft-line);
+    border-radius: 6px;
+    background: var(--paper-light);
+    color: var(--ink);
+  }
+  .technical-details > summary {
+    cursor: pointer;
+    min-height: 2.75rem;
+    padding: 0.5rem 0;
+    font-weight: 600;
+    color: var(--teal-dark);
+  }
+  .technical-details[open] > summary {
+    margin-bottom: 0.4rem;
+  }
+  @media screen {
+    :root[data-theme='high-contrast'] .technical-details {
+      border: 2px solid var(--control-border);
+      background: var(--paper-light);
+      box-shadow: none;
+    }
+  }
+  @media (forced-colors: active) {
+    .technical-details {
+      border: 2px solid ButtonText;
+    }
+  }
+  @media print {
+    .technical-details {
+      background: #ffffff;
+      color: #000000;
+      border: 1px solid #000000;
+      break-inside: avoid;
+    }
+  }
 }

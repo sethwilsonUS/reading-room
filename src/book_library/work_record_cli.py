@@ -39,6 +39,20 @@ _DARWIN_RENAME_EXCL = 0x00000004
 _LINUX_AT_FDCWD = -100
 _LINUX_RENAME_NOREPLACE = 1
 
+WORK_RECORD_ACTION_ALIASES: dict[str, str] = {
+    'stamp': 'fingerprint',
+    'ready-to-submit-check': 'pre-submission-check',
+    'acknowledge-ready-to-submit': 'acknowledge-pre-submission',
+    'unacknowledge-ready-to-submit': 'unacknowledge-pre-submission',
+    'export-packet': 'export-bundle',
+    'verify-packet': 'verify-bundle',
+}
+
+
+def canonical_work_record_action(action: str) -> str:
+    """Resolve plain-language CLI aliases to their canonical work-record action."""
+    return WORK_RECORD_ACTION_ALIASES.get(action, action)
+
 
 def _atomic_rename_no_clobber(src: str, dst: Path) -> None:
     """Atomically publish ``src`` to ``dst`` without overwriting, or raise OSError(EOPNOTSUPP)."""
@@ -194,7 +208,7 @@ def _write_export_directory(dir_path: Path, files: Mapping[str, bytes]) -> int:
     resolved = dir_path.expanduser()
     if resolved.is_symlink() or resolved.exists():
         raise ValueError(
-            f'Bundle output directory already exists ({resolved}). Choose a new directory path instead of overwriting an existing directory.'
+            f'Record packet output directory already exists ({resolved}). Choose a new directory path instead of overwriting an existing directory.'
         )
     resolved.parent.mkdir(parents=True, exist_ok=True)
     staging = resolved.parent / f'.{resolved.name}.staging-{uuid.uuid4().hex[:8]}'
@@ -265,6 +279,7 @@ def add_parsers(subparsers):
             'list-conversations',
             'redact',
             'unredact',
+            'stamp',
             'fingerprint',
             'verify',
             'export',
@@ -273,14 +288,19 @@ def add_parsers(subparsers):
             'record-proofread',
             'reconcile-proofread',
             'confirm-proofread',
+            'ready-to-submit-check',
             'pre-submission-check',
+            'acknowledge-ready-to-submit',
             'acknowledge-pre-submission',
+            'unacknowledge-ready-to-submit',
             'unacknowledge-pre-submission',
             'seal-submission',
+            'export-packet',
             'export-bundle',
+            'verify-packet',
             'verify-bundle',
         ],
-        help='Work-record action to run',
+        help='Work-record action to run (Ready-to-submit check: ready-to-submit-check; Record stamp: stamp; Record packet: export-packet, verify-packet)',
     )
     wr.add_argument('project_id', nargs='?', default=None, help='Project ID (optional for conversation archive commands or when LIBRARY_PROJECT is set)')
     wr.add_argument('--agent-name', default=None, help='Agent identity name enabling Agent CLI attribution for add-note and enforcing author-only guards (overrides LIBRARY_AGENT_NAME)')
@@ -294,26 +314,26 @@ def add_parsers(subparsers):
     wr.add_argument('--file', dest='conversation_file', type=Path, default=None, help='Path to transcript JSONL (import-conversation) or evidence file .md/.txt/.json/.html/.pdf (attach-evidence)')
     wr.add_argument('--conversation', '--conversation-id', dest='conversation_id', default=None, help='Archived conversation ID (link-conversation / unlink-conversation / redact / record-proofread)')
     wr.add_argument('--attachment', '--attachment-id', dest='attachment_id', default=None, help='Archived evidence attachment ID (unlink-evidence / redact / record-proofread)')
-    wr.add_argument('--draft', dest='draft_path', type=Path, default=None, help='Path to exported .docx, .md, or .txt draft (snapshot-draft / record-proofread / reconcile-proofread / pre-submission-check)')
+    wr.add_argument('--draft', dest='draft_path', type=Path, default=None, help='Path to exported .docx, .md, or .txt draft (snapshot-draft / record-proofread / reconcile-proofread / ready-to-submit-check)')
     assistive_group = wr.add_mutually_exclusive_group()
     assistive_group.add_argument(
         '--include-assistive-tech',
         dest='include_assistive_tech',
         action='store_true',
         default=None,
-        help='Turn on and remember the optional neutral assistive-technology disclosure sentence for this Project (pre-submission-check, author-only)',
+        help='Turn on and remember the optional neutral assistive-technology disclosure sentence for this Project (ready-to-submit-check, author-only)',
     )
     assistive_group.add_argument(
         '--no-include-assistive-tech',
         dest='include_assistive_tech',
         action='store_false',
-        help='Turn off and remember omitting the optional assistive-technology disclosure sentence for this Project (pre-submission-check, author-only)',
+        help='Turn off and remember omitting the optional assistive-technology disclosure sentence for this Project (ready-to-submit-check, author-only)',
     )
-    wr.add_argument('--finding-kind', default=None, help='Pre-submission finding kind to acknowledge (acknowledge-pre-submission)')
-    wr.add_argument('--target-key', default=None, help='Pre-submission finding target key (acknowledge-pre-submission)')
-    wr.add_argument('--target-sha256', default=None, help='Pre-submission finding target SHA-256 (acknowledge-pre-submission)')
-    wr.add_argument('--finding-label', default='', help='Optional pre-submission finding label (acknowledge-pre-submission)')
-    wr.add_argument('--acknowledgment-id', default=None, help='Pre-submission acknowledgment ID to reopen (unacknowledge-pre-submission)')
+    wr.add_argument('--finding-kind', default=None, help='Ready-to-submit finding kind to acknowledge (acknowledge-ready-to-submit)')
+    wr.add_argument('--target-key', default=None, help='Ready-to-submit finding target key (acknowledge-ready-to-submit)')
+    wr.add_argument('--target-sha256', default=None, help='Ready-to-submit finding target digest (acknowledge-ready-to-submit)')
+    wr.add_argument('--finding-label', default='', help='Optional ready-to-submit finding label (acknowledge-ready-to-submit)')
+    wr.add_argument('--acknowledgment-id', default=None, help='Ready-to-submit acknowledgment ID to reopen (unacknowledge-ready-to-submit)')
     wr.add_argument('--request-id', default=None, help='Optional idempotency request ID')
     wr.add_argument('--snapshot', dest='snapshot_id', default=None, help='Baseline snapshot ID from snapshot-draft (record-proofread)')
     wr.add_argument('--edits', default=None, help='Structured proofreading JSON payload or "-" to read from stdin (record-proofread)')
@@ -329,9 +349,9 @@ def add_parsers(subparsers):
     wr.add_argument('--redaction', dest='redaction_id', default=None, help='Active redaction ID to remove (unredact)')
     wr.add_argument('--export-scope', dest='export_scope', default=None, help="Export scope label ('all' or a named export profile for redact / export)")
     wr.add_argument('--title', default='', help='Optional conversation title (import-conversation)')
-    wr.add_argument('--note', default='', help='Optional note (mark-read / verify-quotation / confirm-note / edit-note / attach-evidence / conversation link / fingerprint entries)')
-    wr.add_argument('--against', default=None, help='Record fingerprint string to verify against this Project work record (verify / verify-bundle)')
-    wr.add_argument('--bundle', dest='bundle_path', type=Path, default=None, help='Path to an unzipped submission bundle directory or .zip archive (verify-bundle)')
+    wr.add_argument('--note', default='', help='Optional note (mark-read / verify-quotation / confirm-note / edit-note / attach-evidence / conversation link / stamp entries)')
+    wr.add_argument('--against', default=None, help='Record stamp (work record reference) string to verify against this Project work record (verify / verify-packet)')
+    wr.add_argument('--packet', '--bundle', dest='bundle_path', type=Path, default=None, help='Path to an unzipped Record packet directory or .zip archive (verify-packet)')
     wr.add_argument('--reason', default='', help='Optional reason recorded on dismiss-note, unlink-evidence, conversation unlink, or redaction entries')
     wr.add_argument('--resume', action='store_true', help='Recover pending records and skip targets already linked/unlinked (link-conversation / unlink-conversation)')
     wr.add_argument('--date', dest='event_date', default=None, help='Date in YYYY-MM-DD format (add-manual / add-note / edit-note / attach-evidence)')
@@ -357,8 +377,8 @@ def add_parsers(subparsers):
     wr.add_argument('--disclosure-file', type=Path, default=None, help='UTF-8 text file containing finalized AI disclosure statement (seal-submission)')
     wr.add_argument('--no-file', action='store_true', help='Explicitly seal submission without attaching a .docx/.pdf file (seal-submission)')
     wr.add_argument('--format', dest='format_arg', default=None, help='Export format (html|markdown|md) or transcript format (auto|antigravity|codex)')
-    wr.add_argument('--output', type=Path, default=None, help='Write exported HTML/Markdown or submission bundle .zip to this file path (export / export-bundle)')
-    wr.add_argument('--output-dir', dest='output_dir', type=Path, default=None, help='Write unpacked submission bundle directory to this path (export-bundle)')
+    wr.add_argument('--output', type=Path, default=None, help='Write exported HTML/Markdown or Record packet .zip to this file path (export / export-packet)')
+    wr.add_argument('--output-dir', dest='output_dir', type=Path, default=None, help='Write unpacked Record packet directory to this path (export-packet)')
     wr.add_argument('--confirm-delete', dest='confirm_delete', default=None, help='Explicit project ID confirmation required for non-interactive deletion (delete)')
     wr.add_argument('--acknowledge-retention-risk', dest='acknowledge_retention_risk', action='store_true', help='Explicitly acknowledge Course or retention-window risk when deleting a work record (delete)')
     return wr
@@ -386,12 +406,12 @@ def _collect_project_ids(args) -> list[str]:
 
 
 def run(lib, args) -> dict[str, Any]:
-    action = args.action
+    action = canonical_work_record_action(args.action)
     project_id = args.project_id
     explicit_agent = getattr(args, 'agent_name', None)
 
     if getattr(args, 'against', None) is not None and action not in ('verify', 'verify-bundle'):
-        raise ValueError('--against is only supported on work-record verify and verify-bundle.')
+        raise ValueError('--against is only supported on work-record verify and verify-packet (verify-bundle).')
 
     if getattr(args, 'resume', False):
         if action == 'import-conversation':
@@ -626,14 +646,14 @@ def run(lib, args) -> dict[str, Any]:
     if action == 'acknowledge-pre-submission':
         assert_author_only_cli(
             'work-record acknowledge-pre-submission',
-            action_label='acknowledging a pre-submission finding',
+            action_label='acknowledging a ready-to-submit finding',
             agent_name=explicit_agent,
         )
-        target_project = _require_single_project_id(args, action_label='acknowledge-pre-submission')
+        target_project = _require_single_project_id(args, action_label='acknowledge-ready-to-submit')
         if not args.finding_kind or not args.target_key or not args.target_sha256:
-            raise ValueError('Provide --finding-kind, --target-key, and --target-sha256 to acknowledge a pre-submission finding.')
+            raise ValueError('Provide --finding-kind, --target-key, and --target-sha256 to acknowledge a ready-to-submit finding.')
         if not args.reason or not args.reason.strip():
-            raise ValueError('Provide --reason explaining why you are acknowledging this pre-submission finding.')
+            raise ValueError('Provide --reason explaining why you are acknowledging this ready-to-submit finding.')
         return lib.acknowledge_pre_submission_finding(
             target_project,
             finding_kind=args.finding_kind,
@@ -649,12 +669,12 @@ def run(lib, args) -> dict[str, Any]:
     if action == 'unacknowledge-pre-submission':
         assert_author_only_cli(
             'work-record unacknowledge-pre-submission',
-            action_label='reopening a pre-submission acknowledgment',
+            action_label='reopening a ready-to-submit acknowledgment',
             agent_name=explicit_agent,
         )
-        target_project = _require_single_project_id(args, action_label='unacknowledge-pre-submission')
+        target_project = _require_single_project_id(args, action_label='unacknowledge-ready-to-submit')
         if not args.acknowledgment_id:
-            raise ValueError('Provide --acknowledgment-id to reopen a pre-submission acknowledgment.')
+            raise ValueError('Provide --acknowledgment-id to reopen a ready-to-submit acknowledgment.')
         return lib.revoke_pre_submission_acknowledgment(
             target_project,
             args.acknowledgment_id,
@@ -750,17 +770,17 @@ def run(lib, args) -> dict[str, Any]:
         if project_id is not None:
             candidates.append(Path(project_id))
         if len(candidates) != 1:
-            raise ValueError('Provide exactly one bundle path (positional path, --bundle, or --file) for verify-bundle.')
+            raise ValueError('Provide exactly one Record packet path (positional path, --packet, --bundle, or --file) for verify-packet.')
         target = candidates[0].expanduser()
         raw_str = str(target)
         if not raw_str.strip() or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_str):
-            raise ValueError('Bundle path must be a valid file or directory path.')
+            raise ValueError('Record packet path must be a valid file or directory path.')
         try:
             st = os.lstat(target)
         except FileNotFoundError:
-            raise ValueError(f'Bundle path does not exist: {target}') from None
+            raise ValueError(f'Record packet path does not exist: {target}') from None
         if stat.S_ISLNK(st.st_mode):
-            raise ValueError('Bundle path cannot be a symbolic link.')
+            raise ValueError('Record packet path cannot be a symbolic link.')
         if stat.S_ISDIR(st.st_mode):
             try:
                 return verify_bundle_directory(target, fingerprint=args.against)
@@ -768,20 +788,20 @@ def run(lib, args) -> dict[str, Any]:
                 return build_bundle_failure_result(
                     'unreadable_bundle',
                     'altered',
-                    f'Could not read bundle directory: {exc}',
+                    f'Could not read Record packet directory: {exc}',
                 )
         if stat.S_ISREG(st.st_mode):
             if target.suffix.lower() != '.zip':
-                raise ValueError('Bundle file must be an unzipped bundle directory or a .zip archive.')
+                raise ValueError('Record packet file must be an unzipped directory or a .zip archive.')
             try:
                 return verify_bundle_zip(target, fingerprint=args.against)
             except (zipfile.BadZipFile, zlib.error, EOFError, UnicodeDecodeError, ValueError, OSError) as exc:
                 return build_bundle_failure_result(
                     'unreadable_bundle',
                     'altered',
-                    f'Could not read bundle archive: {exc}',
+                    f'Could not read Record packet archive: {exc}',
                 )
-        raise ValueError('Bundle path must be an ordinary directory or .zip file.')
+        raise ValueError('Record packet path must be an ordinary directory or .zip file.')
 
     if not project_id:
         project_id = _resolve_single_project_id(args) if action in ('show', 'verify', 'list-evidence') else project_id
@@ -1264,12 +1284,12 @@ def run(lib, args) -> dict[str, Any]:
     if action == 'export-bundle':
         assert_author_only_cli(
             'work-record export-bundle',
-            action_label='exporting a submission evidence bundle',
+            action_label='exporting a Record packet',
             agent_name=explicit_agent,
         )
-        target_project = _require_single_project_id(args, action_label='export-bundle')
+        target_project = _require_single_project_id(args, action_label='export-packet')
         if args.output is None and args.output_dir is None:
-            raise ValueError('Provide --output <bundle.zip> and/or --output-dir <bundle_dir> for export-bundle.')
+            raise ValueError('Provide --output <packet.zip> and/or --output-dir <packet_dir> for export-packet.')
         fmt = 'zip' if args.output is not None else 'dir'
         exported = lib.export_submission_bundle(
             target_project,

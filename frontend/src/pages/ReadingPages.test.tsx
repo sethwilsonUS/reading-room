@@ -832,6 +832,8 @@ describe('reading page behavior carried forward from server-rendered markup', ()
     );
     expect(screen.getByRole('heading', { level: 2, name: 'Quotation receipt' })).toBeVisible();
     expect(screen.getByText('receipt_abc123')).toBeVisible();
+    expect(screen.getByText('deadbeef'.repeat(8))).not.toBeVisible();
+    fireEvent.click(screen.getByText('Technical details'));
     expect(screen.getByText('deadbeef'.repeat(8))).toBeVisible();
     expect(
       screen.getByRole('link', { name: 'Verify or resolve a quotation receipt' }),

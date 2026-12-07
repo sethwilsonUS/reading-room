@@ -119,7 +119,7 @@ def test_fingerprint_format_is_ascii_paste_safe_and_private(tmp_path: Path) -> N
     assert verified_now['chain_valid'] is True
     assert verified_now['fingerprinted_seq'] == 1
     assert verified_now['entries_added_since'] == 1
-    assert '1 chained entry currently following' in verified_now['message']
+    assert '1 entry currently following' in verified_now['message']
     assert 'only been appended' not in verified_now['message']
 
     # Appending subsequent entries keeps the fingerprint valid and increments entries_added_since.
@@ -138,7 +138,7 @@ def test_fingerprint_format_is_ascii_paste_safe_and_private(tmp_path: Path) -> N
     verified_later = lib.verify_work_record(project['id'], against=fp)
     assert verified_later['valid'] is True
     assert verified_later['entries_added_since'] == 3
-    assert '3 chained entries currently following' in verified_later['message']
+    assert '3 entries currently following' in verified_later['message']
 
 
 def test_fingerprint_detects_rebuild_truncation_foreign_malformed_and_tampering(tmp_path: Path) -> None:
@@ -421,8 +421,8 @@ def test_agent_fingerprint_attribution_blocks_delivery_claims_and_enforces_polic
         plain_lines[0],
     )
     assert pv_code == 0, pv_err
-    assert 'Full current chain verified' in pv_out
-    assert '1 chained entry currently following' in pv_out
+    assert 'Full current work record verified' in pv_out
+    assert '1 entry currently following' in pv_out
 
     # 3. Direct build_entry forbids agent delivery claims on record_fingerprint_shared,
     #    WorkRecordStore.append() rejects record_fingerprint_shared directly,

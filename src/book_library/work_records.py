@@ -4571,7 +4571,7 @@ def evaluate_work_record_retention(
                 warning_title = 'Project inside configured retention window'
                 warning_message = (
                     f'This project has a retention window set through {cleaned_date}. '
-                    'Deleting its work record permanently removes the hash-chained timeline before that date.'
+                    'Deleting its work record permanently removes the tamper-evident timeline before that date.'
                 )
             return {
                 'is_course_project': is_course_project,
@@ -4936,12 +4936,12 @@ def produce_work_record_fingerprint(
         )
     if resolved_actor.kind == 'agent':
         msg = (
-            f"Generated Record fingerprint for sequence #{produced['fingerprinted_seq']} "
-            f"({produced['utc_time']}); paste it yourself to anchor the record."
+            f"Generated Record stamp (work record reference) for sequence #{produced['fingerprinted_seq']} "
+            f"({produced['utc_time']}); copy and save it yourself to anchor the record."
         )
     else:
         msg = (
-            f"Produced Record fingerprint for sequence #{produced['fingerprinted_seq']} "
+            f"Created Record stamp (work record reference) for sequence #{produced['fingerprinted_seq']} "
             f"({produced['utc_time']}) and recorded entry #{produced['entry']['seq']}."
         )
     return {
@@ -4972,7 +4972,7 @@ def verify_project_work_record(
         ):
             payload['message'] = (
                 f"Project work record is off for “{project['title']}” and has 0 stored entries; "
-                f"Record fingerprint sequence #{fp_result.fingerprinted_seq} cannot be verified."
+                f"Record stamp sequence #{fp_result.fingerprinted_seq} cannot be verified."
             )
         return {
             **payload,
@@ -5185,12 +5185,12 @@ def seal_project_submission(
     if sub.get('has_submitted_file'):
         msg = (
             f"Marked “{project['title']}” submitted and sealed {sub.get('raw_filename')} "
-            f"(SHA-256 {str(sub.get('file_sha256') or '')[:12]}…) with post-seal Record fingerprint."
+            "with a post-seal Record stamp (work record reference)."
         )
     else:
         msg = (
             f"Marked “{project['title']}” submitted without an attached file "
-            "and sealed the work record with post-seal Record fingerprint."
+            "and sealed the work record with a post-seal Record stamp (work record reference)."
         )
     return {
         **result,

@@ -253,7 +253,7 @@ export function SubmissionSealSection({
       }
       await navigator.clipboard.writeText(postSealFpLine);
       if (!mountedRef.current || copyReqIdRef.current !== reqId) return;
-      announceCopyFeedback('Post-seal Record fingerprint copied for LMS comment.');
+      announceCopyFeedback('Post-seal work record reference (Record stamp) copied.');
     } catch {
       if (!mountedRef.current || copyReqIdRef.current !== reqId) return;
       const active = document.activeElement;
@@ -267,7 +267,7 @@ export function SubmissionSealSection({
         fpInputRef.current?.select();
       }
       announceCopyFeedback(
-        'Post-seal Record fingerprint selected. Press Command+C or Control+C to copy it.',
+        'Post-seal work record reference (Record stamp) selected. Press Command+C or Control+C to copy it.',
       );
     } finally {
       if (mountedRef.current && copyReqIdRef.current === reqId) {
@@ -337,10 +337,10 @@ export function SubmissionSealSection({
     const ok = await runDownload(
       `/projects/${encodedId}/work-record/export-bundle`,
       { export_scope: effectiveExportScope },
-      `Exported self-contained submission bundle (.zip)${scopeSuffix}.`,
+      `Exported self-contained Record packet (.zip)${scopeSuffix}.`,
     );
     if (mountedRef.current && ok) {
-      setBundleLiveMessage(`Downloaded submission bundle (.zip)${scopeSuffix}.`);
+      setBundleLiveMessage(`Downloaded Record packet (.zip)${scopeSuffix}.`);
     }
   }
 
@@ -364,15 +364,16 @@ export function SubmissionSealSection({
     >
       <div className="project-card-header">
         <h2 ref={headingRef} id="submission-seal-heading" tabIndex={-1}>
-          Mark submitted, seal record, and export bundle
+          Mark submitted, seal record, and export Record packet
         </h2>
         {submitted && <span className="status-badge">Submitted</span>}
       </div>
       <p className="hint">
         100% local and offline. Marking this project submitted archives a byte-identical copy of
-        your optional <code>.docx</code> or <code>.pdf</code>, appends a hash-chained{' '}
+        your optional <code>.docx</code> or <code>.pdf</code>, appends a tamper-evident{' '}
         <strong>Submission seal</strong> with your finalized AI disclosure statement, and creates a
-        paste-ready <strong>Record fingerprint</strong> for your LMS submission comment.
+        paste-ready <strong>Record stamp</strong> (work record reference) for your paper’s AI
+        disclosure or email.
       </p>
 
       {localError && (
@@ -401,12 +402,6 @@ export function SubmissionSealSection({
             </div>
           )}
           <dl className="work-record-entry-meta">
-            <div>
-              <dt>Submission seal ID</dt>
-              <dd>
-                <code>{sealedId}</code>
-              </dd>
-            </div>
             {sealedAt && (
               <div>
                 <dt>Sealed (UTC)</dt>
@@ -416,18 +411,15 @@ export function SubmissionSealSection({
               </div>
             )}
             <div>
-              <dt>Pre-seal chain head</dt>
-              <dd>
-                Sequence #{sealedPreSeq} (<code className="work-record-hash">{sealedPreHash}</code>)
-              </dd>
+              <dt>Pre-seal record position</dt>
+              <dd>Sequence #{sealedPreSeq}</dd>
             </div>
             <div>
               <dt>Submitted work attachment</dt>
               <dd>
                 {hasFile ? (
                   <>
-                    <strong>{sealedFilename}</strong> ({sealedBytes.toLocaleString()} bytes, SHA-256{' '}
-                    <code className="work-record-hash">{sealedSha}</code>)
+                    <strong>{sealedFilename}</strong> ({sealedBytes.toLocaleString()} bytes)
                   </>
                 ) : (
                   <span>Submitted without an attached file</span>
@@ -439,6 +431,37 @@ export function SubmissionSealSection({
               <dd className="policy-text">{sealedDisclosure}</dd>
             </div>
           </dl>
+          {(sealedId || sealedPreHash || (hasFile && sealedSha)) && (
+            <details className="technical-details">
+              <summary>Technical details</summary>
+              <dl className="work-record-entry-meta">
+                {sealedId && (
+                  <div>
+                    <dt>Submission seal ID</dt>
+                    <dd>
+                      <code>{sealedId}</code>
+                    </dd>
+                  </div>
+                )}
+                {sealedPreHash && (
+                  <div>
+                    <dt>Pre-seal head SHA-256</dt>
+                    <dd>
+                      <code className="work-record-hash">{sealedPreHash}</code>
+                    </dd>
+                  </div>
+                )}
+                {hasFile && sealedSha && (
+                  <div>
+                    <dt>Submitted file SHA-256</dt>
+                    <dd>
+                      <code className="work-record-hash">{sealedSha}</code>
+                    </dd>
+                  </div>
+                )}
+              </dl>
+            </details>
+          )}
         </div>
       )}
 
@@ -448,13 +471,13 @@ export function SubmissionSealSection({
           role="region"
           aria-labelledby="submission-seal-fp-heading"
         >
-          <h3 id="submission-seal-fp-heading">Post-seal Record fingerprint</h3>
+          <h3 id="submission-seal-fp-heading">Post-seal Record stamp (work record reference)</h3>
           <p className="hint">
-            Meant for your LMS submission comment: paste this single-line{' '}
-            <strong>Record fingerprint</strong> into your Canvas/LMS comment box to establish when
-            your sealed work record existed without leaking private project or source details.
+            Meant for your paper’s AI disclosure or email: paste this single-line{' '}
+            <strong>work record reference</strong> (<strong>Record stamp</strong>) to establish when
+            your sealed work record existed without revealing private project or source details.
           </p>
-          <label htmlFor={fpInputId}>Post-seal Record fingerprint for LMS comment</label>
+          <label htmlFor={fpInputId}>Post-seal work record reference (Record stamp)</label>
           <div className="work-record-unlink-row">
             <input
               ref={fpInputRef}
@@ -472,7 +495,7 @@ export function SubmissionSealSection({
               aria-disabled={copyingFingerprint}
               onClick={() => void handleCopyPostSealFingerprint()}
             >
-              {copyingFingerprint ? 'Copying…' : 'Copy Record fingerprint'}
+              {copyingFingerprint ? 'Copying…' : 'Copy work record reference'}
             </button>
           </div>
           <p id={fpDescId} className="hint">
@@ -497,7 +520,7 @@ export function SubmissionSealSection({
       {archived ? (
         <p className="hint">
           Restore this archived project before recording a new Submission seal. You can still export
-          its submission bundle below.
+          its Record packet below.
         </p>
       ) : !enabled ? (
         <p className="hint">
@@ -597,7 +620,7 @@ export function SubmissionSealSection({
                 setDisclosureText(event.target.value);
                 setDisclosureEdited(true);
               }}
-              placeholder="Paste or edit your finalized AI disclosure statement from the pre-submission check."
+              placeholder="Paste or edit your finalized AI disclosure statement from the ready-to-submit check."
             />
           </div>
 
@@ -612,7 +635,7 @@ export function SubmissionSealSection({
               maxLength={2000}
               value={note}
               onChange={(event) => setNote(event.target.value)}
-              placeholder="e.g., Final submission uploaded to Canvas"
+              placeholder="e.g., Final submission uploaded to course portal"
             />
           </div>
 
@@ -629,22 +652,22 @@ export function SubmissionSealSection({
       )}
 
       <div className="submission-bundle-export-box">
-        <h3>Submission process &amp; evidence bundle</h3>
+        <h3>Record packet</h3>
         <p className="hint">
-          Downloads a self-contained offline <code>.zip</code> bundle ordered strictly with your
-          1-page Hybrid Process Summary first (your work, then AI tallies, then disclosure) followed
-          by the full Evidence Appendix, unredacted attachments, archived submitted copy, and a
-          data-only <code>manifest.json</code> (zero scripts, zero external URLs).
+          Downloads a self-contained offline <code>.zip</code> Record packet ordered strictly with
+          your 1-page Hybrid Process Summary first (your work, then AI tallies, then disclosure)
+          followed by the full Evidence Appendix, unredacted attachments, archived submitted copy,
+          and a data-only <code>manifest.json</code> (zero scripts, zero external URLs).
         </p>
         {verificationUnavailable ? (
           <p className="hint">
-            Reload the page to refresh the work record before exporting the submission bundle.
+            Reload the page to refresh the work record before exporting the Record packet.
           </p>
         ) : (
           <div className="work-record-export-controls">
             {exportScopes.length > 0 && (
               <div>
-                <label htmlFor={scopeSelectId}>Bundle redaction scope</label>
+                <label htmlFor={scopeSelectId}>Record packet redaction scope</label>
                 <select
                   id={scopeSelectId}
                   value={effectiveExportScope}
@@ -666,7 +689,7 @@ export function SubmissionSealSection({
                 aria-disabled={busy}
                 onClick={() => void handleBundleDownload()}
               >
-                Export submission bundle (.zip)
+                Export Record packet (.zip)
               </button>
             </div>
           </div>

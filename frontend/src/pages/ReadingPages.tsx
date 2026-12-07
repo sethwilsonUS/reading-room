@@ -1525,7 +1525,7 @@ const UNRESOLVED_REASON_LABELS: Record<string, string> = {
   receipt_mismatch: 'Receipt claims do not match the saved selection',
   source_changed: 'Source file changed or is unavailable',
   anchors_changed: 'Source block anchors or locators changed',
-  fingerprint_mismatch: 'Source text no longer matches the saved fingerprint',
+  fingerprint_mismatch: 'Source text no longer matches the saved wording',
   coordinates_invalid: 'Saved source block coordinates are no longer valid',
   unit_unavailable: 'Reading unit is no longer available',
 };
@@ -1585,7 +1585,7 @@ function QuotationReceiptDetails({
           <dt>Resolution status</dt>
           <dd>
             {resolvedValue
-              ? 'Resolved — matches exact source coordinates and content fingerprint'
+              ? 'Resolved — matches exact source coordinates and saved wording'
               : `Unresolved — ${UNRESOLVED_REASON_LABELS[unresolvedReason] ?? (humanize(unresolvedReason) || 'needs source review')}`}
           </dd>
         </div>
@@ -1602,14 +1602,6 @@ function QuotationReceiptDetails({
             <dt>Selection ID</dt>
             <dd>
               <code>{selectionId}</code>
-            </dd>
-          </div>
-        )}
-        {Boolean(sha256) && (
-          <div>
-            <dt>Content fingerprint (SHA-256)</dt>
-            <dd>
-              <code>{sha256}</code>
             </dd>
           </div>
         )}
@@ -1654,6 +1646,19 @@ function QuotationReceiptDetails({
             </div>
           )}
       </dl>
+      {Boolean(sha256) && (
+        <details className="technical-details">
+          <summary>Technical details</summary>
+          <dl className="details-list">
+            <div>
+              <dt>Content fingerprint (SHA-256)</dt>
+              <dd>
+                <code>{sha256}</code>
+              </dd>
+            </div>
+          </dl>
+        </details>
+      )}
       {showResolveLink && (
         <p>
           <Link
@@ -1799,7 +1804,7 @@ function SelectionResolveContent({ data }: { data: DataRecord }) {
         <h1>Resolve quotation receipt.</h1>
         <p className="lede">
           Verify a quotation receipt ID, selection ID, or JSON receipt against current source
-          coordinates and content fingerprints.
+          coordinates and saved wording.
         </p>
       </section>
       <div className="live-region" role="status" aria-live="polite" aria-atomic="true">
@@ -1826,7 +1831,7 @@ function SelectionResolveContent({ data }: { data: DataRecord }) {
           const ok = nextRes.resolved !== false && nextRes.available !== false;
           setAnnouncement(
             ok
-              ? 'Quotation receipt resolved against exact source coordinates and fingerprint.'
+              ? 'Quotation receipt resolved against exact source coordinates and saved wording.'
               : `Quotation receipt is unresolved: ${text(nextRes.error, 'source review needed')}`,
           );
         }}
@@ -1853,8 +1858,8 @@ function SelectionResolveContent({ data }: { data: DataRecord }) {
           </h2>
           <p className={isResolved ? 'notice' : 'notice error'}>
             {isResolved
-              ? 'This quotation receipt matches the current source coordinates and content fingerprint.'
-              : `${text(resolution.error, 'This quotation receipt could not be resolved against the current source.')} Original coordinates and fingerprint are preserved without moving to different text.`}
+              ? 'This quotation receipt matches the current source coordinates and saved wording.'
+              : `${text(resolution.error, 'This quotation receipt could not be resolved against the current source.')} Original coordinates and saved wording are preserved without moving to different text.`}
           </p>
           {Boolean(resolution.quotation) && (
             <blockquote className="selection-quotation">{text(resolution.quotation)}</blockquote>
