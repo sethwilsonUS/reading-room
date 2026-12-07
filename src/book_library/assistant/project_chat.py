@@ -2794,6 +2794,33 @@ def _reconcile_project_chat_journal_locked(
                     or DEFAULT_PROJECT_CHAT_TITLE
                 )
             try:
+                p1_tools = _parse_optional_json_list(rec.get('tool_calls_json'), 'turn tool calls') or None
+                p1_ptrs = _parse_optional_json_list(rec.get('passage_pointers_json'), 'turn passage pointers') or None
+                p1_clear_cont = (
+                    str(rec['clear_continuation_id'])
+                    if isinstance(rec.get('clear_continuation_id'), str) and rec['clear_continuation_id']
+                    else None
+                )
+                p1_cont_req = (
+                    str(rec['continue_request_id'])
+                    if isinstance(rec.get('continue_request_id'), str) and rec['continue_request_id']
+                    else None
+                )
+                p1_cont_action = (
+                    str(rec['continue_action'])
+                    if isinstance(rec.get('continue_action'), str) and rec['continue_action']
+                    else None
+                )
+                p1_cont_outcome = (
+                    str(rec['continue_outcome_type'])
+                    if isinstance(rec.get('continue_outcome_type'), str) and rec['continue_outcome_type']
+                    else None
+                )
+                p1_cont_err = (
+                    str(rec['continue_error_message'])
+                    if isinstance(rec.get('continue_error_message'), str) and rec['continue_error_message']
+                    else None
+                )
                 _append_assistant_turn_under_writer_locked(
                     lib,
                     project_id=pid,
@@ -2830,8 +2857,15 @@ def _reconcile_project_chat_journal_locked(
                     attempt_journal_path=matching_attempt_path,
                     fallback_turn_index=fb_idx_p1,
                     fallback_wr_chat_title=fb_title_p1,
+                    tool_calls=p1_tools,
+                    passage_pointers=p1_ptrs,
                     cost_usd_override=rec.get('cost_usd'),
                     cost_basis_override=rec.get('cost_basis'),
+                    clear_continuation_id=p1_clear_cont,
+                    continue_request_id=p1_cont_req,
+                    continue_action=p1_cont_action,
+                    continue_outcome_type=p1_cont_outcome,
+                    continue_error_message=p1_cont_err,
                 )
             except (sqlite3.Error, PrivateChatStorageError) as exc:
                 if not tolerate_sqlite_error:
@@ -2849,7 +2883,7 @@ def _reconcile_project_chat_journal_locked(
             # Unrecorded turn: either already in SQLite or aborted before commit.
             _delete_journal_file(path)
 
-    # Phase 2: Reconcile crashed mid-flight attempts (regenerate or send where process died before terminal turn).
+    # Phase 2: Reconcile crashed mid-flight attempts (send, regenerate, or continue where process died before terminal turn).
     attempt_items.sort(key=lambda item: str(item[1].get('created_at') or ''))
     for path, rec in attempt_items:
         if not path.exists():
@@ -2859,7 +2893,16 @@ def _reconcile_project_chat_journal_locked(
         req_id = str(rec.get('request_id') or '')
         asst_tid = str(rec.get('assistant_turn_id') or '')
         parent_user_tid = str(rec.get('parent_user_turn_id') or '')
-        if not pid or not cid or not req_id or not asst_tid or not parent_user_tid:
+        attempt_kind = str(rec.get('attempt_kind') or 'send')
+        cont_id = str(rec.get('continuation_id') or '').strip()
+        if (
+            not pid
+            or not cid
+            or not req_id
+            or not asst_tid
+            or not parent_user_tid
+            or (attempt_kind == 'continue' and not cont_id)
+        ):
             _delete_journal_file(path)
             continue
         if has_active_chat_request(cid, state_dir=state_dir):
@@ -2869,9 +2912,12 @@ def _reconcile_project_chat_journal_locked(
         already_in_sqlite = False
         chat_exists = False
         parent_exists = False
+        active_now = False
         try:
             with _chat_store_lock(state_dir):
-                if _db_exists_for_update(state_dir):
+                if has_active_chat_request(cid, state_dir=state_dir):
+                    active_now = True
+                elif _db_exists_for_update(state_dir):
                     with _open_chat_db_rw(state_dir) as conn:
                         chat_row = conn.execute(
                             "SELECT id FROM chats WHERE id = ? AND home_kind = 'project' AND project_id = ?",
@@ -2893,7 +2939,17 @@ def _reconcile_project_chat_journal_locked(
                                 'SELECT id FROM chat_continuations WHERE chat_id = ? AND request_id = ?',
                                 (cid, req_id),
                             ).fetchone()
-                            already_in_sqlite = asst_row is not None or cont_row is not None
+                            if attempt_kind == 'continue':
+                                # A crashed continue leaves the exact paused continuation row stranded in SQLite.
+                                # Treat it as already handled only if the assistant turn committed, the continuation
+                                # was cleared, or a newer pause replaced it with a different continuation_id.
+                                already_in_sqlite = (
+                                    asst_row is not None
+                                    or cont_row is None
+                                    or str(cont_row['id']) != cont_id
+                                )
+                            else:
+                                already_in_sqlite = asst_row is not None or cont_row is not None
         except (sqlite3.Error, PrivateChatStorageError) as exc:
             if not tolerate_sqlite_error:
                 if isinstance(exc, PrivateChatStorageError):
@@ -2901,6 +2957,8 @@ def _reconcile_project_chat_journal_locked(
                 raise PrivateChatStorageError(f'Project chat journal recovery failed: {exc}') from None
             sqlite_available = False
 
+        if active_now:
+            continue
         if sqlite_available and (already_in_sqlite or not chat_exists or not parent_exists):
             _delete_journal_file(path)
             continue
@@ -3003,6 +3061,23 @@ def _reconcile_project_chat_journal_locked(
                 ),
                 'created_at': str(existing_wr_asst.timestamp),
             }
+            if attempt_kind == 'continue' and cont_id:
+                reconstructed['clear_continuation_id'] = cont_id
+                cont_req_id = str(rec.get('continue_request_id') or '').strip()
+                if cont_req_id:
+                    reconstructed['continue_request_id'] = cont_req_id
+                    reconstructed['continue_action'] = str(rec.get('continue_action') or 'continue')
+                    wr_status = str(d.get('status') or 'interrupted')
+                    reconstructed['continue_outcome_type'] = (
+                        'done'
+                        if wr_status == 'completed'
+                        else ('stopped' if wr_status == 'stopped' else 'failed')
+                    )
+                    if reconstructed['continue_outcome_type'] == 'failed':
+                        reconstructed['continue_error_message'] = str(
+                            d.get('status_reason')
+                            or 'Continued library research was interrupted when the app closed before a reply arrived.'
+                        )
             try:
                 with _chat_store_lock(state_dir):
                     with _open_chat_db_rw(state_dir) as conn:
@@ -3053,14 +3128,44 @@ def _reconcile_project_chat_journal_locked(
             )
 
         # Unfinished attempt after abrupt crash/quit: record honest interrupted outcome in both stores.
-        attempt_kind = str(rec.get('attempt_kind') or 'send')
-        interrupt_reason = (
-            'Regenerate request was interrupted when the app closed before a reply arrived.'
-            if attempt_kind == 'regenerate'
-            else 'Assistant request was interrupted when the app closed before a reply arrived.'
-        )
+        if attempt_kind == 'continue':
+            interrupt_reason = 'Continued library research was interrupted when the app closed before a reply arrived.'
+        elif attempt_kind == 'regenerate':
+            interrupt_reason = 'Regenerate request was interrupted when the app closed before a reply arrived.'
+        else:
+            interrupt_reason = 'Assistant request was interrupted when the app closed before a reply arrived.'
         raw_level = str(rec.get('level') or 'everyday')
         lvl: ChatLevel = raw_level if raw_level in ('everyday', 'careful', 'custom') else 'everyday'
+        rec_tools = (
+            [dict(t) for t in rec['tool_calls'] if isinstance(t, Mapping)]
+            if isinstance(rec.get('tool_calls'), list)
+            else None
+        )
+        rec_ptrs = (
+            [dict(p) for p in rec['passage_pointers'] if isinstance(p, Mapping)]
+            if isinstance(rec.get('passage_pointers'), list)
+            else None
+        )
+        rec_declines = (
+            [
+                dict(d)
+                for d in rec['policy_declines']
+                if isinstance(d, Mapping)
+                and d.get('rule')
+                and d.get('rule_label')
+                and d.get('reason')
+                and d.get('policy_source')
+                and d.get('enforcement_label')
+            ]
+            if isinstance(rec.get('policy_declines'), list)
+            else None
+        )
+        rec_usage = rec.get('usage') if isinstance(rec.get('usage'), dict) else None
+        rec_cost_usd = str(rec['cost_usd']) if isinstance(rec.get('cost_usd'), str) and rec['cost_usd'] else None
+        rec_cost_basis = str(rec['cost_basis']) if isinstance(rec.get('cost_basis'), str) and rec['cost_basis'] else None
+        rec_reported_model = str(rec.get('reported_model') or rec.get('requested_model') or '')
+        rec_cont_req_id = str(rec.get('continue_request_id') or '').strip() or None
+        rec_cont_action = str(rec.get('continue_action') or 'continue') if attempt_kind == 'continue' else None
         try:
             _append_assistant_turn_under_writer_locked(
                 lib,
@@ -3073,7 +3178,7 @@ def _reconcile_project_chat_journal_locked(
                 assistant_provider_content='',
                 provider=str(rec.get('provider') or 'openai'),
                 requested_model=str(rec.get('requested_model') or ''),
-                reported_model=str(rec.get('requested_model') or ''),
+                reported_model=rec_reported_model,
                 level=lvl,
                 assistant_status='interrupted',
                 reply_received=False,
@@ -3081,7 +3186,7 @@ def _reconcile_project_chat_journal_locked(
                 finish_reason='interrupted',
                 request_id=req_id,
                 request_fingerprint=str(rec.get('request_fingerprint') or ''),
-                usage=None,
+                usage=rec_usage,
                 settlement=None,
                 assistant_outgoing_meta=rec.get('outgoing_meta') if isinstance(rec.get('outgoing_meta'), dict) else None,
                 history_provider_updates=(
@@ -3089,12 +3194,22 @@ def _reconcile_project_chat_journal_locked(
                 ),
                 new_restore_map=rec.get('new_restore_map') if isinstance(rec.get('new_restore_map'), dict) else None,
                 assistant_created_at=now(),
+                policy_declines=rec_declines or None,
                 pinned_record_in_work_record=bool(pinned_record) if isinstance(pinned_record, bool) else None,
                 pinned_work_record_generation=pinned_gen if isinstance(pinned_gen, int) else None,
                 assistant_turn_id=asst_tid,
                 attempt_journal_path=path,
                 fallback_turn_index=fallback_turn_index,
                 fallback_wr_chat_title=fallback_wr_chat_title,
+                tool_calls=rec_tools or None,
+                passage_pointers=rec_ptrs or None,
+                cost_usd_override=rec_cost_usd,
+                cost_basis_override=rec_cost_basis,
+                clear_continuation_id=cont_id if attempt_kind == 'continue' else None,
+                continue_request_id=rec_cont_req_id if attempt_kind == 'continue' else None,
+                continue_action=rec_cont_action,
+                continue_outcome_type='failed' if attempt_kind == 'continue' else None,
+                continue_error_message=interrupt_reason if attempt_kind == 'continue' else None,
             )
         except (sqlite3.Error, PrivateChatStorageError) as exc:
             if not tolerate_sqlite_error:
@@ -4226,34 +4341,43 @@ def stream_project_chat_message(
             )
 
         # Persist pending attempt BEFORE provider I/O so an abrupt quit/crash recovers honestly as interrupted.
-        _write_journal_atomic(
-            state_dir,
-            attempt_journal_path,
-            {
-                'version': 1,
-                'kind': 'pending_attempt',
-                'attempt_kind': 'send',
-                'project_id': clean_pid,
-                'chat_id': clean_chat_id,
-                'chat_title': live_chat_title,
-                'assistant_turn_id': asst_turn_id,
-                'parent_user_turn_id': user_turn_id,
-                'regenerates_turn_id': None,
-                'provider': provider_id,
-                'requested_model': requested_model_id,
-                'level': target_level,
-                'instruction_version': PROJECT_BASE_INSTRUCTIONS_VERSION,
-                'request_id': clean_req_id,
-                'request_fingerprint': fingerprint,
-                'outgoing_meta': None,
-                'history_provider_updates': None,
-                'new_restore_map': None,
-                'pinned_record_in_work_record': bool(pinned_record_in_work_record),
-                'pinned_work_record_generation': pinned_wr_generation,
-                'created_at': now(),
-            },
-        )
+        send_attempt_payload: dict[str, Any] = {
+            'version': 1,
+            'kind': 'pending_attempt',
+            'attempt_kind': 'send',
+            'project_id': clean_pid,
+            'chat_id': clean_chat_id,
+            'chat_title': live_chat_title,
+            'assistant_turn_id': asst_turn_id,
+            'parent_user_turn_id': user_turn_id,
+            'regenerates_turn_id': None,
+            'provider': provider_id,
+            'requested_model': requested_model_id,
+            'reported_model': requested_model_id,
+            'level': target_level,
+            'instruction_version': PROJECT_BASE_INSTRUCTIONS_VERSION,
+            'request_id': clean_req_id,
+            'request_fingerprint': fingerprint,
+            'outgoing_meta': None,
+            'history_provider_updates': None,
+            'new_restore_map': None,
+            'pinned_record_in_work_record': bool(pinned_record_in_work_record),
+            'pinned_work_record_generation': pinned_wr_generation,
+            'created_at': now(),
+        }
+        _write_journal_atomic(state_dir, attempt_journal_path, send_attempt_payload)
         attempt_written = True
+
+        def _refresh_send_attempt_journal(snapshot: dict[str, Any]) -> None:
+            send_attempt_payload['tool_calls'] = list(snapshot.get('tool_calls') or [])
+            send_attempt_payload['passage_pointers'] = list(snapshot.get('passage_pointers') or [])
+            send_attempt_payload['policy_declines'] = list(snapshot.get('policy_declines') or [])
+            send_attempt_payload['usage'] = snapshot.get('usage')
+            send_attempt_payload['cost_usd'] = snapshot.get('cost_usd')
+            send_attempt_payload['cost_basis'] = snapshot.get('cost_basis')
+            if snapshot.get('reported_model'):
+                send_attempt_payload['reported_model'] = str(snapshot['reported_model'])
+            _write_journal_atomic(state_dir, attempt_journal_path, send_attempt_payload)
 
         # Step 5: Run multi-step pointer-only research + activity-rule decline tool loop (zero file locks held).
         step_cap = ToolStepCap.for_library(lib)
@@ -4329,6 +4453,7 @@ def stream_project_chat_message(
             pinned_record_in_work_record=pinned_record_in_work_record,
             pinned_work_record_generation=pinned_wr_generation,
             on_active_reservation_change=_track_active_res,
+            on_state_checkpoint=_refresh_send_attempt_journal,
         ):
             if isinstance(item, tuple) and item[0] in ('__completed__', '__ask_to_continue__'):
                 loop_outcome_kind, loop_outcome = item[0], item[1]
@@ -5939,34 +6064,43 @@ def stream_project_chat_regenerate(
             )
 
         # Persist pending regeneration attempt BEFORE contacting the provider so abrupt quits recover honestly.
-        _write_journal_atomic(
-            state_dir,
-            attempt_journal_path,
-            {
-                'version': 1,
-                'kind': 'pending_attempt',
-                'attempt_kind': 'regenerate',
-                'project_id': clean_pid,
-                'chat_id': clean_chat_id,
-                'chat_title': live_chat_title,
-                'assistant_turn_id': asst_turn_id,
-                'parent_user_turn_id': target_user_turn_id,
-                'regenerates_turn_id': regenerates_turn_id,
-                'provider': provider_id,
-                'requested_model': requested_model_id,
-                'level': target_level,
-                'instruction_version': PROJECT_BASE_INSTRUCTIONS_VERSION,
-                'request_id': clean_req_id,
-                'request_fingerprint': fingerprint,
-                'outgoing_meta': dict(regen_outgoing_meta) if regen_outgoing_meta else None,
-                'history_provider_updates': dict(history_provider_updates) if history_provider_updates else None,
-                'new_restore_map': dict(new_restore_compact) if new_restore_compact else None,
-                'pinned_record_in_work_record': bool(pinned_record_in_work_record),
-                'pinned_work_record_generation': pinned_wr_generation,
-                'created_at': now(),
-            },
-        )
+        regen_attempt_payload: dict[str, Any] = {
+            'version': 1,
+            'kind': 'pending_attempt',
+            'attempt_kind': 'regenerate',
+            'project_id': clean_pid,
+            'chat_id': clean_chat_id,
+            'chat_title': live_chat_title,
+            'assistant_turn_id': asst_turn_id,
+            'parent_user_turn_id': target_user_turn_id,
+            'regenerates_turn_id': regenerates_turn_id,
+            'provider': provider_id,
+            'requested_model': requested_model_id,
+            'reported_model': requested_model_id,
+            'level': target_level,
+            'instruction_version': PROJECT_BASE_INSTRUCTIONS_VERSION,
+            'request_id': clean_req_id,
+            'request_fingerprint': fingerprint,
+            'outgoing_meta': dict(regen_outgoing_meta) if regen_outgoing_meta else None,
+            'history_provider_updates': dict(history_provider_updates) if history_provider_updates else None,
+            'new_restore_map': dict(new_restore_compact) if new_restore_compact else None,
+            'pinned_record_in_work_record': bool(pinned_record_in_work_record),
+            'pinned_work_record_generation': pinned_wr_generation,
+            'created_at': now(),
+        }
+        _write_journal_atomic(state_dir, attempt_journal_path, regen_attempt_payload)
         attempt_written = True
+
+        def _refresh_regen_attempt_journal(snapshot: dict[str, Any]) -> None:
+            regen_attempt_payload['tool_calls'] = list(snapshot.get('tool_calls') or [])
+            regen_attempt_payload['passage_pointers'] = list(snapshot.get('passage_pointers') or [])
+            regen_attempt_payload['policy_declines'] = list(snapshot.get('policy_declines') or [])
+            regen_attempt_payload['usage'] = snapshot.get('usage')
+            regen_attempt_payload['cost_usd'] = snapshot.get('cost_usd')
+            regen_attempt_payload['cost_basis'] = snapshot.get('cost_basis')
+            if snapshot.get('reported_model'):
+                regen_attempt_payload['reported_model'] = str(snapshot['reported_model'])
+            _write_journal_atomic(state_dir, attempt_journal_path, regen_attempt_payload)
 
         step_cap = ToolStepCap.for_library(lib)
 
@@ -6041,6 +6175,7 @@ def stream_project_chat_regenerate(
             pinned_record_in_work_record=pinned_record_in_work_record,
             pinned_work_record_generation=pinned_wr_generation,
             on_active_reservation_change=_track_active_res,
+            on_state_checkpoint=_refresh_regen_attempt_journal,
         ):
             if isinstance(item, tuple) and item[0] in ('__completed__', '__ask_to_continue__'):
                 loop_outcome_kind, loop_outcome = item[0], item[1]
@@ -6974,6 +7109,10 @@ def stream_continue_project_chat(
     resumed_progress = False
     terminal_turn_committed = False
     paused_again = False
+    asst_turn_id = uid('turn')
+    attempt_journal_path = _journal_attempt_path(state_dir, clean_pid, clean_chat_id, clean_req_id)
+    attempt_written = False
+    continue_attempt_payload: dict[str, Any] = {}
     state_obj: dict[str, Any] = {}
     cont_row: sqlite3.Row | None = None
     prior_tools: list[dict[str, Any]] = []
@@ -7362,6 +7501,55 @@ def stream_continue_project_chat(
 
         decline_tool_cont = build_activity_decline_tool(outbound_policy)
 
+        # Persist pending attempt BEFORE paid research / tool execution so an abrupt crash/quit
+        # recovers honestly as interrupted, preserves settled steps/cost, and clears the stranded continuation.
+        continue_attempt_payload = {
+            'version': 1,
+            'kind': 'pending_attempt',
+            'attempt_kind': 'continue',
+            'project_id': clean_pid,
+            'chat_id': clean_chat_id,
+            'chat_title': live_chat_title,
+            'continuation_id': clean_cont_id,
+            'continue_request_id': clean_req_id,
+            'continue_action': clean_action,
+            'assistant_turn_id': asst_turn_id,
+            'parent_user_turn_id': parent_user_turn_id,
+            'regenerates_turn_id': regenerates_turn_id,
+            'provider': provider_id,
+            'requested_model': requested_model_id,
+            'reported_model': reported_model_id,
+            'level': target_level,
+            'instruction_version': PROJECT_BASE_INSTRUCTIONS_VERSION,
+            'request_id': orig_req_id,
+            'request_fingerprint': orig_fp,
+            'outgoing_meta': dict(regen_outgoing_meta) if regen_outgoing_meta else None,
+            'history_provider_updates': dict(history_provider_updates) if history_provider_updates else None,
+            'new_restore_map': dict(new_restore_compact) if new_restore_compact else None,
+            'tool_calls': [dict(t) for t in prior_tools],
+            'passage_pointers': [dict(p) for p in prior_ptrs],
+            'policy_declines': [dict(d) for d in prior_declines],
+            'usage': prior_usage.to_dict() if prior_usage.total_tokens > 0 else None,
+            'cost_usd': format(prior_cost_usd, 'f') if prior_cost_bases else None,
+            'cost_basis': _combine_cost_basis(prior_cost_bases),
+            'pinned_record_in_work_record': pinned_record_in_work_record,
+            'pinned_work_record_generation': pinned_wr_generation,
+            'created_at': now(),
+        }
+        _write_journal_atomic(state_dir, attempt_journal_path, continue_attempt_payload)
+        attempt_written = True
+
+        def _refresh_continue_attempt_journal(snapshot: dict[str, Any]) -> None:
+            continue_attempt_payload['tool_calls'] = list(snapshot.get('tool_calls') or [])
+            continue_attempt_payload['passage_pointers'] = list(snapshot.get('passage_pointers') or [])
+            continue_attempt_payload['policy_declines'] = list(snapshot.get('policy_declines') or [])
+            continue_attempt_payload['usage'] = snapshot.get('usage')
+            continue_attempt_payload['cost_usd'] = snapshot.get('cost_usd')
+            continue_attempt_payload['cost_basis'] = snapshot.get('cost_basis')
+            if snapshot.get('reported_model'):
+                continue_attempt_payload['reported_model'] = str(snapshot['reported_model'])
+            _write_journal_atomic(state_dir, attempt_journal_path, continue_attempt_payload)
+
         yield {
             'type': 'status',
             'stage': 'waiting',
@@ -7423,6 +7611,7 @@ def stream_continue_project_chat(
             pinned_record_in_work_record=pinned_record_in_work_record,
             pinned_work_record_generation=pinned_wr_generation,
             on_active_reservation_change=_track_active_res,
+            on_state_checkpoint=_refresh_continue_attempt_journal,
         ):
             if isinstance(item, tuple) and item[0] in ('__completed__', '__ask_to_continue__'):
                 loop_outcome_kind, loop_outcome = item[0], item[1]
@@ -7474,6 +7663,9 @@ def stream_continue_project_chat(
                 state_payload=cont_state,
             )
             paused_again = True
+            if attempt_written:
+                _delete_journal_file(attempt_journal_path)
+                attempt_written = False
             chat_full = get_project_chat(lib, clean_pid, clean_chat_id)
             meter = assistant_budget_meter(lib)
             yield {
@@ -7542,6 +7734,8 @@ def stream_continue_project_chat(
             ),
             pinned_record_in_work_record=pinned_record_in_work_record,
             pinned_work_record_generation=pinned_wr_generation,
+            assistant_turn_id=asst_turn_id,
+            attempt_journal_path=attempt_journal_path if attempt_written else None,
             tool_calls=list(loop_outcome.get('tool_calls') or []) or None,
             passage_pointers=list(loop_outcome.get('passage_pointers') or []) or None,
             cost_usd_override=loop_outcome.get('cost_usd'),
@@ -7552,6 +7746,7 @@ def stream_continue_project_chat(
             continue_outcome_type='done',
         )
         terminal_turn_committed = True
+        attempt_written = False
         yield {
             'type': 'done',
             'replayed': False,
@@ -7636,6 +7831,8 @@ def stream_continue_project_chat(
             ),
             pinned_record_in_work_record=pinned_record_in_work_record,
             pinned_work_record_generation=pinned_wr_generation,
+            assistant_turn_id=asst_turn_id,
+            attempt_journal_path=attempt_journal_path if attempt_written else None,
             tool_calls=list(acc_tools) if acc_tools else None,
             passage_pointers=list(acc_ptrs) if acc_ptrs else None,
             cost_usd_override=acc_cost_usd,
@@ -7646,6 +7843,7 @@ def stream_continue_project_chat(
             continue_outcome_type='stopped',
         )
         terminal_turn_committed = True
+        attempt_written = False
         yield {
             'type': 'stopped',
             'dispatched': True,
@@ -7713,11 +7911,17 @@ def stream_continue_project_chat(
                 state_payload=cont_state,
             )
             paused_again = True
+            if attempt_written:
+                _delete_journal_file(attempt_journal_path)
+                attempt_written = False
             chat_full = get_project_chat(lib, clean_pid, clean_chat_id)
             setattr(exc, 'recorded_chat', chat_full)
             setattr(exc, 'recorded_user_turn', user_turn_dict)
             setattr(exc, 'pending_continuation', chat_full.get('pending_continuation'))
             setattr(exc, 'recorded_policy', _current_policy_snapshot())
+        elif attempt_written and not resumed_progress and not active_req.dispatched:
+            _delete_journal_file(attempt_journal_path)
+            attempt_written = False
         raise
 
     except ProviderError as exc:
@@ -7810,6 +8014,8 @@ def stream_continue_project_chat(
                 ),
                 pinned_record_in_work_record=pinned_record_in_work_record,
                 pinned_work_record_generation=pinned_wr_generation,
+                assistant_turn_id=asst_turn_id,
+                attempt_journal_path=attempt_journal_path if attempt_written else None,
                 tool_calls=list(acc_tools) if acc_tools else None,
                 passage_pointers=list(acc_ptrs) if acc_ptrs else None,
                 cost_usd_override=acc_cost_usd,
@@ -7821,6 +8027,7 @@ def stream_continue_project_chat(
                 continue_error_message=exc.user_message,
             )
             terminal_turn_committed = True
+            attempt_written = False
             setattr(exc, 'recorded_chat', chat_full)
             setattr(exc, 'recorded_user_turn', user_turn_dict)
             setattr(exc, 'recorded_assistant_turn', asst_turn)
@@ -7889,6 +8096,8 @@ def stream_continue_project_chat(
                 ),
                 pinned_record_in_work_record=pinned_record_in_work_record,
                 pinned_work_record_generation=pinned_wr_generation,
+                assistant_turn_id=asst_turn_id,
+                attempt_journal_path=attempt_journal_path if attempt_written else None,
                 tool_calls=list(acc_tools) if acc_tools else None,
                 passage_pointers=list(acc_ptrs) if acc_ptrs else None,
                 cost_usd_override=acc_cost_usd,
@@ -7900,9 +8109,13 @@ def stream_continue_project_chat(
                 continue_error_message=str(exc),
             )
             terminal_turn_committed = True
+            attempt_written = False
             setattr(exc, 'recorded_chat', chat_full)
             setattr(exc, 'recorded_user_turn', user_turn_dict)
             setattr(exc, 'recorded_assistant_turn', asst_turn)
+        elif attempt_written and not resumed_progress and not active_req.dispatched:
+            _delete_journal_file(attempt_journal_path)
+            attempt_written = False
         if getattr(exc, 'recorded_policy', None) is None:
             setattr(exc, 'recorded_policy', _current_policy_snapshot())
         raise
@@ -7919,7 +8132,15 @@ def stream_continue_project_chat(
                 cost_basis='uncertain_error' if active_req.dispatched else 'released_pre_dispatch',
                 note=f'Interrupted during continued research ({type(exc).__name__}).',
             )
-        if cont_loaded and (resumed_progress or active_req.dispatched) and not terminal_turn_committed and not paused_again:
+        settled_non_release = (
+            settlement is not None and not str(settlement.cost_basis).startswith('released_')
+        )
+        if (
+            cont_loaded
+            and (resumed_progress or active_req.dispatched or settled_non_release)
+            and not terminal_turn_committed
+            and not paused_again
+        ):
             try:
                 raw_partial = ''.join(streamed_parts)
                 reply_received = bool(raw_partial.strip())
@@ -7978,6 +8199,8 @@ def stream_continue_project_chat(
                     ),
                     pinned_record_in_work_record=pinned_record_in_work_record,
                     pinned_work_record_generation=pinned_wr_generation,
+                    assistant_turn_id=asst_turn_id,
+                    attempt_journal_path=attempt_journal_path if attempt_written else None,
                     tool_calls=list(acc_tools) if acc_tools else None,
                     passage_pointers=list(acc_ptrs) if acc_ptrs else None,
                     cost_usd_override=acc_cost_usd,
@@ -7989,15 +8212,22 @@ def stream_continue_project_chat(
                     continue_error_message=interrupted_reason,
                 )
                 terminal_turn_committed = True
+                attempt_written = False
                 setattr(exc, 'recorded_chat', chat_full)
                 setattr(exc, 'recorded_user_turn', user_turn_dict)
                 setattr(exc, 'recorded_assistant_turn', asst_turn)
                 setattr(exc, 'recorded_policy', _current_policy_snapshot())
             except Exception:
                 pass
+        elif attempt_written and not terminal_turn_committed and not paused_again:
+            _delete_journal_file(attempt_journal_path)
+            attempt_written = False
         raise
 
     finally:
+        if attempt_written and (terminal_turn_committed or paused_again):
+            _delete_journal_file(attempt_journal_path)
+            attempt_written = False
         _unregister_active_request(active_req)
 
 

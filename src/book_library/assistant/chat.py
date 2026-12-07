@@ -103,6 +103,7 @@ from .settings import (
 
 PRIVATE_CHAT_DB_FILENAME = 'assistant-chats.sqlite3'
 PRIVATE_CHAT_LOCK_FILENAME = 'assistant-chats.lock'
+PRIVATE_CHAT_JOURNAL_DIRNAME = 'assistant-private-chat-journal'
 DEFAULT_PRIVATE_CHAT_TITLE = 'New private chat'
 MAX_CHAT_TITLE_CHARS = 200
 MAX_CHAT_MESSAGE_CHARS = 100_000
@@ -416,7 +417,7 @@ def _register_active_request(
         _ACTIVE_BY_REQUEST[request_id] = active
         _ACTIVE_BY_CHAT[chat_id] = request_id
 
-    if state_dir is not None and project_id is not None:
+    if state_dir is not None:
         resolved_state = Path(state_dir)
         acquired: list[int] = []
         try:
@@ -436,29 +437,30 @@ def _register_active_request(
                         'A reply is already in progress in this chat. Wait for it to finish or press Stop first.'
                     ) from None
                 raise PrivateChatStorageError(
-                    f'Project chat lease lock failed: {_safe_os_error(exc)}'
+                    f'Chat lease lock failed: {_safe_os_error(exc)}'
                 ) from None
             acquired.append(chat_fd)
 
-            proj_fd = _open_chat_lease_fd(resolved_state, _lease_filename('project', project_id), create=True)
-            assert proj_fd is not None
-            try:
-                fcntl.flock(proj_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            except BlockingIOError:
-                os.close(proj_fd)
-                raise PrivateChatConflictError(
-                    'This project’s work record is currently being updated or deleted. Try again once it finishes.'
-                ) from None
-            except OSError as exc:
-                os.close(proj_fd)
-                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+            if project_id is not None:
+                proj_fd = _open_chat_lease_fd(resolved_state, _lease_filename('project', project_id), create=True)
+                assert proj_fd is not None
+                try:
+                    fcntl.flock(proj_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    os.close(proj_fd)
                     raise PrivateChatConflictError(
                         'This project’s work record is currently being updated or deleted. Try again once it finishes.'
                     ) from None
-                raise PrivateChatStorageError(
-                    f'Project work-record lease lock failed: {_safe_os_error(exc)}'
-                ) from None
-            acquired.append(proj_fd)
+                except OSError as exc:
+                    os.close(proj_fd)
+                    if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                        raise PrivateChatConflictError(
+                            'This project’s work record is currently being updated or deleted. Try again once it finishes.'
+                        ) from None
+                    raise PrivateChatStorageError(
+                        f'Project work-record lease lock failed: {_safe_os_error(exc)}'
+                    ) from None
+                acquired.append(proj_fd)
             active.lease_fds.extend(acquired)
         except BaseException:
             _release_lease_fds(acquired)
@@ -1282,6 +1284,7 @@ def _serialize_turn_row(
 def list_private_chats(lib: Any) -> list[dict[str, Any]]:
     """List all private chats ordered by most recently updated first (read-only)."""
     state_dir = Path(lib.state)
+    reconcile_private_chat_journal(lib)
     conn = _open_chat_db_ro(state_dir)
     if conn is None:
         return []
@@ -1304,6 +1307,7 @@ def get_private_chat(lib: Any, chat_id: str) -> dict[str, Any]:
     """Return one private chat and its ordered turns (read-only)."""
     clean_id = validate_chat_id(chat_id)
     state_dir = Path(lib.state)
+    reconcile_private_chat_journal(lib, clean_id)
     conn = _open_chat_db_ro(state_dir)
     if conn is None:
         raise PrivateChatNotFoundError('That private chat was not found.')
@@ -1447,10 +1451,7 @@ def delete_private_chat(lib: Any, chat_id: str, *, confirmed: bool = False) -> d
             'Confirm deletion before removing this private chat.'
         )
     state_dir = Path(lib.state)
-    with _ACTIVE_LOCK:
-        active_req_id = _ACTIVE_BY_CHAT.get(clean_id)
-        active = _ACTIVE_BY_REQUEST.get(active_req_id) if active_req_id else None
-    if active is not None and not active.completed:
+    if has_active_chat_request(clean_id, state_dir=state_dir):
         raise PrivateChatConflictError(
             'Stop the in-progress reply before deleting this private chat.'
         )
@@ -1469,6 +1470,7 @@ def delete_private_chat(lib: Any, chat_id: str, *, confirmed: bool = False) -> d
             conn.execute('DELETE FROM chat_continuations WHERE chat_id = ?', (clean_id,))
             conn.execute('DELETE FROM chat_turns WHERE chat_id = ?', (clean_id,))
             conn.execute("DELETE FROM chats WHERE id = ? AND home_kind = 'private'", (clean_id,))
+    _purge_private_journal_files(state_dir, chat_id=clean_id)
     return {
         'ok': True,
         'deleted_id': clean_id,
@@ -1873,6 +1875,520 @@ def _lookup_existing_request_turns(
     return None
 
 
+def _reject_if_private_journal_symlink(path: Path, label: str) -> None:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise PrivateChatStorageError(f'{label} could not be inspected: {_safe_os_error(exc)}') from None
+    if stat.S_ISLNK(st.st_mode):
+        raise PrivateChatStorageError(f'{label} cannot be a symbolic link.')
+
+
+def _private_journal_dir(state_dir: Path) -> Path:
+    return state_dir / PRIVATE_CHAT_JOURNAL_DIRNAME
+
+
+def _ensure_private_journal_dir(state_dir: Path) -> Path:
+    _assert_safe_ancestors_and_state_dir(state_dir, create=True)
+    jdir = _private_journal_dir(state_dir)
+    _reject_if_private_journal_symlink(jdir, 'Private chat journal directory')
+    try:
+        jdir.mkdir(mode=0o700, exist_ok=True)
+        _reject_if_private_journal_symlink(jdir, 'Private chat journal directory')
+        os.chmod(jdir, 0o700)
+        fsync_dir(state_dir)
+    except OSError as exc:
+        raise PrivateChatStorageError(
+            f'Private chat journal directory could not be prepared: {_safe_os_error(exc)}'
+        ) from None
+    return jdir
+
+
+def _has_any_private_journal_files(state_dir: Path) -> bool:
+    jdir = _private_journal_dir(state_dir)
+    try:
+        st = os.lstat(jdir)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return True
+    try:
+        with os.scandir(jdir) as it:
+            for entry in it:
+                if not entry.name.startswith('.') and entry.name.endswith('.json'):
+                    return True
+    except OSError:
+        return True
+    return False
+
+
+def _private_continue_journal_path(state_dir: Path, chat_id: str, continue_request_id: str) -> Path:
+    digest = hashlib.sha256(f'private_continue:{chat_id}:{continue_request_id}'.encode('utf-8')).hexdigest()[:24]
+    return _private_journal_dir(state_dir) / f'private_continue_{digest}.json'
+
+
+def _write_private_journal_atomic(state_dir: Path, path: Path, payload: Mapping[str, Any]) -> None:
+    jdir = _ensure_private_journal_dir(state_dir)
+    _reject_if_private_journal_symlink(path, 'Private chat journal file')
+    raw = json.dumps(dict(payload), ensure_ascii=False, sort_keys=True).encode('utf-8')
+    tmp = jdir / f'.{path.name}.{uid("tmp")}'
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW
+    try:
+        fd = os.open(tmp, flags, 0o600)
+    except OSError as exc:
+        raise PrivateChatStorageError(
+            f'Private chat journal could not be written: {_safe_os_error(exc)}'
+        ) from None
+    try:
+        try:
+            view = memoryview(raw)
+            written = 0
+            while written < len(view):
+                written += os.write(fd, view[written:])
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        _reject_if_private_journal_symlink(path, 'Private chat journal file')
+        os.replace(tmp, path)
+        fsync_dir(jdir)
+    except Exception as exc:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        if isinstance(exc, PrivateChatStorageError):
+            raise
+        raise PrivateChatStorageError(
+            f'Private chat journal could not be persisted: {_safe_os_error(exc) if isinstance(exc, OSError) else exc}'
+        ) from None
+
+
+def _read_private_journal_file(path: Path) -> dict[str, Any] | None:
+    _reject_if_private_journal_symlink(path, 'Private chat journal file')
+    flags = os.O_RDONLY | _NOFOLLOW
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, getattr(errno, 'EMLINK', -1)):
+            raise PrivateChatStorageError('Private chat journal file cannot be a symbolic link.') from None
+        raise PrivateChatStorageError(
+            f'Private chat journal could not be read: {_safe_os_error(exc)}'
+        ) from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PrivateChatStorageError('Private chat journal entry must be an ordinary regular file.')
+        with os.fdopen(fd, 'r', encoding='utf-8') as handle:
+            fd = -1
+            parsed = json.load(handle, parse_constant=reject_json_constant)
+    except (OSError, ValueError) as exc:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if isinstance(exc, PrivateChatStorageError):
+            raise
+        raise PrivateChatStorageError(f'Private chat journal is unreadable: {exc}') from None
+    if not isinstance(parsed, dict):
+        raise PrivateChatStorageError('Private chat journal entry must be a JSON object.')
+    return parsed
+
+
+def _delete_private_journal_file(path: Path) -> None:
+    _reject_if_private_journal_symlink(path, 'Private chat journal file')
+    try:
+        path.unlink(missing_ok=True)
+        if path.parent.exists():
+            fsync_dir(path.parent)
+    except OSError:
+        pass
+
+
+def _purge_private_journal_files(state_dir: Path, *, chat_id: str) -> None:
+    if not _has_any_private_journal_files(state_dir):
+        return
+    jdir = _private_journal_dir(state_dir)
+    _reject_if_private_journal_symlink(jdir, 'Private chat journal directory')
+    for path in sorted(jdir.glob('*.json')):
+        if path.name.startswith('.'):
+            continue
+        try:
+            rec = _read_private_journal_file(path)
+        except PrivateChatStorageError:
+            continue
+        if rec is None:
+            continue
+        if str(rec.get('chat_id') or '') == chat_id:
+            _delete_private_journal_file(path)
+
+
+def _persist_exchange_in_conn(
+    conn: sqlite3.Connection,
+    *,
+    chat_id: str,
+    user_content: str,
+    user_provider_content: str,
+    assistant_content: str,
+    assistant_provider_content: str,
+    provider: str,
+    requested_model: str,
+    reported_model: str,
+    level: ChatLevel,
+    assistant_status: ChatTurnStatus,
+    finish_reason: str | None,
+    request_id: str,
+    request_fingerprint: str,
+    usage: dict[str, Any] | None,
+    settlement: AssistantBudgetSettlement | None,
+    user_outgoing_meta: dict[str, Any] | None,
+    assistant_outgoing_meta: dict[str, Any] | None,
+    user_created_at: str,
+    assistant_created_at: str,
+    user_restore_map: Mapping[str, str] | None = None,
+    history_provider_updates: Mapping[str, str] | None = None,
+    tool_calls: list[dict[str, Any]] | None = None,
+    passage_pointers: list[dict[str, Any]] | None = None,
+    cost_usd_override: str | None = None,
+    cost_basis_override: str | None = None,
+    clear_continuation_id: str | None = None,
+    continue_request_id: str | None = None,
+    continue_action: str | None = None,
+    continue_outcome_type: str | None = None,
+    continue_error_message: str | None = None,
+) -> tuple[sqlite3.Row, sqlite3.Row]:
+    """Insert user + assistant turn pair inside an open RW connection (caller holds ``_chat_store_lock``)."""
+    user_turn_id = uid('turn')
+    asst_turn_id = uid('turn')
+    usage_json = json.dumps(usage, ensure_ascii=False) if usage is not None else None
+    user_og_json = json.dumps(user_outgoing_meta, ensure_ascii=False) if user_outgoing_meta is not None else None
+    asst_og_json = json.dumps(assistant_outgoing_meta, ensure_ascii=False) if assistant_outgoing_meta is not None else None
+    user_rm_json = json.dumps(dict(user_restore_map), ensure_ascii=False) if user_restore_map else None
+    tool_calls_json = json.dumps(tool_calls, ensure_ascii=False) if tool_calls else None
+    pointers_json = json.dumps(passage_pointers, ensure_ascii=False) if passage_pointers else None
+    cost_usd = (
+        cost_usd_override
+        if cost_usd_override is not None
+        else (format(settlement.dollars, 'f') if settlement is not None else None)
+    )
+    cost_basis = (
+        cost_basis_override
+        if cost_basis_override is not None
+        else (settlement.cost_basis if settlement is not None else None)
+    )
+
+    chat_row = conn.execute(
+        "SELECT id, title, title_custom, level FROM chats WHERE id = ? AND home_kind = 'private'",
+        (chat_id,),
+    ).fetchone()
+    if chat_row is None:
+        raise PrivateChatNotFoundError('That private chat was deleted before the reply finished.')
+    if history_provider_updates:
+        for prev_turn_id, sanitized_text in history_provider_updates.items():
+            conn.execute(
+                'UPDATE chat_turns SET provider_content = ? WHERE id = ? AND chat_id = ?',
+                (sanitized_text, prev_turn_id, chat_id),
+            )
+    max_row = conn.execute(
+        'SELECT COALESCE(MAX(turn_index), 0) AS max_idx FROM chat_turns WHERE chat_id = ?',
+        (chat_id,),
+    ).fetchone()
+    base_idx = int(max_row['max_idx']) if max_row is not None else 0
+
+    conn.execute(
+        'INSERT INTO chat_turns('
+        'id, chat_id, turn_index, role, content, provider_content, provider, model, '
+        'requested_model, level, instruction_version, status, finish_reason, request_id, '
+        'request_fingerprint, usage_json, cost_usd, cost_basis, outgoing_check_json, '
+        'restore_map_json, tool_calls_json, passage_pointers_json, created_at'
+        ') VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+        (
+            user_turn_id,
+            chat_id,
+            base_idx + 1,
+            'user',
+            user_content,
+            user_provider_content,
+            provider,
+            requested_model,
+            requested_model,
+            level,
+            BASE_INSTRUCTIONS_VERSION,
+            'completed',
+            None,
+            request_id,
+            request_fingerprint,
+            None,
+            None,
+            None,
+            user_og_json,
+            user_rm_json,
+            None,
+            None,
+            user_created_at,
+        ),
+    )
+    conn.execute(
+        'INSERT INTO chat_turns('
+        'id, chat_id, turn_index, role, content, provider_content, provider, model, '
+        'requested_model, level, instruction_version, status, finish_reason, request_id, '
+        'request_fingerprint, usage_json, cost_usd, cost_basis, outgoing_check_json, '
+        'restore_map_json, tool_calls_json, passage_pointers_json, created_at'
+        ') VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+        (
+            asst_turn_id,
+            chat_id,
+            base_idx + 2,
+            'assistant',
+            assistant_content,
+            assistant_provider_content,
+            provider,
+            reported_model,
+            requested_model,
+            level,
+            BASE_INSTRUCTIONS_VERSION,
+            assistant_status,
+            finish_reason,
+            request_id,
+            request_fingerprint,
+            usage_json,
+            cost_usd,
+            cost_basis,
+            asst_og_json,
+            None,
+            tool_calls_json,
+            pointers_json,
+            assistant_created_at,
+        ),
+    )
+
+    if clear_continuation_id is not None:
+        conn.execute(
+            'DELETE FROM chat_continuations WHERE chat_id = ? AND id = ?',
+            (chat_id, clear_continuation_id),
+        )
+        if continue_request_id is not None and continue_outcome_type is not None:
+            _record_continue_receipt_in_conn(
+                conn,
+                continuation_id=clear_continuation_id,
+                chat_id=chat_id,
+                request_id=continue_request_id,
+                action=str(continue_action or 'continue'),
+                outcome_type=continue_outcome_type,
+                user_turn_id=user_turn_id,
+                assistant_turn_id=asst_turn_id,
+                error_message=continue_error_message,
+                created_at=assistant_created_at,
+            )
+    else:
+        conn.execute('DELETE FROM chat_continuations WHERE chat_id = ?', (chat_id,))
+
+    next_title = str(chat_row['title'])
+    if base_idx == 0 and not bool(chat_row['title_custom']) and next_title == DEFAULT_PRIVATE_CHAT_TITLE:
+        next_title = _auto_title_from_text(user_provider_content)
+    conn.execute(
+        'UPDATE chats SET title = ?, updated_at = ? WHERE id = ?',
+        (next_title, assistant_created_at, chat_id),
+    )
+    saved_user = conn.execute(
+        'SELECT * FROM chat_turns WHERE id = ?',
+        (user_turn_id,),
+    ).fetchone()
+    saved_asst = conn.execute(
+        'SELECT * FROM chat_turns WHERE id = ?',
+        (asst_turn_id,),
+    ).fetchone()
+    assert saved_user is not None and saved_asst is not None
+    return saved_user, saved_asst
+
+
+def reconcile_private_chat_journal(
+    lib: Any,
+    chat_id: str | None = None,
+    *,
+    tolerate_sqlite_error: bool = False,
+) -> int:
+    """Recover crashed mid-flight private chat continuations into honest interrupted turns.
+
+    Fast O(1) no-op when no private journal files exist.
+    """
+    state_dir = Path(lib.state)
+    if not _has_any_private_journal_files(state_dir):
+        return 0
+    jdir = _private_journal_dir(state_dir)
+    _reject_if_private_journal_symlink(jdir, 'Private chat journal directory')
+    try:
+        st = os.lstat(jdir)
+    except FileNotFoundError:
+        return 0
+    except OSError as exc:
+        raise PrivateChatStorageError(
+            f'Private chat journal directory could not be inspected: {_safe_os_error(exc)}'
+        ) from None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise PrivateChatStorageError('Private chat journal directory must be an ordinary directory.')
+
+    items: list[tuple[Path, dict[str, Any]]] = []
+    for path in sorted(jdir.glob('*.json')):
+        if path.name.startswith('.'):
+            continue
+        rec = _read_private_journal_file(path)
+        if rec is None:
+            continue
+        if chat_id is not None and str(rec.get('chat_id') or '') != chat_id:
+            continue
+        items.append((path, rec))
+
+    if not items:
+        return 0
+
+    items.sort(key=lambda item: str(item[1].get('created_at') or ''))
+    recovered = 0
+    interrupt_reason = 'Continued library research was interrupted when the app closed before a reply arrived.'
+    for path, rec in items:
+        if not path.exists():
+            continue
+        cid = str(rec.get('chat_id') or '').strip()
+        cont_id = str(rec.get('continuation_id') or '').strip()
+        cont_req_id = str(rec.get('continue_request_id') or '').strip()
+        orig_req_id = str(rec.get('request_id') or '').strip()
+        if not cid or not cont_id or not cont_req_id or not orig_req_id:
+            _delete_private_journal_file(path)
+            continue
+        if has_active_chat_request(cid, state_dir=state_dir):
+            continue
+
+        should_delete = False
+        did_recover = False
+        try:
+            with _chat_store_lock(state_dir):
+                if has_active_chat_request(cid, state_dir=state_dir):
+                    continue
+                if not _db_exists_for_update(state_dir):
+                    should_delete = True
+                else:
+                    with _open_chat_db_rw(state_dir) as conn:
+                        chat_row = conn.execute(
+                            "SELECT id FROM chats WHERE id = ? AND home_kind = 'private'",
+                            (cid,),
+                        ).fetchone()
+                        if chat_row is None:
+                            should_delete = True
+                        else:
+                            asst_row = conn.execute(
+                                "SELECT id FROM chat_turns WHERE chat_id = ? AND role = 'assistant' AND request_id = ?",
+                                (cid, orig_req_id),
+                            ).fetchone()
+                            cont_row = conn.execute(
+                                "SELECT * FROM chat_continuations WHERE chat_id = ? AND id = ? AND home_kind = 'private'",
+                                (cid, cont_id),
+                            ).fetchone()
+                            if asst_row is not None or cont_row is None:
+                                should_delete = True
+                            else:
+                                raw_level = str(cont_row['level'] or 'everyday')
+                                lvl: ChatLevel = (
+                                    raw_level if raw_level in ('everyday', 'careful', 'custom') else 'everyday'
+                                )
+                                user_og = _parse_optional_json_dict(
+                                    cont_row['user_outgoing_check_json'], 'continuation outgoing'
+                                )
+                                user_rm_raw = _parse_optional_json_dict(
+                                    cont_row['user_restore_map_json'], 'continuation restore map'
+                                )
+                                user_rm = (
+                                    {str(k): str(v) for k, v in user_rm_raw.items()}
+                                    if isinstance(user_rm_raw, dict)
+                                    else None
+                                )
+                                hist_raw = _parse_optional_json_dict(
+                                    cont_row['history_provider_updates_json'], 'continuation history updates'
+                                )
+                                hist_updates = (
+                                    {str(k): str(v) for k, v in hist_raw.items()}
+                                    if isinstance(hist_raw, dict)
+                                    else None
+                                )
+                                rec_tools = (
+                                    [dict(t) for t in rec['tool_calls'] if isinstance(t, Mapping)]
+                                    if isinstance(rec.get('tool_calls'), list)
+                                    else None
+                                )
+                                rec_ptrs = (
+                                    [dict(p) for p in rec['passage_pointers'] if isinstance(p, Mapping)]
+                                    if isinstance(rec.get('passage_pointers'), list)
+                                    else None
+                                )
+                                rec_usage = rec.get('usage') if isinstance(rec.get('usage'), dict) else None
+                                rec_cost_usd = (
+                                    str(rec['cost_usd']) if isinstance(rec.get('cost_usd'), str) and rec['cost_usd'] else None
+                                )
+                                rec_cost_basis = (
+                                    str(rec['cost_basis'])
+                                    if isinstance(rec.get('cost_basis'), str) and rec['cost_basis']
+                                    else None
+                                )
+                                rec_reported_model = str(
+                                    rec.get('reported_model')
+                                    or cont_row['reported_model']
+                                    or cont_row['requested_model']
+                                )
+                                _persist_exchange_in_conn(
+                                    conn,
+                                    chat_id=cid,
+                                    user_content=str(cont_row['user_content']),
+                                    user_provider_content=str(cont_row['user_provider_content']),
+                                    assistant_content=interrupt_reason,
+                                    assistant_provider_content='',
+                                    provider=str(cont_row['provider']),
+                                    requested_model=str(cont_row['requested_model']),
+                                    reported_model=rec_reported_model,
+                                    level=lvl,
+                                    assistant_status='error',
+                                    finish_reason='interrupted',
+                                    request_id=orig_req_id,
+                                    request_fingerprint=str(cont_row['request_fingerprint']),
+                                    usage=rec_usage,
+                                    settlement=None,
+                                    user_outgoing_meta=user_og,
+                                    assistant_outgoing_meta=None,
+                                    user_created_at=str(cont_row['user_created_at']),
+                                    assistant_created_at=now(),
+                                    user_restore_map=user_rm,
+                                    history_provider_updates=hist_updates,
+                                    tool_calls=rec_tools or None,
+                                    passage_pointers=rec_ptrs or None,
+                                    cost_usd_override=rec_cost_usd,
+                                    cost_basis_override=rec_cost_basis,
+                                    clear_continuation_id=cont_id,
+                                    continue_request_id=cont_req_id,
+                                    continue_action=str(rec.get('continue_action') or 'continue'),
+                                    continue_outcome_type='failed',
+                                    continue_error_message=interrupt_reason,
+                                )
+                                did_recover = True
+                                should_delete = True
+        except (sqlite3.Error, PrivateChatStorageError) as exc:
+            if tolerate_sqlite_error:
+                continue
+            if isinstance(exc, PrivateChatStorageError):
+                raise
+            raise PrivateChatStorageError(f'Private chat journal recovery failed: {exc}') from None
+
+        if should_delete:
+            _delete_private_journal_file(path)
+        if did_recover:
+            recovered += 1
+
+    return recovered
+
+
 def _persist_exchange(
     lib: Any,
     *,
@@ -1913,148 +2429,41 @@ def _persist_exchange(
     is preserved while the saved turns accurately record the dispatched level.
     """
     state_dir = Path(lib.state)
-    user_turn_id = uid('turn')
-    asst_turn_id = uid('turn')
-    usage_json = json.dumps(usage, ensure_ascii=False) if usage is not None else None
-    user_og_json = json.dumps(user_outgoing_meta, ensure_ascii=False) if user_outgoing_meta is not None else None
-    asst_og_json = json.dumps(assistant_outgoing_meta, ensure_ascii=False) if assistant_outgoing_meta is not None else None
-    user_rm_json = json.dumps(dict(user_restore_map), ensure_ascii=False) if user_restore_map else None
-    tool_calls_json = json.dumps(tool_calls, ensure_ascii=False) if tool_calls else None
-    pointers_json = json.dumps(passage_pointers, ensure_ascii=False) if passage_pointers else None
-    cost_usd = (
-        cost_usd_override
-        if cost_usd_override is not None
-        else (format(settlement.dollars, 'f') if settlement is not None else None)
-    )
-    cost_basis = (
-        cost_basis_override
-        if cost_basis_override is not None
-        else (settlement.cost_basis if settlement is not None else None)
-    )
-
     with _chat_store_lock(state_dir):
         with _open_chat_db_rw(state_dir) as conn:
-            chat_row = conn.execute(
-                "SELECT id, title, title_custom, level FROM chats WHERE id = ? AND home_kind = 'private'",
-                (chat_id,),
-            ).fetchone()
-            if chat_row is None:
-                raise PrivateChatNotFoundError('That private chat was deleted before the reply finished.')
-            if history_provider_updates:
-                for prev_turn_id, sanitized_text in history_provider_updates.items():
-                    conn.execute(
-                        'UPDATE chat_turns SET provider_content = ? WHERE id = ? AND chat_id = ?',
-                        (sanitized_text, prev_turn_id, chat_id),
-                    )
-            max_row = conn.execute(
-                'SELECT COALESCE(MAX(turn_index), 0) AS max_idx FROM chat_turns WHERE chat_id = ?',
-                (chat_id,),
-            ).fetchone()
-            base_idx = int(max_row['max_idx']) if max_row is not None else 0
-
-            conn.execute(
-                'INSERT INTO chat_turns('
-                'id, chat_id, turn_index, role, content, provider_content, provider, model, '
-                'requested_model, level, instruction_version, status, finish_reason, request_id, '
-                'request_fingerprint, usage_json, cost_usd, cost_basis, outgoing_check_json, '
-                'restore_map_json, tool_calls_json, passage_pointers_json, created_at'
-                ') VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                (
-                    user_turn_id,
-                    chat_id,
-                    base_idx + 1,
-                    'user',
-                    user_content,
-                    user_provider_content,
-                    provider,
-                    requested_model,
-                    requested_model,
-                    level,
-                    BASE_INSTRUCTIONS_VERSION,
-                    'completed',
-                    None,
-                    request_id,
-                    request_fingerprint,
-                    None,
-                    None,
-                    None,
-                    user_og_json,
-                    user_rm_json,
-                    None,
-                    None,
-                    user_created_at,
-                ),
+            saved_user, saved_asst = _persist_exchange_in_conn(
+                conn,
+                chat_id=chat_id,
+                user_content=user_content,
+                user_provider_content=user_provider_content,
+                assistant_content=assistant_content,
+                assistant_provider_content=assistant_provider_content,
+                provider=provider,
+                requested_model=requested_model,
+                reported_model=reported_model,
+                level=level,
+                assistant_status=assistant_status,
+                finish_reason=finish_reason,
+                request_id=request_id,
+                request_fingerprint=request_fingerprint,
+                usage=usage,
+                settlement=settlement,
+                user_outgoing_meta=user_outgoing_meta,
+                assistant_outgoing_meta=assistant_outgoing_meta,
+                user_created_at=user_created_at,
+                assistant_created_at=assistant_created_at,
+                user_restore_map=user_restore_map,
+                history_provider_updates=history_provider_updates,
+                tool_calls=tool_calls,
+                passage_pointers=passage_pointers,
+                cost_usd_override=cost_usd_override,
+                cost_basis_override=cost_basis_override,
+                clear_continuation_id=clear_continuation_id,
+                continue_request_id=continue_request_id,
+                continue_action=continue_action,
+                continue_outcome_type=continue_outcome_type,
+                continue_error_message=continue_error_message,
             )
-            conn.execute(
-                'INSERT INTO chat_turns('
-                'id, chat_id, turn_index, role, content, provider_content, provider, model, '
-                'requested_model, level, instruction_version, status, finish_reason, request_id, '
-                'request_fingerprint, usage_json, cost_usd, cost_basis, outgoing_check_json, '
-                'restore_map_json, tool_calls_json, passage_pointers_json, created_at'
-                ') VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                (
-                    asst_turn_id,
-                    chat_id,
-                    base_idx + 2,
-                    'assistant',
-                    assistant_content,
-                    assistant_provider_content,
-                    provider,
-                    reported_model,
-                    requested_model,
-                    level,
-                    BASE_INSTRUCTIONS_VERSION,
-                    assistant_status,
-                    finish_reason,
-                    request_id,
-                    request_fingerprint,
-                    usage_json,
-                    cost_usd,
-                    cost_basis,
-                    asst_og_json,
-                    None,
-                    tool_calls_json,
-                    pointers_json,
-                    assistant_created_at,
-                ),
-            )
-
-            if clear_continuation_id is not None:
-                conn.execute(
-                    'DELETE FROM chat_continuations WHERE chat_id = ? AND id = ?',
-                    (chat_id, clear_continuation_id),
-                )
-                if continue_request_id is not None and continue_outcome_type is not None:
-                    _record_continue_receipt_in_conn(
-                        conn,
-                        continuation_id=clear_continuation_id,
-                        chat_id=chat_id,
-                        request_id=continue_request_id,
-                        action=str(continue_action or 'continue'),
-                        outcome_type=continue_outcome_type,
-                        user_turn_id=user_turn_id,
-                        assistant_turn_id=asst_turn_id,
-                        error_message=continue_error_message,
-                        created_at=assistant_created_at,
-                    )
-            else:
-                conn.execute('DELETE FROM chat_continuations WHERE chat_id = ?', (chat_id,))
-
-            next_title = str(chat_row['title'])
-            if base_idx == 0 and not bool(chat_row['title_custom']) and next_title == DEFAULT_PRIVATE_CHAT_TITLE:
-                next_title = _auto_title_from_text(user_provider_content)
-            conn.execute(
-                'UPDATE chats SET title = ?, updated_at = ? WHERE id = ?',
-                (next_title, assistant_created_at, chat_id),
-            )
-            saved_user = conn.execute(
-                'SELECT * FROM chat_turns WHERE id = ?',
-                (user_turn_id,),
-            ).fetchone()
-            saved_asst = conn.execute(
-                'SELECT * FROM chat_turns WHERE id = ?',
-                (asst_turn_id,),
-            ).fetchone()
 
     chat_full = get_private_chat(lib, chat_id)
     return chat_full, _serialize_turn_row(saved_user, lib=lib), _serialize_turn_row(saved_asst, lib=lib)
@@ -2626,17 +3035,19 @@ def stream_private_chat_message(
                 )
             normalized_match_decisions[str(k)] = val.strip().lower()
 
-    # Register active request FIRST (before history load, replay lookup, or preflight)
-    # so overlapping tabs never read stale history or allocate colliding quotation numbers,
-    # Stop works immediately, and busy ownership stays held until SQLite persistence commits.
-    active_req = _register_active_request(clean_chat_id, clean_req_id)
+    # Reconcile any crashed mid-flight continuation, then register active request FIRST
+    # (before history load, replay lookup, or preflight) so overlapping tabs never read
+    # stale history or allocate colliding quotation numbers, Stop works immediately, and
+    # busy ownership stays held until SQLite persistence commits.
+    state_dir = Path(lib.state)
+    reconcile_private_chat_journal(lib, clean_chat_id)
+    active_req = _register_active_request(clean_chat_id, clean_req_id, state_dir=state_dir)
     if cancel_event is not None and cancel_event.is_set():
         active_req.cancel()
 
     def _is_cancelled() -> bool:
         return active_req.cancel_event.is_set() or (cancel_event is not None and cancel_event.is_set())
 
-    state_dir = Path(lib.state)
     active_budget = budget if budget is not None else AssistantBudget(state_dir)
     reservation: AssistantBudgetReservation | None = None
     pricing: ResolvedRequestPricing | None = None
@@ -3552,14 +3963,15 @@ def stream_continue_private_chat(
     clean_action = validate_continue_action(action)
     clean_req_id = validate_request_id(request_id) if request_id is not None else uid('chat_cont')
 
-    active_req = _register_active_request(clean_chat_id, clean_req_id)
+    state_dir = Path(lib.state)
+    reconcile_private_chat_journal(lib, clean_chat_id)
+    active_req = _register_active_request(clean_chat_id, clean_req_id, state_dir=state_dir)
     if cancel_event is not None and cancel_event.is_set():
         active_req.cancel()
 
     def _is_cancelled() -> bool:
         return active_req.cancel_event.is_set() or (cancel_event is not None and cancel_event.is_set())
 
-    state_dir = Path(lib.state)
     active_budget = budget if budget is not None else AssistantBudget(state_dir)
     reservation: AssistantBudgetReservation | None = None
     pricing: ResolvedRequestPricing | None = None
@@ -3568,6 +3980,9 @@ def stream_continue_private_chat(
     terminal_turn_committed = False
     paused_again = False
     cont_loaded = False
+    attempt_journal_path = _private_continue_journal_path(state_dir, clean_chat_id, clean_req_id)
+    attempt_written = False
+    attempt_payload: dict[str, Any] = {}
 
     # Placeholders initialized before try so error handlers can safely read them after cont_loaded=True.
     prior_tools: list[dict[str, Any]] = []
@@ -3824,6 +4239,37 @@ def stream_continue_private_chat(
             reservation = next_res
             pricing = next_prc
 
+        # Persist a pending-continue journal BEFORE paid research / tool execution so an
+        # abrupt crash/quit recovers honestly as interrupted and clears the stranded continuation.
+        attempt_payload = {
+            'version': 1,
+            'kind': 'pending_private_continue',
+            'chat_id': clean_chat_id,
+            'continuation_id': clean_cont_id,
+            'continue_request_id': clean_req_id,
+            'continue_action': clean_action,
+            'request_id': orig_req_id,
+            'reported_model': reported_model_id,
+            'tool_calls': [dict(t) for t in prior_tools],
+            'passage_pointers': [dict(p) for p in prior_ptrs],
+            'usage': prior_usage.to_dict() if prior_usage.total_tokens > 0 else None,
+            'cost_usd': format(prior_cost_usd, 'f') if prior_cost_bases else None,
+            'cost_basis': _combine_cost_basis(prior_cost_bases),
+            'created_at': now(),
+        }
+        _write_private_journal_atomic(state_dir, attempt_journal_path, attempt_payload)
+        attempt_written = True
+
+        def _refresh_private_attempt_journal(snapshot: dict[str, Any]) -> None:
+            attempt_payload['tool_calls'] = list(snapshot.get('tool_calls') or [])
+            attempt_payload['passage_pointers'] = list(snapshot.get('passage_pointers') or [])
+            attempt_payload['usage'] = snapshot.get('usage')
+            attempt_payload['cost_usd'] = snapshot.get('cost_usd')
+            attempt_payload['cost_basis'] = snapshot.get('cost_basis')
+            if snapshot.get('reported_model'):
+                attempt_payload['reported_model'] = str(snapshot['reported_model'])
+            _write_private_journal_atomic(state_dir, attempt_journal_path, attempt_payload)
+
         yield {
             'type': 'status',
             'stage': 'waiting',
@@ -3878,6 +4324,7 @@ def stream_continue_private_chat(
             prior_cost_usd=prior_cost_usd,
             prior_cost_bases=prior_cost_bases,
             on_active_reservation_change=_track_active_res,
+            on_state_checkpoint=_refresh_private_attempt_journal,
         ):
             if isinstance(item, tuple) and item[0] in ('__completed__', '__ask_to_continue__'):
                 loop_outcome_kind, loop_outcome = item[0], item[1]
@@ -3916,6 +4363,9 @@ def stream_continue_private_chat(
                 state_payload=loop_outcome['continuation_state'],
             )
             paused_again = True
+            if attempt_written:
+                _delete_private_journal_file(attempt_journal_path)
+                attempt_written = False
             chat_full = get_private_chat(lib, clean_chat_id)
             meter = assistant_budget_meter(lib)
             yield {
@@ -3980,6 +4430,9 @@ def stream_continue_private_chat(
             continue_outcome_type='done',
         )
         terminal_turn_committed = True
+        if attempt_written:
+            _delete_private_journal_file(attempt_journal_path)
+            attempt_written = False
         yield {
             'type': 'done',
             'replayed': False,
@@ -4056,6 +4509,9 @@ def stream_continue_private_chat(
             continue_outcome_type='stopped',
         )
         terminal_turn_committed = True
+        if attempt_written:
+            _delete_private_journal_file(attempt_journal_path)
+            attempt_written = False
         yield {
             'type': 'stopped',
             'dispatched': True,
@@ -4109,9 +4565,15 @@ def stream_continue_private_chat(
                 state_payload=dict(resumable_state),
             )
             paused_again = True
+            if attempt_written:
+                _delete_private_journal_file(attempt_journal_path)
+                attempt_written = False
             chat_full = get_private_chat(lib, clean_chat_id)
             setattr(exc, 'recorded_chat', chat_full)
             setattr(exc, 'pending_continuation', chat_full.get('pending_continuation'))
+        elif attempt_written and not resumed_progress and not active_req.dispatched:
+            _delete_private_journal_file(attempt_journal_path)
+            attempt_written = False
         raise
 
     except ProviderError as exc:
@@ -4202,6 +4664,9 @@ def stream_continue_private_chat(
                 continue_error_message=exc.user_message,
             )
             terminal_turn_committed = True
+            if attempt_written:
+                _delete_private_journal_file(attempt_journal_path)
+                attempt_written = False
             setattr(exc, 'recorded_chat', chat_full)
             setattr(exc, 'recorded_user_turn', user_turn)
             setattr(exc, 'recorded_assistant_turn', asst_turn)
@@ -4261,9 +4726,15 @@ def stream_continue_private_chat(
                 continue_error_message=str(exc),
             )
             terminal_turn_committed = True
+            if attempt_written:
+                _delete_private_journal_file(attempt_journal_path)
+                attempt_written = False
             setattr(exc, 'recorded_chat', chat_full)
             setattr(exc, 'recorded_user_turn', user_turn)
             setattr(exc, 'recorded_assistant_turn', asst_turn)
+        elif attempt_written and not resumed_progress and not active_req.dispatched:
+            _delete_private_journal_file(attempt_journal_path)
+            attempt_written = False
         raise
 
     except BaseException as exc:
@@ -4280,7 +4751,10 @@ def stream_continue_private_chat(
                 cost_basis='uncertain_error' if active_req.dispatched else 'released_pre_dispatch',
                 note=f'Interrupted during continued research ({type(exc).__name__}).',
             )
-        if cont_loaded and (resumed_progress or active_req.dispatched):
+        settled_non_release = (
+            settlement is not None and not str(settlement.cost_basis).startswith('released_')
+        )
+        if cont_loaded and (resumed_progress or active_req.dispatched or settled_non_release):
             partial_provider = ''.join(streamed_parts)
             display_partial = partial_provider
             asst_og_meta = None
@@ -4336,13 +4810,22 @@ def stream_continue_private_chat(
                     continue_error_message=f'Interrupted during continued research ({type(exc).__name__}).',
                 )
                 terminal_turn_committed = True
+                if attempt_written:
+                    _delete_private_journal_file(attempt_journal_path)
+                    attempt_written = False
                 setattr(exc, 'recorded_chat', chat_full)
                 setattr(exc, 'recorded_user_turn', user_turn)
                 setattr(exc, 'recorded_assistant_turn', asst_turn)
             except Exception:
                 pass
+        elif attempt_written:
+            _delete_private_journal_file(attempt_journal_path)
+            attempt_written = False
         raise
     finally:
+        if attempt_written and (terminal_turn_committed or paused_again):
+            _delete_private_journal_file(attempt_journal_path)
+            attempt_written = False
         _unregister_active_request(active_req)
 
 

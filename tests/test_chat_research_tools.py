@@ -3384,3 +3384,629 @@ def test_research_tool_loop_preserves_accumulated_research_on_mid_loop_policy_st
     assert failed_turn['cost_usd'] is not None and Decimal(failed_turn['cost_usd']) > Decimal('0')
     assert failed_turn['usage']['input_tokens'] == 330
     assert failed_turn['usage']['output_tokens'] == 55
+
+
+def test_abrupt_crash_during_continued_project_and_private_research_recovers_cleanly(
+    tmp_path: Path,
+) -> None:
+    """An abrupt process death (os._exit) mid-continue after budget reservation recovers honestly
+    for both project and private chats: records an interrupted turn preserving settled steps/cost,
+    clears the stranded continuation, never replays an already-reserved budget round, and unblocks
+    follow-up messages."""
+    import os
+    import subprocess
+    import sys
+
+    from book_library.assistant.budget import AssistantBudget, AssistantBudgetExceededError
+    from book_library.assistant.chat import (
+        PRIVATE_CHAT_JOURNAL_DIRNAME,
+        PrivateChatNotFoundError,
+        reconcile_private_chat_journal,
+    )
+    from book_library.assistant.project_chat import PROJECT_CHAT_JOURNAL_DIRNAME
+
+    lib, keychain, _info = _setup_research_library(tmp_path)
+    src_root = str(Path(__file__).resolve().parents[1] / 'src')
+    sub_env = {**os.environ, 'PYTHONPATH': src_root}
+
+    class _ExceedOnRoundTwoBudget(AssistantBudget):
+        def __init__(self, state_dir: Path) -> None:
+            super().__init__(state_dir)
+            self.calls = 0
+
+        def reserve(
+            self,
+            cfg: Any,
+            selection: Any,
+            request: Any,
+            *,
+            request_id: str,
+            before_reserve: Any = None,
+        ) -> Any:
+            self.calls += 1
+            if self.calls == 2:
+                raise AssistantBudgetExceededError(
+                    'Monthly assistant budget limit reached.',
+                    period='2026-12',
+                    limit_usd='0.01',
+                    spent_or_reserved_usd='0.01',
+                    remaining_usd='0.00',
+                    required_usd='0.05',
+                    suggested_raise_usd='0.10',
+                )
+            return super().reserve(cfg, selection, request, request_id=request_id, before_reserve=before_reserve)
+
+    # ── 1. Project chat paused on budget_exceeded (pending_calls == []) -> hard crash mid-continue ──
+    project = lib.create_project(title='Crash Recovery Project', work_record_enabled=True)
+    proj_chat = create_project_chat(lib, project['id'], title='Crash Continue Project Chat')
+    ad_proj_initial = _ScriptedToolProvider(
+        [
+            lambda req: CompletionResponse(
+                provider='openai',
+                model=req.model,
+                requested_model=req.model,
+                text='',
+                finish_reason='tool_calls',
+                usage=TokenUsage(input_tokens=110, output_tokens=20, total_tokens=130),
+                tool_calls=(ToolCall(id='cr_p1', name=TOOL_SEARCH_LIBRARY, arguments={'query': 'watchkeeping'}),),
+            ),
+        ],
+        provider_id='openai',
+        available_models={'gpt-6.2-sol'},
+    )
+    with pytest.raises(AssistantBudgetExceededError) as exc_proj:
+        send_project_chat_message(
+            lib,
+            project['id'],
+            proj_chat['id'],
+            'Search for watchkeeping and summarize.',
+            request_id='req_proj_crash_orig',
+            keychain=keychain,
+            adapter=ad_proj_initial,
+            budget=_ExceedOnRoundTwoBudget(Path(lib.state)),
+        )
+    pending_proj = getattr(exc_proj.value, 'pending_continuation', None)
+    assert pending_proj is not None
+    proj_cont_id = pending_proj['id']
+
+    crash_proj_script = (
+        'import os, sys\n'
+        'from pathlib import Path\n'
+        'from book_library.service import Library\n'
+        'from book_library.assistant.keychain import MemoryKeychainBackend\n'
+        'from book_library.assistant.project_chat import continue_project_chat\n'
+        'from book_library.assistant.provider import ProviderAdapter\n'
+        'class _HardCrashAdapter(ProviderAdapter):\n'
+        '    provider_id = "openai"\n'
+        '    def complete(self, *args, **kwargs):\n'
+        '        os._exit(42)\n'
+        '    def stream_complete(self, *args, **kwargs):\n'
+        '        os._exit(42)\n'
+        '    def test_connection(self, *args, **kwargs):\n'
+        '        raise AssertionError("unused")\n'
+        'lib = Library(Path(sys.argv[1]))\n'
+        'kc = MemoryKeychainBackend({"openai": "sk-test-short"})\n'
+        'continue_project_chat(\n'
+        '    lib, sys.argv[2], sys.argv[3], sys.argv[4],\n'
+        '    action="continue", request_id="req_proj_crash_cont", keychain=kc, adapter=_HardCrashAdapter(),\n'
+        ')\n'
+    )
+    proc_proj = subprocess.run(
+        [sys.executable, '-c', crash_proj_script, str(lib.root), project['id'], proj_chat['id'], proj_cont_id],
+        env=sub_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_proj.returncode == 42, f'stderr={proc_proj.stderr}'
+
+    # Before reconciliation, the attempt journal file MUST exist on disk (written before paid continue).
+    proj_jdir = Path(lib.state) / PROJECT_CHAT_JOURNAL_DIRNAME
+    assert list(proj_jdir.glob('attempt_*.json')), 'Expected persisted continue attempt journal after crash'
+
+    # Opening the project chat reconciles the crashed continue into an honest interrupted turn.
+    chat_after_proj = get_project_chat(lib, project['id'], proj_chat['id'])
+    assert chat_after_proj['pending_continuation'] is None
+    assert list(proj_jdir.glob('*.json')) == []
+    proj_asst_turns = [t for t in chat_after_proj['turns'] if t['role'] == 'assistant']
+    assert len(proj_asst_turns) == 1
+    proj_int = proj_asst_turns[0]
+    assert proj_int['status'] == 'interrupted'
+    assert proj_int['finish_reason'] == 'interrupted'
+    assert 'Continued library research was interrupted' in str(proj_int['status_reason'])
+    assert len(proj_int['tool_calls']) == 1
+    assert proj_int['tool_calls'][0]['tool_name'] == TOOL_SEARCH_LIBRARY
+    assert len(proj_int['passage_pointers']) >= 1
+    assert proj_int['usage']['input_tokens'] == 110
+    assert proj_int['cost_usd'] is not None and Decimal(proj_int['cost_usd']) > Decimal('0')
+    assert proj_int['work_record_recorded'] is True
+    assert verify_project_work_record(lib, project['id'])['valid'] is True
+
+    # Retrying with the same continue request_id returns clean continue_already_failed (never ValueError).
+    with pytest.raises(PrivateChatConflictError) as replay_err:
+        continue_project_chat(
+            lib,
+            project['id'],
+            proj_chat['id'],
+            proj_cont_id,
+            action='continue',
+            request_id='req_proj_crash_cont',
+            keychain=keychain,
+            adapter=ad_proj_initial,
+        )
+    assert replay_err.value.code == 'continue_already_failed'
+
+    # Retrying finish_now with a fresh request_id returns clean 404 not found (never ValueError).
+    with pytest.raises(PrivateChatNotFoundError):
+        continue_project_chat(
+            lib,
+            project['id'],
+            proj_chat['id'],
+            proj_cont_id,
+            action='finish_now',
+            request_id='req_proj_crash_finish_retry',
+            keychain=keychain,
+            adapter=ad_proj_initial,
+        )
+
+    # Sending a fresh follow-up message in the same project chat succeeds cleanly.
+    ad_proj_followup = _ScriptedToolProvider(
+        [
+            lambda req: CompletionResponse(
+                provider='openai',
+                model=req.model,
+                requested_model=req.model,
+                text='Fresh follow-up after recovered interruption.',
+                finish_reason='stop',
+                usage=TokenUsage(input_tokens=30, output_tokens=10, total_tokens=40),
+            ),
+        ],
+        provider_id='openai',
+        available_models={'gpt-6.2-sol'},
+    )
+    follow_proj = send_project_chat_message(
+        lib,
+        project['id'],
+        proj_chat['id'],
+        'Please try again with a fresh question.',
+        keychain=keychain,
+        adapter=ad_proj_followup,
+    )
+    assert follow_proj['assistant_turn']['status'] == 'completed'
+    assert follow_proj['assistant_turn']['content'] == 'Fresh follow-up after recovered interruption.'
+    assert verify_project_work_record(lib, project['id'])['valid'] is True
+
+    # ── 2. Step-cap project continuation: crash AFTER resumed tool step checkpoints before next round ──
+    configure_tool_step_cap(lib, 1)
+    proj_chat_2 = create_project_chat(lib, project['id'], title='Step Cap Checkpoint Crash Chat')
+    ad_step_initial = _ScriptedToolProvider(
+        [
+            lambda req: CompletionResponse(
+                provider='openai',
+                model=req.model,
+                requested_model=req.model,
+                text='',
+                finish_reason='tool_calls',
+                usage=TokenUsage(input_tokens=80, output_tokens=15, total_tokens=95),
+                tool_calls=(
+                    ToolCall(id='sc_1', name=TOOL_SEARCH_LIBRARY, arguments={'query': 'watchkeeping'}),
+                    ToolCall(id='sc_2', name=TOOL_SEARCH_LIBRARY, arguments={'query': 'deliberation'}),
+                ),
+            ),
+        ],
+        provider_id='openai',
+        available_models={'gpt-6.2-sol'},
+    )
+    step_pause = send_project_chat_message(
+        lib,
+        project['id'],
+        proj_chat_2['id'],
+        'Search watchkeeping and deliberation.',
+        request_id='req_step_crash_orig',
+        keychain=keychain,
+        adapter=ad_step_initial,
+    )
+    assert step_pause['status'] == 'ask_to_continue'
+    step_cont_id = step_pause['pending_continuation']['id']
+    assert len(step_pause['pending_continuation']['tool_calls']) == 1
+
+    # Subprocess continues: executes the 2nd queued tool step (checkpointing it!), reserves round 1, then crashes.
+    proc_step = subprocess.run(
+        [sys.executable, '-c', crash_proj_script, str(lib.root), project['id'], proj_chat_2['id'], step_cont_id],
+        env=sub_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_step.returncode == 42, f'stderr={proc_step.stderr}'
+
+    step_after = get_project_chat(lib, project['id'], proj_chat_2['id'])
+    assert step_after['pending_continuation'] is None
+    step_asst = next(t for t in step_after['turns'] if t['role'] == 'assistant')
+    assert step_asst['status'] == 'interrupted'
+    assert len(step_asst['tool_calls']) == 2
+    assert verify_project_work_record(lib, project['id'])['valid'] is True
+
+    # ── 3. Private chat paused on budget_exceeded (pending_calls == []) -> hard crash mid-continue ──
+    configure_tool_step_cap(lib, 5)
+    priv_chat = create_private_chat(lib, title='Crash Continue Private Chat')
+    ad_priv_initial = _ScriptedToolProvider(
+        [
+            lambda req: CompletionResponse(
+                provider='openai',
+                model=req.model,
+                requested_model=req.model,
+                text='',
+                finish_reason='tool_calls',
+                usage=TokenUsage(input_tokens=95, output_tokens=18, total_tokens=113),
+                tool_calls=(ToolCall(id='cr_priv1', name=TOOL_SEARCH_LIBRARY, arguments={'query': 'watchkeeping'}),),
+            ),
+        ],
+        provider_id='openai',
+        available_models={'gpt-6.2-sol'},
+    )
+    with pytest.raises(AssistantBudgetExceededError) as exc_priv:
+        send_private_chat_message(
+            lib,
+            priv_chat['id'],
+            'Search watchkeeping in private chat.',
+            request_id='req_priv_crash_orig',
+            keychain=keychain,
+            adapter=ad_priv_initial,
+            budget=_ExceedOnRoundTwoBudget(Path(lib.state)),
+        )
+    pending_priv = getattr(exc_priv.value, 'pending_continuation', None)
+    assert pending_priv is not None
+    priv_cont_id = pending_priv['id']
+
+    crash_priv_script = (
+        'import os, sys\n'
+        'from pathlib import Path\n'
+        'from book_library.service import Library\n'
+        'from book_library.assistant.chat import continue_private_chat\n'
+        'from book_library.assistant.keychain import MemoryKeychainBackend\n'
+        'from book_library.assistant.provider import ProviderAdapter\n'
+        'class _HardCrashAdapter(ProviderAdapter):\n'
+        '    provider_id = "openai"\n'
+        '    def complete(self, *args, **kwargs):\n'
+        '        os._exit(43)\n'
+        '    def stream_complete(self, *args, **kwargs):\n'
+        '        os._exit(43)\n'
+        '    def test_connection(self, *args, **kwargs):\n'
+        '        raise AssertionError("unused")\n'
+        'lib = Library(Path(sys.argv[1]))\n'
+        'kc = MemoryKeychainBackend({"openai": "sk-test-short"})\n'
+        'continue_private_chat(\n'
+        '    lib, sys.argv[2], sys.argv[3],\n'
+        '    action="continue", request_id="req_priv_crash_cont", keychain=kc, adapter=_HardCrashAdapter(),\n'
+        ')\n'
+    )
+    proc_priv = subprocess.run(
+        [sys.executable, '-c', crash_priv_script, str(lib.root), priv_chat['id'], priv_cont_id],
+        env=sub_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_priv.returncode == 43, f'stderr={proc_priv.stderr}'
+
+    priv_jdir = Path(lib.state) / PRIVATE_CHAT_JOURNAL_DIRNAME
+    assert list(priv_jdir.glob('private_continue_*.json'))
+
+    # Reading the private chat reconciles the crashed continue cleanly.
+    priv_after = get_private_chat(lib, priv_chat['id'])
+    assert priv_after['pending_continuation'] is None
+    assert list(priv_jdir.glob('*.json')) == []
+    assert reconcile_private_chat_journal(lib, priv_chat['id']) == 0
+    priv_asst_turns = [t for t in priv_after['turns'] if t['role'] == 'assistant']
+    assert len(priv_asst_turns) == 1
+    priv_int = priv_asst_turns[0]
+    assert priv_int['status'] == 'error'
+    assert priv_int['finish_reason'] == 'interrupted'
+    assert 'Continued library research was interrupted' in priv_int['content']
+    assert len(priv_int['tool_calls']) == 1
+    assert priv_int['tool_calls'][0]['tool_name'] == TOOL_SEARCH_LIBRARY
+    assert len(priv_int['passage_pointers']) >= 1
+    assert priv_int['usage']['input_tokens'] == 95
+    assert priv_int['cost_usd'] is not None and Decimal(priv_int['cost_usd']) > Decimal('0')
+
+    # Retrying with the same continue request_id raises clean continue_already_failed (never ValueError).
+    with pytest.raises(PrivateChatConflictError) as priv_replay_err:
+        continue_private_chat(
+            lib,
+            priv_chat['id'],
+            priv_cont_id,
+            action='continue',
+            request_id='req_priv_crash_cont',
+            keychain=keychain,
+            adapter=ad_priv_initial,
+        )
+    assert priv_replay_err.value.code == 'continue_already_failed'
+
+    # Fresh follow-up message in the same private chat succeeds cleanly.
+    ad_priv_followup = _ScriptedToolProvider(
+        [
+            lambda req: CompletionResponse(
+                provider='openai',
+                model=req.model,
+                requested_model=req.model,
+                text='Private chat unblocked after crash recovery.',
+                finish_reason='stop',
+                usage=TokenUsage(input_tokens=25, output_tokens=10, total_tokens=35),
+            ),
+        ],
+        provider_id='openai',
+        available_models={'gpt-6.2-sol'},
+    )
+    follow_priv = send_private_chat_message(
+        lib,
+        priv_chat['id'],
+        'Follow-up question after crash.',
+        keychain=keychain,
+        adapter=ad_priv_followup,
+    )
+    assert follow_priv['assistant_turn']['status'] == 'completed'
+    assert follow_priv['assistant_turn']['content'] == 'Private chat unblocked after crash recovery.'
+
+
+def test_continue_crash_recovery_handles_sqlite_outage_active_lease_repause_and_symlink_guards(
+    tmp_path: Path,
+) -> None:
+    """Verify two-phase recovery when SQLite is temporarily unavailable, active-lease protection,
+    stale journal cleanup after a newer re-pause, and fail-closed symlink rejection."""
+    from book_library.assistant.budget import AssistantBudget, AssistantBudgetExceededError
+    from book_library.assistant.chat import (
+        PRIVATE_CHAT_DB_FILENAME,
+        PRIVATE_CHAT_JOURNAL_DIRNAME,
+        PrivateChatStorageError,
+        _private_continue_journal_path,
+        _register_active_request,
+        _unregister_active_request,
+        _write_private_journal_atomic,
+        reconcile_private_chat_journal,
+    )
+    from book_library.assistant.project_chat import (
+        PROJECT_CHAT_JOURNAL_DIRNAME,
+        _journal_attempt_path,
+        _write_journal_atomic,
+        reconcile_project_chat_journal,
+    )
+
+    lib, keychain, _info = _setup_research_library(tmp_path)
+    state_dir = Path(lib.state)
+
+    class _ExceedOnRoundTwoBudget(AssistantBudget):
+        def __init__(self, sd: Path) -> None:
+            super().__init__(sd)
+            self.calls = 0
+
+        def reserve(
+            self,
+            cfg: Any,
+            selection: Any,
+            request: Any,
+            *,
+            request_id: str,
+            before_reserve: Any = None,
+        ) -> Any:
+            self.calls += 1
+            if self.calls == 2:
+                raise AssistantBudgetExceededError(
+                    'Monthly assistant budget limit reached.',
+                    period='2026-12',
+                    limit_usd='0.01',
+                    spent_or_reserved_usd='0.01',
+                    remaining_usd='0.00',
+                    required_usd='0.05',
+                    suggested_raise_usd='0.10',
+                )
+            return super().reserve(cfg, selection, request, request_id=request_id, before_reserve=before_reserve)
+
+    # 1. Project chat: two-phase recovery across temporary SQLite outage + active lease guard.
+    project = lib.create_project(title='Two Phase Recovery Project', work_record_enabled=True)
+    pchat = create_project_chat(lib, project['id'], title='SQLite Outage Recovery Chat')
+    ad_init = _ScriptedToolProvider(
+        [
+            lambda req: CompletionResponse(
+                provider='openai',
+                model=req.model,
+                requested_model=req.model,
+                text='',
+                finish_reason='tool_calls',
+                usage=TokenUsage(input_tokens=60, output_tokens=12, total_tokens=72),
+                tool_calls=(ToolCall(id='tp_1', name=TOOL_SEARCH_LIBRARY, arguments={'query': 'watchkeeping'}),),
+            ),
+        ],
+        provider_id='openai',
+        available_models={'gpt-6.2-sol'},
+    )
+    with pytest.raises(AssistantBudgetExceededError) as exc_p:
+        send_project_chat_message(
+            lib,
+            project['id'],
+            pchat['id'],
+            'Search watchkeeping for two-phase recovery.',
+            request_id='req_tp_orig',
+            keychain=keychain,
+            adapter=ad_init,
+            budget=_ExceedOnRoundTwoBudget(state_dir),
+        )
+    pending_p = getattr(exc_p.value, 'pending_continuation', None)
+    assert pending_p is not None
+    user_turn_p = getattr(exc_p.value, 'recorded_user_turn', None)
+    assert user_turn_p is not None
+
+    from book_library.work_records import _work_records_writer, project_work_record_generation_locked
+
+    with _work_records_writer(lib):
+        wr_gen = project_work_record_generation_locked(lib, project['id'])
+
+    # Write a realistic crashed continue attempt journal.
+    att_path = _journal_attempt_path(state_dir, project['id'], pchat['id'], 'req_tp_cont_1')
+    _write_journal_atomic(
+        state_dir,
+        att_path,
+        {
+            'version': 1,
+            'kind': 'pending_attempt',
+            'attempt_kind': 'continue',
+            'project_id': project['id'],
+            'chat_id': pchat['id'],
+            'chat_title': pchat['title'],
+            'continuation_id': pending_p['id'],
+            'continue_request_id': 'req_tp_cont_1',
+            'continue_action': 'continue',
+            'assistant_turn_id': 'turn_11112222333344445555',
+            'parent_user_turn_id': user_turn_p['id'],
+            'regenerates_turn_id': None,
+            'provider': 'openai',
+            'requested_model': 'gpt-6.2-sol',
+            'reported_model': 'gpt-6.2-sol',
+            'level': 'everyday',
+            'instruction_version': 'project_v2',
+            'request_id': 'req_tp_orig',
+            'request_fingerprint': 'fp_tp',
+            'tool_calls': list(pending_p['tool_calls']),
+            'passage_pointers': list(pending_p['passage_pointers']),
+            'usage': {'input_tokens': 60, 'output_tokens': 12, 'total_tokens': 72, 'complete': True},
+            'cost_usd': '0.0005',
+            'cost_basis': 'actual',
+            'pinned_record_in_work_record': True,
+            'pinned_work_record_generation': wr_gen,
+            'created_at': '2026-12-07T12:00:00Z',
+        },
+    )
+
+    # While an active lease is held for this chat, reconciliation MUST NOT touch the journal or continuation.
+    active = _register_active_request(
+        pchat['id'],
+        'req_tp_cont_1',
+        project_id=project['id'],
+        state_dir=state_dir,
+    )
+    try:
+        assert reconcile_project_chat_journal(lib, project['id']) == 0
+        assert att_path.exists()
+    finally:
+        _unregister_active_request(active)
+
+    # Simulate temporary SQLite outage by moving the DB aside and placing an unreadable file in its place.
+    db_path = state_dir / PRIVATE_CHAT_DB_FILENAME
+    backup_db = tmp_path / 'backup-assistant-chats.sqlite3'
+    db_path.replace(backup_db)
+    db_path.write_bytes(b'corrupted-sqlite-placeholder')
+    try:
+        # Phase 2 under tolerate_sqlite_error=True commits interrupted turn to work record and writes turn_*.json.
+        recovered_outage = reconcile_project_chat_journal(lib, project['id'], tolerate_sqlite_error=True)
+        assert recovered_outage == 1
+        assert not att_path.exists()
+        jdir = state_dir / PROJECT_CHAT_JOURNAL_DIRNAME
+        assert len(list(jdir.glob('turn_*.json'))) == 1
+        # Repeating during outage must not duplicate the work record entry.
+        assert reconcile_project_chat_journal(lib, project['id'], tolerate_sqlite_error=True) == 0
+        assert verify_project_work_record(lib, project['id'])['valid'] is True
+    finally:
+        backup_db.replace(db_path)
+
+    # Once SQLite returns, Phase 1 syncs the interrupted turn, clears chat_continuations, and deletes turn_*.json.
+    recovered_sync = reconcile_project_chat_journal(lib, project['id'])
+    assert recovered_sync == 1
+    assert list((state_dir / PROJECT_CHAT_JOURNAL_DIRNAME).glob('*.json')) == []
+    synced_chat = get_project_chat(lib, project['id'], pchat['id'])
+    assert synced_chat['pending_continuation'] is None
+    asst_synced = next(t for t in synced_chat['turns'] if t['role'] == 'assistant')
+    assert asst_synced['status'] == 'interrupted'
+    assert len(asst_synced['tool_calls']) == 1
+    assert asst_synced['cost_usd'] == '0.0005'
+    assert verify_project_work_record(lib, project['id'])['valid'] is True
+
+    # 2. Private chat: stale journal referencing an already-replaced continuation_id is deleted without disturbing
+    #    the active pending continuation, active lease protects live requests, and symlinks fail closed.
+    priv = create_private_chat(lib, title='Private Guard Chat')
+    ad_priv = _ScriptedToolProvider(
+        [
+            lambda req: CompletionResponse(
+                provider='openai',
+                model=req.model,
+                requested_model=req.model,
+                text='',
+                finish_reason='tool_calls',
+                usage=TokenUsage(input_tokens=40, output_tokens=10, total_tokens=50),
+                tool_calls=(ToolCall(id='pg_1', name=TOOL_SEARCH_LIBRARY, arguments={'query': 'watchkeeping'}),),
+            ),
+        ],
+        provider_id='openai',
+        available_models={'gpt-6.2-sol'},
+    )
+    with pytest.raises(AssistantBudgetExceededError) as exc_pr:
+        send_private_chat_message(
+            lib,
+            priv['id'],
+            'Search watchkeeping.',
+            request_id='req_pg_orig',
+            keychain=keychain,
+            adapter=ad_priv,
+            budget=_ExceedOnRoundTwoBudget(state_dir),
+        )
+    pending_pr = getattr(exc_pr.value, 'pending_continuation', None)
+    assert pending_pr is not None
+
+    # Stale journal pointing to an OLD continuation_id (different from current pending_pr['id']) is cleaned up safely.
+    stale_priv_path = _private_continue_journal_path(state_dir, priv['id'], 'req_pg_stale')
+    _write_private_journal_atomic(
+        state_dir,
+        stale_priv_path,
+        {
+            'version': 1,
+            'kind': 'pending_private_continue',
+            'chat_id': priv['id'],
+            'continuation_id': 'cont_00000000000000000000',
+            'continue_request_id': 'req_pg_stale',
+            'continue_action': 'continue',
+            'request_id': 'req_pg_orig',
+            'created_at': '2026-12-07T12:00:00Z',
+        },
+    )
+    assert reconcile_private_chat_journal(lib, priv['id']) == 0
+    assert not stale_priv_path.exists()
+    still_paused = get_private_chat(lib, priv['id'])
+    assert still_paused['pending_continuation'] is not None
+    assert still_paused['pending_continuation']['id'] == pending_pr['id']
+
+    # Active lease protects an in-flight private continuation from premature reconciliation.
+    live_priv_path = _private_continue_journal_path(state_dir, priv['id'], 'req_pg_live')
+    _write_private_journal_atomic(
+        state_dir,
+        live_priv_path,
+        {
+            'version': 1,
+            'kind': 'pending_private_continue',
+            'chat_id': priv['id'],
+            'continuation_id': pending_pr['id'],
+            'continue_request_id': 'req_pg_live',
+            'continue_action': 'continue',
+            'request_id': 'req_pg_orig',
+            'created_at': '2026-12-07T12:00:00Z',
+        },
+    )
+    priv_active = _register_active_request(priv['id'], 'req_pg_live', state_dir=state_dir)
+    try:
+        assert reconcile_private_chat_journal(lib, priv['id']) == 0
+        assert live_priv_path.exists()
+    finally:
+        _unregister_active_request(priv_active)
+    assert reconcile_private_chat_journal(lib, priv['id']) == 1
+    assert not live_priv_path.exists()
+
+    # Symlink in private journal directory fails closed with PrivateChatStorageError.
+    priv_jdir = state_dir / PRIVATE_CHAT_JOURNAL_DIRNAME
+    priv_jdir.mkdir(mode=0o700, exist_ok=True)
+    target_outside = tmp_path / 'outside.json'
+    target_outside.write_text('{}', encoding='utf-8')
+    bad_link = priv_jdir / 'private_continue_symlink.json'
+    bad_link.symlink_to(target_outside)
+    try:
+        with pytest.raises(PrivateChatStorageError):
+            reconcile_private_chat_journal(lib, priv['id'])
+    finally:
+        bad_link.unlink(missing_ok=True)

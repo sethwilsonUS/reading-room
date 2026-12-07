@@ -2272,6 +2272,7 @@ def run_research_tool_loop(
     on_active_reservation_change: Callable[
         [AssistantBudgetReservation | None, ResolvedRequestPricing | None], None
     ] | None = None,
+    on_state_checkpoint: Callable[[dict[str, Any]], None] | None = None,
 ) -> Iterator[dict[str, Any] | tuple[str, dict[str, Any]]]:
     """Run or resume the multi-step pointer-only research tool loop.
 
@@ -2367,6 +2368,25 @@ def run_research_tool_loop(
         setattr(exc, 'accumulated_cost_basis', _combine_cost_basis(cost_bases))
         setattr(exc, 'last_settlement', last_settlement)
         return exc
+
+    def _emit_checkpoint() -> None:
+        if on_state_checkpoint is None:
+            return
+        try:
+            on_state_checkpoint(
+                {
+                    'tool_calls': [dict(t) for t in recorded_tool_calls],
+                    'passage_pointers': [dict(p) for p in collected_pointers],
+                    'policy_declines': [dict(d) for d in recorded_declines],
+                    'usage': total_usage.to_dict() if total_usage.total_tokens > 0 else None,
+                    'cost_usd': format(total_cost_usd, 'f') if cost_bases else None,
+                    'cost_basis': _combine_cost_basis(cost_bases),
+                    'reported_model': last_reported_model,
+                    'provider_round': round_index,
+                }
+            )
+        except BaseException as exc:
+            raise _attach_accumulated(exc)
 
     def _build_loop_state_payload(
         remaining_calls: list[ToolCall],
@@ -2522,6 +2542,8 @@ def run_research_tool_loop(
                 if isinstance(parsed_tool_out, Mapping):
                     step_wids, _ = _extract_wording_source_work_ids(tc.name, parsed_tool_out)
                     wording_work_ids.update(step_wids)
+
+                _emit_checkpoint()
 
                 yield {
                     'type': 'tool_result',
@@ -2915,6 +2937,7 @@ def run_research_tool_loop(
         cost_bases.append(last_settlement.cost_basis)
         last_reported_model = response.model or requested_model_id
         round_index += 1
+        _emit_checkpoint()
 
         if finish_without_more_tools and response.tool_calls:
             # Never save a tool-call preamble (e.g. "Let me run one more search...") as a completed answer.
@@ -2959,6 +2982,7 @@ def run_research_tool_loop(
                                 content=json.dumps(decline_payload, ensure_ascii=False),
                             )
                         )
+                    _emit_checkpoint()
 
                     # Single-turn completion shortcut or bounded Call 2 follow-up completion.
                     shortcut_complete = (
