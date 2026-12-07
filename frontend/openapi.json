@@ -4088,6 +4088,694 @@
         }
       }
     },
+    "/api/outgoing-check/check": {
+      "post": {
+        "summary": "Api Outgoing Check",
+        "operationId": "api_outgoing_check_api_outgoing_check_check_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OutgoingCheckResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid outgoing-text check request or prohibited bypass",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "CSRF or origin check failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown project",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Unverifiable Local only permissions, unavailable local index, or tampered Project work record",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Submitted text or draft exceeds the safety size limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Unsupported request content type",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "text": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Text"
+                  },
+                  "draft_base64": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Draft Base64"
+                  },
+                  "fmt": {
+                    "default": "auto",
+                    "enum": [
+                      "auto",
+                      "plain",
+                      "txt",
+                      "markdown",
+                      "md",
+                      "docx"
+                    ],
+                    "title": "Fmt",
+                    "type": "string"
+                  },
+                  "filename": {
+                    "default": "",
+                    "title": "Filename",
+                    "type": "string"
+                  },
+                  "input_kind": {
+                    "default": "text",
+                    "enum": [
+                      "chat_message",
+                      "work_note",
+                      "draft",
+                      "text"
+                    ],
+                    "title": "Input Kind",
+                    "type": "string"
+                  },
+                  "project_id": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Project Id"
+                  },
+                  "record_events": {
+                    "default": false,
+                    "title": "Record Events",
+                    "type": "boolean"
+                  },
+                  "request_id": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Request Id"
+                  }
+                },
+                "title": "OutgoingCheckRequest",
+                "type": "object"
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-CSRF-Token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
+    "/api/outgoing-check/prepare": {
+      "post": {
+        "summary": "Api Outgoing Prepare",
+        "operationId": "api_outgoing_prepare_api_outgoing_check_prepare_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OutgoingPrepareResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid outgoing-text check request or prohibited bypass",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "CSRF or origin check failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown project",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Unverifiable Local only permissions, unavailable local index, or tampered Project work record",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Submitted text or draft exceeds the safety size limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Unsupported request content type",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "text": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Text"
+                  },
+                  "draft_base64": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Draft Base64"
+                  },
+                  "fmt": {
+                    "default": "auto",
+                    "enum": [
+                      "auto",
+                      "plain",
+                      "txt",
+                      "markdown",
+                      "md",
+                      "docx"
+                    ],
+                    "title": "Fmt",
+                    "type": "string"
+                  },
+                  "filename": {
+                    "default": "",
+                    "title": "Filename",
+                    "type": "string"
+                  },
+                  "input_kind": {
+                    "default": "text",
+                    "enum": [
+                      "chat_message",
+                      "work_note",
+                      "draft",
+                      "text"
+                    ],
+                    "title": "Input Kind",
+                    "type": "string"
+                  },
+                  "decision": {
+                    "anyOf": [
+                      {
+                        "enum": [
+                          "withhold",
+                          "remove"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Decision"
+                  },
+                  "match_decisions": {
+                    "anyOf": [
+                      {
+                        "additionalProperties": {
+                          "enum": [
+                            "withhold",
+                            "remove"
+                          ],
+                          "type": "string"
+                        },
+                        "type": "object"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Match Decisions"
+                  },
+                  "project_id": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Project Id"
+                  },
+                  "record_events": {
+                    "default": false,
+                    "title": "Record Events",
+                    "type": "boolean"
+                  },
+                  "request_id": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Request Id"
+                  }
+                },
+                "title": "OutgoingPrepareRequest",
+                "type": "object"
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-CSRF-Token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
+    "/api/outgoing-check/restore": {
+      "post": {
+        "summary": "Api Outgoing Restore",
+        "operationId": "api_outgoing_restore_api_outgoing_check_restore_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OutgoingRestoreResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid restore map, text, or structured proposals",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "CSRF or origin check failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Submitted restore payload exceeds the safety size limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Unsupported request content type",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "restore_map": {
+                    "additionalProperties": {
+                      "$ref": "#/components/schemas/JsonValue"
+                    },
+                    "title": "Restore Map",
+                    "type": "object"
+                  },
+                  "text": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Text"
+                  },
+                  "proposals": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/JsonValue"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "restore_map"
+                ],
+                "title": "OutgoingRestoreRequest",
+                "type": "object"
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-CSRF-Token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
+    "/api/projects/{project_id}/outgoing-check/events": {
+      "post": {
+        "summary": "Api Record Outgoing Check Event",
+        "operationId": "api_record_outgoing_check_event_api_projects__project_id__outgoing_check_events_post",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-CSRF-Token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OutgoingEventRecordResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid outgoing-check event payload",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "CSRF or origin check failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown project",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Tampered Project work record",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Submitted event payload exceeds the safety size limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Unsupported request content type",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UiError"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "event_type": {
+                    "enum": [
+                      "outgoing_check_match_found",
+                      "outgoing_text_removed",
+                      "outgoing_text_withheld"
+                    ],
+                    "title": "Event Type",
+                    "type": "string"
+                  },
+                  "check_id": {
+                    "title": "Check Id",
+                    "type": "string"
+                  },
+                  "input_kind": {
+                    "default": "text",
+                    "enum": [
+                      "chat_message",
+                      "work_note",
+                      "draft",
+                      "text"
+                    ],
+                    "title": "Input Kind",
+                    "type": "string"
+                  },
+                  "draft_name": {
+                    "default": "",
+                    "title": "Draft Name",
+                    "type": "string"
+                  },
+                  "matches": {
+                    "items": {
+                      "additionalProperties": {
+                        "$ref": "#/components/schemas/JsonValue"
+                      },
+                      "type": "object"
+                    },
+                    "title": "Matches",
+                    "type": "array"
+                  },
+                  "total_match_count": {
+                    "anyOf": [
+                      {
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Total Match Count"
+                  },
+                  "request_id": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Request Id"
+                  },
+                  "require_enabled": {
+                    "default": false,
+                    "title": "Require Enabled",
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "event_type",
+                  "check_id",
+                  "matches"
+                ],
+                "title": "OutgoingEventRecordRequest",
+                "type": "object"
+              }
+            }
+          }
+        }
+      }
+    },
     "/projects/{project_id}/work-record/toggle": {
       "post": {
         "summary": "Toggle Work Record",
@@ -60241,6 +60929,869 @@
         ],
         "title": "MetadataPage",
         "type": "object"
+      },
+      "OutgoingAlteredPlaceholder": {
+        "properties": {
+          "path": {
+            "type": "string",
+            "title": "Path"
+          },
+          "number": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Number"
+          },
+          "placeholder": {
+            "type": "string",
+            "title": "Placeholder"
+          },
+          "reason": {
+            "type": "string",
+            "title": "Reason"
+          }
+        },
+        "type": "object",
+        "required": [
+          "path",
+          "placeholder",
+          "reason"
+        ],
+        "title": "OutgoingAlteredPlaceholder"
+      },
+      "OutgoingCheckResponse": {
+        "properties": {
+          "check_id": {
+            "type": "string",
+            "title": "Check Id"
+          },
+          "input_kind": {
+            "type": "string",
+            "enum": [
+              "chat_message",
+              "work_note",
+              "draft",
+              "text"
+            ],
+            "title": "Input Kind"
+          },
+          "draft_format": {
+            "type": "string",
+            "title": "Draft Format"
+          },
+          "draft_name": {
+            "type": "string",
+            "title": "Draft Name"
+          },
+          "checked_text_sha256": {
+            "type": "string",
+            "title": "Checked Text Sha256"
+          },
+          "checked_char_count": {
+            "type": "integer",
+            "title": "Checked Char Count"
+          },
+          "checked_word_count": {
+            "type": "integer",
+            "title": "Checked Word Count"
+          },
+          "extracted_text": {
+            "type": "string",
+            "title": "Extracted Text"
+          },
+          "segments": {
+            "items": {
+              "$ref": "#/components/schemas/OutgoingSegment"
+            },
+            "type": "array",
+            "title": "Segments"
+          },
+          "has_matches": {
+            "type": "boolean",
+            "title": "Has Matches"
+          },
+          "match_count": {
+            "type": "integer",
+            "title": "Match Count"
+          },
+          "truncated": {
+            "type": "boolean",
+            "title": "Truncated",
+            "default": false
+          },
+          "matches": {
+            "items": {
+              "$ref": "#/components/schemas/OutgoingMatch"
+            },
+            "type": "array",
+            "title": "Matches"
+          },
+          "allowed_decisions": {
+            "items": {
+              "type": "string",
+              "enum": [
+                "withhold",
+                "remove"
+              ]
+            },
+            "type": "array",
+            "title": "Allowed Decisions"
+          },
+          "allow_send_anyway": {
+            "type": "boolean",
+            "const": false,
+            "title": "Allow Send Anyway",
+            "default": false
+          },
+          "coverage": {
+            "$ref": "#/components/schemas/OutgoingCoverage"
+          },
+          "events": {
+            "items": {
+              "$ref": "#/components/schemas/OutgoingEventPayload"
+            },
+            "type": "array",
+            "title": "Events"
+          },
+          "recorded_entries": {
+            "items": {
+              "additionalProperties": {
+                "$ref": "#/components/schemas/JsonValue"
+              },
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Recorded Entries"
+          }
+        },
+        "type": "object",
+        "required": [
+          "check_id",
+          "input_kind",
+          "draft_format",
+          "draft_name",
+          "checked_text_sha256",
+          "checked_char_count",
+          "checked_word_count",
+          "extracted_text",
+          "has_matches",
+          "match_count",
+          "coverage"
+        ],
+        "title": "OutgoingCheckResponse"
+      },
+      "OutgoingCoverage": {
+        "properties": {
+          "scope": {
+            "type": "string",
+            "const": "indexed_local_only_quotations",
+            "title": "Scope"
+          },
+          "local_only_work_count": {
+            "type": "integer",
+            "title": "Local Only Work Count"
+          },
+          "indexed_local_only_work_count": {
+            "type": "integer",
+            "title": "Indexed Local Only Work Count"
+          },
+          "unindexed_local_only_work_count": {
+            "type": "integer",
+            "title": "Unindexed Local Only Work Count"
+          },
+          "index_available": {
+            "type": "boolean",
+            "title": "Index Available"
+          },
+          "matches_paraphrase": {
+            "type": "boolean",
+            "const": false,
+            "title": "Matches Paraphrase"
+          },
+          "scope_note": {
+            "type": "string",
+            "title": "Scope Note"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Warnings"
+          }
+        },
+        "type": "object",
+        "required": [
+          "scope",
+          "local_only_work_count",
+          "indexed_local_only_work_count",
+          "unindexed_local_only_work_count",
+          "index_available",
+          "matches_paraphrase",
+          "scope_note"
+        ],
+        "title": "OutgoingCoverage"
+      },
+      "OutgoingEventPayload": {
+        "properties": {
+          "event_type": {
+            "type": "string",
+            "enum": [
+              "outgoing_check_match_found",
+              "outgoing_text_removed",
+              "outgoing_text_withheld"
+            ],
+            "title": "Event Type"
+          },
+          "category": {
+            "type": "string",
+            "const": "record_event",
+            "title": "Category"
+          },
+          "attestation": {
+            "type": "string",
+            "const": "system_recorded",
+            "title": "Attestation"
+          },
+          "summary": {
+            "type": "string",
+            "title": "Summary"
+          },
+          "details": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/JsonValue"
+            },
+            "type": "object",
+            "title": "Details"
+          }
+        },
+        "type": "object",
+        "required": [
+          "event_type",
+          "category",
+          "attestation",
+          "summary",
+          "details"
+        ],
+        "title": "OutgoingEventPayload"
+      },
+      "OutgoingEventRecordResponse": {
+        "properties": {
+          "recorded": {
+            "type": "boolean",
+            "title": "Recorded"
+          },
+          "project_id": {
+            "type": "string",
+            "title": "Project Id"
+          },
+          "project_title": {
+            "type": "string",
+            "title": "Project Title",
+            "default": ""
+          },
+          "work_record_enabled": {
+            "type": "boolean",
+            "title": "Work Record Enabled"
+          },
+          "event_type": {
+            "type": "string",
+            "enum": [
+              "outgoing_check_match_found",
+              "outgoing_text_removed",
+              "outgoing_text_withheld"
+            ],
+            "title": "Event Type"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          },
+          "entry": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "$ref": "#/components/schemas/JsonValue"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Entry"
+          }
+        },
+        "type": "object",
+        "required": [
+          "recorded",
+          "project_id",
+          "work_record_enabled",
+          "event_type",
+          "message"
+        ],
+        "title": "OutgoingEventRecordResponse"
+      },
+      "OutgoingMatch": {
+        "properties": {
+          "match_id": {
+            "type": "string",
+            "title": "Match Id"
+          },
+          "number": {
+            "type": "integer",
+            "title": "Number"
+          },
+          "placeholder": {
+            "type": "string",
+            "title": "Placeholder"
+          },
+          "match_kind": {
+            "type": "string",
+            "enum": [
+              "exact",
+              "near_exact"
+            ],
+            "title": "Match Kind"
+          },
+          "matched_word_count": {
+            "type": "integer",
+            "title": "Matched Word Count"
+          },
+          "similarity": {
+            "type": "number",
+            "title": "Similarity"
+          },
+          "alterations_tolerated": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Alterations Tolerated"
+          },
+          "source": {
+            "$ref": "#/components/schemas/OutgoingMatchSource"
+          },
+          "locator": {
+            "$ref": "#/components/schemas/OutgoingMatchLocator"
+          },
+          "span": {
+            "$ref": "#/components/schemas/OutgoingMatchSpan"
+          }
+        },
+        "type": "object",
+        "required": [
+          "match_id",
+          "number",
+          "placeholder",
+          "match_kind",
+          "matched_word_count",
+          "similarity",
+          "source",
+          "locator",
+          "span"
+        ],
+        "title": "OutgoingMatch"
+      },
+      "OutgoingMatchLocator": {
+        "properties": {
+          "rung": {
+            "type": "string",
+            "title": "Rung"
+          },
+          "display": {
+            "type": "string",
+            "title": "Display"
+          },
+          "value": {
+            "type": "string",
+            "title": "Value"
+          },
+          "origin": {
+            "type": "string",
+            "title": "Origin"
+          },
+          "origin_label": {
+            "type": "string",
+            "title": "Origin Label"
+          },
+          "uses_page_witness": {
+            "type": "boolean",
+            "title": "Uses Page Witness"
+          },
+          "verified": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Verified"
+          }
+        },
+        "type": "object",
+        "required": [
+          "rung",
+          "display",
+          "value",
+          "origin",
+          "origin_label",
+          "uses_page_witness"
+        ],
+        "title": "OutgoingMatchLocator"
+      },
+      "OutgoingMatchSource": {
+        "properties": {
+          "work_id": {
+            "type": "string",
+            "title": "Work Id"
+          },
+          "work_title": {
+            "type": "string",
+            "title": "Work Title"
+          },
+          "author": {
+            "type": "string",
+            "title": "Author"
+          },
+          "section_id": {
+            "type": "string",
+            "title": "Section Id"
+          },
+          "section_title": {
+            "type": "string",
+            "title": "Section Title"
+          },
+          "passage_id": {
+            "type": "string",
+            "title": "Passage Id"
+          },
+          "ai_permission": {
+            "type": "string",
+            "const": "local_only",
+            "title": "Ai Permission"
+          },
+          "permission_origin": {
+            "type": "string",
+            "title": "Permission Origin"
+          },
+          "permission_reason": {
+            "type": "string",
+            "title": "Permission Reason"
+          }
+        },
+        "type": "object",
+        "required": [
+          "work_id",
+          "work_title",
+          "author",
+          "section_id",
+          "section_title",
+          "passage_id",
+          "ai_permission",
+          "permission_origin",
+          "permission_reason"
+        ],
+        "title": "OutgoingMatchSource"
+      },
+      "OutgoingMatchSpan": {
+        "properties": {
+          "start": {
+            "type": "integer",
+            "title": "Start"
+          },
+          "end": {
+            "type": "integer",
+            "title": "End"
+          },
+          "length": {
+            "type": "integer",
+            "title": "Length"
+          },
+          "area": {
+            "type": "string",
+            "title": "Area"
+          },
+          "paragraph_index": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Paragraph Index"
+          },
+          "note_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Note Id"
+          },
+          "draft_location": {
+            "type": "string",
+            "title": "Draft Location"
+          },
+          "segment_start": {
+            "type": "integer",
+            "title": "Segment Start"
+          },
+          "segment_end": {
+            "type": "integer",
+            "title": "Segment End"
+          },
+          "matched_text": {
+            "type": "string",
+            "title": "Matched Text"
+          },
+          "matched_text_sha256": {
+            "type": "string",
+            "title": "Matched Text Sha256"
+          }
+        },
+        "type": "object",
+        "required": [
+          "start",
+          "end",
+          "length",
+          "area",
+          "draft_location",
+          "segment_start",
+          "segment_end",
+          "matched_text",
+          "matched_text_sha256"
+        ],
+        "title": "OutgoingMatchSpan"
+      },
+      "OutgoingPrepareResponse": {
+        "properties": {
+          "ready_to_send": {
+            "type": "boolean",
+            "title": "Ready To Send"
+          },
+          "action_required": {
+            "type": "boolean",
+            "title": "Action Required"
+          },
+          "decision": {
+            "type": "string",
+            "enum": [
+              "clear",
+              "pending",
+              "withhold",
+              "remove",
+              "mixed"
+            ],
+            "title": "Decision"
+          },
+          "allow_send_anyway": {
+            "type": "boolean",
+            "const": false,
+            "title": "Allow Send Anyway",
+            "default": false
+          },
+          "prepared_text": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Prepared Text"
+          },
+          "withheld_count": {
+            "type": "integer",
+            "title": "Withheld Count",
+            "default": 0
+          },
+          "removed_count": {
+            "type": "integer",
+            "title": "Removed Count",
+            "default": 0
+          },
+          "restore_map": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OutgoingRestoreMap"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "check": {
+            "$ref": "#/components/schemas/OutgoingCheckResponse"
+          },
+          "events": {
+            "items": {
+              "$ref": "#/components/schemas/OutgoingEventPayload"
+            },
+            "type": "array",
+            "title": "Events"
+          },
+          "recorded_entries": {
+            "items": {
+              "additionalProperties": {
+                "$ref": "#/components/schemas/JsonValue"
+              },
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Recorded Entries"
+          }
+        },
+        "type": "object",
+        "required": [
+          "ready_to_send",
+          "action_required",
+          "decision",
+          "check"
+        ],
+        "title": "OutgoingPrepareResponse"
+      },
+      "OutgoingRestoreEntry": {
+        "properties": {
+          "number": {
+            "type": "integer",
+            "title": "Number"
+          },
+          "placeholder": {
+            "type": "string",
+            "title": "Placeholder"
+          },
+          "original_text": {
+            "type": "string",
+            "title": "Original Text"
+          },
+          "original_sha256": {
+            "type": "string",
+            "title": "Original Sha256"
+          },
+          "original_span": {
+            "$ref": "#/components/schemas/OutgoingRestoreSpan"
+          },
+          "withheld_span": {
+            "$ref": "#/components/schemas/OutgoingRestoreSpan"
+          },
+          "area": {
+            "type": "string",
+            "title": "Area"
+          },
+          "draft_location": {
+            "type": "string",
+            "title": "Draft Location"
+          },
+          "source_work_id": {
+            "type": "string",
+            "title": "Source Work Id"
+          },
+          "source_passage_id": {
+            "type": "string",
+            "title": "Source Passage Id"
+          }
+        },
+        "type": "object",
+        "required": [
+          "number",
+          "placeholder",
+          "original_text",
+          "original_sha256",
+          "original_span",
+          "withheld_span",
+          "area",
+          "draft_location",
+          "source_work_id",
+          "source_passage_id"
+        ],
+        "title": "OutgoingRestoreEntry"
+      },
+      "OutgoingRestoreMap": {
+        "properties": {
+          "schema_version": {
+            "type": "integer",
+            "const": 1,
+            "title": "Schema Version"
+          },
+          "check_id": {
+            "type": "string",
+            "title": "Check Id"
+          },
+          "original_sha256": {
+            "type": "string",
+            "title": "Original Sha256"
+          },
+          "withheld_sha256": {
+            "type": "string",
+            "title": "Withheld Sha256"
+          },
+          "original_length": {
+            "type": "integer",
+            "title": "Original Length"
+          },
+          "withheld_length": {
+            "type": "integer",
+            "title": "Withheld Length"
+          },
+          "entries": {
+            "items": {
+              "$ref": "#/components/schemas/OutgoingRestoreEntry"
+            },
+            "type": "array",
+            "title": "Entries"
+          }
+        },
+        "type": "object",
+        "required": [
+          "schema_version",
+          "check_id",
+          "original_sha256",
+          "withheld_sha256",
+          "original_length",
+          "withheld_length"
+        ],
+        "title": "OutgoingRestoreMap"
+      },
+      "OutgoingRestoreResponse": {
+        "properties": {
+          "restored_text": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Restored Text"
+          },
+          "restored_proposals": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/JsonValue"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "restored_count": {
+            "type": "integer",
+            "title": "Restored Count",
+            "default": 0
+          },
+          "restored_numbers": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "title": "Restored Numbers"
+          },
+          "unmatched_placeholders": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Unmatched Placeholders"
+          },
+          "altered_placeholders": {
+            "items": {
+              "$ref": "#/components/schemas/OutgoingAlteredPlaceholder"
+            },
+            "type": "array",
+            "title": "Altered Placeholders"
+          },
+          "touches_withheld_quotations": {
+            "type": "boolean",
+            "title": "Touches Withheld Quotations",
+            "default": false
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Warnings"
+          }
+        },
+        "type": "object",
+        "title": "OutgoingRestoreResponse"
+      },
+      "OutgoingRestoreSpan": {
+        "properties": {
+          "start": {
+            "type": "integer",
+            "title": "Start"
+          },
+          "end": {
+            "type": "integer",
+            "title": "End"
+          }
+        },
+        "type": "object",
+        "required": [
+          "start",
+          "end"
+        ],
+        "title": "OutgoingRestoreSpan"
+      },
+      "OutgoingSegment": {
+        "properties": {
+          "area": {
+            "type": "string",
+            "title": "Area"
+          },
+          "index": {
+            "type": "integer",
+            "title": "Index"
+          },
+          "note_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Note Id"
+          },
+          "draft_location": {
+            "type": "string",
+            "title": "Draft Location"
+          },
+          "start": {
+            "type": "integer",
+            "title": "Start"
+          },
+          "end": {
+            "type": "integer",
+            "title": "End"
+          }
+        },
+        "type": "object",
+        "required": [
+          "area",
+          "index",
+          "draft_location",
+          "start",
+          "end"
+        ],
+        "title": "OutgoingSegment"
       },
       "PreSubmissionCheckResponse": {
         "properties": {

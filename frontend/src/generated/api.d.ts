@@ -1401,6 +1401,74 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/outgoing-check/check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Api Outgoing Check */
+        post: operations["api_outgoing_check_api_outgoing_check_check_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/outgoing-check/prepare": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Api Outgoing Prepare */
+        post: operations["api_outgoing_prepare_api_outgoing_check_prepare_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/outgoing-check/restore": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Api Outgoing Restore */
+        post: operations["api_outgoing_restore_api_outgoing_check_restore_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{project_id}/outgoing-check/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Api Record Outgoing Check Event */
+        post: operations["api_record_outgoing_check_event_api_projects__project_id__outgoing_check_events_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/projects/{project_id}/work-record/toggle": {
         parameters: {
             query?: never;
@@ -5238,6 +5306,355 @@ export interface components {
              */
             page: "metadata";
             data: components["schemas"]["MetadataData"];
+        };
+        /** OutgoingAlteredPlaceholder */
+        OutgoingAlteredPlaceholder: {
+            /** Path */
+            path: string;
+            /** Number */
+            number?: number | null;
+            /** Placeholder */
+            placeholder: string;
+            /** Reason */
+            reason: string;
+        };
+        /** OutgoingCheckResponse */
+        OutgoingCheckResponse: {
+            /** Check Id */
+            check_id: string;
+            /**
+             * Input Kind
+             * @enum {string}
+             */
+            input_kind: "chat_message" | "work_note" | "draft" | "text";
+            /** Draft Format */
+            draft_format: string;
+            /** Draft Name */
+            draft_name: string;
+            /** Checked Text Sha256 */
+            checked_text_sha256: string;
+            /** Checked Char Count */
+            checked_char_count: number;
+            /** Checked Word Count */
+            checked_word_count: number;
+            /** Extracted Text */
+            extracted_text: string;
+            /** Segments */
+            segments?: components["schemas"]["OutgoingSegment"][];
+            /** Has Matches */
+            has_matches: boolean;
+            /** Match Count */
+            match_count: number;
+            /**
+             * Truncated
+             * @default false
+             */
+            truncated: boolean;
+            /** Matches */
+            matches?: components["schemas"]["OutgoingMatch"][];
+            /** Allowed Decisions */
+            allowed_decisions?: ("withhold" | "remove")[];
+            /**
+             * Allow Send Anyway
+             * @default false
+             * @constant
+             */
+            allow_send_anyway: false;
+            coverage: components["schemas"]["OutgoingCoverage"];
+            /** Events */
+            events?: components["schemas"]["OutgoingEventPayload"][];
+            /** Recorded Entries */
+            recorded_entries?: {
+                [key: string]: components["schemas"]["JsonValue"];
+            }[];
+        };
+        /** OutgoingCoverage */
+        OutgoingCoverage: {
+            /**
+             * Scope
+             * @constant
+             */
+            scope: "indexed_local_only_quotations";
+            /** Local Only Work Count */
+            local_only_work_count: number;
+            /** Indexed Local Only Work Count */
+            indexed_local_only_work_count: number;
+            /** Unindexed Local Only Work Count */
+            unindexed_local_only_work_count: number;
+            /** Index Available */
+            index_available: boolean;
+            /**
+             * Matches Paraphrase
+             * @constant
+             */
+            matches_paraphrase: false;
+            /** Scope Note */
+            scope_note: string;
+            /** Warnings */
+            warnings?: string[];
+        };
+        /** OutgoingEventPayload */
+        OutgoingEventPayload: {
+            /**
+             * Event Type
+             * @enum {string}
+             */
+            event_type: "outgoing_check_match_found" | "outgoing_text_removed" | "outgoing_text_withheld";
+            /**
+             * Category
+             * @constant
+             */
+            category: "record_event";
+            /**
+             * Attestation
+             * @constant
+             */
+            attestation: "system_recorded";
+            /** Summary */
+            summary: string;
+            /** Details */
+            details: {
+                [key: string]: components["schemas"]["JsonValue"];
+            };
+        };
+        /** OutgoingEventRecordResponse */
+        OutgoingEventRecordResponse: {
+            /** Recorded */
+            recorded: boolean;
+            /** Project Id */
+            project_id: string;
+            /**
+             * Project Title
+             * @default
+             */
+            project_title: string;
+            /** Work Record Enabled */
+            work_record_enabled: boolean;
+            /**
+             * Event Type
+             * @enum {string}
+             */
+            event_type: "outgoing_check_match_found" | "outgoing_text_removed" | "outgoing_text_withheld";
+            /** Message */
+            message: string;
+            /** Entry */
+            entry?: {
+                [key: string]: components["schemas"]["JsonValue"];
+            } | null;
+        };
+        /** OutgoingMatch */
+        OutgoingMatch: {
+            /** Match Id */
+            match_id: string;
+            /** Number */
+            number: number;
+            /** Placeholder */
+            placeholder: string;
+            /**
+             * Match Kind
+             * @enum {string}
+             */
+            match_kind: "exact" | "near_exact";
+            /** Matched Word Count */
+            matched_word_count: number;
+            /** Similarity */
+            similarity: number;
+            /** Alterations Tolerated */
+            alterations_tolerated?: string[];
+            source: components["schemas"]["OutgoingMatchSource"];
+            locator: components["schemas"]["OutgoingMatchLocator"];
+            span: components["schemas"]["OutgoingMatchSpan"];
+        };
+        /** OutgoingMatchLocator */
+        OutgoingMatchLocator: {
+            /** Rung */
+            rung: string;
+            /** Display */
+            display: string;
+            /** Value */
+            value: string;
+            /** Origin */
+            origin: string;
+            /** Origin Label */
+            origin_label: string;
+            /** Uses Page Witness */
+            uses_page_witness: boolean;
+            /** Verified */
+            verified?: boolean | null;
+        };
+        /** OutgoingMatchSource */
+        OutgoingMatchSource: {
+            /** Work Id */
+            work_id: string;
+            /** Work Title */
+            work_title: string;
+            /** Author */
+            author: string;
+            /** Section Id */
+            section_id: string;
+            /** Section Title */
+            section_title: string;
+            /** Passage Id */
+            passage_id: string;
+            /**
+             * Ai Permission
+             * @constant
+             */
+            ai_permission: "local_only";
+            /** Permission Origin */
+            permission_origin: string;
+            /** Permission Reason */
+            permission_reason: string;
+        };
+        /** OutgoingMatchSpan */
+        OutgoingMatchSpan: {
+            /** Start */
+            start: number;
+            /** End */
+            end: number;
+            /** Length */
+            length: number;
+            /** Area */
+            area: string;
+            /** Paragraph Index */
+            paragraph_index?: number | null;
+            /** Note Id */
+            note_id?: string | null;
+            /** Draft Location */
+            draft_location: string;
+            /** Segment Start */
+            segment_start: number;
+            /** Segment End */
+            segment_end: number;
+            /** Matched Text */
+            matched_text: string;
+            /** Matched Text Sha256 */
+            matched_text_sha256: string;
+        };
+        /** OutgoingPrepareResponse */
+        OutgoingPrepareResponse: {
+            /** Ready To Send */
+            ready_to_send: boolean;
+            /** Action Required */
+            action_required: boolean;
+            /**
+             * Decision
+             * @enum {string}
+             */
+            decision: "clear" | "pending" | "withhold" | "remove" | "mixed";
+            /**
+             * Allow Send Anyway
+             * @default false
+             * @constant
+             */
+            allow_send_anyway: false;
+            /** Prepared Text */
+            prepared_text?: string | null;
+            /**
+             * Withheld Count
+             * @default 0
+             */
+            withheld_count: number;
+            /**
+             * Removed Count
+             * @default 0
+             */
+            removed_count: number;
+            restore_map?: components["schemas"]["OutgoingRestoreMap"] | null;
+            check: components["schemas"]["OutgoingCheckResponse"];
+            /** Events */
+            events?: components["schemas"]["OutgoingEventPayload"][];
+            /** Recorded Entries */
+            recorded_entries?: {
+                [key: string]: components["schemas"]["JsonValue"];
+            }[];
+        };
+        /** OutgoingRestoreEntry */
+        OutgoingRestoreEntry: {
+            /** Number */
+            number: number;
+            /** Placeholder */
+            placeholder: string;
+            /** Original Text */
+            original_text: string;
+            /** Original Sha256 */
+            original_sha256: string;
+            original_span: components["schemas"]["OutgoingRestoreSpan"];
+            withheld_span: components["schemas"]["OutgoingRestoreSpan"];
+            /** Area */
+            area: string;
+            /** Draft Location */
+            draft_location: string;
+            /** Source Work Id */
+            source_work_id: string;
+            /** Source Passage Id */
+            source_passage_id: string;
+        };
+        /** OutgoingRestoreMap */
+        OutgoingRestoreMap: {
+            /**
+             * Schema Version
+             * @constant
+             */
+            schema_version: 1;
+            /** Check Id */
+            check_id: string;
+            /** Original Sha256 */
+            original_sha256: string;
+            /** Withheld Sha256 */
+            withheld_sha256: string;
+            /** Original Length */
+            original_length: number;
+            /** Withheld Length */
+            withheld_length: number;
+            /** Entries */
+            entries?: components["schemas"]["OutgoingRestoreEntry"][];
+        };
+        /** OutgoingRestoreResponse */
+        OutgoingRestoreResponse: {
+            /** Restored Text */
+            restored_text?: string | null;
+            restored_proposals?: components["schemas"]["JsonValue"] | null;
+            /**
+             * Restored Count
+             * @default 0
+             */
+            restored_count: number;
+            /** Restored Numbers */
+            restored_numbers?: number[];
+            /** Unmatched Placeholders */
+            unmatched_placeholders?: string[];
+            /** Altered Placeholders */
+            altered_placeholders?: components["schemas"]["OutgoingAlteredPlaceholder"][];
+            /**
+             * Touches Withheld Quotations
+             * @default false
+             */
+            touches_withheld_quotations: boolean;
+            /** Warnings */
+            warnings?: string[];
+        };
+        /** OutgoingRestoreSpan */
+        OutgoingRestoreSpan: {
+            /** Start */
+            start: number;
+            /** End */
+            end: number;
+        };
+        /** OutgoingSegment */
+        OutgoingSegment: {
+            /** Area */
+            area: string;
+            /** Index */
+            index: number;
+            /** Note Id */
+            note_id?: string | null;
+            /** Draft Location */
+            draft_location: string;
+            /** Start */
+            start: number;
+            /** End */
+            end: number;
         };
         /** PreSubmissionCheckResponse */
         PreSubmissionCheckResponse: {
@@ -9646,6 +10063,418 @@ export interface operations {
                 };
             };
             /** @description Submitted draft exceeds safety size limit */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Unsupported request content type */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+        };
+    };
+    api_outgoing_check_api_outgoing_check_check_post: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-CSRF-Token": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** Text */
+                    text?: string | null;
+                    /** Draft Base64 */
+                    draft_base64?: string | null;
+                    /**
+                     * Fmt
+                     * @default auto
+                     * @enum {string}
+                     */
+                    fmt?: "auto" | "plain" | "txt" | "markdown" | "md" | "docx";
+                    /**
+                     * Filename
+                     * @default
+                     */
+                    filename?: string;
+                    /**
+                     * Input Kind
+                     * @default text
+                     * @enum {string}
+                     */
+                    input_kind?: "chat_message" | "work_note" | "draft" | "text";
+                    /** Project Id */
+                    project_id?: string | null;
+                    /**
+                     * Record Events
+                     * @default false
+                     */
+                    record_events?: boolean;
+                    /** Request Id */
+                    request_id?: string | null;
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OutgoingCheckResponse"];
+                };
+            };
+            /** @description Invalid outgoing-text check request or prohibited bypass */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description CSRF or origin check failed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Unknown project */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Unverifiable Local only permissions, unavailable local index, or tampered Project work record */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Submitted text or draft exceeds the safety size limit */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Unsupported request content type */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+        };
+    };
+    api_outgoing_prepare_api_outgoing_check_prepare_post: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-CSRF-Token": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** Text */
+                    text?: string | null;
+                    /** Draft Base64 */
+                    draft_base64?: string | null;
+                    /**
+                     * Fmt
+                     * @default auto
+                     * @enum {string}
+                     */
+                    fmt?: "auto" | "plain" | "txt" | "markdown" | "md" | "docx";
+                    /**
+                     * Filename
+                     * @default
+                     */
+                    filename?: string;
+                    /**
+                     * Input Kind
+                     * @default text
+                     * @enum {string}
+                     */
+                    input_kind?: "chat_message" | "work_note" | "draft" | "text";
+                    /** Decision */
+                    decision?: ("withhold" | "remove") | null;
+                    /** Match Decisions */
+                    match_decisions?: {
+                        [key: string]: "withhold" | "remove";
+                    } | null;
+                    /** Project Id */
+                    project_id?: string | null;
+                    /**
+                     * Record Events
+                     * @default false
+                     */
+                    record_events?: boolean;
+                    /** Request Id */
+                    request_id?: string | null;
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OutgoingPrepareResponse"];
+                };
+            };
+            /** @description Invalid outgoing-text check request or prohibited bypass */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description CSRF or origin check failed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Unknown project */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Unverifiable Local only permissions, unavailable local index, or tampered Project work record */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Submitted text or draft exceeds the safety size limit */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Unsupported request content type */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+        };
+    };
+    api_outgoing_restore_api_outgoing_check_restore_post: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-CSRF-Token": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** Restore Map */
+                    restore_map: {
+                        [key: string]: components["schemas"]["JsonValue"];
+                    };
+                    /** Text */
+                    text?: string | null;
+                    proposals?: components["schemas"]["JsonValue"] | null;
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OutgoingRestoreResponse"];
+                };
+            };
+            /** @description Invalid restore map, text, or structured proposals */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description CSRF or origin check failed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Submitted restore payload exceeds the safety size limit */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Unsupported request content type */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+        };
+    };
+    api_record_outgoing_check_event_api_projects__project_id__outgoing_check_events_post: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-CSRF-Token": string;
+            };
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /**
+                     * Event Type
+                     * @enum {string}
+                     */
+                    event_type: "outgoing_check_match_found" | "outgoing_text_removed" | "outgoing_text_withheld";
+                    /** Check Id */
+                    check_id: string;
+                    /**
+                     * Input Kind
+                     * @default text
+                     * @enum {string}
+                     */
+                    input_kind?: "chat_message" | "work_note" | "draft" | "text";
+                    /**
+                     * Draft Name
+                     * @default
+                     */
+                    draft_name?: string;
+                    /** Matches */
+                    matches: {
+                        [key: string]: components["schemas"]["JsonValue"];
+                    }[];
+                    /** Total Match Count */
+                    total_match_count?: number | null;
+                    /** Request Id */
+                    request_id?: string | null;
+                    /**
+                     * Require Enabled
+                     * @default false
+                     */
+                    require_enabled?: boolean;
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OutgoingEventRecordResponse"];
+                };
+            };
+            /** @description Invalid outgoing-check event payload */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description CSRF or origin check failed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Unknown project */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Tampered Project work record */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Submitted event payload exceeds the safety size limit */
             413: {
                 headers: {
                     [name: string]: unknown;

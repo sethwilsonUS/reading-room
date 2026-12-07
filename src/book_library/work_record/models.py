@@ -64,6 +64,9 @@ ENTRY_TYPES: dict[str, str] = {
     'redaction_removed': 'Visible export redaction removed',
     'submission_seal': 'Submission seal',
     'record_fingerprint_shared': 'Record fingerprint',
+    'outgoing_check_match_found': 'Outgoing-text check match found',
+    'outgoing_text_removed': 'Outgoing text removed',
+    'outgoing_text_withheld': 'Outgoing text withheld',
     'record_event': 'Record event',
 }
 
@@ -90,6 +93,9 @@ AUTHOR_ONLY_ENTRY_TYPES: frozenset[str] = frozenset({
     'policy_override_revoked',
     'author_action',
     'submission_seal',
+    'outgoing_check_match_found',
+    'outgoing_text_removed',
+    'outgoing_text_withheld',
 })
 
 EXPECTED_ENTRY_KEYS: frozenset[str] = frozenset({
@@ -216,7 +222,21 @@ RECORD_EVENT_ENTRY_TYPES: frozenset[str] = frozenset({
     'redaction_removed',
     'submission_seal',
     'pre_submission_check',
+    'outgoing_check_match_found',
+    'outgoing_text_removed',
+    'outgoing_text_withheld',
     'record_event',
+})
+
+OUTGOING_CHECK_INPUT_KINDS: tuple[str, ...] = ('chat_message', 'work_note', 'draft', 'text')
+_OUTGOING_CHECK_FORBIDDEN_TEXT_KEYS: frozenset[str] = frozenset({
+    'matched_source_text',
+    'source_text',
+    'passage_text',
+    'excerpt',
+    'quote_text',
+    'matched_text',
+    'original_text',
 })
 
 PRE_SUBMISSION_FINDING_KINDS: tuple[str, ...] = (
@@ -732,6 +752,58 @@ def validate_entry_semantics(
             for forbidden in ('extension', 'file_sha256', 'byte_size', 'raw_filename'):
                 if payload.get(forbidden) is not None:
                     raise ValueError(f'Submission seal without an attached file cannot specify {forbidden}.')
+    elif strict_author_types and entry_type in (
+        'outgoing_check_match_found',
+        'outgoing_text_removed',
+        'outgoing_text_withheld',
+    ):
+        if actor.kind != 'user':
+            raise ValueError(f'An {entry_type} entry requires a user actor, not an agent.')
+        if category != 'record_event':
+            raise ValueError(f"An {entry_type} entry must belong to category 'record_event'.")
+        if attestation != 'system_recorded':
+            raise ValueError(f"An {entry_type} entry must carry attestation 'system_recorded'.")
+        payload = details if isinstance(details, dict) else {}
+        validate_identifier(payload.get('check_id'), 'outgoing check')
+        raw_input_kind = payload.get('input_kind')
+        if raw_input_kind not in OUTGOING_CHECK_INPUT_KINDS:
+            raise ValueError(
+                f"Outgoing-check entry input_kind must be one of: {', '.join(OUTGOING_CHECK_INPUT_KINDS)}."
+            )
+        raw_match_count = payload.get('match_count')
+        if not is_strict_int(raw_match_count) or raw_match_count < 1:
+            raise ValueError('Outgoing-check entry requires a positive integer details.match_count.')
+        for bad_key in sorted(_OUTGOING_CHECK_FORBIDDEN_TEXT_KEYS):
+            if bad_key in payload:
+                raise ValueError(f'Outgoing-check work-record entry cannot store raw text field {bad_key!r}.')
+        raw_decision = payload.get('decision')
+        if entry_type == 'outgoing_check_match_found':
+            if raw_decision is not None:
+                raise ValueError('Outgoing-check match_found entry cannot specify details.decision.')
+        elif entry_type == 'outgoing_text_removed':
+            if raw_decision != 'remove':
+                raise ValueError("An outgoing_text_removed entry must specify details.decision='remove'.")
+            raw_handled = payload.get('handled_count')
+            if not is_strict_int(raw_handled) or raw_handled < 1:
+                raise ValueError('An outgoing_text_removed entry requires a positive integer details.handled_count.')
+        elif entry_type == 'outgoing_text_withheld':
+            if raw_decision != 'withhold':
+                raise ValueError("An outgoing_text_withheld entry must specify details.decision='withhold'.")
+            raw_handled = payload.get('handled_count')
+            if not is_strict_int(raw_handled) or raw_handled < 1:
+                raise ValueError('An outgoing_text_withheld entry requires a positive integer details.handled_count.')
+        raw_matches = payload.get('matches')
+        if raw_matches is not None:
+            if not isinstance(raw_matches, list):
+                raise ValueError('Outgoing-check entry details.matches must be a list.')
+            for item in raw_matches:
+                if not isinstance(item, dict):
+                    raise ValueError('Each outgoing-check match pointer must be a JSON object.')
+                for bad_key in sorted(_OUTGOING_CHECK_FORBIDDEN_TEXT_KEYS):
+                    if bad_key in item:
+                        raise ValueError(
+                            f'Outgoing-check match pointer cannot store raw text field {bad_key!r}.'
+                        )
 
 
 def validate_line(value: Any, label: str, *, maximum: int, required: bool = False) -> str:

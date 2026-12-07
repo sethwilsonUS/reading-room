@@ -37,6 +37,12 @@ MAX_BODY = 32_768
 _QUOTATION_CHECK_UPLOAD_PATH_RE = re.compile(
     r"^/(?:api(?:/ui)?/)?projects/[A-Za-z0-9_.:-]+/(?:quotation-check|studio/(?:check-quotations|snapshot)|work-record/(?:pre-submission-check|seal-submission))$"
 )
+_OUTGOING_CHECK_UPLOAD_PATH_RE = re.compile(
+    r"^/api/outgoing-check/(?:check|prepare|restore)$"
+)
+_OUTGOING_CHECK_EVENT_PATH_RE = re.compile(
+    r"^/api/projects/[A-Za-z0-9_.:-]+/outgoing-check/events$"
+)
 MODES = ("focused", "balanced", "exploratory")
 FACET_FIELDS = {"subjects", "disciplines", "themes", "motifs", "questions", "forms", "people", "places", "works", "artworks", "biblical_references", "periods", "cultures", "traditions", "media", "approaches"}
 EDIT_FIELDS = sorted(FACET_FIELDS | {"title", "author", "attribution", "notes"})
@@ -134,12 +140,16 @@ def create_app(library: Library | None = None, *, enable_intake_worker: bool | N
             if _origin(source) != _origin(str(request.url)):
                 return secure_response(error_response(request, 403, "Open the reading room on this computer and submit the form again.", "Request not accepted"))
             try:
+                from .outgoing_check_web import MAX_OUTGOING_CHECK_BODY, MAX_OUTGOING_EVENT_BODY
                 from .quotation_check_web import MAX_QUOTATION_UPLOAD_BODY
-                body_limit = (
-                    MAX_QUOTATION_UPLOAD_BODY
-                    if _QUOTATION_CHECK_UPLOAD_PATH_RE.fullmatch(request.url.path)
-                    else MAX_BODY
-                )
+                if _QUOTATION_CHECK_UPLOAD_PATH_RE.fullmatch(request.url.path):
+                    body_limit = MAX_QUOTATION_UPLOAD_BODY
+                elif _OUTGOING_CHECK_UPLOAD_PATH_RE.fullmatch(request.url.path):
+                    body_limit = MAX_OUTGOING_CHECK_BODY
+                elif _OUTGOING_CHECK_EVENT_PATH_RE.fullmatch(request.url.path):
+                    body_limit = MAX_OUTGOING_EVENT_BODY
+                else:
+                    body_limit = MAX_BODY
                 length = int(request.headers.get("content-length", "0"))
                 if length < 0 or length > body_limit:
                     raise ValueError
@@ -885,6 +895,8 @@ def create_app(library: Library | None = None, *, enable_intake_worker: bool | N
     register_quotation_check_routes(app, library, page, form, call, _identifier)
     from .studio_web import register_studio_routes
     register_studio_routes(app, library, page, form, call, _identifier)
+    from .outgoing_check_web import register_outgoing_check_routes
+    register_outgoing_check_routes(app, library, call, _identifier)
     from .work_record_web import register_work_record_routes
     register_work_record_routes(app, library, page, form, call, _identifier)
     from .evaluation_web import register_evaluation_routes

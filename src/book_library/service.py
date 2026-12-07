@@ -3050,6 +3050,104 @@ class Library:
             producer=producer,
         )
 
+    def check_outgoing_text(
+        self,
+        file_path=None,
+        *,
+        raw_bytes=None,
+        text=None,
+        fmt=None,
+        filename='',
+        input_kind='text',
+        project_id=None,
+        record_events=False,
+        request_id=None,
+        producer='reading_room',
+    ):
+        from .outgoing_check import check_outgoing_text
+        return check_outgoing_text(
+            self,
+            file_path=file_path,
+            raw_bytes=raw_bytes,
+            text=text,
+            fmt=fmt,
+            filename=filename,
+            input_kind=input_kind,
+            project_id=project_id,
+            record_events=record_events,
+            request_id=request_id,
+            producer=producer,
+        )
+
+    def prepare_outgoing_text(
+        self,
+        file_path=None,
+        *,
+        raw_bytes=None,
+        text=None,
+        fmt=None,
+        filename='',
+        input_kind='text',
+        decision=None,
+        match_decisions=None,
+        project_id=None,
+        record_events=False,
+        request_id=None,
+        producer='reading_room',
+    ):
+        from .outgoing_check import prepare_outgoing_text
+        return prepare_outgoing_text(
+            self,
+            file_path=file_path,
+            raw_bytes=raw_bytes,
+            text=text,
+            fmt=fmt,
+            filename=filename,
+            input_kind=input_kind,
+            decision=decision,
+            match_decisions=match_decisions,
+            project_id=project_id,
+            record_events=record_events,
+            request_id=request_id,
+            producer=producer,
+        )
+
+    def restore_withheld_quotations(self, *, restore_map, text=None, proposals=None):
+        from .outgoing_check import restore_withheld_quotations
+        return restore_withheld_quotations(
+            restore_map=restore_map,
+            text=text,
+            proposals=proposals,
+        )
+
+    def record_outgoing_check_event(
+        self,
+        project_id,
+        *,
+        event_type,
+        check_id,
+        input_kind='text',
+        matches,
+        total_match_count=None,
+        draft_name='',
+        request_id=None,
+        producer='reading_room',
+        require_enabled=False,
+    ):
+        from .outgoing_check import record_outgoing_check_event
+        return record_outgoing_check_event(
+            self,
+            project_id,
+            event_type=event_type,
+            check_id=check_id,
+            input_kind=input_kind,
+            matches=matches,
+            total_match_count=total_match_count,
+            draft_name=draft_name,
+            request_id=request_id,
+            producer=producer,
+            require_enabled=require_enabled,
+        )
     def bibliography_record(self,target_id):
         works,edits=self._effective(self._catalog())
         is_passage=False;section_id=None

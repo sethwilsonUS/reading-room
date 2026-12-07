@@ -918,4 +918,227 @@ class PreSubmissionCheckResponse(Record):
     work_record_entry: dict[str, JsonValue] | None = None
 
 
+OutgoingInputKind = Literal["chat_message", "work_note", "draft", "text"]
+OutgoingFormat = Literal["auto", "plain", "txt", "markdown", "md", "docx"]
+OutgoingDecision = Literal["withhold", "remove"]
+OutgoingEventType = Literal[
+    "outgoing_check_match_found",
+    "outgoing_text_removed",
+    "outgoing_text_withheld",
+]
+
+
+class OutgoingCheckRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    text: str | None = None
+    draft_base64: str | None = None
+    fmt: OutgoingFormat = "auto"
+    filename: str = ""
+    input_kind: OutgoingInputKind = "text"
+    project_id: str | None = None
+    record_events: bool = False
+    request_id: str | None = None
+
+
+class OutgoingPrepareRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    text: str | None = None
+    draft_base64: str | None = None
+    fmt: OutgoingFormat = "auto"
+    filename: str = ""
+    input_kind: OutgoingInputKind = "text"
+    decision: OutgoingDecision | None = None
+    match_decisions: dict[str, OutgoingDecision] | None = None
+    project_id: str | None = None
+    record_events: bool = False
+    request_id: str | None = None
+
+
+class OutgoingRestoreRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    restore_map: dict[str, JsonValue]
+    text: str | None = None
+    proposals: JsonValue | None = None
+
+
+class OutgoingEventRecordRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    event_type: OutgoingEventType
+    check_id: str
+    input_kind: OutgoingInputKind = "text"
+    draft_name: str = ""
+    matches: list[dict[str, JsonValue]]
+    total_match_count: int | None = None
+    request_id: str | None = None
+    require_enabled: bool = False
+
+
+class OutgoingSegment(BaseModel):
+    area: str
+    index: int
+    note_id: str | None = None
+    draft_location: str
+    start: int
+    end: int
+
+
+class OutgoingMatchSource(BaseModel):
+    work_id: str
+    work_title: str
+    author: str
+    section_id: str
+    section_title: str
+    passage_id: str
+    ai_permission: Literal["local_only"]
+    permission_origin: str
+    permission_reason: str
+
+
+class OutgoingMatchLocator(BaseModel):
+    rung: str
+    display: str
+    value: str
+    origin: str
+    origin_label: str
+    uses_page_witness: bool
+    verified: bool | None = None
+
+
+class OutgoingMatchSpan(BaseModel):
+    start: int
+    end: int
+    length: int
+    area: str
+    paragraph_index: int | None = None
+    note_id: str | None = None
+    draft_location: str
+    segment_start: int
+    segment_end: int
+    matched_text: str
+    matched_text_sha256: str
+
+
+class OutgoingMatch(BaseModel):
+    match_id: str
+    number: int
+    placeholder: str
+    match_kind: Literal["exact", "near_exact"]
+    matched_word_count: int
+    similarity: float
+    alterations_tolerated: list[str] = Field(default_factory=list)
+    source: OutgoingMatchSource
+    locator: OutgoingMatchLocator
+    span: OutgoingMatchSpan
+
+
+class OutgoingCoverage(BaseModel):
+    scope: Literal["indexed_local_only_quotations"]
+    local_only_work_count: int
+    indexed_local_only_work_count: int
+    unindexed_local_only_work_count: int
+    index_available: bool
+    matches_paraphrase: Literal[False]
+    scope_note: str
+    warnings: list[str] = Field(default_factory=list)
+
+
+class OutgoingEventPayload(BaseModel):
+    event_type: OutgoingEventType
+    category: Literal["record_event"]
+    attestation: Literal["system_recorded"]
+    summary: str
+    details: dict[str, JsonValue]
+
+
+class OutgoingRestoreSpan(BaseModel):
+    start: int
+    end: int
+
+
+class OutgoingRestoreEntry(BaseModel):
+    number: int
+    placeholder: str
+    original_text: str
+    original_sha256: str
+    original_span: OutgoingRestoreSpan
+    withheld_span: OutgoingRestoreSpan
+    area: str
+    draft_location: str
+    source_work_id: str
+    source_passage_id: str
+
+
+class OutgoingRestoreMap(BaseModel):
+    schema_version: Literal[1]
+    check_id: str
+    original_sha256: str
+    withheld_sha256: str
+    original_length: int
+    withheld_length: int
+    entries: list[OutgoingRestoreEntry] = Field(default_factory=list)
+
+
+class OutgoingCheckResponse(BaseModel):
+    check_id: str
+    input_kind: OutgoingInputKind
+    draft_format: str
+    draft_name: str
+    checked_text_sha256: str
+    checked_char_count: int
+    checked_word_count: int
+    extracted_text: str
+    segments: list[OutgoingSegment] = Field(default_factory=list)
+    has_matches: bool
+    match_count: int
+    truncated: bool = False
+    matches: list[OutgoingMatch] = Field(default_factory=list)
+    allowed_decisions: list[OutgoingDecision] = Field(default_factory=list)
+    allow_send_anyway: Literal[False] = False
+    coverage: OutgoingCoverage
+    events: list[OutgoingEventPayload] = Field(default_factory=list)
+    recorded_entries: list[dict[str, JsonValue]] = Field(default_factory=list)
+
+
+class OutgoingPrepareResponse(BaseModel):
+    ready_to_send: bool
+    action_required: bool
+    decision: Literal["clear", "pending", "withhold", "remove", "mixed"]
+    allow_send_anyway: Literal[False] = False
+    prepared_text: str | None = None
+    withheld_count: int = 0
+    removed_count: int = 0
+    restore_map: OutgoingRestoreMap | None = None
+    check: OutgoingCheckResponse
+    events: list[OutgoingEventPayload] = Field(default_factory=list)
+    recorded_entries: list[dict[str, JsonValue]] = Field(default_factory=list)
+
+
+class OutgoingAlteredPlaceholder(BaseModel):
+    path: str
+    number: int | None = None
+    placeholder: str
+    reason: str
+
+
+class OutgoingRestoreResponse(BaseModel):
+    restored_text: str | None = None
+    restored_proposals: JsonValue | None = None
+    restored_count: int = 0
+    restored_numbers: list[int] = Field(default_factory=list)
+    unmatched_placeholders: list[str] = Field(default_factory=list)
+    altered_placeholders: list[OutgoingAlteredPlaceholder] = Field(default_factory=list)
+    touches_withheld_quotations: bool = False
+    warnings: list[str] = Field(default_factory=list)
+
+
+class OutgoingEventRecordResponse(BaseModel):
+    recorded: bool
+    project_id: str
+    project_title: str = ""
+    work_record_enabled: bool
+    event_type: OutgoingEventType
+    message: str
+    entry: dict[str, JsonValue] | None = None
+
+
 UiResponse = Union[UiPage, UiRedirect]
