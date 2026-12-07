@@ -1805,3 +1805,406 @@ def test_curated_metadata_contributor_roles_witness_locator_and_selection_verifi
     assert stale_sel['unavailable_reason']
     assert stale_sel['read_url'] is None
     assert pointer_library['canaries']['body_ch1'].casefold() not in json.dumps(stale_sel).casefold()
+
+
+def test_dispatch_enforces_supplied_project_id_across_all_tools_including_create_selection(pointer_library):
+    """dispatch() enforces supplied project_id across every tool and rejects mismatches on bound checkpoints."""
+    lib: Library = pointer_library['lib']
+    project = pointer_library['project']
+    ext_work = pointer_library['ext_work']
+    ext_p = pointer_library['ext_passages'][0]
+    ext_unit = pointer_library['ext_units'][0]
+    ext_raw_unit = lib.read_unit(ext_unit)
+    ext_blk = next(
+        b for b in ext_raw_unit['blocks'] if pointer_library['external_phrase'] in str(b.get('text') or '')
+    )
+    valid_ranges = [{'block_id': ext_blk['id'], 'start': 0, 'end': 24}]
+
+    forbid_proj = lib.create_project(
+        title='Forbid All Dispatch Project',
+        ai_policy_restrictions={'forbid_all_ai': True},
+        work_record_enabled=True,
+    )
+    local_req_proj = lib.create_project(
+        title='Require Local Dispatch Project',
+        ai_policy_restrictions={'require_local_only': True},
+        work_record_enabled=True,
+    )
+
+    unbound_cp = resolve_in_app_checkpoint(lib)
+    before_selections = (
+        (lib.state / 'selections.jsonl').read_text(encoding='utf-8').splitlines()
+        if (lib.state / 'selections.jsonl').exists()
+        else []
+    )
+    for tool, extra in (
+        ('create_selection', {'unit_id': ext_unit, 'source_ranges': valid_ranges, 'project_id': forbid_proj['id']}),
+        ('read', {'passage_id': ext_p['id'], 'project_id': forbid_proj['id']}),
+        ('read_unit', {'unit_id': ext_unit, 'project_id': forbid_proj['id']}),
+        ('search', {'query': 'Harbor', 'project_id': forbid_proj['id']}),
+        ('contents', {'work_id': ext_work['id'], 'project_id': forbid_proj['id']}),
+        ('cite', {'passage_id': ext_p['id'], 'project_id': forbid_proj['id']}),
+        ('book', {'work_id': ext_work['id'], 'project_id': forbid_proj['id']}),
+        ('status', {'project_id': forbid_proj['id']}),
+    ):
+        with pytest.raises(PolicyRefusalError) as exc:
+            unbound_cp.dispatch(tool, **extra)
+        assert exc.value.refusal['rule'] == 'forbid_all_ai'
+
+    after_refused = (
+        (lib.state / 'selections.jsonl').read_text(encoding='utf-8').splitlines()
+        if (lib.state / 'selections.jsonl').exists()
+        else []
+    )
+    assert len(after_refused) == len(before_selections)
+
+    # Supplying a require_local_only project_id narrows External AI sources on read AND refuses create_selection.
+    narrowed_read = unbound_cp.dispatch('read', passage_id=ext_p['id'], project_id=local_req_proj['id'])
+    assert narrowed_read['pointer_only'] is True
+    assert narrowed_read['passage']['text'] == ''
+    assert resolve_passage_pointer(lib, narrowed_read['handle'])['available'] is True
+
+    with pytest.raises(PolicyRefusalError) as req_local_exc:
+        unbound_cp.dispatch(
+            'create_selection',
+            unit_id=ext_unit,
+            source_ranges=valid_ranges,
+            project_id=local_req_proj['id'],
+        )
+    assert req_local_exc.value.refusal['rule'] == 'require_local_only'
+
+    # Supplying an allowed project_id attributes the created selection to that target project (not None)
+    # and enforces that project's narrowing bounds on the returned selection.
+    narrow_ext_proj = lib.create_project(
+        title='Narrow External Dispatch Project',
+        ai_policy_restrictions={'max_excerpt_chars': 200},
+        work_record_enabled=True,
+    )
+    created_sel = unbound_cp.dispatch(
+        'create_selection',
+        unit_id=ext_unit,
+        source_ranges=valid_ranges,
+        project_id=narrow_ext_proj['id'],
+    )
+    assert created_sel['pointer_only'] is False
+    wr_entries = lib.project_work_record(narrow_ext_proj['id'])['entries']
+    assert any(
+        isinstance(e.get('details'), dict) and e['details'].get('selection_id') == created_sel['id']
+        for e in wr_entries
+    )
+
+    # Bound checkpoint rejects mismatched project_id on source tools too.
+    bound_cp = resolve_in_app_checkpoint(lib, project_id=project['id'])
+    for tool, extra in (
+        ('create_selection', {'unit_id': ext_unit, 'source_ranges': valid_ranges, 'project_id': forbid_proj['id']}),
+        ('read', {'passage_id': ext_p['id'], 'project_id': forbid_proj['id']}),
+        ('search', {'query': 'Harbor', 'project_id': forbid_proj['id']}),
+    ):
+        with pytest.raises(ValueError, match='does not match'):
+            bound_cp.dispatch(tool, **extra)
+
+
+def test_pointer_mode_usage_list_and_work_record_enforce_max_excerpt_blocks_on_external_ai(pointer_library):
+    """Pointer-mode usage_list and work_record enforce max_excerpt_blocks on External AI quotations."""
+    lib: Library = pointer_library['lib']
+    ext_work = pointer_library['ext_work']
+    ext_p = pointer_library['ext_passages'][0]
+    ext_unit = pointer_library['ext_units'][0]
+
+    blk_proj = lib.create_project(
+        title='External One Block Usage Project',
+        ai_policy_restrictions={'max_excerpt_blocks': 1},
+        work_record_enabled=True,
+    )
+    ext_raw_unit = lib.read_unit(ext_unit)
+    ext_body_blks = [
+        b
+        for b in ext_raw_unit['blocks']
+        if b.get('kind') not in ('heading', 'pagebreak')
+        and not b.get('is_boilerplate')
+        and str(b.get('text') or '').strip()
+    ]
+    assert len(ext_body_blks) >= 2
+    b1, b2 = ext_body_blks[0], ext_body_blks[1]
+    b1_text = b1['text']
+    b2_text = b2['text']
+    b2_marker = 'Paragraph 2:'
+    assert b2_marker in b2_text and b2_marker not in b1_text
+
+    multi_sel = lib.create_selection(
+        ext_unit,
+        [
+            {'block_id': b1['id'], 'start': 0, 'end': len(b1_text)},
+            {'block_id': b2['id'], 'start': 0, 'end': len(b2_text)},
+        ],
+    )
+    lib.record_usage(
+        {
+            'kind': 'used',
+            'work_id': ext_work['id'],
+            'selection_id': multi_sel['id'],
+            'project_id': blk_proj['id'],
+            'quotation': f'{b1_text}\n\n{b2_text}',
+            'evidence': 'Recorded two-block External AI selection usage.',
+        }
+    )
+    lib.record_usage(
+        {
+            'kind': 'used',
+            'work_id': ext_work['id'],
+            'passage_id': ext_p['id'],
+            'project_id': blk_proj['id'],
+            'quotation': f'{b1_text}\n\n{b2_text}',
+            'evidence': 'Recorded two-block External AI passage usage.',
+        }
+    )
+
+    cp = resolve_in_app_checkpoint(lib, project_id=blk_proj['id'])
+    usage_items = cp.dispatch('usage_list')
+    assert len(usage_items) >= 2
+    for item in usage_items:
+        assert item['pointer_only'] is False
+        assert b2_marker not in str(item.get('quotation') or '')
+    # Cumulative block cap of 1 means the second event on the same work receives 0 remaining blocks.
+    non_empty_quotes = [str(item.get('quotation') or '') for item in usage_items if str(item.get('quotation') or '').strip()]
+    assert len(non_empty_quotes) == 1
+
+    wr = cp.dispatch('work_record')
+    ext_entries = [
+        e
+        for e in wr['entries']
+        if isinstance(e.get('details'), dict)
+        and e['details'].get('work_id') == ext_work['id']
+        and 'quotation' in e['details']
+    ]
+    assert len(ext_entries) >= 2
+    for entry in ext_entries:
+        assert b2_marker not in str(entry['details'].get('quotation') or '')
+    non_empty_wr_quotes = [
+        str(e['details'].get('quotation') or '')
+        for e in ext_entries
+        if str(e['details'].get('quotation') or '').strip()
+    ]
+    assert len(non_empty_wr_quotes) == 1
+
+
+def test_local_only_selection_and_receipt_sanitize_attribution_everywhere(pointer_library, monkeypatch):
+    """Local only selection, quotation_receipt, source_identity, and component_locators sanitize attribution strings."""
+    lib: Library = pointer_library['lib']
+    canaries = pointer_library['canaries']
+    local_work = pointer_library['local_work']
+    local_sel = pointer_library['local_selection']
+    local_unit = pointer_library['local_units'][0]
+
+    cp = resolve_in_app_checkpoint(lib)
+    policy = cp.resolve_source_policy(local_work['id'])
+    assert policy.pointer_only is True
+
+    leaky_attr = f'Alden Mercer: "{canaries["body_ch1"]}"'
+    leaky_body_only = canaries['body_ch1']
+    raw_sel = {
+        'id': local_sel['id'],
+        'work_id': local_work['id'],
+        'unit_id': local_unit,
+        'title': 'Chapter 1: Harbor Notes',
+        'attribution': leaky_attr,
+        'attribution_evidence': f'Byline repeats {canaries["body_ch2"]}',
+        'bibliography_authors_evidence': f'Credits quote {canaries["body_ch3"]}',
+        'quotation': canaries['body_ch1'],
+        'source_identity': {
+            'work_id': local_work['id'],
+            'attribution': leaky_attr,
+        },
+        'component_locators': [
+            {
+                'unit_id': local_unit,
+                'title': f'Chapter 1: "{canaries["body_ch2"]}"',
+                'attribution': leaky_body_only,
+                'locator': {'type': 'page', 'value': '11', 'display': 'p. 11', 'rung': 'printed_page'},
+            }
+        ],
+        'quotation_receipt': {
+            'selection_id': local_sel['id'],
+            'work_id': local_work['id'],
+            'attribution': leaky_attr,
+            'quotation': canaries['body_ch1'],
+            'source_identity': {
+                'work_id': local_work['id'],
+                'attribution': leaky_body_only,
+            },
+            'component_locators': [
+                {
+                    'unit_id': local_unit,
+                    'attribution': leaky_attr,
+                    'locator': {'type': 'page', 'value': '11', 'display': 'p. 11', 'rung': 'printed_page'},
+                }
+            ],
+        },
+    }
+
+    bounded = cp.apply_selection_bounds(raw_sel, policy)
+    wire = json.dumps(bounded).casefold()
+    assert canaries['body_ch1'].casefold() not in wire
+    assert canaries['body_ch2'].casefold() not in wire
+    assert canaries['body_ch3'].casefold() not in wire
+    assert 'cobalt meridian' not in wire
+    assert bounded['attribution'] == 'Alden Mercer'
+    assert bounded['attribution_evidence'] == ''
+    assert bounded['bibliography_authors_evidence'] == ''
+    assert bounded['source_identity']['attribution'] == 'Alden Mercer'
+    assert bounded['component_locators'][0]['attribution'] == ''
+    assert bounded['quotation_receipt']['attribution'] == 'Alden Mercer'
+    assert bounded['quotation_receipt']['source_identity']['attribution'] == ''
+    assert bounded['quotation_receipt']['component_locators'][0]['attribution'] == 'Alden Mercer'
+
+    # Fail closed on attribution when build_work_body_index is unavailable.
+    import book_library.agent_checkpoint as ac_mod
+
+    monkeypatch.setattr(ac_mod, 'build_work_body_index', lambda *_a, **_kw: None)
+    cp_fc = resolve_in_app_checkpoint(lib)
+    bounded_fc = cp_fc.apply_selection_bounds(raw_sel, cp_fc.resolve_source_policy(local_work['id']))
+    assert bounded_fc['attribution'] == ''
+    assert bounded_fc['source_identity']['attribution'] == ''
+    assert bounded_fc['component_locators'][0]['attribution'] == ''
+    assert bounded_fc['quotation_receipt']['attribution'] == ''
+    assert bounded_fc['quotation_receipt']['component_locators'][0]['attribution'] == ''
+
+
+def test_external_ai_continued_read_at_positive_offset_enforces_max_excerpt_blocks(tmp_path):
+    """Continued External AI reads at positive offsets enforce max_excerpt_blocks and advance next_offset cleanly."""
+    root = tmp_path / 'three_block_books'
+    epub_path = root / 'Clara Reid - Three Block Treatise' / 'three-blocks.epub'
+    b1 = 'BLOCK_ONE_TAG ' + ('First paragraph steady synthetic prose. ' * 4)
+    b2 = 'BLOCK_TWO_TAG ' + ('Second paragraph steady synthetic prose. ' * 4)
+    b3 = 'BLOCK_THREE_TAG ' + ('Third paragraph steady synthetic prose. ' * 4)
+    _make_rich_epub(
+        epub_path,
+        title='Three Block Treatise',
+        author='Clara Reid',
+        chapters=[
+            {
+                'heading': 'Chapter 1: Three Blocks',
+                'paragraphs': [b1, b2, b3],
+            }
+        ],
+    )
+    (root / '.catalog').mkdir(parents=True, exist_ok=True)
+    (root / '.catalog' / 'library.json').write_text(
+        json.dumps(
+            {
+                'books': [
+                    {
+                        'title': 'Three Block Treatise',
+                        'author': 'Clara Reid',
+                        'folder': str(epub_path.parent),
+                        'files': [{'path': str(epub_path), 'name': epub_path.name, 'format': 'epub'}],
+                    }
+                ]
+            }
+        ),
+        encoding='utf-8',
+    )
+    lib = Library(root)
+    lib.sync(semantic=False)
+    wid = lib.books()[0]['id']
+    with lib._db() as db:
+        pid = db.execute(
+            'SELECT id FROM passages WHERE work_id=? AND boilerplate=0 ORDER BY ordinal LIMIT 1',
+            (wid,),
+        ).fetchone()['id']
+
+    cp = AgentCheckpoint(
+        lib,
+        actor=Actor.agent('assistant'),
+        dispatch_mode=DISPATCH_MODE_IN_APP_POINTER,
+        external_allowed_max_chars=12_000,
+        external_allowed_max_blocks=1,
+    )
+
+    # Walk the entire passage 1 block at a time via continuation offsets (heading + 3 body blocks).
+    seen_texts: list[str] = []
+    offset = 0
+    for _ in range(10):
+        res = cp.dispatch('read', passage_id=pid, context=0, offset=offset)
+        assert res['pointer_only'] is False
+        assert len(res['blocks']) == 1
+        txt = res['passage']['text']
+        seen_texts.append(txt)
+        # Never return more than one body block's tag in a single 1-block read (at offset=0 or offset>0).
+        present_tags = [tag for tag in ('BLOCK_ONE_TAG', 'BLOCK_TWO_TAG', 'BLOCK_THREE_TAG') if tag in txt]
+        assert len(present_tags) <= 1
+        if res.get('next_offset') is None:
+            break
+        assert res['next_offset'] > offset
+        offset = res['next_offset']
+    else:
+        raise AssertionError('Continuation loop did not terminate.')
+
+    combined = '\n'.join(seen_texts)
+    assert 'BLOCK_ONE_TAG' in combined
+    assert 'BLOCK_TWO_TAG' in combined
+    assert 'BLOCK_THREE_TAG' in combined
+
+    # Explicit mid-passage positive offset also enforces the 1-block cap on passage.text.
+    raw_full = lib.read(pid, context=0, offset=0, max_chars=20_000)
+    b1_pos = raw_full['passage']['text'].index('BLOCK_ONE_TAG')
+    mid_res = cp.dispatch('read', passage_id=pid, context=0, offset=b1_pos + 5)
+    assert len(mid_res['blocks']) == 1
+    assert 'BLOCK_TWO_TAG' not in mid_res['passage']['text']
+    assert 'BLOCK_THREE_TAG' not in mid_res['passage']['text']
+    assert mid_res['next_offset'] is not None and mid_res['next_offset'] > b1_pos + 5
+
+
+def test_external_ai_read_and_read_unit_pass_remaining_budget_to_work_scrubbing(pointer_library):
+    """External AI read and read_unit pass remaining char budget into _sanitize_work_for_pointer_mode instead of restarting it."""
+    lib: Library = pointer_library['lib']
+    ext_work = pointer_library['ext_work']
+    ext_p = pointer_library['ext_passages'][0]
+    ext_unit = pointer_library['ext_units'][0]
+
+    cap = 220
+    cp = AgentCheckpoint(
+        lib,
+        actor=Actor.agent('assistant'),
+        dispatch_mode=DISPATCH_MODE_IN_APP_POINTER,
+        external_allowed_max_chars=cap,
+        external_allowed_max_blocks=10,
+    )
+    policy = cp.resolve_source_policy(ext_work['id'])
+    assert policy.pointer_only is False
+
+    long_note = 'WORK_NOTES_OVERFLOW_CANARY ' * 15
+    long_cls = 'WORK_CLASSIFICATION_OVERFLOW_CANARY ' * 15
+    long_sec_ev = 'WORK_SECTION_EVIDENCE_OVERFLOW_CANARY ' * 15
+
+    raw_read = lib.read(ext_p['id'], context=0)
+    raw_read['work']['notes'] = long_note
+    raw_read['work']['classifications'] = [{'field': 'notes', 'value': long_cls, 'evidence': long_cls}]
+    raw_read['work']['sections'] = [{'id': 'sec_1', 'title': 'Ch 1', 'attribution_evidence': long_sec_ev}]
+    bounded_read = cp.apply_read_bounds(raw_read, policy)
+    work_read = bounded_read['work']
+    read_body_len = len(bounded_read['passage']['text'])
+    read_work_prose = (
+        len(str(work_read.get('notes') or ''))
+        + len(str(work_read['classifications'][0].get('value') or ''))
+        + len(str(work_read['classifications'][0].get('evidence') or ''))
+        + len(str(work_read['sections'][0].get('attribution_evidence') or ''))
+    )
+    assert read_body_len + read_work_prose <= cap
+    assert read_work_prose == 0
+
+    raw_unit = lib.read_unit(ext_unit)
+    raw_unit['work']['notes'] = long_note
+    raw_unit['work']['classifications'] = [{'field': 'notes', 'value': long_cls, 'evidence': long_cls}]
+    raw_unit['work']['sections'] = [{'id': 'sec_1', 'title': 'Ch 1', 'attribution_evidence': long_sec_ev}]
+    bounded_unit = cp.apply_read_unit_bounds(raw_unit, policy)
+    work_unit = bounded_unit['work']
+    unit_blocks_len = sum(len(str(b.get('text') or '')) for b in bounded_unit['blocks'])
+    unit_work_prose = (
+        len(str(work_unit.get('notes') or ''))
+        + len(str(work_unit['classifications'][0].get('value') or ''))
+        + len(str(work_unit['classifications'][0].get('evidence') or ''))
+        + len(str(work_unit['sections'][0].get('attribution_evidence') or ''))
+    )
+    assert unit_blocks_len + unit_work_prose <= cap
+    assert unit_work_prose == 0

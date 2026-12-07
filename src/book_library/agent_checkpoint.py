@@ -1408,6 +1408,52 @@ class AgentCheckpoint:
             container['heading_path'] = clean_path
         return replacements
 
+    @classmethod
+    def _sanitize_pointer_attribution_fields(
+        cls,
+        container: dict[str, Any],
+        *,
+        body_index: WorkBodyIndex | None = None,
+        require_body_index: bool = True,
+    ) -> None:
+        """Sanitize attribution/credit fields across a container, its source_identity, and component_locators."""
+        if isinstance(container.get('attribution'), str):
+            container['attribution'] = sanitize_pointer_attribution(
+                container['attribution'],
+                body_index=body_index,
+                require_body_index=require_body_index,
+            )
+        for ev_key in ('attribution_evidence', 'bibliography_authors_evidence'):
+            if isinstance(container.get(ev_key), str):
+                container[ev_key] = ''
+        if isinstance(container.get('source_identity'), dict):
+            cls._sanitize_pointer_attribution_fields(
+                container['source_identity'],
+                body_index=body_index,
+                require_body_index=require_body_index,
+            )
+        if isinstance(container.get('component_locators'), list):
+            for comp_loc in container['component_locators']:
+                if not isinstance(comp_loc, dict):
+                    continue
+                cls._sanitize_pointer_heading_fields(
+                    comp_loc,
+                    body_index=body_index,
+                    require_body_index=require_body_index,
+                )
+                if isinstance(comp_loc.get('title'), str) and comp_loc['title'].strip():
+                    safe_t, _ = sanitize_pointer_heading(
+                        comp_loc['title'],
+                        body_index=body_index,
+                        require_body_index=require_body_index,
+                    )
+                    comp_loc['title'] = safe_t
+                cls._sanitize_pointer_attribution_fields(
+                    comp_loc,
+                    body_index=body_index,
+                    require_body_index=require_body_index,
+                )
+
     @staticmethod
     def _strip_in_app_private_paths(container: dict[str, Any]) -> None:
         """Recursively remove local filesystem paths and personal Bookshare URLs from outgoing in-app payloads."""
@@ -1527,6 +1573,7 @@ class AgentCheckpoint:
         decision: SourcePolicyDecision,
         *,
         pending_targets: list[dict[str, Any]] | None = None,
+        remaining_chars: int | None = None,
     ) -> dict[str, Any]:
         """Sanitize a book/work dict in ``in_app_pointer`` mode."""
         work_id = decision.work_id
@@ -1608,7 +1655,12 @@ class AgentCheckpoint:
         self._strip_in_app_private_paths(item)
         if 'structure' in item:
             item['structure'] = self._scrub_structure_for_pointer_mode(item['structure'])
-        remaining = decision.max_excerpt_chars
+        if remaining_chars is not None and decision.max_excerpt_chars is not None:
+            remaining: int | None = min(max(0, remaining_chars), decision.max_excerpt_chars)
+        elif remaining_chars is not None:
+            remaining = max(0, remaining_chars)
+        else:
+            remaining = decision.max_excerpt_chars
         if remaining is not None:
             if isinstance(item.get('notes'), str):
                 _, used_notes = _clip_text_fields_in_budget(item, ('notes',), remaining)
@@ -3260,8 +3312,8 @@ class AgentCheckpoint:
             )
             passage_source_text = (
                 selected_joined
-                if (selected_blocks and int(result.get('offset') or 0) == 0)
-                else str(passage_raw.get('text') or selected_joined)
+                if selected_blocks
+                else str(passage_raw.get('text') or '')
             )
         else:
             bounded_blocks, blocks_truncated, blocks_used_chars = self._bound_blocks(
@@ -3298,7 +3350,10 @@ class AgentCheckpoint:
 
         if isinstance(result.get('work'), dict):
             result['work'] = self._sanitize_work_for_pointer_mode(
-                result['work'], source_policy, pending_targets=pending_targets
+                result['work'],
+                source_policy,
+                pending_targets=pending_targets,
+                remaining_chars=rem_after_body,
             )
 
         pointer = self._mint_pointer(
@@ -3321,11 +3376,22 @@ class AgentCheckpoint:
         passage_chars = int(result.get('passage_chars') or len(raw_passage_text))
         offset_val = int(result.get('offset') or 0)
         pre_ellipsis_len = len(bounded_text[:-1] if bounded_text.endswith('…') else bounded_text)
+        leading_nl = len(raw_passage_text) - len(raw_passage_text.lstrip('\n')) if raw_passage_text else 0
+        advance = leading_nl + pre_ellipsis_len
+        if (
+            not text_clipped
+            and not bounded_text.endswith('…')
+            and advance < len(raw_passage_text)
+        ):
+            tail = raw_passage_text[advance:]
+            sep_nl = len(tail) - len(tail.lstrip('\n'))
+            if sep_nl > 0:
+                advance += sep_nl
         was_truncated = (
             bool(result.get('truncated'))
             or blocks_truncated
             or text_clipped
-            or (offset_val + pre_ellipsis_len) < passage_chars
+            or (offset_val + advance) < passage_chars
         )
         result['dispatch_mode'] = DISPATCH_MODE_IN_APP_POINTER
         result['pointer_only'] = False
@@ -3357,8 +3423,14 @@ class AgentCheckpoint:
             ]
         else:
             warnings = [str(w) for w in (result.get('warnings') or [])]
-            if (blocks_truncated or text_clipped) and (offset_val + pre_ellipsis_len) < passage_chars:
-                result['next_offset'] = offset_val + max(1, pre_ellipsis_len)
+            if blocks_truncated or text_clipped:
+                result['next_offset'] = (
+                    offset_val + advance
+                    if (advance > 0 and (offset_val + advance) < passage_chars)
+                    else None
+                )
+            elif not was_truncated:
+                result['next_offset'] = None
         if source_policy.bound_reason and source_policy.bound_reason not in warnings:
             warnings.append(source_policy.bound_reason)
         result['warnings'] = warnings
@@ -3783,9 +3855,17 @@ class AgentCheckpoint:
             max_chars=eff_max_chars,
             max_blocks=source_policy.max_excerpt_blocks,
         )
+        rem_after_blocks = (
+            max(0, eff_max_chars - blocks_used_chars)
+            if eff_max_chars is not None
+            else None
+        )
         if isinstance(result.get('work'), dict):
             result['work'] = self._sanitize_work_for_pointer_mode(
-                result['work'], source_policy, pending_targets=pending_targets
+                result['work'],
+                source_policy,
+                pending_targets=pending_targets,
+                remaining_chars=rem_after_blocks,
             )
         pointer = self._mint_pointer(
             scope='unit' if unit_id else 'work',
@@ -4187,10 +4267,7 @@ class AgentCheckpoint:
                     replacements.extend(
                         self._sanitize_pointer_heading_fields(container['source_identity'], body_index=body_index)
                     )
-                if isinstance(container.get('attribution'), str):
-                    container['attribution'] = sanitize_pointer_attribution(
-                        container['attribution'], body_index=body_index
-                    )
+                self._sanitize_pointer_attribution_fields(container, body_index=body_index)
                 provenance = container.get('provenance')
                 if isinstance(provenance, dict):
                     for prov in provenance.values():
@@ -4205,6 +4282,7 @@ class AgentCheckpoint:
                     for prose_key in ('quotation', 'excerpt'):
                         rcpt.pop(prose_key, None)
                     replacements.extend(self._sanitize_pointer_heading_fields(rcpt, body_index=body_index))
+                    self._sanitize_pointer_attribution_fields(rcpt, body_index=body_index)
                     if 'locator' in rcpt:
                         rcpt['locator'] = copy.deepcopy(clean_loc)
                     if isinstance(rcpt.get('component_locators'), list):
@@ -5007,8 +5085,10 @@ class AgentCheckpoint:
 
             for container in (result, target) if target is not result else (result,):
                 self._sanitize_pointer_heading_fields(container, body_index=body_index)
+                self._sanitize_pointer_attribution_fields(container, body_index=body_index)
                 if isinstance(container.get('quotation_receipt'), dict):
                     self._sanitize_pointer_heading_fields(container['quotation_receipt'], body_index=body_index)
+                    self._sanitize_pointer_attribution_fields(container['quotation_receipt'], body_index=body_index)
                 self._strip_in_app_private_paths(container)
                 container['dispatch_mode'] = DISPATCH_MODE_IN_APP_POINTER
                 container['pointer_only'] = True
@@ -6496,6 +6576,7 @@ class AgentCheckpoint:
             event_copy.pop('source_record', None)
             event_copy.pop('source_path', None)
             self._sanitize_pointer_heading_fields(event_copy, body_index=body_index, require_body_index=True)
+            self._sanitize_pointer_attribution_fields(event_copy, body_index=body_index, require_body_index=True)
             if (
                 isinstance(event_copy.get('title'), str)
                 and event_copy['title'].strip()
@@ -6532,9 +6613,16 @@ class AgentCheckpoint:
             event_copy['max_excerpt_blocks'] = 0
             return event_copy
 
-        # External AI allowed usage event: enforce shared per-work & total cap, strip local paths.
+        # External AI allowed usage event: enforce shared per-work block & char caps, strip local paths.
         event_copy.pop('source_path', None)
         self._strip_in_app_private_paths(event_copy)
+        self._enforce_usage_event_block_bounds(
+            event_copy,
+            resolved_work_id,
+            source_policy,
+            work_used_blocks=work_used_blocks,
+            selections_by_id=selections_by_id,
+        )
         total_cap = self._project_excerpt_cap()
         work_cap = source_policy.max_excerpt_chars
         eff_cap = min(work_cap, total_cap) if (work_cap is not None and total_cap is not None) else (work_cap or total_cap)
@@ -6558,6 +6646,179 @@ class AgentCheckpoint:
         event_copy['bound_scope'] = source_policy.bound_scope
         event_copy['source_permission'] = source_policy.source_permission
         return event_copy
+
+    def _enforce_usage_event_block_bounds(
+        self,
+        event_copy: dict[str, Any],
+        resolved_work_id: str,
+        source_policy: SourcePolicyDecision,
+        *,
+        work_used_blocks: dict[str, int] | None = None,
+        selections_by_id: dict[str, dict[str, Any]] | _LazySelectionCache | None = None,
+    ) -> None:
+        """Enforce ``max_excerpt_blocks`` across a usage event and any attached work_record_entry."""
+        if source_policy.max_excerpt_blocks is None:
+            return
+        sel_id = event_copy.get('selection_id') or (
+            event_copy.get('target_id') if event_copy.get('target_scope') == 'selection' else None
+        )
+        blocks_remaining = (
+            max(0, source_policy.max_excerpt_blocks - work_used_blocks.get(resolved_work_id, 0))
+            if work_used_blocks is not None
+            else source_policy.max_excerpt_blocks
+        )
+        wr_entry = event_copy.get('work_record_entry')
+        wr_details = (
+            wr_entry.get('details')
+            if isinstance(wr_entry, dict) and isinstance(wr_entry.get('details'), dict)
+            else None
+        )
+        if isinstance(sel_id, str) and sel_id.strip():
+            local_sel_cache: dict[str, dict[str, Any]] | _LazySelectionCache = (
+                selections_by_id
+                if selections_by_id is not None
+                else _LazySelectionCache(self.lib, target_id=sel_id.strip())
+            )
+            block_q, kept_ranges, block_clipped, returned_blocks = self._bound_selection_quotation_by_blocks(
+                quotation=event_copy.get('quotation'),
+                selection_id=sel_id,
+                expected_work_id=resolved_work_id,
+                max_blocks=blocks_remaining,
+                selections_by_id=local_sel_cache,
+            )
+            if block_clipped:
+                if kept_ranges is not None and 'source_ranges' in event_copy:
+                    event_copy['source_ranges'] = kept_ranges
+                if block_q is not None and isinstance(event_copy.get('quotation'), str):
+                    event_copy['quotation'] = block_q
+            if wr_details is not None and isinstance(wr_details.get('quotation'), str):
+                wr_block_q, _, wr_clipped, wr_blocks = self._bound_selection_quotation_by_blocks(
+                    quotation=wr_details.get('quotation'),
+                    selection_id=sel_id,
+                    expected_work_id=resolved_work_id,
+                    max_blocks=blocks_remaining,
+                    selections_by_id=local_sel_cache,
+                )
+                if wr_clipped and wr_block_q is not None:
+                    wr_details['quotation'] = wr_block_q
+                returned_blocks = max(returned_blocks, wr_blocks)
+            if work_used_blocks is not None and returned_blocks > 0:
+                work_used_blocks[resolved_work_id] = work_used_blocks.get(resolved_work_id, 0) + returned_blocks
+            return
+
+        passage_id = event_copy.get('passage_id') or (
+            event_copy.get('target_id') if event_copy.get('target_scope') == 'passage' else None
+        )
+        unit_id = event_copy.get('unit_id') or (
+            event_copy.get('target_id') if event_copy.get('target_scope') == 'unit' else None
+        )
+        event_spans: list[tuple[int, int]] = []
+        kept_event_q = ''
+        if isinstance(event_copy.get('quotation'), str) and event_copy['quotation']:
+            verified_q, q_clipped, q_spans = self._verify_non_selection_quotation_blocks(
+                quotation=event_copy['quotation'],
+                work_id=resolved_work_id,
+                passage_id=passage_id,
+                unit_id=unit_id,
+                max_blocks=blocks_remaining,
+            )
+            if q_clipped:
+                event_copy['quotation'] = verified_q
+            kept_event_q = verified_q
+            event_spans = q_spans
+        charged_blocks = max((hi - lo for lo, hi in event_spans), default=0)
+        if wr_details is not None and isinstance(wr_details.get('quotation'), str) and wr_details['quotation']:
+            raw_wr_q = wr_details['quotation']
+            wr_prefix_base = raw_wr_q[:-1] if raw_wr_q.endswith('…') else raw_wr_q
+            is_prefix_of_event = bool(kept_event_q) and (
+                raw_wr_q == kept_event_q or (bool(wr_prefix_base) and kept_event_q.startswith(wr_prefix_base))
+            )
+            if not is_prefix_of_event:
+                wr_q, wr_q_clipped, wr_spans = self._verify_non_selection_quotation_blocks(
+                    quotation=raw_wr_q,
+                    work_id=resolved_work_id,
+                    passage_id=passage_id,
+                    unit_id=unit_id,
+                    max_blocks=blocks_remaining,
+                )
+                if wr_q_clipped or not wr_spans:
+                    wr_details['quotation'] = ''
+                else:
+                    if event_spans:
+                        worst_union = self._worst_block_span_union(
+                            event_spans,
+                            wr_spans,
+                            blocks_remaining,
+                        )
+                    else:
+                        worst_union = max(hi - lo for lo, hi in wr_spans)
+                    if worst_union is None or worst_union > blocks_remaining:
+                        wr_details['quotation'] = ''
+                    else:
+                        charged_blocks = max(charged_blocks, worst_union)
+        if work_used_blocks is not None and charged_blocks > 0:
+            work_used_blocks[resolved_work_id] = work_used_blocks.get(resolved_work_id, 0) + charged_blocks
+
+    def _enforce_work_record_entry_block_bounds(
+        self,
+        details: dict[str, Any],
+        resolved_wid: str,
+        source_policy: SourcePolicyDecision,
+        *,
+        block_budget: dict[str, int],
+        selections_by_id: dict[str, dict[str, Any]] | _LazySelectionCache,
+    ) -> bool:
+        """Enforce ``max_excerpt_blocks`` on a work-record entry's quotation; returns True if bounded/charged."""
+        if source_policy.max_excerpt_blocks is None:
+            return False
+        sel_id = details.get('selection_id') or (
+            details.get('target_id')
+            if details.get('target_scope') == 'selection' or details.get('scope') == 'selection'
+            else None
+        )
+        blocks_remaining = max(0, source_policy.max_excerpt_blocks - block_budget.get(resolved_wid, 0))
+        touched = False
+        if isinstance(sel_id, str) and sel_id.strip():
+            block_q, _, block_clipped, returned_blocks = self._bound_selection_quotation_by_blocks(
+                quotation=details.get('quotation'),
+                selection_id=sel_id,
+                expected_work_id=resolved_wid,
+                max_blocks=blocks_remaining,
+                selections_by_id=selections_by_id,
+            )
+            if block_clipped and block_q is not None and isinstance(details.get('quotation'), str):
+                details['quotation'] = block_q
+                touched = True
+            if returned_blocks > 0:
+                block_budget[resolved_wid] = block_budget.get(resolved_wid, 0) + returned_blocks
+                touched = True
+            return touched
+        if isinstance(details.get('quotation'), str) and details['quotation']:
+            passage_id = details.get('passage_id') or (
+                details.get('target_id')
+                if details.get('target_scope') == 'passage' or details.get('scope') == 'passage'
+                else None
+            )
+            unit_id = details.get('unit_id') or (
+                details.get('target_id')
+                if details.get('target_scope') == 'unit' or details.get('scope') == 'unit'
+                else None
+            )
+            verified_q, q_clipped, q_spans = self._verify_non_selection_quotation_blocks(
+                quotation=details['quotation'],
+                work_id=resolved_wid,
+                passage_id=passage_id,
+                unit_id=unit_id,
+                max_blocks=blocks_remaining,
+            )
+            if q_clipped:
+                details['quotation'] = verified_q
+                touched = True
+            if q_spans:
+                q_block_charge = max(hi - lo for lo, hi in q_spans)
+                block_budget[resolved_wid] = block_budget.get(resolved_wid, 0) + q_block_charge
+                touched = True
+        return touched
 
     def apply_usage_record_bounds(
         self,
@@ -6638,105 +6899,13 @@ class AgentCheckpoint:
             event_copy['bound_reason'] = None
             event_copy['source_permission'] = source_policy.source_permission
             return event_copy
-        sel_id = event_copy.get('selection_id') or (
-            event_copy.get('target_id') if event_copy.get('target_scope') == 'selection' else None
+        self._enforce_usage_event_block_bounds(
+            event_copy,
+            resolved_work_id,
+            source_policy,
+            work_used_blocks=work_used_blocks,
+            selections_by_id=selections_by_id,
         )
-        if source_policy.max_excerpt_blocks is not None:
-            blocks_remaining = (
-                max(0, source_policy.max_excerpt_blocks - work_used_blocks.get(resolved_work_id, 0))
-                if work_used_blocks is not None
-                else source_policy.max_excerpt_blocks
-            )
-            wr_entry = event_copy.get('work_record_entry')
-            wr_details = (
-                wr_entry.get('details')
-                if isinstance(wr_entry, dict) and isinstance(wr_entry.get('details'), dict)
-                else None
-            )
-            if isinstance(sel_id, str) and sel_id.strip():
-                local_sel_cache: dict[str, dict[str, Any]] | _LazySelectionCache = (
-                    selections_by_id
-                    if selections_by_id is not None
-                    else _LazySelectionCache(self.lib, target_id=sel_id.strip())
-                )
-                block_q, kept_ranges, block_clipped, returned_blocks = self._bound_selection_quotation_by_blocks(
-                    quotation=event_copy.get('quotation'),
-                    selection_id=sel_id,
-                    expected_work_id=resolved_work_id,
-                    max_blocks=blocks_remaining,
-                    selections_by_id=local_sel_cache,
-                )
-                if block_clipped:
-                    if kept_ranges is not None and 'source_ranges' in event_copy:
-                        event_copy['source_ranges'] = kept_ranges
-                    if block_q is not None and isinstance(event_copy.get('quotation'), str):
-                        event_copy['quotation'] = block_q
-                if wr_details is not None and isinstance(wr_details.get('quotation'), str):
-                    wr_block_q, _, wr_clipped, wr_blocks = self._bound_selection_quotation_by_blocks(
-                        quotation=wr_details.get('quotation'),
-                        selection_id=sel_id,
-                        expected_work_id=resolved_work_id,
-                        max_blocks=blocks_remaining,
-                        selections_by_id=local_sel_cache,
-                    )
-                    if wr_clipped and wr_block_q is not None:
-                        wr_details['quotation'] = wr_block_q
-                    returned_blocks = max(returned_blocks, wr_blocks)
-                if work_used_blocks is not None and returned_blocks > 0:
-                    work_used_blocks[resolved_work_id] = work_used_blocks.get(resolved_work_id, 0) + returned_blocks
-            else:
-                passage_id = event_copy.get('passage_id') or (
-                    event_copy.get('target_id') if event_copy.get('target_scope') == 'passage' else None
-                )
-                unit_id = event_copy.get('unit_id') or (
-                    event_copy.get('target_id') if event_copy.get('target_scope') == 'unit' else None
-                )
-                event_spans: list[tuple[int, int]] = []
-                kept_event_q = ''
-                if isinstance(event_copy.get('quotation'), str) and event_copy['quotation']:
-                    verified_q, q_clipped, q_spans = self._verify_non_selection_quotation_blocks(
-                        quotation=event_copy['quotation'],
-                        work_id=resolved_work_id,
-                        passage_id=passage_id,
-                        unit_id=unit_id,
-                        max_blocks=blocks_remaining,
-                    )
-                    if q_clipped:
-                        event_copy['quotation'] = verified_q
-                    kept_event_q = verified_q
-                    event_spans = q_spans
-                charged_blocks = max((hi - lo for lo, hi in event_spans), default=0)
-                if wr_details is not None and isinstance(wr_details.get('quotation'), str) and wr_details['quotation']:
-                    raw_wr_q = wr_details['quotation']
-                    wr_prefix_base = raw_wr_q[:-1] if raw_wr_q.endswith('…') else raw_wr_q
-                    is_prefix_of_event = bool(kept_event_q) and (
-                        raw_wr_q == kept_event_q or (bool(wr_prefix_base) and kept_event_q.startswith(wr_prefix_base))
-                    )
-                    if not is_prefix_of_event:
-                        wr_q, wr_q_clipped, wr_spans = self._verify_non_selection_quotation_blocks(
-                            quotation=raw_wr_q,
-                            work_id=resolved_work_id,
-                            passage_id=passage_id,
-                            unit_id=unit_id,
-                            max_blocks=blocks_remaining,
-                        )
-                        if wr_q_clipped or not wr_spans:
-                            wr_details['quotation'] = ''
-                        else:
-                            if event_spans:
-                                worst_union = self._worst_block_span_union(
-                                    event_spans,
-                                    wr_spans,
-                                    blocks_remaining,
-                                )
-                            else:
-                                worst_union = max(hi - lo for lo, hi in wr_spans)
-                            if worst_union is None or worst_union > blocks_remaining:
-                                wr_details['quotation'] = ''
-                            else:
-                                charged_blocks = max(charged_blocks, worst_union)
-                if work_used_blocks is not None and charged_blocks > 0:
-                    work_used_blocks[resolved_work_id] = work_used_blocks.get(resolved_work_id, 0) + charged_blocks
         if source_policy.max_excerpt_chars is not None:
             remaining = (
                 max(0, source_policy.max_excerpt_chars - work_used_chars.get(resolved_work_id, 0))
@@ -6810,6 +6979,7 @@ class AgentCheckpoint:
             return result
         pending_targets: list[dict[str, Any]] = []
         budget = work_used_chars if work_used_chars is not None else {}
+        block_budget = work_used_blocks if work_used_blocks is not None else {}
         sel_cache: dict[str, dict[str, Any]] | _LazySelectionCache = (
             selections_by_id if selections_by_id is not None else _LazySelectionCache(self.lib)
         )
@@ -6850,6 +7020,13 @@ class AgentCheckpoint:
                     any_bounded = True
                     if source_policy.bound_reason and source_policy.bound_reason not in bound_reasons:
                         bound_reasons.append(source_policy.bound_reason)
+                    self._enforce_work_record_entry_block_bounds(
+                        details,
+                        resolved_wid,
+                        source_policy,
+                        block_budget=block_budget,
+                        selections_by_id=sel_cache,
+                    )
                     cap = source_policy.max_excerpt_chars
                     if proj_cap is not None and cap is not None:
                         cap = min(cap, proj_cap)
@@ -7047,60 +7224,16 @@ class AgentCheckpoint:
             if resolved_wid and not missing_in_catalog:
                 source_policy = self.resolve_source_policy(resolved_wid)
                 if source_policy.excerpt_bounded:
-                    sel_id = details.get('selection_id') or (
-                        details.get('target_id')
-                        if details.get('target_scope') == 'selection' or details.get('scope') == 'selection'
-                        else None
-                    )
-                    if source_policy.max_excerpt_blocks is not None:
-                        blocks_remaining = max(0, source_policy.max_excerpt_blocks - block_budget.get(resolved_wid, 0))
-                        if isinstance(sel_id, str) and sel_id.strip():
-                            block_q, _, block_clipped, returned_blocks = self._bound_selection_quotation_by_blocks(
-                                quotation=details.get('quotation'),
-                                selection_id=sel_id,
-                                expected_work_id=resolved_wid,
-                                max_blocks=blocks_remaining,
-                                selections_by_id=sel_cache,
-                            )
-                            if block_clipped and block_q is not None and isinstance(details.get('quotation'), str):
-                                details['quotation'] = block_q
-                                any_bounded = True
-                                if source_policy.bound_reason and source_policy.bound_reason not in bound_reasons:
-                                    bound_reasons.append(source_policy.bound_reason)
-                            if returned_blocks > 0:
-                                block_budget[resolved_wid] = block_budget.get(resolved_wid, 0) + returned_blocks
-                                any_bounded = True
-                                if source_policy.bound_reason and source_policy.bound_reason not in bound_reasons:
-                                    bound_reasons.append(source_policy.bound_reason)
-                        elif isinstance(details.get('quotation'), str) and details['quotation']:
-                            passage_id = details.get('passage_id') or (
-                                details.get('target_id')
-                                if details.get('target_scope') == 'passage' or details.get('scope') == 'passage'
-                                else None
-                            )
-                            unit_id = details.get('unit_id') or (
-                                details.get('target_id')
-                                if details.get('target_scope') == 'unit' or details.get('scope') == 'unit'
-                                else None
-                            )
-                            verified_q, q_clipped, q_spans = self._verify_non_selection_quotation_blocks(
-                                quotation=details['quotation'],
-                                work_id=resolved_wid,
-                                passage_id=passage_id,
-                                unit_id=unit_id,
-                                max_blocks=blocks_remaining,
-                            )
-                            if q_clipped:
-                                details['quotation'] = verified_q
-                                any_bounded = True
-                                if source_policy.bound_reason and source_policy.bound_reason not in bound_reasons:
-                                    bound_reasons.append(source_policy.bound_reason)
-                            if q_spans:
-                                q_block_charge = max(hi - lo for lo, hi in q_spans)
-                                block_budget[resolved_wid] = block_budget.get(resolved_wid, 0) + q_block_charge
-                                any_bounded = True
-                                if source_policy.bound_reason and source_policy.bound_reason not in bound_reasons:
-                                    bound_reasons.append(source_policy.bound_reason)
+                    if self._enforce_work_record_entry_block_bounds(
+                        details,
+                        resolved_wid,
+                        source_policy,
+                        block_budget=block_budget,
+                        selections_by_id=sel_cache,
+                    ):
+                        any_bounded = True
+                        if source_policy.bound_reason and source_policy.bound_reason not in bound_reasons:
+                            bound_reasons.append(source_policy.bound_reason)
                     if source_policy.max_excerpt_chars is not None:
                         any_bounded = True
                         if source_policy.bound_reason and source_policy.bound_reason not in bound_reasons:
@@ -8051,6 +8184,7 @@ class AgentCheckpoint:
                 if field in result:
                     result[field] = ''
             self._sanitize_pointer_heading_fields(result, body_index=body_index)
+            self._sanitize_pointer_attribution_fields(result, body_index=body_index)
             if isinstance(result.get('title'), str) and result['title'].strip():
                 safe_sel_title, _ = sanitize_pointer_heading(
                     result['title'],
@@ -8081,6 +8215,9 @@ class AgentCheckpoint:
                 for prose_key in ('quotation', 'excerpt', 'notes'):
                     rcpt.pop(prose_key, None)
                 self._sanitize_pointer_heading_fields(rcpt, body_index=body_index)
+                self._sanitize_pointer_attribution_fields(rcpt, body_index=body_index)
+                if isinstance(rcpt.get('source_identity'), dict):
+                    self._sanitize_pointer_heading_fields(rcpt['source_identity'], body_index=body_index)
                 if 'locator' in rcpt:
                     rcpt['locator'] = copy.deepcopy(clean_loc)
                 if isinstance(rcpt.get('component_locators'), list):
@@ -8514,7 +8651,7 @@ class AgentCheckpoint:
                 return item
             decision = self.resolve_source_policy(work_id)
         if self.is_pointer_mode:
-            return self._sanitize_work_for_pointer_mode(item, decision)
+            return self._sanitize_work_for_pointer_mode(item, decision, remaining_chars=remaining_chars)
         if not decision.excerpt_bounded:
             return item
         if 'structure' in item:
@@ -9467,6 +9604,7 @@ class AgentCheckpoint:
         if isinstance(src, dict):
             self._strip_in_app_private_paths(src)
             self._sanitize_pointer_heading_fields(src, body_index=body_index)
+            self._sanitize_pointer_attribution_fields(src, body_index=body_index)
             if pointer is not None:
                 src['pointer_only'] = True
                 src['handle'] = pointer['handle']
@@ -9777,19 +9915,29 @@ class AgentCheckpoint:
             and sections['quotations'].get('dispatch_mode') != DISPATCH_MODE_IN_APP_POINTER
         ):
             sections['quotations'] = self.apply_quotation_check_bounds(sections['quotations'])
+        shared_work_chars: dict[str, int] = {}
+        shared_work_blocks: dict[str, int] = {}
         if (
             self.is_pointer_mode
             and isinstance(sections, dict)
             and isinstance(sections.get('work_record'), dict)
             and sections['work_record'].get('dispatch_mode') != DISPATCH_MODE_IN_APP_POINTER
         ):
-            sections['work_record'] = self.apply_work_record_bounds(sections['work_record'])
+            sections['work_record'] = self.apply_work_record_bounds(
+                sections['work_record'],
+                work_used_chars=shared_work_chars,
+                work_used_blocks=shared_work_blocks,
+            )
         if (
             self.is_pointer_mode
             and isinstance(sections, dict)
             and isinstance(sections.get('usage'), list)
         ):
-            sections['usage'] = self.apply_usage_list_bounds(sections['usage'])
+            sections['usage'] = self.apply_usage_list_bounds(
+                sections['usage'],
+                work_used_chars=shared_work_chars,
+                work_used_blocks=shared_work_blocks,
+            )
         quot_sec = sections.get('quotations') if isinstance(sections, dict) else None
         q_bounded = bool(isinstance(quot_sec, dict) and quot_sec.get('bounded'))
         q_reason = quot_sec.get('bound_reason') if isinstance(quot_sec, dict) else None
@@ -10021,6 +10169,19 @@ class AgentCheckpoint:
         tool = tool_name.strip()
         self.refresh_policy_state()
 
+        raw_project_id = kwargs.get('project_id')
+        if raw_project_id is not None and not (isinstance(raw_project_id, str) and not raw_project_id.strip()):
+            target_cp, _ = self._resolve_target_project_checkpoint(raw_project_id, required=False)
+            if target_cp is not self:
+                forwarded = dict(kwargs)
+                forwarded.pop('project_id', None)
+                out = target_cp._dispatch_resolved(tool, forwarded)
+                self._pointer_registry.update(target_cp._pointer_registry)
+                return out
+
+        return self._dispatch_resolved(tool, kwargs)
+
+    def _dispatch_resolved(self, tool: str, kwargs: dict[str, Any]) -> Any:
         if tool == 'search':
             query = str(kwargs['query'])
             exact_flag = self._strict_bool_kwarg(kwargs, 'exact', False)
@@ -10220,22 +10381,17 @@ class AgentCheckpoint:
             return self.apply_scripture_passage_bounds(raw)
 
         if tool == 'usage_list':
-            target_cp, pid = self._resolve_target_project_checkpoint(kwargs.get('project_id'), required=False)
-            target_cp.enforce_project_policy('usage')
+            self.enforce_project_policy('usage')
+            pid = str(self.project['id']) if self.project is not None else None
             raw = self.lib.usage(self._strict_int_kwarg(kwargs, 'limit', 50, minimum=1), project_id=pid)
-            out = target_cp.apply_usage_list_bounds(raw)
-            if target_cp is not self:
-                self._pointer_registry.update(target_cp._pointer_registry)
-            return out
+            return self.apply_usage_list_bounds(raw)
 
         if tool == 'work_record':
-            target_cp, pid = self._resolve_target_project_checkpoint(kwargs.get('project_id'), required=True)
-            target_cp.enforce_project_policy('work-record')
-            raw = self.lib.project_work_record(str(pid))
-            out = target_cp.apply_work_record_bounds(raw)
-            if target_cp is not self:
-                self._pointer_registry.update(target_cp._pointer_registry)
-            return out
+            if self.project is None:
+                raise ValueError('Provide project_id or bind a project to dispatch this tool.')
+            self.enforce_project_policy('work-record')
+            raw = self.lib.project_work_record(str(self.project['id']))
+            return self.apply_work_record_bounds(raw)
 
         if tool == 'book':
             self.enforce_project_policy('book')
@@ -10262,8 +10418,8 @@ class AgentCheckpoint:
         if tool == 'quotation_check':
             from .quotation_check import check_quotations
 
-            target_cp, pid = self._resolve_target_project_checkpoint(kwargs.get('project_id'), required=False)
-            target_cp.enforce_project_policy('quotation-check')
+            self.enforce_project_policy('quotation-check')
+            pid = str(self.project['id']) if self.project is not None else None
             raw = check_quotations(
                 self.lib,
                 raw_bytes=kwargs.get('raw_bytes'),
@@ -10272,9 +10428,6 @@ class AgentCheckpoint:
                 filename=str(kwargs.get('filename', 'draft.md')),
                 project_id=pid,
             )
-            out = target_cp.apply_quotation_check_bounds(raw)
-            if target_cp is not self:
-                self._pointer_registry.update(target_cp._pointer_registry)
-            return out
+            return self.apply_quotation_check_bounds(raw)
 
         raise ValueError(f'Unsupported checkpoint tool {tool!r}.')
