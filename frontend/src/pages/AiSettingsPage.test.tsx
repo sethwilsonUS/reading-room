@@ -4,12 +4,14 @@ import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { pageKey } from '../api';
+import { resetAssistantBudgetAnnouncements } from '../components/AssistantBudgetMeter';
 import { AiSettingsPage } from './AiSettingsPage';
 
 function makeAiSettingsPage(overrides?: {
   assistant?: Record<string, unknown>;
   active_model?: Record<string, unknown>;
   credential?: Record<string, unknown>;
+  budget?: Record<string, unknown>;
   test_result?: Record<string, unknown> | null;
   message?: string;
   error?: string;
@@ -85,6 +87,7 @@ function makeAiSettingsPage(overrides?: {
             env_file_var: 'LIBRARY_OPENAI_ENV',
             config_env_file_key: 'openai_env_file',
             careful_relative_cost_multiple: '4',
+            careful_cost_note: 'about 4× the cost per message',
             levels: {
               everyday: {
                 level: 'everyday',
@@ -236,6 +239,43 @@ function makeAiSettingsPage(overrides?: {
           },
         },
       },
+      budget: {
+        accepted: false,
+        accepted_at: null,
+        approval_evidence: null,
+        suggested_monthly_usd: '10',
+        base_monthly_usd: '10',
+        raised_this_month_usd: '0',
+        effective_limit_usd: '10',
+        spent_or_reserved_usd: '0',
+        remaining_usd: '10',
+        spent_display: '$0.00',
+        limit_display: '$10',
+        remaining_display: '$10.00',
+        percent_used: 0,
+        threshold_level: 'normal',
+        at_limit: false,
+        can_spend: false,
+        paused_reason:
+          'Accept the separate AI assistant monthly budget (suggested $10 per month) before sending assistant requests.',
+        summary_text: 'AI assistant budget not yet accepted (suggested $10 per month)',
+        announcement_text: null,
+        announcement_key: null,
+        period: '2026-12',
+        timezone: 'America/Chicago',
+        timezone_inherited: true,
+        resets_at: '2027-01-01T00:00:00-06:00',
+        requests: 0,
+        actual_tokens: 0,
+        uncertain_reservations: 0,
+        estimated_holds: 0,
+        raises: [],
+        suggested_raise_usd: '5',
+        can_raise: false,
+        tool_step_cap: 8,
+        careful_cost_note: 'about 4× the cost per message',
+        ...(overrides?.budget ?? {}),
+      },
       test_result: overrides?.test_result ?? null,
       chat_available: false,
       message: overrides?.message ?? '',
@@ -285,6 +325,7 @@ function renderPage() {
 
 afterEach(() => {
   cleanup();
+  resetAssistantBudgetAnnouncements();
   vi.restoreAllMocks();
 });
 
@@ -995,5 +1036,84 @@ describe('AiSettingsPage', () => {
     await waitFor(() => {
       expect(screen.getByLabelText('Gemini API key')).toHaveValue('');
     });
+  });
+
+  it('accepts suggested $10 budget, shows Careful relative cost callout, and saves tool-step cap', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/ui/bootstrap') return jsonResponse({ csrf: 'c'.repeat(64) });
+      if (url === '/api/ui/settings/ai') return jsonResponse(makeAiSettingsPage());
+      if (url === '/api/ui/settings/ai/budget' && init?.method === 'POST') {
+        const fields = parseFieldsBody(init.body);
+        expect(fields.monthly_usd).toBe('10');
+        return jsonResponse(
+          makeAiSettingsPage({
+            budget: {
+              accepted: true,
+              accepted_at: '2026-12-07T01:00:00+00:00',
+              summary_text: 'AI assistant this month: $0.00 of $10',
+              can_spend: true,
+              can_raise: true,
+              paused_reason: null,
+            },
+            message: 'Saved AI assistant monthly budget: $10 per month (America/Chicago).',
+          }),
+        );
+      }
+      if (url === '/api/ui/settings/ai/step-cap' && init?.method === 'POST') {
+        const fields = parseFieldsBody(init.body);
+        expect(fields.tool_step_cap).toBe('12');
+        return jsonResponse(
+          makeAiSettingsPage({
+            budget: {
+              accepted: true,
+              accepted_at: '2026-12-07T01:00:00+00:00',
+              summary_text: 'AI assistant this month: $0.00 of $10',
+              can_spend: true,
+              can_raise: true,
+              paused_reason: null,
+              tool_step_cap: 12,
+            },
+            message: 'Saved tool-step cap: 12 steps per question.',
+          }),
+        );
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    renderPage();
+    await screen.findByRole('heading', { level: 1, name: /AI assistant settings/i });
+
+    // Suggested $10 budget form is pre-filled and explicitly accepted
+    expect(screen.getByLabelText('Assistant monthly limit (USD)')).toHaveValue('10');
+    await user.click(screen.getByRole('button', { name: 'Accept assistant monthly budget' }));
+    await waitFor(() =>
+      expect(screen.getByRole('status')).toHaveTextContent(
+        /Saved AI assistant monthly budget: \$10/i,
+      ),
+    );
+    expect(
+      screen.getAllByText('AI assistant this month: $0.00 of $10').length,
+    ).toBeGreaterThanOrEqual(1);
+
+    // Switching to Careful reveals the derived relative cost callout
+    expect(screen.queryByText(/Relative cost of Careful:/i)).toBeNull();
+    await user.click(screen.getByRole('radio', { name: /^Careful/i }));
+    const callout = screen
+      .getByText(/Relative cost of Careful:/i)
+      .closest('.ai-careful-cost-callout');
+    expect(callout).not.toBeNull();
+    expect(callout).toHaveTextContent(/about 4× the cost per message/i);
+
+    // Configuring tool-step cap submits and updates displayed status
+    const capInput = screen.getByLabelText('Maximum tool steps per question (1–20)');
+    await user.clear(capInput);
+    await user.type(capInput, '12');
+    await user.click(screen.getByRole('button', { name: 'Save tool-step limit' }));
+    await waitFor(() =>
+      expect(screen.getByRole('status')).toHaveTextContent(/Saved tool-step cap: 12 steps/i),
+    );
+    expect(screen.getByText('12 steps per question')).toBeInTheDocument();
   });
 });

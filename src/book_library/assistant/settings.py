@@ -19,6 +19,10 @@ from typing import Any, Callable
 from ..budget import require_paid_requests_allowed
 from ..public_config import initialize as initialize_public_config, read_settings
 from ..storage import atomic_json, now, writer
+from .budget import (
+    AssistantBudget,
+    assistant_budget_summary,
+)
 from .catalog import (
     LEVELS,
     get_curated_model,
@@ -239,6 +243,7 @@ def assistant_config_summary(state: Path) -> dict[str, Any]:
             'enabled': False,
             'unavailable': True,
             'error': str(exc),
+            'budget': assistant_budget_summary(state),
         }
     active = active_model_selection(cfg)
     return {
@@ -249,6 +254,7 @@ def assistant_config_summary(state: Path) -> dict[str, Any]:
         'active_model_id': active['model_id'],
         'custom_model_active': active['is_custom'],
         'consent_recorded_at': cfg['consent_recorded_at'],
+        'budget': assistant_budget_summary(state),
         'unavailable': False,
     }
 
@@ -294,6 +300,7 @@ def assistant_settings_view(
     cred = resolve_provider_credential(cfg['provider'], lib.state, keychain=backend)
     state_code, state_label = _assistant_state_info(cfg['enabled'], cred)
     catalog = load_catalog()
+    budget_meter = AssistantBudget(lib.state).meter(provider=cfg['provider'])
     return {
         'assistant': {
             **cfg,
@@ -304,6 +311,7 @@ def assistant_settings_view(
         'active_model': active,
         'credential': cred.to_public_dict(),
         'catalog': catalog.to_public_dict(),
+        'budget': budget_meter,
         'test_result': test_result.to_public_dict() if test_result is not None else None,
         'chat_available': False,
     }
@@ -589,18 +597,30 @@ def complete_assistant_request(
         CompletionResponse,
     ]
     | None = None,
+    budget: AssistantBudget | None = None,
+    request_id: str | None = None,
+    on_budget_event: Callable[[dict[str, Any]], None] | None = None,
 ) -> CompletionResponse:
     """Enforce recorded consent and a spend-budget reservation before one completion turn.
 
-    Production billable dispatch fails closed with ``AssistantBudgetRequiredError``
-    until an assistant budget reservation gate reserves spend prior to dispatch.
+    By default, reserves against the separate monthly :class:`AssistantBudget`
+    ledger (failing closed with ``AssistantBudgetRequiredError`` if the
+    assistant budget has not been explicitly accepted, or
+    ``AssistantBudgetExceededError`` if remaining room is insufficient),
+    dispatches the provider turn, and settles to actual usage or retains
+    uncertain holds on timeout/ambiguous network errors.
     """
     cfg, active, secret = require_assistant_allowed(lib, keychain=keychain)
-    if budget_gate is None or not callable(budget_gate):
-        raise AssistantBudgetRequiredError(
-            'Billable AI assistant completions require an active assistant budget reservation '
-            'before contacting a paid provider.'
-        )
+    if budget_gate is not None:
+        if not callable(budget_gate):
+            raise AssistantBudgetRequiredError(
+                'Billable AI assistant completions require a callable assistant budget reservation '
+                'gate before contacting a paid provider.'
+            )
+        active_gate = budget_gate
+    else:
+        active_budget = budget if budget is not None else AssistantBudget(lib.state)
+        active_gate = active_budget.make_gate(lib, request_id=request_id, on_event=on_budget_event)
     provider_adapter = _resolve_adapter(lib, cfg['provider'], adapter)
 
     def _dispatch() -> CompletionResponse:
@@ -617,4 +637,4 @@ def complete_assistant_request(
         require_paid_requests_allowed('In-app AI assistant request')
         return provider_adapter.complete(request, api_key=secret)
 
-    return budget_gate(cfg, active, request, _dispatch)
+    return active_gate(cfg, active, request, _dispatch)

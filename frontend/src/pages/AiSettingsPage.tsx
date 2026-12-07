@@ -1,7 +1,15 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { useLocation } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
-import { ApiError, apiAction, pageKey, usePage, type Fields } from '../api';
+import {
+  ApiError,
+  apiAction,
+  pageKey,
+  usePage,
+  type AssistantBudgetMeterData,
+  type Fields,
+} from '../api';
+import { AssistantBudgetMeter } from '../components/AssistantBudgetMeter';
 import type { components } from '../generated/api';
 import { PageLoading } from './AdminShared';
 
@@ -11,7 +19,8 @@ type AiCatalogProvider = components['schemas']['AiCatalogProvider'];
 type AiCatalogModel = components['schemas']['AiCatalogModel'];
 type AiConnectionTestResult = components['schemas']['AiConnectionTestResult'];
 
-type BusyAction = null | 'provider' | 'save_key' | 'delete_key' | 'consent' | 'model' | 'test';
+type BusyAction =
+  null | 'provider' | 'save_key' | 'delete_key' | 'consent' | 'budget' | 'step_cap' | 'model' | 'test';
 type PendingFocus = null | 'api_key_input' | 'consent_button' | 'model_save_button';
 
 const PREFERRED_PROVIDER_ORDER = ['openai', 'claude', 'gemini'] as const;
@@ -110,6 +119,14 @@ function modelConfigSignature(data: AiSettingsDataPayload): string {
   });
 }
 
+function budgetConfigSignature(data: AiSettingsDataPayload): string {
+  return JSON.stringify({
+    accepted: data.budget.accepted,
+    base_monthly_usd: data.budget.base_monthly_usd,
+    timezone: data.budget.timezone,
+  });
+}
+
 export function AiSettingsPage() {
   const location = useLocation();
   const address = location.pathname + location.search;
@@ -130,6 +147,20 @@ export function AiSettingsPage() {
 
   // Consent checkbox state (explicit opt-in required per provider each time turning on)
   const [consentCheckedForProvider, setConsentCheckedForProvider] = useState<string | null>(null);
+
+  // Budget form state (tracks unsaved edits so clean controls refresh on background refetches)
+  const [budgetFormDirty, setBudgetFormDirty] = useState(false);
+  const budgetEditSeqRef = useRef(0);
+  const lastSyncedBudgetRef = useRef<string | null>(null);
+  const [monthlyUsdInput, setMonthlyUsdInput] = useState('10');
+  const [budgetTimezoneInput, setBudgetTimezoneInput] = useState('UTC');
+  const [budgetEditOpen, setBudgetEditOpen] = useState(false);
+
+  // Tool-step cap form state
+  const [stepCapDirty, setStepCapDirty] = useState(false);
+  const stepCapEditSeqRef = useRef(0);
+  const lastSyncedStepCapRef = useRef<number | null>(null);
+  const [stepCapInput, setStepCapInput] = useState('8');
 
   // Model form state (tracks unsaved edits so clean controls refresh on background refetches)
   const [modelFormDirty, setModelFormDirty] = useState(false);
@@ -155,6 +186,7 @@ export function AiSettingsPage() {
   const mountedRef = useRef(false);
 
   const [statusMessage, setStatusMessage] = useState('');
+  const [thresholdMessage, setThresholdMessage] = useState('');
   const [errorMessage, setErrorMessage] = useState('');
   const statusTimerRef = useRef<number | null>(null);
   const alertTimerRef = useRef<number | null>(null);
@@ -206,8 +238,23 @@ export function AiSettingsPage() {
     setModelFormDirty(false);
   }, []);
 
+  const syncBudgetFormFromData = useCallback((data: AiSettingsDataPayload) => {
+    setMonthlyUsdInput(data.budget.base_monthly_usd || data.budget.suggested_monthly_usd || '10');
+    setBudgetTimezoneInput(data.budget.timezone || 'UTC');
+    lastSyncedBudgetRef.current = budgetConfigSignature(data);
+    setBudgetFormDirty(false);
+  }, []);
+
+  const syncStepCapFromData = useCallback((data: AiSettingsDataPayload) => {
+    setStepCapInput(String(data.budget.tool_step_cap));
+    lastSyncedStepCapRef.current = data.budget.tool_step_cap;
+    setStepCapDirty(false);
+  }, []);
+
   const serverModelSignature = pageData ? modelConfigSignature(pageData) : null;
   const activeServerProvider = pageData ? pageData.assistant.provider || 'openai' : null;
+  const serverBudgetSignature = pageData ? budgetConfigSignature(pageData) : null;
+  const serverStepCap = pageData ? pageData.budget.tool_step_cap : null;
 
   useEffect(() => {
     if (!pageData || serverModelSignature === null || activeServerProvider === null) return;
@@ -229,6 +276,20 @@ export function AiSettingsPage() {
   }, [activeServerProvider]);
 
   useEffect(() => {
+    if (!pageData || serverBudgetSignature === null) return;
+    if (budgetFormDirty) return;
+    if (lastSyncedBudgetRef.current === serverBudgetSignature) return;
+    syncBudgetFormFromData(pageData);
+  }, [pageData, budgetFormDirty, serverBudgetSignature, syncBudgetFormFromData]);
+
+  useEffect(() => {
+    if (!pageData || serverStepCap === null) return;
+    if (stepCapDirty) return;
+    if (lastSyncedStepCapRef.current === serverStepCap) return;
+    syncStepCapFromData(pageData);
+  }, [pageData, stepCapDirty, serverStepCap, syncStepCapFromData]);
+
+  useEffect(() => {
     if (!pendingFocus) return;
     const target = pendingFocus;
     setPendingFocus(null);
@@ -243,27 +304,50 @@ export function AiSettingsPage() {
     else if (target === 'model_save_button') modelSaveButtonRef.current?.focus();
   }, [pendingFocus, pageData]);
 
-  function announceStatus(message: string) {
+  const announceStatus = useCallback((message: string) => {
     if (statusTimerRef.current !== null) window.clearTimeout(statusTimerRef.current);
     setStatusMessage('');
+    setThresholdMessage('');
     if (!message) return;
     if (alertTimerRef.current !== null) window.clearTimeout(alertTimerRef.current);
     setErrorMessage('');
     statusTimerRef.current = window.setTimeout(() => {
       if (mountedRef.current) setStatusMessage(message);
     }, 20);
-  }
+  }, []);
 
-  function announceError(message: string) {
+  const announceThreshold = useCallback((message: string) => {
+    if (!message || !mountedRef.current) return;
+    setThresholdMessage(message);
+  }, []);
+
+  const announceError = useCallback((message: string) => {
     if (alertTimerRef.current !== null) window.clearTimeout(alertTimerRef.current);
     setErrorMessage('');
     if (!message) return;
     if (statusTimerRef.current !== null) window.clearTimeout(statusTimerRef.current);
     setStatusMessage('');
+    setThresholdMessage('');
     alertTimerRef.current = window.setTimeout(() => {
       if (mountedRef.current) setErrorMessage(message);
     }, 20);
-  }
+  }, []);
+
+  const handleMeterUpdated = useCallback(
+    (nextMeter: AssistantBudgetMeterData) => {
+      queryClient.setQueryData(pageKey(address), (current: unknown) => {
+        if (!isAiSettingsPage(current)) return current;
+        return {
+          ...current,
+          data: {
+            ...current.data,
+            budget: nextMeter,
+          },
+        };
+      });
+    },
+    [address, queryClient],
+  );
 
   async function submitAction(
     actionKind: Exclude<BusyAction, null>,
@@ -332,6 +416,7 @@ export function AiSettingsPage() {
     active_model: activeModel,
     credential,
     catalog,
+    budget,
     test_result: testResult,
   } = pageData;
   const providerId = assistant.provider || 'openai';
@@ -341,6 +426,11 @@ export function AiSettingsPage() {
   const providerIds = orderedProviderIds(catalog.providers);
   const everydayModel: AiCatalogModel | undefined = providerInfo?.levels?.everyday;
   const carefulModel: AiCatalogModel | undefined = providerInfo?.levels?.careful;
+  const carefulCostNote =
+    providerInfo?.careful_cost_note ||
+    (providerInfo?.careful_relative_cost_multiple
+      ? `about ${providerInfo.careful_relative_cost_multiple}× the cost per message`
+      : null);
   const dataTermsUrl = safeHttpsUrl(providerInfo?.data_use_terms_url);
   const pricingUrl = safeHttpsUrl(providerInfo?.pricing_url);
   const defaultHoldUsd = catalog.custom_model_default_hold_usd || '0.50';
@@ -374,6 +464,16 @@ export function AiSettingsPage() {
         },
       },
     );
+  }
+
+  function markBudgetFormDirty() {
+    budgetEditSeqRef.current += 1;
+    setBudgetFormDirty(true);
+  }
+
+  function markStepCapDirty() {
+    stepCapEditSeqRef.current += 1;
+    setStepCapDirty(true);
   }
 
   function handleSaveKey(event: FormEvent<HTMLFormElement>) {
@@ -434,6 +534,53 @@ export function AiSettingsPage() {
       },
       focusAfter: 'consent_button',
     });
+  }
+
+  function handleSaveBudget(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const submittedBudgetSeq = budgetEditSeqRef.current;
+    void submitAction(
+      'budget',
+      '/settings/ai/budget',
+      {
+        monthly_usd: monthlyUsdInput,
+        timezone: budgetTimezoneInput,
+        approval_evidence: budget.accepted
+          ? 'Explicitly updated AI assistant monthly budget in Reading Room settings'
+          : 'Explicitly accepted AI assistant monthly budget in Reading Room settings',
+      },
+      {
+        onSuccess: (nextData) => {
+          if (budgetEditSeqRef.current === submittedBudgetSeq) {
+            syncBudgetFormFromData(nextData);
+            setBudgetEditOpen(false);
+          } else {
+            lastSyncedBudgetRef.current = budgetConfigSignature(nextData);
+          }
+        },
+      },
+    );
+  }
+
+  function handleSaveStepCap(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const submittedStepCapSeq = stepCapEditSeqRef.current;
+    void submitAction(
+      'step_cap',
+      '/settings/ai/step-cap',
+      {
+        tool_step_cap: stepCapInput,
+      },
+      {
+        onSuccess: (nextData) => {
+          if (stepCapEditSeqRef.current === submittedStepCapSeq) {
+            syncStepCapFromData(nextData);
+          } else {
+            lastSyncedStepCapRef.current = nextData.budget.tool_step_cap;
+          }
+        },
+      },
+    );
   }
 
   function handleSaveModel(event: FormEvent<HTMLFormElement>) {
@@ -505,7 +652,9 @@ export function AiSettingsPage() {
 
   const activeModelSummary = activeModel.is_custom
     ? `Custom model — ${activeModel.model_id}`
-    : `${activeModel.level_label} — ${activeModel.display_name} (${activeModel.model_id})`;
+    : `${activeModel.level_label} — ${activeModel.display_name} (${activeModel.model_id})${
+        activeModel.level === 'careful' && carefulCostNote ? ` · ${carefulCostNote}` : ''
+      }`;
 
   return (
     <div className="ai-settings-page">
@@ -513,18 +662,19 @@ export function AiSettingsPage() {
         <p className="eyebrow">Optional in-app assistant</p>
         <h1>AI assistant settings.</h1>
         <p className="lede">
-          Connect your own OpenAI, Claude, or Gemini API key to prepare the optional in-app
-          assistant. Reading, exact search, and manual citation work stay available without any API
-          key.
+          Connect your own OpenAI, Claude, or Gemini API key, accept a separate monthly assistant
+          budget, and choose Everyday or Careful model levels. Reading, exact search, and manual
+          citation work stay available without any API key or spending limit.
         </p>
         <p className="hint">
-          In-app chat arrives in a later update. Completing setup here verifies your key and records
-          your preferences without spending money.
+          In-app chat arrives in a later update. Completing setup here verifies your key, records
+          your separate monthly budget, and sets your tool-step limit without spending money.
         </p>
       </section>
 
       <div className="live-region" role="status" aria-live="polite" aria-atomic="true">
         {statusMessage && <div className="notice">{statusMessage}</div>}
+        {thresholdMessage && <div className="notice">{thresholdMessage}</div>}
       </div>
       <div className="live-region" role="alert" aria-atomic="true">
         {errorMessage && <div className="notice review-error">{errorMessage}</div>}
@@ -538,6 +688,10 @@ export function AiSettingsPage() {
             <dd>{assistant.state_label || (assistant.enabled ? 'Enabled' : 'Off')}</dd>
           </div>
           <div>
+            <dt>Assistant monthly budget</dt>
+            <dd>{budget.summary_text}</dd>
+          </div>
+          <div>
             <dt>Provider</dt>
             <dd>{providerInfo?.display_name || 'OpenAI'}</dd>
           </div>
@@ -549,7 +703,135 @@ export function AiSettingsPage() {
             <dt>Selected model</dt>
             <dd>{activeModelSummary}</dd>
           </div>
+          <div>
+            <dt>Tool-step cap</dt>
+            <dd>
+              {budget.tool_step_cap} {budget.tool_step_cap === 1 ? 'step' : 'steps'} per question
+            </dd>
+          </div>
         </dl>
+      </section>
+
+      <section className="status-panel ai-settings-section" aria-labelledby="ai-budget-heading">
+        <h2 id="ai-budget-heading">Assistant monthly budget and meter</h2>
+        <p>
+          Assistant requests use a <strong>separate monthly budget</strong>, distinct from your
+          semantic search and metadata review budget. Each request conservatively reserves its
+          estimated cost before sending, settles to actual provider usage afterward, and keeps
+          uncertain timeout holds so nothing is replayed silently.
+        </p>
+
+        <AssistantBudgetMeter
+          meter={budget}
+          busy={isBusy}
+          onMeterUpdated={handleMeterUpdated}
+          onActionStatus={announceStatus}
+          onActionError={announceError}
+          onThresholdAnnouncement={announceThreshold}
+        />
+
+        {!budget.accepted ? (
+          <form className="ai-settings-form" onSubmit={handleSaveBudget} noValidate>
+            <p className="hint">
+              Setup suggests <strong>${budget.suggested_monthly_usd} per month</strong>. Accept this
+              suggestion or enter another amount below. Nothing spends or raises automatically.
+            </p>
+            <div className="ai-price-grid">
+              <div className="ai-field">
+                <label htmlFor="ai-budget-monthly-usd">Assistant monthly limit (USD)</label>
+                <input
+                  id="ai-budget-monthly-usd"
+                  name="monthly_usd"
+                  type="text"
+                  inputMode="decimal"
+                  value={monthlyUsdInput}
+                  onChange={(event) => {
+                    setMonthlyUsdInput(event.target.value);
+                    markBudgetFormDirty();
+                  }}
+                />
+              </div>
+              <div className="ai-field">
+                <label htmlFor="ai-budget-timezone">Accounting timezone (IANA)</label>
+                <input
+                  id="ai-budget-timezone"
+                  name="timezone"
+                  type="text"
+                  value={budgetTimezoneInput}
+                  onChange={(event) => {
+                    setBudgetTimezoneInput(event.target.value);
+                    markBudgetFormDirty();
+                  }}
+                  placeholder="America/Chicago"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
+                />
+              </div>
+            </div>
+            <p className="hint">
+              Monthly totals reset on the first day of the calendar month in your saved accounting
+              timezone. This is a per-library limit, not a provider-enforced billing cap.
+            </p>
+            <div className="ai-button-row">
+              <button type="submit" aria-disabled={isBusy || undefined}>
+                {busyAction === 'budget' ? 'Accepting budget…' : 'Accept assistant monthly budget'}
+              </button>
+            </div>
+          </form>
+        ) : (
+          <details
+            className="ai-advanced-disclosure ai-budget-edit"
+            open={budgetEditOpen}
+            onToggle={(event) => setBudgetEditOpen(event.currentTarget.open)}
+          >
+            <summary>Change ongoing monthly budget or accounting timezone</summary>
+            <form className="ai-settings-form" onSubmit={handleSaveBudget} noValidate>
+              <p className="hint">
+                Editing this amount changes your base monthly limit for this and future months. Use{' '}
+                <strong>Raise this month’s limit</strong> above for a one-month increase.
+              </p>
+              <div className="ai-price-grid">
+                <div className="ai-field">
+                  <label htmlFor="ai-budget-monthly-usd">Ongoing monthly limit (USD)</label>
+                  <input
+                    id="ai-budget-monthly-usd"
+                    name="monthly_usd"
+                    type="text"
+                    inputMode="decimal"
+                    value={monthlyUsdInput}
+                    onChange={(event) => {
+                      setMonthlyUsdInput(event.target.value);
+                      setBudgetFormDirty(true);
+                    }}
+                  />
+                </div>
+                <div className="ai-field">
+                  <label htmlFor="ai-budget-timezone">Accounting timezone (IANA)</label>
+                  <input
+                    id="ai-budget-timezone"
+                    name="timezone"
+                    type="text"
+                    value={budgetTimezoneInput}
+                    onChange={(event) => {
+                      setBudgetTimezoneInput(event.target.value);
+                      setBudgetFormDirty(true);
+                    }}
+                    placeholder="America/Chicago"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                  />
+                </div>
+              </div>
+              <div className="ai-button-row">
+                <button type="submit" className="secondary" aria-disabled={isBusy || undefined}>
+                  {busyAction === 'budget' ? 'Saving budget…' : 'Save monthly budget'}
+                </button>
+              </div>
+            </form>
+          </details>
+        )}
       </section>
 
       <section className="status-panel ai-settings-section" aria-labelledby="ai-key-heading">
@@ -595,9 +877,11 @@ export function AiSettingsPage() {
         )}
         <div className="notice ai-warning-box">
           <p>
-            <strong>Billing and data-use notice:</strong>{' '}
+            <strong>API billing vs. consumer chat subscriptions:</strong>{' '}
             {providerInfo?.billing_note ||
-              'API billing is pay-as-you-go and separate from a consumer chat subscription.'}
+              'API billing is pay-as-you-go and separate from a consumer chat subscription.'}{' '}
+            A consumer ChatGPT Plus, Claude Pro, or Gemini subscription does not pay for API key
+            requests; API usage is billed per token on your provider developer account.
           </p>
           <p>
             {providerInfo?.free_tier_training_warning ||
@@ -754,6 +1038,12 @@ export function AiSettingsPage() {
                 No API key is currently active. Add a key above before using the assistant.
               </p>
             )}
+            {!budget.accepted && (
+              <p className="hint">
+                Accept the separate assistant monthly budget above before sending assistant
+                requests.
+              </p>
+            )}
             <div className="ai-button-row">
               <button
                 ref={consentButtonRef}
@@ -875,6 +1165,7 @@ export function AiSettingsPage() {
                     name="default_level"
                     value="careful"
                     checked={!useCustomModel && selectedLevel === 'careful'}
+                    aria-describedby={carefulCostNote ? 'ai-careful-cost-note' : undefined}
                     onChange={() => {
                       setSelectedLevel('careful');
                       setUseCustomModel(false);
@@ -887,19 +1178,26 @@ export function AiSettingsPage() {
                       <code>{carefulModel.model_id}</code>
                     </span>
                     <span className="ai-level-desc">{carefulModel.description}</span>
-                    <span className="hint">
+                    <span id="ai-careful-cost-note" className="hint">
                       ${carefulModel.input_usd_per_million} / 1M input · $
                       {carefulModel.output_usd_per_million} / 1M output
-                      {providerInfo?.careful_relative_cost_multiple
-                        ? ` · About ${providerInfo.careful_relative_cost_multiple}× the cost per message compared to Everyday`
-                        : ''}{' '}
-                      · Tool support confirmed · Checked {carefulModel.price_check_date}
+                      {carefulCostNote ? ` · ${carefulCostNote} compared to Everyday` : ''} · Tool
+                      support confirmed · Checked {carefulModel.price_check_date}
                     </span>
                   </span>
                 </label>
               )}
             </div>
           </fieldset>
+
+          {!useCustomModel && selectedLevel === 'careful' && carefulModel && carefulCostNote && (
+            <div className="notice ai-careful-cost-callout">
+              <strong>Relative cost of Careful:</strong> {carefulModel.display_name} costs{' '}
+              <strong>{carefulCostNote}</strong> compared to{' '}
+              {everydayModel?.display_name || 'Everyday'}, derived from curated prices checked{' '}
+              {carefulModel.price_check_date}.
+            </div>
+          )}
 
           <details
             className="ai-advanced-disclosure"
@@ -1048,6 +1346,40 @@ export function AiSettingsPage() {
           <div className="ai-button-row">
             <button ref={modelSaveButtonRef} type="submit" aria-disabled={isBusy || undefined}>
               {busyAction === 'model' ? 'Saving model choice…' : 'Save model choice'}
+            </button>
+          </div>
+        </form>
+      </section>
+
+      <section className="status-panel ai-settings-section" aria-labelledby="ai-step-cap-heading">
+        <h2 id="ai-step-cap-heading">Tool-step limit per question</h2>
+        <p>
+          Controls how many library tool steps the assistant may take while answering one question
+          before pausing and asking whether you want to continue.
+        </p>
+        <form className="ai-settings-form" onSubmit={handleSaveStepCap} noValidate>
+          <div className="ai-field ai-step-cap-field">
+            <label htmlFor="ai-tool-step-cap">Maximum tool steps per question (1–20)</label>
+            <input
+              id="ai-tool-step-cap"
+              name="tool_step_cap"
+              type="text"
+              inputMode="numeric"
+              value={stepCapInput}
+              onChange={(event) => {
+                setStepCapInput(event.target.value);
+                markStepCapDirty();
+              }}
+              aria-describedby="ai-tool-step-cap-help"
+            />
+            <p id="ai-tool-step-cap-help" className="hint">
+              Default is 8 steps. Keeping a moderate limit prevents runaway tool loops and surprises
+              in your monthly budget.
+            </p>
+          </div>
+          <div className="ai-button-row">
+            <button type="submit" className="secondary" aria-disabled={isBusy || undefined}>
+              {busyAction === 'step_cap' ? 'Saving step limit…' : 'Save tool-step limit'}
             </button>
           </div>
         </form>

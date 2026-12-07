@@ -783,6 +783,172 @@ export function parseScripturePassageResponse(value: unknown, status = 500): Scr
   };
 }
 
+export type AssistantBudgetMeterData = components['schemas']['AssistantBudgetMeter'];
+export type AssistantBudgetRaiseRecordData = components['schemas']['AssistantBudgetRaiseRecord'];
+export type AssistantBudgetRaiseResponseData =
+  components['schemas']['AssistantBudgetRaiseResponse'];
+
+function parseAssistantBudgetRaiseRecord(
+  value: unknown,
+  status: number,
+): AssistantBudgetRaiseRecordData {
+  if (!isObjectRecord(value)) {
+    throw new ApiError('The assistant budget raise record could not be read.', status);
+  }
+  const requestId = optionalString(value.request_id);
+  if (
+    typeof value.raise_id !== 'string' ||
+    typeof value.period !== 'string' ||
+    typeof value.amount_usd !== 'string' ||
+    typeof value.previous_limit_usd !== 'string' ||
+    typeof value.new_limit_usd !== 'string' ||
+    typeof value.reason !== 'string' ||
+    typeof value.created_at !== 'string' ||
+    requestId === undefined
+  ) {
+    throw new ApiError('The assistant budget raise record could not be read.', status);
+  }
+  return {
+    raise_id: value.raise_id,
+    period: value.period,
+    amount_usd: value.amount_usd,
+    previous_limit_usd: value.previous_limit_usd,
+    new_limit_usd: value.new_limit_usd,
+    reason: value.reason,
+    created_at: value.created_at,
+    request_id: requestId,
+  };
+}
+
+export function parseAssistantBudgetMeter(value: unknown, status = 500): AssistantBudgetMeterData {
+  if (!isObjectRecord(value)) {
+    throw new ApiError('The AI assistant budget meter could not be read.', status);
+  }
+  const acceptedAt = optionalString(value.accepted_at);
+  const approvalEvidence = optionalString(value.approval_evidence);
+  const pausedReason = optionalString(value.paused_reason);
+  const announcementText = optionalString(value.announcement_text);
+  const announcementKey = optionalString(value.announcement_key);
+  const carefulCostNote = optionalString(value.careful_cost_note);
+  const thresholdLevel = value.threshold_level;
+  if (
+    typeof value.accepted !== 'boolean' ||
+    acceptedAt === undefined ||
+    approvalEvidence === undefined ||
+    typeof value.suggested_monthly_usd !== 'string' ||
+    typeof value.base_monthly_usd !== 'string' ||
+    typeof value.raised_this_month_usd !== 'string' ||
+    typeof value.effective_limit_usd !== 'string' ||
+    typeof value.spent_or_reserved_usd !== 'string' ||
+    typeof value.remaining_usd !== 'string' ||
+    typeof value.spent_display !== 'string' ||
+    typeof value.limit_display !== 'string' ||
+    typeof value.remaining_display !== 'string' ||
+    !isFiniteNumber(value.percent_used) ||
+    (thresholdLevel !== 'normal' &&
+      thresholdLevel !== 'warning_80' &&
+      thresholdLevel !== 'limit_100') ||
+    typeof value.at_limit !== 'boolean' ||
+    typeof value.can_spend !== 'boolean' ||
+    pausedReason === undefined ||
+    typeof value.summary_text !== 'string' ||
+    announcementText === undefined ||
+    announcementKey === undefined ||
+    typeof value.period !== 'string' ||
+    typeof value.timezone !== 'string' ||
+    typeof value.timezone_inherited !== 'boolean' ||
+    typeof value.resets_at !== 'string' ||
+    !isFiniteNumber(value.requests) ||
+    !isFiniteNumber(value.actual_tokens) ||
+    !isFiniteNumber(value.uncertain_reservations) ||
+    !isFiniteNumber(value.estimated_holds) ||
+    !Array.isArray(value.raises) ||
+    typeof value.suggested_raise_usd !== 'string' ||
+    typeof value.can_raise !== 'boolean' ||
+    !isFiniteNumber(value.tool_step_cap) ||
+    carefulCostNote === undefined
+  ) {
+    throw new ApiError('The AI assistant budget meter could not be read.', status);
+  }
+  return {
+    accepted: value.accepted,
+    accepted_at: acceptedAt,
+    approval_evidence: approvalEvidence,
+    suggested_monthly_usd: value.suggested_monthly_usd,
+    base_monthly_usd: value.base_monthly_usd,
+    raised_this_month_usd: value.raised_this_month_usd,
+    effective_limit_usd: value.effective_limit_usd,
+    spent_or_reserved_usd: value.spent_or_reserved_usd,
+    remaining_usd: value.remaining_usd,
+    spent_display: value.spent_display,
+    limit_display: value.limit_display,
+    remaining_display: value.remaining_display,
+    percent_used: value.percent_used,
+    threshold_level: thresholdLevel,
+    at_limit: value.at_limit,
+    can_spend: value.can_spend,
+    paused_reason: pausedReason,
+    summary_text: value.summary_text,
+    announcement_text: announcementText,
+    announcement_key: announcementKey,
+    period: value.period,
+    timezone: value.timezone,
+    timezone_inherited: value.timezone_inherited,
+    resets_at: value.resets_at,
+    requests: value.requests,
+    actual_tokens: value.actual_tokens,
+    uncertain_reservations: value.uncertain_reservations,
+    estimated_holds: value.estimated_holds,
+    raises: value.raises.map((item) => parseAssistantBudgetRaiseRecord(item, status)),
+    suggested_raise_usd: value.suggested_raise_usd,
+    can_raise: value.can_raise,
+    tool_step_cap: value.tool_step_cap,
+    careful_cost_note: carefulCostNote,
+  };
+}
+
+export function parseAssistantBudgetRaiseResponse(
+  value: unknown,
+  status = 500,
+): AssistantBudgetRaiseResponseData {
+  if (!isObjectRecord(value)) {
+    throw new ApiError('The AI assistant budget raise response could not be read.', status);
+  }
+  if (typeof value.ok !== 'boolean' || typeof value.message !== 'string') {
+    throw new ApiError('The AI assistant budget raise response could not be read.', status);
+  }
+  return {
+    ok: value.ok,
+    message: value.message,
+    raise_record: parseAssistantBudgetRaiseRecord(value.raise_record, status),
+    meter: parseAssistantBudgetMeter(value.meter, status),
+  };
+}
+
+export async function apiGetAssistantMeter(
+  signal?: AbortSignal,
+): Promise<AssistantBudgetMeterData> {
+  const response = await fetch('/api/assistant/meter', {
+    signal,
+    credentials: 'same-origin',
+    headers: { Accept: 'application/json' },
+  });
+  if (!response.ok) return failure(response);
+  const payload: unknown = await response.json().catch(() => null);
+  if (signal?.aborted) throw new DOMException('The request was aborted.', 'AbortError');
+  return parseAssistantBudgetMeter(payload, 500);
+}
+
+export async function apiRaiseAssistantBudget(
+  fields: Fields = {},
+  signal?: AbortSignal,
+): Promise<AssistantBudgetRaiseResponseData> {
+  const response = await actionResponse('/api/assistant/budget/raise', fields, signal);
+  const payload: unknown = await response.json().catch(() => null);
+  if (signal?.aborted) throw new DOMException('The request was aborted.', 'AbortError');
+  return parseAssistantBudgetRaiseResponse(payload, 500);
+}
+
 export async function apiScripturePassage(
   params: ScripturePassageQueryParams,
   signal?: AbortSignal,

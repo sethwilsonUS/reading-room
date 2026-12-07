@@ -259,3 +259,158 @@ test('AI assistant settings: Keychain save/delete, separate consent, model level
 
   expect(cspOrConsoleErrors).toEqual([]);
 });
+
+test('AI assistant monthly budget, plain-language meter, 80%/100% live-region announcements, one-click raise, Careful cost note, and tool-step cap', async ({
+  page,
+  request,
+  baseURL,
+}) => {
+  const LOCAL_ORIGIN_HEADERS = { Origin: new URL(baseURL ?? 'http://127.0.0.1:18767').origin };
+  const cspOrConsoleErrors: string[] = [];
+  page.on('console', (message) => {
+    if (/Content Security|Refused to|Uncaught/.test(message.text())) {
+      cspOrConsoleErrors.push(message.text());
+    }
+  });
+  page.on('pageerror', (err) => cspOrConsoleErrors.push(err.message));
+
+  expect(
+    (
+      await request.post('/__testing/assistant', {
+        headers: LOCAL_ORIGIN_HEADERS,
+        data: { mode: 'ok', reset: true },
+      })
+    ).ok(),
+  ).toBe(true);
+
+  await page.goto('/settings/ai');
+  await expect(
+    page.getByRole('heading', { level: 1, name: /AI assistant settings/i }),
+  ).toBeVisible();
+
+  // 1. Fresh state suggests $10/month and explains API billing vs consumer subscriptions
+  await expect(
+    page.getByText(/consumer ChatGPT Plus, Claude Pro, or Gemini subscription does not pay/i),
+  ).toBeVisible();
+  await expect(page.getByLabel('Assistant monthly limit (USD)')).toHaveValue('10');
+  await page.getByRole('button', { name: 'Accept assistant monthly budget' }).click();
+  await expect(page.getByRole('status')).toContainText(/Saved AI assistant monthly budget: \$10/i);
+  await expect(page.locator('.ai-meter-summary')).toHaveText(
+    'AI assistant this month: $0.00 of $10',
+  );
+
+  // 2. Spend $1.24 -> on-demand meter shows exact plain-language summary without threshold spam
+  expect(
+    (
+      await request.post('/__testing/assistant', {
+        headers: LOCAL_ORIGIN_HEADERS,
+        data: { record_spend_usd: '1.24' },
+      })
+    ).ok(),
+  ).toBe(true);
+  await page.getByRole('button', { name: 'Check current meter' }).click();
+  await expect(page.locator('.ai-meter-summary')).toHaveText(
+    'AI assistant this month: $1.24 of $10',
+  );
+  await expect(page.getByRole('status')).not.toContainText(/reached 80%/i);
+
+  // 3. Cross 80% ($8.20 of $10) -> announces 80% ONCE in permanently mounted role="status"
+  expect(
+    (
+      await request.post('/__testing/assistant', {
+        headers: LOCAL_ORIGIN_HEADERS,
+        data: { record_spend_usd: '6.96' },
+      })
+    ).ok(),
+  ).toBe(true);
+  await page.getByRole('button', { name: 'Check current meter' }).click();
+  await expect(page.locator('.ai-meter-summary')).toHaveText(
+    'AI assistant this month: $8.20 of $10',
+  );
+  await expect(page.getByRole('status')).toContainText(/reached 80%: \$8\.20 of \$10/i);
+
+  // Another spend still in 80% band ($8.70) MUST NOT repeat the 80% announcement
+  expect(
+    (
+      await request.post('/__testing/assistant', {
+        headers: LOCAL_ORIGIN_HEADERS,
+        data: { record_spend_usd: '0.50' },
+      })
+    ).ok(),
+  ).toBe(true);
+  await page.getByRole('button', { name: 'Check current meter' }).click();
+  await expect(page.locator('.ai-meter-summary')).toHaveText(
+    'AI assistant this month: $8.70 of $10',
+  );
+  await expect(page.getByRole('status')).not.toContainText(/\$8\.70 of \$10/i);
+
+  // 4. Hit 100% ($10.00 of $10) -> pauses assistant and announces 100% ONCE
+  expect(
+    (
+      await request.post('/__testing/assistant', {
+        headers: LOCAL_ORIGIN_HEADERS,
+        data: { record_spend_usd: '1.30' },
+      })
+    ).ok(),
+  ).toBe(true);
+  await page.getByRole('button', { name: 'Check current meter' }).click();
+  await expect(page.locator('.ai-meter-summary')).toHaveText(
+    'AI assistant this month: $10.00 of $10',
+  );
+  await expect(page.getByText(/Assistant paused at limit:/i)).toBeVisible();
+  await expect(page.getByRole('status')).toContainText(/limit reached: \$10\.00 of \$10/i);
+
+  // 5. One-click "Raise this month's limit" records timestamp + amount and unpauses
+  await page.getByRole('button', { name: /Raise this month's limit by \$5 \(to \$15\)/i }).click();
+  await expect(page.getByRole('status')).toContainText(/Raised this month's AI assistant limit/i);
+  await expect(page.locator('.ai-meter-summary')).toHaveText(
+    'AI assistant this month: $10.00 of $15',
+  );
+  await expect(page.locator('.ai-raise-list')).toContainText('+$5 ($10 → $15)');
+
+  // 6. Switching to Careful displays derived relative cost callout
+  await page.getByRole('radio', { name: /^Careful/i }).check();
+  await expect(page.locator('.ai-careful-cost-callout')).toContainText(
+    /about 4× the cost per message/i,
+  );
+
+  // 7. Configure tool-step cap from 8 to 12
+  const capField = page.getByLabel('Maximum tool steps per question (1–20)');
+  await expect(capField).toHaveValue('8');
+  await capField.fill('12');
+  await page.getByRole('button', { name: 'Save tool-step limit' }).click();
+  await expect(page.getByRole('status')).toContainText(/Saved tool-step cap: 12 steps/i);
+
+  // 8. Axe WCAG 2.1 AA across Paper, Dark, and High-contrast themes + Zoom reflow 320/426px
+  for (const theme of ['paper', 'dark', 'high-contrast']) {
+    await page.getByLabel('Appearance').selectOption(theme);
+    const axe = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa', 'wcag21aa'])
+      .analyze();
+    expect(
+      axe.violations.map((v) => `${v.id}: ${v.description}`),
+      `${theme} budget meter`,
+    ).toEqual([]);
+  }
+  await page.getByLabel('Appearance').selectOption('system');
+
+  for (const width of [426, 320]) {
+    await page.setViewportSize({ width, height: 800 });
+    const overflow = await page.evaluate(
+      () => document.documentElement.scrollWidth > document.documentElement.clientWidth,
+    );
+    expect(overflow, `horizontal overflow at ${width}px`).toBe(false);
+  }
+  await page.setViewportSize({ width: 1280, height: 900 });
+
+  // Reset fixture state cleanly
+  expect(
+    (
+      await request.post('/__testing/assistant', {
+        headers: LOCAL_ORIGIN_HEADERS,
+        data: { mode: 'ok', reset: true },
+      })
+    ).ok(),
+  ).toBe(true);
+  expect(cspOrConsoleErrors).toEqual([]);
+});

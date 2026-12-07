@@ -215,6 +215,8 @@ def create_app(library: Library | None = None, *, enable_intake_worker: bool | N
         return secure_response(error_response(request, 507, str(exc), "Not enough free disk space"))
 
     from .agent_checkpoint import PolicyRefusalError
+    from .assistant.budget import AssistantBudgetExceededError
+    from .assistant.provider import AssistantBudgetRequiredError
     from .work_record import WorkRecordIntegrityError
 
     @app.exception_handler(PolicyRefusalError)
@@ -222,6 +224,18 @@ def create_app(library: Library | None = None, *, enable_intake_worker: bool | N
         if request.url.path.startswith("/api/"):
             return secure_response(JSONResponse(exc.to_error_payload(), status_code=403))
         return secure_response(error_response(request, 403, str(exc), "Project AI policy refused"))
+
+    @app.exception_handler(AssistantBudgetExceededError)
+    async def assistant_budget_exceeded_error(request: Request, exc: AssistantBudgetExceededError) -> Any:
+        if request.url.path.startswith("/api/"):
+            return secure_response(JSONResponse(exc.to_error_payload(), status_code=409))
+        return secure_response(error_response(request, 409, str(exc), "AI assistant monthly limit reached"))
+
+    @app.exception_handler(AssistantBudgetRequiredError)
+    async def assistant_budget_required_error(request: Request, exc: AssistantBudgetRequiredError) -> Any:
+        if request.url.path.startswith("/api/"):
+            return secure_response(JSONResponse({"error": str(exc), "code": exc.code}, status_code=409))
+        return secure_response(error_response(request, 409, str(exc), "AI assistant budget required"))
 
     @app.exception_handler(WorkRecordIntegrityError)
     async def work_record_integrity_error(request: Request, exc: WorkRecordIntegrityError) -> Any:

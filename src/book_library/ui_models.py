@@ -681,6 +681,7 @@ class AiCatalogProvider(Record):
     env_file_var: str | None = None
     config_env_file_key: str | None = None
     careful_relative_cost_multiple: str | None = None
+    careful_cost_note: str | None = None
     levels: dict[str, AiCatalogModel] = Field(default_factory=dict)
 
 
@@ -771,11 +772,66 @@ class AiConnectionTestResult(Record):
     checked_at: str
 
 
+class AssistantBudgetRaiseRecord(Record):
+    raise_id: str
+    period: str
+    amount_usd: str
+    previous_limit_usd: str
+    new_limit_usd: str
+    reason: str
+    created_at: str
+    request_id: str | None = None
+
+
+class AssistantBudgetMeter(Record):
+    accepted: bool = False
+    accepted_at: str | None = None
+    approval_evidence: str | None = None
+    suggested_monthly_usd: str = "10"
+    base_monthly_usd: str = "10"
+    raised_this_month_usd: str = "0"
+    effective_limit_usd: str = "10"
+    spent_or_reserved_usd: str = "0"
+    remaining_usd: str = "10"
+    spent_display: str = "$0.00"
+    limit_display: str = "$10"
+    remaining_display: str = "$10.00"
+    percent_used: float = 0.0
+    threshold_level: Literal["normal", "warning_80", "limit_100"] = "normal"
+    at_limit: bool = False
+    can_spend: bool = False
+    paused_reason: str | None = None
+    summary_text: str = ""
+    announcement_text: str | None = None
+    announcement_key: str | None = None
+    period: str = ""
+    timezone: str = "UTC"
+    timezone_inherited: bool = True
+    resets_at: str = ""
+    requests: int = 0
+    actual_tokens: int = 0
+    uncertain_reservations: int = 0
+    estimated_holds: int = 0
+    raises: list[AssistantBudgetRaiseRecord] = Field(default_factory=list)
+    suggested_raise_usd: str = "5"
+    can_raise: bool = False
+    tool_step_cap: int = 8
+    careful_cost_note: str | None = None
+
+
+class AssistantBudgetRaiseResponse(Record):
+    ok: bool = True
+    message: str
+    raise_record: AssistantBudgetRaiseRecord
+    meter: AssistantBudgetMeter
+
+
 class AiSettingsData(Record):
     assistant: AiAssistantState
     active_model: AiActiveModel
     credential: AiCredentialStatus
     catalog: AiModelCatalog
+    budget: AssistantBudgetMeter
     test_result: AiConnectionTestResult | None = None
     chat_available: bool = False
     message: str = ""

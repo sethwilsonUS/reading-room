@@ -204,6 +204,7 @@ class ProviderInfo:
             'env_file_var': self.env_file_var,
             'config_env_file_key': self.config_env_file_key,
             'careful_relative_cost_multiple': ratio,
+            'careful_cost_note': careful_cost_note_for_provider(self),
             'levels': {level: self.levels[level].to_public_dict() for level in LEVELS},
         }
 
@@ -242,6 +243,15 @@ def careful_relative_cost_multiple_for_provider(provider: ProviderInfo) -> str |
     if rounded == rounded.to_integral_value():
         return str(int(rounded))
     return format(rounded, 'f')
+
+
+def careful_cost_note_for_provider(provider: ProviderInfo | str) -> str | None:
+    """Return the plain-language Careful relative cost note derived from curated prices."""
+    info = get_provider_info(provider) if isinstance(provider, str) else provider
+    ratio = careful_relative_cost_multiple_for_provider(info)
+    if ratio is None:
+        return None
+    return f'about {ratio}× the cost per message'
 
 
 def _parse_catalog(raw: Any) -> ModelCatalog:

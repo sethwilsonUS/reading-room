@@ -67,7 +67,7 @@ If no Keychain entry is present for the selected provider (or on platforms witho
 - **Claude (Anthropic):** `ANTHROPIC_API_KEY` → `LIBRARY_ANTHROPIC_ENV` → `anthropic_env_file`
 - **Gemini (Google):** `GEMINI_API_KEY` → `LIBRARY_GEMINI_ENV` → `gemini_env_file`
 
-The **AI assistant settings** page and `./bin/library assistant status --json` always show which source is active. Saving or configuring a key never enables the assistant on its own; turning the assistant on is a separate recorded consent, and switching providers turns the assistant off until you review the new provider’s terms and turn it back on. API keys are never stored in `.library/config.json` and never accepted as CLI flags.
+The **AI assistant settings** page and `./bin/library assistant status --json` always show which source is active. Saving or configuring a key never enables the assistant on its own; turning the assistant on is a separate recorded consent, switching providers turns the assistant off until you review the new provider’s terms and turn it back on, and assistant spending requires accepting the separate assistant monthly budget (suggested $10/month). API keys use pay-as-you-go developer billing and are separate from consumer chat subscriptions (such as ChatGPT Plus/Pro, Claude Pro/Max, or Google AI Pro/Ultra). API keys are never stored in `.library/config.json` and never accepted as CLI flags.
 
 ## Supported settings
 
@@ -83,6 +83,7 @@ The **AI assistant settings** page and `./bin/library assistant status --json` a
 | `semantic.enabled` and `semantic.engine` | Semantic authorization and selected engine; use `semantic enable` / `disable`. Public setup supports OpenAI. |
 | `metadata_review.enabled` | Remembered automatic-review default for future intake; use `review enable` / `disable`. |
 | `assistant` | Optional in-app AI assistant consent (`enabled`, recorded timestamp/evidence), selected provider (`openai`, `claude`, or `gemini`), default curated level (`everyday` or `careful`), and optional custom model pricing settings. Never stores API keys; change via `/settings/ai` or `library assistant ...`. |
+| `assistant_budget` | Separate monthly AI assistant spending limit (`monthly_usd`, suggested `$10`, explicitly accepted before spending), persisted accounting `timezone`, approval evidence, and per-question `tool_step_cap` (default `8`, allowed range `1`–`20`). Separate from `budget` and recorded in `.library/assistant-costs.jsonl`; change via `/settings/ai` or `library assistant budget` / `raise-limit` / `step-cap`. |
 | `agent_policy.local_only_max_excerpt_chars` | Maximum excerpt characters returned per Agent CLI call for `local_only` sources (default `600`, allowed range `100`–`4000`); author-only change via `agent policy configure --local-only-max-excerpt-chars N`. |
 | `agent_policy.local_only_max_blocks` | Maximum source blocks returned per Agent CLI reading call for `local_only` sources (default `3`, allowed range `1`–`10`); author-only change via `agent policy configure --local-only-max-blocks N`. |
 
@@ -113,6 +114,7 @@ The application is not a remotely hosted or authenticated multi-user service. Bi
 ./bin/library semantic status --json
 ./bin/library review status --json
 ./bin/library assistant status --json
+./bin/library assistant meter --json
 ```
 
 Doctor checks installation/configuration. Library status checks source freshness and indexing/metadata coverage. A configured credential is not proof that the provider account can use a model; errors leave local features available.

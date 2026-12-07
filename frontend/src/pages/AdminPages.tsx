@@ -743,6 +743,9 @@ export function StatusPage() {
     structure = object(status.structure),
     citations = object(status.citations),
     budget = object(status.budget),
+    settingsObj = object(status.settings),
+    assistantSummary = object(settingsObj.assistant),
+    assistantBudgetSummary = object(assistantSummary.budget),
     disk = object(status.disk),
     diskReadable = object(disk.readable),
     diskEstimates = object(disk.estimates);
@@ -1094,9 +1097,15 @@ export function StatusPage() {
       <section aria-labelledby="ai-assistant-link-heading">
         <h2 id="ai-assistant-link-heading">AI assistant setup</h2>
         <p>
-          Configure your own OpenAI API key in macOS Keychain, manage separate opt-in permission,
-          choose Everyday or Careful model levels, and test your connection without spending money.
+          Configure your own OpenAI API key in macOS Keychain, manage separate opt-in permission and
+          monthly budget, choose Everyday or Careful model levels, and test your connection without
+          spending money.
         </p>
+        {Boolean(text(assistantBudgetSummary.summary_text)) && (
+          <p>
+            <strong>{text(assistantBudgetSummary.summary_text)}</strong>
+          </p>
+        )}
         <p>
           <Link className="button secondary" to="/settings/ai">
             Open AI assistant settings

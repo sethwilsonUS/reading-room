@@ -172,8 +172,10 @@ def initialize(lib, timezone=None, *, locked=False):
                                          'timezone': timezone or detected_timezone(), 'accepted_at': None})
             config.setdefault('metadata_review', {'enabled': False})
             config.setdefault('semantic', {'enabled': False})
+            from .assistant.budget import default_assistant_budget_config
             from .assistant.settings import default_assistant_config
             config.setdefault('assistant', default_assistant_config())
+            config.setdefault('assistant_budget', default_assistant_budget_config())
             atomic_json(lib.state / 'config.json', config)
     return settings_status(lib)
 
