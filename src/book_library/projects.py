@@ -460,9 +460,12 @@ def _atomic_private_json(path: Path, data: dict[str, Any]) -> None:
     """Atomically write JSON with explicit 0o600 permissions, file fsync, and parent dir fsync."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix='.' + path.name + '.', dir=path.parent)
+    raw_fd: int | None = fd
     try:
         os.fchmod(fd, 0o600)
-        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+        handle = os.fdopen(fd, 'w', encoding='utf-8')
+        raw_fd = None
+        with handle:
             json.dump(data, handle, ensure_ascii=False, indent=2, allow_nan=False)
             handle.write('\n')
             handle.flush()
@@ -470,6 +473,8 @@ def _atomic_private_json(path: Path, data: dict[str, Any]) -> None:
         os.replace(tmp_name, path)
         fsync_dir(path.parent)
     finally:
+        if raw_fd is not None:
+            os.close(raw_fd)
         if os.path.exists(tmp_name):
             os.unlink(tmp_name)
 
@@ -1934,8 +1939,6 @@ def create_project(
 ) -> dict[str, Any]:
     with _projects_writer(lib):
         store = load_store(lib)
-        if _store_has_legacy_series(store):
-            _migrate_series_store_in_memory(store, stamp=now())
         record, decorated = _build_project_record_locked(
             store,
             title=title,
@@ -1993,8 +1996,6 @@ def update_project(
         if project.get('work_record_pending_delete') or project.get('work_record_pending_event'):
             _flush_pending_governance_locked(lib, store, project, wr_store)
         _flush_pending_activities_locked(lib, wr_store, project_id=cleaned_id)
-        if _store_has_legacy_series(store):
-            _migrate_series_store_in_memory(store, stamp=now())
         decorated = _apply_project_update_locked(
             store,
             project,
@@ -2034,8 +2035,6 @@ def set_project_assistive_technology_disclosure(
         if project.get('work_record_pending_delete') or project.get('work_record_pending_event'):
             _flush_pending_governance_locked(lib, store, project, wr_store)
         _flush_pending_activities_locked(lib, wr_store, project_id=cleaned_id)
-        if _store_has_legacy_series(store):
-            _migrate_series_store_in_memory(store, stamp=now())
         decorated = _apply_project_update_locked(
             store,
             project,

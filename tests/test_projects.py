@@ -1105,3 +1105,81 @@ def test_series_migration_archives_authored_series_and_handles_pending_governanc
     assert len(archive_after['snapshots']) == 2
     assert 'series_childless' in archive_after['snapshots'][0]['series']
     assert 'series_second' in archive_after['snapshots'][1]['series']
+
+
+def test_ordinary_project_writes_archive_legacy_series_before_removing_series_section(tmp_path):
+    """Metadata-only update_project, projects.create_project, and disclosure toggle all archive legacy Series at 0o600 before removing series."""
+    import os
+    import stat
+    from book_library import projects as projects_mod
+    from book_library.projects import LEGACY_SERIES_ARCHIVE_FILENAME
+
+    def _seed_store(subdir: str) -> Library:
+        lib = Library(tmp_path / subdir)
+        lib.state.mkdir(parents=True, exist_ok=True)
+        (lib.state / STORE_FILENAME).write_text(
+            json.dumps({
+                'schema_version': 1,
+                'courses': {},
+                'series': {
+                    'series_main': {
+                        'id': 'series_main',
+                        'title': 'Authored Series',
+                        'description': 'Important authored series description.',
+                        'work_record_enabled': True,
+                        'archived': False,
+                    },
+                    'series_empty': {
+                        'id': 'series_empty',
+                        'title': 'Childless Series',
+                        'description': 'No child projects yet.',
+                        'work_record_enabled': False,
+                        'archived': False,
+                    },
+                },
+                'projects': {
+                    'proj_1': {
+                        'id': 'proj_1',
+                        'title': 'Session One',
+                        'description': 'Initial notes.',
+                        'course_id': None,
+                        'series_id': 'series_main',
+                        'ai_policy': '',
+                        'work_record_enabled': None,
+                        'archived': False,
+                    },
+                },
+            }, indent=2) + '\n',
+            encoding='utf-8',
+        )
+        return lib
+
+    # 1. Metadata-only update_project
+    lib_upd = _seed_store('meta_update')
+    updated = lib_upd.update_project('proj_1', title='Session One Renamed')
+    assert updated['work_record_enabled'] is True
+    assert 'Formerly in series: Authored Series' in updated['description']
+    arch_upd = lib_upd.state / LEGACY_SERIES_ARCHIVE_FILENAME
+    assert arch_upd.is_file()
+    assert stat.S_IMODE(os.stat(arch_upd).st_mode) == 0o600
+    assert json.loads(arch_upd.read_text(encoding='utf-8'))['snapshots'][0]['series']['series_empty']['description'] == 'No child projects yet.'
+    assert 'series' not in json.loads((lib_upd.state / STORE_FILENAME).read_text(encoding='utf-8'))
+
+    # 2. Direct projects.create_project
+    lib_create = _seed_store('direct_create')
+    projects_mod.create_project(lib_create, title='Brand New Project')
+    arch_create = lib_create.state / LEGACY_SERIES_ARCHIVE_FILENAME
+    assert arch_create.is_file()
+    assert stat.S_IMODE(os.stat(arch_create).st_mode) == 0o600
+    assert json.loads(arch_create.read_text(encoding='utf-8'))['snapshots'][0]['series']['series_main']['description'] == 'Important authored series description.'
+    assert 'series' not in json.loads((lib_create.state / STORE_FILENAME).read_text(encoding='utf-8'))
+
+    # 3. set_project_assistive_technology_disclosure
+    lib_at = _seed_store('at_toggle')
+    toggled = projects_mod.set_project_assistive_technology_disclosure(lib_at, 'proj_1', enabled=True)
+    assert toggled['include_assistive_technology_disclosure'] is True
+    arch_at = lib_at.state / LEGACY_SERIES_ARCHIVE_FILENAME
+    assert arch_at.is_file()
+    assert stat.S_IMODE(os.stat(arch_at).st_mode) == 0o600
+    assert json.loads(arch_at.read_text(encoding='utf-8'))['snapshots'][0]['series']['series_empty']['title'] == 'Childless Series'
+    assert 'series' not in json.loads((lib_at.state / STORE_FILENAME).read_text(encoding='utf-8'))
