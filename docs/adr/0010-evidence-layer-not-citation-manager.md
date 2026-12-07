@@ -24,3 +24,9 @@ implemented in this release).
 Chicago drafts remain useful previews, but exported records, not pasted text, are the
 intended route into papers. The Reading Room's distinctive obligation becomes checking
 quotations and locators, which no citation manager performs against source text.
+
+**Amended (December 2026):** Courses and standalone projects record a required citation
+style so that the proofreading pass can check style as reviewable notes
+([ADR 0021](0021-writing-stays-in-authors-editor-studio.md)). Styles are data profiles for
+that check, not formatters: the Chicago drafter remains the only formatter, Zotero formats
+every other style, and this decision stands.

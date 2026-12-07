@@ -15,6 +15,11 @@ External agent hosts (Antigravity, Codex, and Claude Code) are separate tools wi
 
 The application is a local service, not a cloud library account. Review the provider's current [API data controls](https://platform.openai.com/docs/guides/your-data) and the rights that apply to your own materials before enabling external processing.
 
+**Planned in-app assistant (not yet available).** A future release adds an assistant inside the Reading Room that uses your own Claude, Gemini, or OpenAI API key, with its own explicitly accepted monthly budget ([ADR 0017](adr/0017-in-app-ai-assistant-byo-provider-keys.md)). The two AI lanes will then handle **Local only** sources differently ([ADR 0018](adr/0018-local-only-text-never-sent-by-reading-room.md)):
+
+- **In-app assistant:** the Reading Room itself never sends wording from a **Local only** source. The assistant receives only passage pointers (source, heading, and citation locator), messages and drafts are checked for restricted quotations before they leave your computer, and quoted restricted text in drafts is withheld and restored afterward.
+- **Agent CLI with an external agent host:** the bounded excerpts described above are returned to your agent host, which may send them to its provider.
+
 ## Per-source AI processing permission
 
 Every source has an effective **AI processing permission** (`local-only` or `external-allowed`). An ordinary source without a saved choice resolves to `external-allowed` (`recorded: false`, `version: 0`), while recorded choices—together with their origin (for example, `institutional_license`, `publisher_terms`, or `user_choice`) and reason—are stored in durable private state and follow the source across index rebuilds, storage compaction, and migrations.

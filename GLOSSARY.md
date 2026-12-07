@@ -97,6 +97,17 @@ follows the source into every project.
 a course syllabus statement or an approved accommodation. It can narrow, but never
 broaden, what a source's AI processing permission allows.
 
+**Passage pointer**: What an AI assistant receives instead of text from a source
+whose AI processing permission keeps it on this computer: the source, heading, and
+citation locator of a passage, with none of its wording. The author reads the
+passage itself before relying on it.
+_Avoid_: Excerpt, reference (which means a Scripture reference).
+
+**Withheld quotation**: A quoted span from a source that may not be sent to an
+external AI provider, replaced by a placeholder before the surrounding draft or
+message leaves this computer and restored afterward. Withholding protects the
+source's text; it does not verify the quotation.
+
 **Assistive technology**: Reading, access, or authoring-support tools—such as
 read-aloud, on-device text recognition, screen readers, magnification, and
 speech-to-text of a person's own words—that support reading or writing without
@@ -126,10 +137,30 @@ _Avoid_: external log, misc file.
 the state of the project work record at that moment. It shows what was turned in and
 the record behind it, not that the submission was received or graded.
 
-**Record fingerprint**: A shared fingerprint of the project work record's state at a
-moment, showing the record existed in that state by the time it was shared. It does
-not prove what the record contains or that it is complete.
-_Avoid_: checkpoint (the internal head record), commitment, anchor, timestamp.
+**Record stamp**: A shared fingerprint of the project work record's state at a
+moment. Kept somewhere with its own clock, such as a submitted paper or a sent
+email, it shows the record existed in that state by then, and anyone holding the
+record packet can recompute it to confirm the match. It does not prove what the
+record contains or that it is complete. Labeled a "work record reference" in the
+app.
+_Avoid_: Record fingerprint (former name), checkpoint (the internal head record),
+commitment, anchor, timestamp.
+
+**Record packet**: A shareable copy of a project work record for a reader such as
+an instructor: a readable report honoring visible redactions, the submitted file
+and its seal, and what a reader needs to check them. A packet shows hidden material
+only as marked gaps and leaves the private record unchanged.
+_Avoid_: Bundle, export (in user-facing language).
+
+**Assistant chat**: A conversation with the Reading Room's own AI assistant, kept
+whole and attributed turn by turn to the author or the assistant. A chat started in
+a project becomes part of its work record as it happens; one started in a course is
+kept for that course's retention period until linked to a project.
+_Avoid_: Linked conversation (an imported chat from another tool), session.
+
+**Private chat**: An assistant chat outside any course or project. It is not part
+of any work record and remains deletable until the author links it to a project,
+after which the whole chat belongs to that record.
 
 **Manual AI entry**: A person's own account of AI use on a platform that left no
 importable record. It is attested by the person, not verified by the library.
@@ -143,19 +174,17 @@ establishes what the draft contained, not that every word was unassisted.
 
 **Pre-submission check**: The combined review of a draft before it is submitted:
 its quotation check, AI revisions, project work record, and disclosure draft.
+Labeled "Ready-to-submit check" in the app.
 
 **Course**: A term-bound class with its own reading list. Its required and
 recommended readings are expectations to satisfy, not evidence that the library
 holds or has inspected them.
 
-**Series**: A recurring body of related projects without a syllabus, such as a
-lesson series or a study group's weekly sessions.
-_Avoid_: Using a course for recurring non-course work.
-
-**Project**: A single piece of work being produced, such as a paper, sermon, or
-lesson. It may belong to a course or series, or stand alone, and is the scope of
-its drafts, quotation checks, and research-use history.
-_Avoid_: Free-text project labels that vary by path or spelling.
+**Project**: A single piece of work being produced, such as a paper or a workshop.
+It may belong to a course or stand alone, and is the scope of its drafts,
+quotation checks, and research-use history.
+_Avoid_: Free-text project labels that vary by path or spelling; series (no longer
+a grouping for projects).
 
 **Structural review**: A check of supported boundaries and relationships in a
 book. Readable text, complete semantic coverage, and verified bibliography do

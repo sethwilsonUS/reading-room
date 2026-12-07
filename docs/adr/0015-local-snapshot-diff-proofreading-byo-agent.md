@@ -1,6 +1,6 @@
 # ADR 0015: Local snapshot-and-diff proofreading via bring-your-own agent
 
-Status: accepted
+Status: accepted (amended by [ADR 0017](0017-in-app-ai-assistant-byo-provider-keys.md) and [ADR 0021](0021-writing-stays-in-authors-editor-studio.md))
 
 Supersedes [ADR 0012](0012-docs-suggestions-proofreader-identity.md).
 
@@ -57,7 +57,10 @@ scraping with a **local snapshot-and-diff proofreading workflow** via a bring-yo
   revision truncation and merging limits.
 - Build an in-app LLM proofreading client inside the Reading Room: rejected to avoid
   separate LLM API billing and provider lock-in when the user already has authorized
-  local BYO agent hosts.
+  local BYO agent hosts. **Reversed (December 2026):** the in-app assistant on the
+  user's own provider keys ([ADR 0017](0017-in-app-ai-assistant-byo-provider-keys.md))
+  addresses billing with an explicitly accepted assistant budget and lock-in with
+  provider parity.
 
 ## Consequences
 
@@ -71,3 +74,13 @@ scraping with a **local snapshot-and-diff proofreading workflow** via a bring-yo
   or **Evidence attachment**.
 - Existing Zotero unlinked-citation workflow reminders for submitted `.docx`/`.pdf`
   exports remain unchanged.
+
+## Amendment (December 2026)
+
+Proofreading gains a second lane. The **Check & Proofread Studio**
+([ADR 0021](0021-writing-stays-in-authors-editor-studio.md)) runs the same
+snapshot-and-diff workflow in the web interface with the in-app assistant at the Careful
+level, replacing quoted text from **Local only** sources with withheld-quotation
+placeholders automatically ([ADR 0018](0018-local-only-text-never-sent-by-reading-room.md)).
+The BYO-agent lane described above remains available. Drafting still happens in the
+author's chosen editor.

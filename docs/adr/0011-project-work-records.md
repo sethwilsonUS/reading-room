@@ -1,6 +1,6 @@
 # ADR 0011: Complete, tamper-evident work records for projects
 
-Status: accepted (amended to reflect [ADR 0015](0015-local-snapshot-diff-proofreading-byo-agent.md) and [ADR 0016](0016-agent-ready-local-cli-instead-of-stdio-mcp.md))
+Status: accepted (amended to reflect [ADR 0015](0015-local-snapshot-diff-proofreading-byo-agent.md), [ADR 0016](0016-agent-ready-local-cli-instead-of-stdio-mcp.md), and the December 2026 amendment below)
 
 ## Context
 
@@ -164,3 +164,26 @@ Integrity, retention, and export:
   idea origin: external drafting and offline work are visible only to the extent the
   author records them via **Work notes**, **draft snapshots**, **Evidence attachments**,
   or **Manual AI entries**, and exports state those limits plainly.
+
+## Amendment (December 2026)
+
+- **Academic first.** Coursework is the lead use case
+  ([ADR 0020](0020-academic-first-projects-without-series.md)); standalone projects cover
+  other work where provenance matters. Series no longer exist, so the record is enabled per
+  course default or per standalone project.
+- **Native assistant chats** from the in-app assistant are a primary producer, recorded turn
+  by turn as they happen ([ADR 0019](0019-native-assistant-chats-in-work-records.md)).
+  Imports and evidence attachments remain for external tools.
+- **Plain names.** The Record fingerprint is renamed the **Record stamp** and appears in the
+  interface as a "work record reference"; the shareable export is the **Record packet**. The
+  `RRFP1` line format and bundle format are unchanged.
+- **Where the stamp goes.** The guided finish flow suggests one line at the end of the AI
+  disclosure in the submitted paper, so the submission system's own clock anchors it, with
+  emailing it to oneself as the alternative. The stamp is taken before sealing, so it covers
+  the work that led to the submission; the seal then records the file turned in. Pasting a
+  bare stamp into a submission comment is no longer suggested.
+- **Disclosure drafts** are filled locally from recorded facts by a template, without an AI
+  call; the author edits the final wording.
+- **Redaction** keeps its existing backend, CLI, and web form, but the first release adds no
+  new redaction interface; per-sentence commitments that would keep the rest of a partly
+  hidden turn checkable are deferred ([deferred work](../deferred.md)).
