@@ -1832,6 +1832,137 @@ def test_multi_essay_anthology_note_compares_each_essay_against_its_own_section(
     assert by_id['7']['status'] == 'uncertain_match'
 
 
+def test_pinned_quoted_essay_missing_from_multi_essay_note_flags_mismatch(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / 'anth_pinned_missing'
+    anth_doc = docx(
+        root / 'Collected Harbor Essays' / 'Anthology.docx',
+        [
+            ('Heading1', 'Lanterns at Low Tide'),
+            'Tidal lanterns guide the morning ferry past the northern shoals.',
+            ('Heading1', 'Tide Tables'),
+            'Spring tide tables align the harbor bell with the outer channel.',
+            ('Heading1', 'Harbor Bells'),
+            'Bronze fog bells ring across the narrow breakwater at dusk.',
+        ],
+    )
+    (root / '.catalog').mkdir(parents=True, exist_ok=True)
+    (root / '.catalog' / 'library.json').write_text(
+        json.dumps(
+            {
+                'books': [
+                    {
+                        'title': 'Collected Harbor Essays',
+                        'author': 'Arthur Finch',
+                        'folder': str(anth_doc.parent),
+                        'files': [{'path': str(anth_doc), 'name': anth_doc.name, 'format': 'docx'}],
+                        'publication_year': '2021',
+                    }
+                ]
+            }
+        ),
+        encoding='utf-8',
+    )
+    lib = Library(root)
+    lib.sync(semantic=False)
+    anth_work = lib.books()[0]
+    lib.annotate(
+        anth_work['id'],
+        {
+            'field': 'bibliography',
+            'value': {
+                'title': 'Collected Harbor Essays',
+                'authors': [],
+                'editors': [{'given': 'Arthur', 'family': 'Finch'}],
+                'year': '2021',
+                'publisher': 'Harbor Press',
+            },
+            'evidence': 'Synthetic anthology title page.',
+            'status': 'confirmed',
+        },
+    )
+    with lib._db() as db:
+        sec_rows = db.execute('SELECT id, data FROM sections WHERE work_id = ?', (anth_work['id'],)).fetchall()
+        secs_by_title = {json.loads(r['data']).get('title'): json.loads(r['data']) for r in sec_rows}
+
+    for title, given, family in (
+        ('Lanterns at Low Tide', 'Clara', 'Sato'),
+        ('Tide Tables', 'Jonah', 'Park'),
+        ('Harbor Bells', 'Tessa', 'Lin'),
+    ):
+        lib.annotate(
+            secs_by_title[title]['id'],
+            {
+                'field': 'bibliography',
+                'value': {
+                    'type': 'chapter',
+                    'title': title,
+                    'authors': [{'given': given, 'family': family}],
+                },
+                'evidence': f'Byline for {given} {family}.',
+                'status': 'confirmed',
+            },
+        )
+
+    project = lib.create_project(title='Pinned Anthology Scope Check')
+    pid = project['id']
+
+    # Create a saved quotation receipt specifically for Essay A ("Lanterns at Low Tide")
+    sel_a = _create_selection_for_work(lib, anth_work['id'], pid)
+    sel_a_id = str(sel_a['id'])
+
+    # Note 1: Quotation-check pins Essay A, but note cites ONLY Essay B + Essay C -> MUST flag mismatch!
+    # Note 2: Receipt pins Essay A explicitly, but note cites ONLY Essay B + Essay C -> MUST flag mismatch!
+    # Note 3: Quotes BOTH Essay A and Essay B, cites BOTH Essay A and Essay B -> matched_verified!
+    # Note 4: Quotes BOTH Essay A and Essay B, cites Essay A and Essay C (omits Essay B!) -> MUST flag mismatch!
+    md_draft = (
+        'Essay A quoted alone: "Tidal lanterns guide the morning ferry past the northern shoals."[^1]\n\n'
+        'Paraphrase with explicit Essay A receipt.[^2]\n\n'
+        'Both quoted and cited: "Tidal lanterns guide the morning ferry past the northern shoals." '
+        'and "Spring tide tables align the harbor bell with the outer channel."[^3]\n\n'
+        'Both quoted, Essay B omitted: "Tidal lanterns guide the morning ferry past the northern shoals." '
+        'and "Spring tide tables align the harbor bell with the outer channel."[^4]\n\n'
+        '[^1]: Jonah Park, "Tide Tables," in *Collected Harbor Essays*, ed. Arthur Finch (Harbor Press, 2021), 52; '
+        'Tessa Lin, "Harbor Bells," in *Collected Harbor Essays*, ed. Arthur Finch (Harbor Press, 2021), 66.\n'
+        f'[^2]: Jonah Park, "Tide Tables," in *Collected Harbor Essays*, ed. Arthur Finch (Harbor Press, 2021), 52; '
+        f'Tessa Lin, "Harbor Bells," in *Collected Harbor Essays*, ed. Arthur Finch (Harbor Press, 2021), 66 ({sel_a_id}).\n'
+        '[^3]: Clara Sato, "Lanterns at Low Tide," in *Collected Harbor Essays*, ed. Arthur Finch (Harbor Press, 2021), 15; '
+        'Jonah Park, "Tide Tables," in *Collected Harbor Essays*, ed. Arthur Finch (Harbor Press, 2021), 52.\n'
+        '[^4]: Clara Sato, "Lanterns at Low Tide," in *Collected Harbor Essays*, ed. Arthur Finch (Harbor Press, 2021), 15; '
+        'Tessa Lin, "Harbor Bells," in *Collected Harbor Essays*, ed. Arthur Finch (Harbor Press, 2021), 66.\n'
+    )
+    rep = lib.check_footnotes(text=md_draft, fmt='md', filename='pinned-missing.md', project_id=pid)
+    by_id = {it['note_id']: it for it in rep['items']}
+
+    # 1: Quotation-check pinned Essay A missing from B+C note -> blocking mismatch naming Clara Sato & Lanterns at Low Tide
+    assert by_id['1']['status'] == 'mismatch'
+    assert 'author' in by_id['1']['mismatched_fields']
+    assert 'title' in by_id['1']['mismatched_fields']
+    assert by_id['1']['source_match']['contribution_title'] == 'Lanterns at Low Tide'
+    assert 'Clara Sato' in by_id['1']['summary']
+    assert 'Lanterns at Low Tide' in by_id['1']['summary']
+
+    # 2: Explicit receipt pinned Essay A missing from B+C note -> blocking mismatch via quotation_receipt
+    assert by_id['2']['match_method'] == 'quotation_receipt'
+    assert by_id['2']['status'] == 'mismatch'
+    assert 'author' in by_id['2']['mismatched_fields']
+    assert 'title' in by_id['2']['mismatched_fields']
+    assert by_id['2']['source_match']['contribution_title'] == 'Lanterns at Low Tide'
+
+    # 3: Both quoted essays cited cleanly -> matched_verified
+    assert by_id['3']['status'] == 'matched_verified'
+    assert by_id['3']['metadata_verification'] == 'verified'
+
+    # 4: Second quoted essay (Tide Tables / Jonah Park) missing -> blocking mismatch naming Jonah Park & Tide Tables
+    assert by_id['4']['status'] == 'mismatch'
+    assert 'author' in by_id['4']['mismatched_fields']
+    assert 'title' in by_id['4']['mismatched_fields']
+    assert by_id['4']['source_match']['contribution_title'] == 'Tide Tables'
+    assert 'Jonah Park' in by_id['4']['summary']
+    assert 'Tide Tables' in by_id['4']['summary']
+
+
 def test_secondary_credits_never_report_matched_verified_when_unrecorded_or_unverified(
     tmp_path: Path,
 ) -> None:

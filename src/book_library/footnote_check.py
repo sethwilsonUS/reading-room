@@ -3661,6 +3661,7 @@ def check_footnotes(
             matched_section_id: str | None = None
             matched_passage_id: str | None = None
             matched_block_ids: list[str] = []
+            pinned_scopes: list[tuple[str | None, str | None, list[str]]] = []
             matched_receipt_id: str | None = None
             matched_selection_id: str | None = None
             candidates: list[dict[str, Any]] = []
@@ -3709,7 +3710,14 @@ def check_footnotes(
                 if len(distinct_wids) == 1:
                     chosen_rec = receipt_recs[0]
                     matched_work_id = distinct_wids[0]
-                    matched_section_id, matched_passage_id, matched_block_ids = _resolve_selection_scope(db, chosen_rec)
+                    seen_scopes: set[tuple[str, str, tuple[str, ...]]] = set()
+                    for rec in receipt_recs:
+                        s_id, p_id, b_ids = _resolve_selection_scope(db, rec)
+                        skey = (s_id or '', p_id or '', tuple(b_ids))
+                        if skey not in seen_scopes:
+                            seen_scopes.add(skey)
+                            pinned_scopes.append((s_id, p_id, b_ids))
+                    matched_section_id, matched_passage_id, matched_block_ids = pinned_scopes[0]
                     matched_selection_id = str(chosen_rec.get('id') or '') or None
                     matched_receipt_id = unit_citations._record_receipt_id(chosen_rec) or None
                     match_method = 'quotation_receipt'
@@ -3733,13 +3741,17 @@ def check_footnotes(
                 ]
                 distinct_qc_wids = list(dict.fromkeys(str(m['work_id']) for m in qc_matches))
                 if len(distinct_qc_wids) == 1:
-                    sm = qc_matches[0]
                     matched_work_id = distinct_qc_wids[0]
-                    matched_section_id = str(sm.get('section_id') or '') or None
-                    matched_passage_id = str(sm.get('passage_id') or '') or None
-                    matched_block_ids = [
-                        str(bid) for bid in (sm.get('block_ids') or []) if isinstance(bid, str) and bid
-                    ]
+                    seen_qc_scopes: set[tuple[str, str, tuple[str, ...]]] = set()
+                    for m in qc_matches:
+                        s_id = str(m.get('section_id') or '') or None
+                        p_id = str(m.get('passage_id') or '') or None
+                        b_ids = [str(bid) for bid in (m.get('block_ids') or []) if isinstance(bid, str) and bid]
+                        skey = (s_id or '', p_id or '', tuple(b_ids))
+                        if skey not in seen_qc_scopes:
+                            seen_qc_scopes.add(skey)
+                            pinned_scopes.append((s_id, p_id, b_ids))
+                    matched_section_id, matched_passage_id, matched_block_ids = pinned_scopes[0]
                     match_method = 'quotation_check'
                     match_reason = 'Matched to the library copy quoted in this note via quotation check.'
                 elif len(distinct_qc_wids) > 1:
@@ -3747,13 +3759,19 @@ def check_footnotes(
                     outcome, prof, sec, cands, reason = _bibliographic_match_clause(chosen_clause, sub_profiles)
                     if outcome == 'matched' and prof is not None:
                         matched_work_id = prof['work_id']
-                        sm = next((m for m in qc_matches if m['work_id'] == matched_work_id), None)
-                        if sm is not None:
-                            matched_section_id = str(sm.get('section_id') or '') or None
-                            matched_passage_id = str(sm.get('passage_id') or '') or None
-                            matched_block_ids = [
-                                str(bid) for bid in (sm.get('block_ids') or []) if isinstance(bid, str) and bid
-                            ]
+                        seen_qc_scopes = set()
+                        for m in qc_matches:
+                            if m['work_id'] != matched_work_id:
+                                continue
+                            s_id = str(m.get('section_id') or '') or None
+                            p_id = str(m.get('passage_id') or '') or None
+                            b_ids = [str(bid) for bid in (m.get('block_ids') or []) if isinstance(bid, str) and bid]
+                            skey = (s_id or '', p_id or '', tuple(b_ids))
+                            if skey not in seen_qc_scopes:
+                                seen_qc_scopes.add(skey)
+                                pinned_scopes.append((s_id, p_id, b_ids))
+                        if pinned_scopes:
+                            matched_section_id, matched_passage_id, matched_block_ids = pinned_scopes[0]
                         match_method = 'quotation_check'
                         match_reason = 'Matched via quotation check and bibliographic details.'
                     else:
@@ -3998,20 +4016,22 @@ def check_footnotes(
                         )
                     resolved_sec_per_clause.append(sec_resolved)
 
-                pinned_sec_id = (
-                    str(pinned_section_obj.get('id') or '')
-                    if isinstance(pinned_section_obj, dict)
-                    else ''
-                )
                 claimed_sec_ids = {
                     str(s.get('id') or '')
                     for s in resolved_sec_per_clause
                     if isinstance(s, dict) and str(s.get('id') or '')
                 }
-                pinned_sec_unclaimed = bool(
-                    pinned_section_obj is not None
-                    and (not pinned_sec_id or pinned_sec_id not in claimed_sec_ids)
+                effective_pinned_scopes: list[tuple[str | None, str | None, list[str]]] = (
+                    list(pinned_scopes)
+                    if match_method in ('quotation_receipt', 'quotation_check') and pinned_scopes
+                    else (
+                        [(matched_section_id, matched_passage_id, matched_block_ids)]
+                        if match_method in ('quotation_receipt', 'quotation_check')
+                        and (matched_section_id or matched_passage_id or matched_block_ids)
+                        else []
+                    )
                 )
+                claimed_pinned_indices: set[int] = set()
 
                 copy_phrase = (
                     'the copy you quoted'
@@ -4025,28 +4045,52 @@ def check_footnotes(
 
                 for (cl_item, _orig_sec), sec_resolved in zip(raw_pairs, resolved_sec_per_clause):
                     sec_for_clause = sec_resolved
+                    scope_pass_id: str | None = None
+                    scope_blk_ids: list[str] = []
+
                     if sec_for_clause is None:
                         if len(raw_pairs) == 1:
                             sec_for_clause = pinned_section_obj
-                        elif pinned_sec_unclaimed:
-                            sec_for_clause = pinned_section_obj
-                            pinned_sec_unclaimed = False
+                        else:
+                            # Assign the first unclaimed pinned scope whose section isn't claimed by another clause
+                            for p_idx, (p_sid, _p_pid, _p_bids) in enumerate(effective_pinned_scopes):
+                                if p_idx in claimed_pinned_indices:
+                                    continue
+                                if p_sid and p_sid in claimed_sec_ids:
+                                    continue
+                                p_sec = _get_section(p_sid, matched_work_id)
+                                if p_sec is not None:
+                                    sec_for_clause = p_sec
+                                    break
 
                     sec_for_id = (
                         str(sec_for_clause.get('id') or '')
                         if isinstance(sec_for_clause, dict)
                         else ''
                     )
-                    use_pinned_scope = bool(
-                        len(raw_pairs) == 1
-                        or (pinned_sec_id and sec_for_id == pinned_sec_id)
-                        or (not pinned_sec_id and sec_for_clause is None)
-                    )
+                    if effective_pinned_scopes:
+                        matched_p_idx: int | None = None
+                        for p_idx, (p_sid, _p_pid, _p_bids) in enumerate(effective_pinned_scopes):
+                            if p_sid and sec_for_id and p_sid == sec_for_id:
+                                matched_p_idx = p_idx
+                                break
+                            if not p_sid and sec_for_clause is None and p_idx not in claimed_pinned_indices:
+                                matched_p_idx = p_idx
+                                break
+                        if matched_p_idx is None and len(raw_pairs) == 1:
+                            matched_p_idx = 0
+                        if matched_p_idx is not None:
+                            claimed_pinned_indices.add(matched_p_idx)
+                            _, scope_pass_id, scope_blk_ids = effective_pinned_scopes[matched_p_idx]
+                    elif len(raw_pairs) == 1:
+                        scope_pass_id = matched_passage_id
+                        scope_blk_ids = matched_block_ids
+
                     bib_item = _resolve_library_bib(
                         work=work,
                         section=sec_for_clause,
-                        passage_id=matched_passage_id if use_pinned_scope else None,
-                        matched_block_ids=matched_block_ids if use_pinned_scope else (),
+                        passage_id=scope_pass_id,
+                        matched_block_ids=scope_blk_ids,
                         catalog=catalog,
                         edits=edits,
                         db=db,
@@ -4060,29 +4104,92 @@ def check_footnotes(
                             copy_phrase=copy_phrase,
                         )
                     )
-                    tkey = (
-                        f'sec:{sec_for_id}'
-                        if sec_for_id
-                        else (
-                            f'contrib:{_norm_title(cl_item.contribution_title)}'
-                            if cl_item.contribution_title
-                            else 'work'
-                        )
-                    )
+                    if sec_for_id and (bib_item['is_contribution'] or cl_item.contribution_title):
+                        tkey = f'sec:{sec_for_id}'
+                    elif cl_item.contribution_title:
+                        tkey = f'contrib:{_norm_title(cl_item.contribution_title)}'
+                    else:
+                        tkey = 'work'
                     if tkey not in target_keys:
                         target_keys.append(tkey)
 
-                cites_multiple_sections = len(target_keys) > 1
+                # Account for EVERY pinned/quoted scope that no clause matched (e.g. quoted Essay A,
+                # note cited only Essays B and C from the same anthology — NEVER let that pass as verified!)
+                unclaimed_mismatch_bib: dict[str, Any] | None = None
+                unclaimed_pinned_note = ''
+                unclaimed_pinned_uncertain_reason = ''
+                for p_idx, (p_sid, p_pid, p_bids) in enumerate(effective_pinned_scopes):
+                    if p_idx in claimed_pinned_indices:
+                        continue
+                    if not (p_sid or p_pid or p_bids):
+                        continue
+                    p_sec_obj = _get_section(p_sid, matched_work_id)
+                    pinned_lib_bib = _resolve_library_bib(
+                        work=work,
+                        section=p_sec_obj,
+                        passage_id=p_pid,
+                        matched_block_ids=p_bids,
+                        catalog=catalog,
+                        edits=edits,
+                        db=db,
+                    )
+                    pinned_comp_sets = [
+                        _compare_clause_against_lib_bib(
+                            cl_item,
+                            pinned_lib_bib,
+                            short_label=short_label,
+                            copy_phrase=copy_phrase,
+                        )
+                        for cl_item, _ in raw_pairs
+                    ]
+                    pinned_comp_sets.sort(
+                        key=lambda cset: (
+                            sum(1 for fc in cset if fc['status'] == 'mismatch'),
+                            sum(1 for fc in cset if fc['status'] == 'unknown_in_library'),
+                        )
+                    )
+                    best_pinned_comps = pinned_comp_sets[0]
+                    if any(fc['status'] == 'mismatch' for fc in best_pinned_comps):
+                        clause_comp_sets.append(best_pinned_comps)
+                        if unclaimed_mismatch_bib is None:
+                            unclaimed_mismatch_bib = pinned_lib_bib
+                            q_label = (
+                                f'contribution “{pinned_lib_bib["contribution_title"]}”'
+                                if pinned_lib_bib.get('contribution_title')
+                                else (
+                                    f'section “{pinned_lib_bib["section_title"]}”'
+                                    if pinned_lib_bib.get('section_title')
+                                    else 'quoted passage'
+                                )
+                            )
+                            unclaimed_pinned_note = (
+                                f'None of the cited clauses in {short_label} matches the quoted {q_label}.'
+                            )
+                    elif any(fc['status'] == 'unknown_in_library' for fc in best_pinned_comps):
+                        clause_comp_sets.append(best_pinned_comps)
+                        if unclaimed_mismatch_bib is None:
+                            unclaimed_mismatch_bib = pinned_lib_bib
+                    elif p_sid and p_sid not in claimed_sec_ids:
+                        p_title = str((p_sec_obj or {}).get('title') or p_sid)
+                        if not unclaimed_pinned_uncertain_reason:
+                            unclaimed_pinned_uncertain_reason = (
+                                f'The quoted section (“{p_title}”) does not match any section cited in {short_label}.'
+                            )
+
+                cites_multiple_sections = len(target_keys) > 1 or bool(unclaimed_mismatch_bib or unclaimed_pinned_uncertain_reason)
                 field_comparisons = _merge_clause_comparisons(clause_comp_sets)
                 has_mismatch = any(fc['status'] == 'mismatch' for fc in field_comparisons)
 
-                if cites_multiple_sections:
+                if unclaimed_mismatch_bib is not None:
+                    lib_bib = unclaimed_mismatch_bib
+                    matched_section_id = lib_bib['section_id'] or None
+                elif cites_multiple_sections:
                     mismatched_indices = [
                         idx
                         for idx, cset in enumerate(clause_comp_sets)
                         if any(fc['status'] == 'mismatch' for fc in cset)
                     ]
-                    if len(mismatched_indices) == 1:
+                    if len(mismatched_indices) == 1 and mismatched_indices[0] < len(clause_bibs):
                         lib_bib = clause_bibs[mismatched_indices[0]]
                     else:
                         lib_bib = _resolve_library_bib(
@@ -4094,23 +4201,27 @@ def check_footnotes(
                             edits=edits,
                             db=db,
                         )
-                    matched_section_id = lib_bib['section_id']
+                    matched_section_id = lib_bib['section_id'] or None
                 else:
                     lib_bib = clause_bibs[0]
 
-                # If a multi-source note (e.g. pinned library copy + outside source) has NO factual mismatch
-                # on the matched library clause, DO NOT certify the whole note as matched_verified/unverified!
-                if is_multi_source_note and not has_mismatch:
+                # If a multi-source note (e.g. pinned library copy + outside source) or an unclaimed
+                # quoted section without distinct bibliographic fields has NO factual mismatch,
+                # DO NOT certify the whole note as matched_verified/unverified!
+                if (is_multi_source_note or unclaimed_pinned_uncertain_reason) and not has_mismatch:
                     match_method = 'uncertain'
                     status = 'uncertain_match'
                     field_comparisons = []
+                    if not candidates and matched_work_id in profiles_by_id:
+                        candidates = [_candidate_summary(profiles_by_id[matched_work_id])]
                     cand_desc = '; '.join(
                         f'“{c["title"]}”'
                         + (f' ({", ".join(p for p in (c.get("edition"), c.get("year")) if p)})' if (c.get('edition') or c.get('year')) else '')
                         for c in candidates[:3]
                     )
                     match_reason = (
-                        multi_source_extra_note
+                        unclaimed_pinned_uncertain_reason
+                        or multi_source_extra_note
                         or f'{short_label} cites multiple sources and cannot be verified as a single library copy.'
                     )
                     summary = (
@@ -4172,6 +4283,8 @@ def check_footnotes(
                             comparisons=field_comparisons,
                             lib_bib=lib_bib,
                         )
+                        if unclaimed_pinned_note:
+                            summary = f'{summary} {unclaimed_pinned_note}'
                         if multi_source_extra_note:
                             summary = f'{summary} {multi_source_extra_note}'
                     elif metadata_verification == 'verified':
