@@ -274,6 +274,18 @@ export const router = createBrowserRouter([
       { path: '/courses/:courseId', lazy: projectsPages('CourseDetailPage') },
       { path: '/projects/:projectId', lazy: projectsPages('ProjectDetailPage') },
       {
+        path: '/projects/:projectId/chat',
+        lazy: async () => ({
+          Component: (await import('./pages/ProjectChatPage')).ProjectChatPage,
+        }),
+      },
+      {
+        path: '/projects/:projectId/chat/:chatId',
+        lazy: async () => ({
+          Component: (await import('./pages/ProjectChatPage')).ProjectChatPage,
+        }),
+      },
+      {
         path: '/projects/:projectId/studio',
         lazy: async () => ({
           Component: (await import('./pages/StudioPage')).StudioPage,

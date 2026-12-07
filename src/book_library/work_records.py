@@ -267,6 +267,15 @@ def _flush_pending_delete_locked(
         allow_missing=True,
         expected_chain=expected_chain,
     )
+    from .assistant.project_chat import delete_project_chats_for_deleted_record
+
+    effective_before_clear = _decorate_project(projects_store, _overlay_pending_target_updates(project))
+    deleted_chats = delete_project_chats_for_deleted_record(
+        lib,
+        project_id,
+        include_unrecorded=bool(effective_before_clear.get('work_record_enabled')),
+    )
+    deleted['deleted_project_chat_count'] = deleted_chats
     # Clear pending dual-log activities BEFORE clearing work_record_pending_delete so a crash
     # between the two calls can never leave stale selection/activity markers after deletion commits.
     _write_pending_activities_locked(lib, project_id, [], sync_if_missing=True)
@@ -2242,6 +2251,11 @@ def record_project_entry(
         raise ValueError(
             f"Entry type {cleaned_type!r} cannot be added manually via add-entry; "
             'record outgoing-check events through the outgoing-text check service instead.'
+        )
+    if cleaned_type in ('assistant_chat_user_turn', 'assistant_chat_assistant_turn'):
+        raise ValueError(
+            f"Entry type {cleaned_type!r} cannot be added manually via add-entry; "
+            'assistant chat turns are recorded automatically by project chats.'
         )
     recorded = record_project_activity(
         lib,
@@ -4844,6 +4858,12 @@ def delete_project_work_record(
         if retention['warn_on_delete'] and acknowledge_retention_risk is not True:
             raise ValueError(
                 f"{retention['warning_message']} Explicitly acknowledge this retention warning to delete the record."
+            )
+        from .assistant.chat import has_active_project_chat_request
+
+        if has_active_project_chat_request(project['id']):
+            raise ValueError(
+                'Stop the in-progress assistant chat reply for this project before deleting its Project work record.'
             )
         # Validate chain-directory preconditions before mutating projects.json so stray-file
         # or symlink errors never leave a staged deletion intent behind.

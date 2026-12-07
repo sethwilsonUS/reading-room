@@ -6,12 +6,16 @@ import json
 import uuid
 from typing import Any
 
+from .assistant_chats import validate_assistant_chat_chain_references
 from .models import (
+    ASSISTANT_CHAT_ENTRY_TYPES,
     Actor,
     EXPECTED_ENTRY_KEYS,
     EXPECTED_HEAD_KEYS,
     EXPECTED_PENDING_KEYS,
     GENESIS_HASH,
+    MAX_ASSISTANT_CHAT_DETAILS_BYTES,
+    MAX_DETAILS_BYTES,
     MAX_SUMMARY,
     RECORD_EVENT_ENTRY_TYPES,
     SCHEMA_VERSION,
@@ -97,6 +101,8 @@ def build_entry(
         'conversation_linked',
         'conversation_unlinked',
         'ai_revision',
+        'assistant_chat_user_turn',
+        'assistant_chat_assistant_turn',
     ):
         resolved_category = 'ai_assistance'
     else:
@@ -104,7 +110,12 @@ def build_entry(
     cleaned_attestation = validate_attestation(attestation)
     cleaned_producer = validate_producer(producer)
     cleaned_summary = validate_line(summary, 'Entry summary', maximum=MAX_SUMMARY, required=True)
-    cleaned_details = validate_details(details)
+    max_det = (
+        MAX_ASSISTANT_CHAT_DETAILS_BYTES
+        if cleaned_type in ASSISTANT_CHAT_ENTRY_TYPES
+        else MAX_DETAILS_BYTES
+    )
+    cleaned_details = validate_details(details, max_bytes=max_det)
     validate_entry_semantics(
         actor=resolved_actor,
         category=resolved_category,
@@ -657,6 +668,17 @@ def _verify_log_and_head(
         last_seq = entry.seq
 
     actual_count = len(lines)
+
+    # 1b. Cross-entry verification of native assistant-chat turn IDs and branch references.
+    if any(entry.entry_type in ASSISTANT_CHAT_ENTRY_TYPES for entry in parsed_entries):
+        for chat_iss in validate_assistant_chat_chain_references(parsed_entries):
+            chat_seq = chat_iss.get('seq') if is_strict_int(chat_iss.get('seq')) else None
+            issues.append(VerificationIssue(
+                code=str(chat_iss['code']),
+                line=chat_seq,
+                seq=chat_seq,
+                message=str(chat_iss['message']),
+            ))
 
     # 2. Inspect and cross-check the head checkpoint (catches tail truncation & tail injection).
     if not has_head_file:

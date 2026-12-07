@@ -13,8 +13,9 @@ from collections import Counter
 from html import escape
 import json
 import re
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
+from .assistant_chats import derive_assistant_chats
 from .conversations import (
     ConversationTurn,
     LinkedConversationExport,
@@ -29,6 +30,7 @@ from .hybrid import (
     derive_work_notes,
 )
 from .models import (
+    ASSISTANT_CHAT_ENTRY_TYPES,
     ATTACHMENT_KIND_LABELS,
     ExportContext,
     GLOBAL_EXPORT_SCOPE,
@@ -94,6 +96,8 @@ def summarize_entries(entries: list[WorkRecordEntry]) -> dict[str, Any]:
             'conversation_unlinked',
             'work_note',
             'evidence_attached',
+            'assistant_chat_user_turn',
+            'assistant_chat_assistant_turn',
         )
     ]
     agent_cli_action_entries = [
@@ -109,6 +113,7 @@ def summarize_entries(entries: list[WorkRecordEntry]) -> dict[str, Any]:
         and isinstance(e.details.get('pass_id'), str)
         and str(e.details.get('pass_id')).strip()
     }
+    assistant_chats_state = derive_assistant_chats(entries)
     conversation_links = derive_conversation_links(entries)
     work_notes_state = derive_work_notes(entries)
     attachment_state = derive_evidence_attachments(entries)
@@ -139,6 +144,12 @@ def summarize_entries(entries: list[WorkRecordEntry]) -> dict[str, Any]:
         'agent_action_count': len(agent_entries),
         'agent_cli_action_count': len(agent_cli_action_entries),
         'read_aloud_count': author_type_counts.get('read_aloud', 0),
+        'assistant_chat_count': assistant_chats_state['chat_count'],
+        'assistant_chat_turn_count': assistant_chats_state['total_turns'],
+        'assistant_chat_user_turn_count': assistant_chats_state['user_turn_count'],
+        'assistant_chat_assistant_turn_count': assistant_chats_state['assistant_turn_count'],
+        'assistant_chat_branch_count': assistant_chats_state['branch_event_count'],
+        'assistant_chat_interrupted_or_failed_count': assistant_chats_state['interrupted_or_failed_count'],
         'conversation_link_event_count': len(conversation_events),
         'linked_conversation_count': len(conversation_links['linked']),
         'work_note_confirmed_count': work_notes_state['counts']['confirmed'],
@@ -414,6 +425,26 @@ def _detail_pairs(entry: WorkRecordEntry) -> list[tuple[str, str, str]]:
         'file_sha256': 'Submitted file SHA-256',
         'disclosure_text': 'Finalized AI disclosure statement',
         'seal_seq': 'Submission seal sequence',
+        'chat_id': 'Assistant chat ID',
+        'chat_title': 'Assistant chat title',
+        'turn_id': 'Turn ID',
+        'role': 'Speaker role',
+        'content': 'Turn text',
+        'provider': 'AI provider',
+        'model': 'Model',
+        'requested_model': 'Requested model',
+        'level': 'Model level',
+        'instruction_version': 'Instruction version',
+        'reply_received': 'Reply received',
+        'status_reason': 'Outcome reason',
+        'finish_reason': 'Finish reason',
+        'parent_turn_id': 'Replies to turn',
+        'replaces_turn_id': 'Replaces prompt turn',
+        'regenerates_turn_id': 'Regenerates reply turn',
+        'request_id': 'Request ID',
+        'cost_usd': 'Recorded cost (USD)',
+        'cost_basis': 'Cost basis',
+        'outgoing_check': 'Outgoing-text check summary',
     }
     is_conv_entry = entry.entry_type in ('conversation_linked', 'conversation_unlinked')
     ordered_keys = [
@@ -544,6 +575,15 @@ _SUMMARY_DETAIL_KEYS: frozenset[str] = frozenset({
     'source_label',
     'raw_filename',
     'archived_at',
+    'chat_id',
+    'chat_title',
+    'turn_id',
+    'content',
+    'provider',
+    'model',
+    'level',
+    'instruction_version',
+    'status_reason',
 })
 
 
@@ -2390,6 +2430,380 @@ def _render_markdown_attachment(
     out.append('')
 
 
+def _assistant_chat_provider_label(provider: str) -> str:
+    cleaned = (provider or '').strip().lower()
+    if cleaned == 'openai':
+        return 'OpenAI'
+    if cleaned == 'claude':
+        return 'Anthropic Claude'
+    if cleaned == 'gemini':
+        return 'Google Gemini'
+    return provider or 'Unknown'
+
+
+def _assistant_chat_turn_status_note(turn: dict[str, Any]) -> str:
+    role = str(turn.get('role') or '')
+    status = str(turn.get('status') or '')
+    reply_received = bool(turn.get('reply_received', True))
+    reason = str(turn.get('status_reason') or '').strip()
+    if role == 'user':
+        if not turn.get('has_assistant_reply', True):
+            return 'Sent — no reply recorded (request interrupted before completion).'
+        return 'Sent'
+    if status == 'completed':
+        return 'Completed'
+    if status == 'stopped':
+        prefix = 'Stopped early (partial reply)' if reply_received else 'Stopped before a reply arrived (no reply)'
+        return f'{prefix}: {reason}' if reason else prefix
+    if status == 'failed':
+        prefix = 'Request failed (partial reply)' if reply_received else 'Request failed (sent, no reply)'
+        return f'{prefix}: {reason}' if reason else prefix
+    if status == 'interrupted':
+        prefix = 'Request interrupted (partial reply)' if reply_received else 'Request interrupted (sent, no reply)'
+        return f'{prefix}: {reason}' if reason else prefix
+    return status or 'Recorded'
+
+
+def _assistant_chat_branch_notes(turn: dict[str, Any]) -> list[str]:
+    notes: list[str] = []
+    if turn.get('replaces_turn_id'):
+        idx = turn.get('replaces_turn_index')
+        seq = turn.get('replaces_seq')
+        if idx is not None and seq is not None:
+            notes.append(f'Edited and resent (replaces Turn {idx}, entry #{seq}, {turn["replaces_turn_id"]})')
+        else:
+            notes.append(f'Edited and resent (replaces {turn["replaces_turn_id"]})')
+    if turn.get('regenerates_turn_id'):
+        idx = turn.get('regenerates_turn_index')
+        seq = turn.get('regenerates_seq')
+        if idx is not None and seq is not None:
+            notes.append(f'Regenerated response (alternative to Turn {idx}, entry #{seq}, {turn["regenerates_turn_id"]})')
+        else:
+            notes.append(f'Regenerated response (alternative to {turn["regenerates_turn_id"]})')
+    if turn.get('parent_turn_id'):
+        p_idx = turn.get('parent_turn_index')
+        p_seq = turn.get('parent_seq')
+        if p_idx is not None and p_seq is not None:
+            notes.append(f'Follows Turn {p_idx} (entry #{p_seq}, {turn["parent_turn_id"]})')
+        else:
+            notes.append(f'Follows {turn["parent_turn_id"]}')
+    return notes
+
+
+def _assistant_chat_outgoing_note(turn: dict[str, Any]) -> str:
+    og = turn.get('outgoing_check')
+    if not isinstance(og, dict):
+        return ''
+    parts: list[str] = []
+    withheld = int(og.get('withheld_count') or 0)
+    removed = int(og.get('removed_count') or 0)
+    restored = int(og.get('restored_withheld_count') or 0)
+    if withheld > 0:
+        parts.append(f'{withheld} Local only quotation(s) withheld with placeholders before sending')
+    if removed > 0:
+        parts.append(f'{removed} matched Local only passage(s) removed before sending')
+    if restored > 0:
+        parts.append(f'{restored} withheld quotation(s) kept as placeholders in recorded text')
+    event_ids = og.get('event_entry_ids')
+    if isinstance(event_ids, list) and event_ids:
+        cleaned_ids = [str(eid) for eid in event_ids if isinstance(eid, str) and eid.strip()]
+        if cleaned_ids:
+            parts.append(f'recorded outgoing-check entries: {", ".join(cleaned_ids)}')
+    return '; '.join(parts)
+
+
+def _visible_chat_title(
+    chat: dict[str, Any],
+    *,
+    entry_redactions: dict[tuple[str, str], list[ActiveRedaction]],
+    redacted_entry_ids: Mapping[str, list[str]] | None,
+    withhold_content: bool,
+    withhold_notice: str,
+) -> str:
+    if withhold_content:
+        return ''
+    unredacted_turns = [
+        t
+        for t in (chat.get('all_turns') or [])
+        if redacted_entry_ids is None or t['entry_id'] not in redacted_entry_ids
+    ]
+    if not unredacted_turns:
+        return withhold_notice
+    latest_turn = unredacted_turns[-1]
+    raw_title = str(latest_turn.get('chat_title') or chat.get('title') or chat.get('chat_id') or '')
+    segs, _ = apply_redactions_to_segments(
+        raw_title,
+        entry_redactions.get((latest_turn['entry_id'], 'details.chat_title'), []),
+    )
+    return _segments_to_text(segs) or raw_title
+
+
+def _render_markdown_assistant_chat(
+    out: list[str],
+    chat: dict[str, Any],
+    *,
+    index: int,
+    mode: str,
+    author_label: str,
+    heading_level: int,
+    entry_redactions: dict[tuple[str, str], list[ActiveRedaction]],
+    redacted_entry_ids: Mapping[str, list[str]] | None = None,
+    withhold_content: bool = False,
+    withhold_notice: str = _TAMPERED_ENTRY_WITHHELD_NOTICE,
+) -> None:
+    """Render one project assistant chat as Markdown (latest path summary or complete all-branches)."""
+    h_chat = '#' * min(6, max(2, heading_level))
+    h_turn = '#' * min(6, max(3, heading_level + 1))
+    turns = list(chat['latest_path'] if mode == 'latest_path' else chat['all_turns'])
+    cleaned_author = author_label.strip() or 'Author'
+    scope_label = 'Latest path' if mode == 'latest_path' else 'Complete record — all branches'
+
+    if withhold_content:
+        out.extend([
+            f'{h_chat} Project chat {index} ({scope_label})',
+            '',
+            f'- **Recorded turns:** {chat["total_turns"]} ({chat["latest_path_turn_count"]} on latest path, {chat["branch_count"]} branch event(s))',
+            f'- **Content:** {withhold_notice}',
+            '',
+        ])
+        return
+
+    chat_title = _visible_chat_title(
+        chat,
+        entry_redactions=entry_redactions,
+        redacted_entry_ids=redacted_entry_ids,
+        withhold_content=withhold_content,
+        withhold_notice=withhold_notice,
+    )
+    out.extend([
+        f'{h_chat} Project chat {index}: {_md_inline(chat_title)} ({scope_label})',
+        '',
+        f'- **Assistant chat ID:** {_md_code_span(chat["chat_id"])}',
+        f'- **Recorded turns:** {chat["total_turns"]} total ({chat["latest_path_turn_count"]} on latest path, '
+        f'{chat["edit_branch_count"]} edited prompt(s), {chat["regenerate_branch_count"]} regenerated reply/ies, '
+        f'{chat["interrupted_or_failed_count"]} stopped/failed/interrupted)',
+        f'- **Providers / models:** {_md_inline(", ".join(_assistant_chat_provider_label(p) for p in chat["providers"]) or "Unknown")} '
+        f'({", ".join(_md_code_span(m) for m in chat["models"]) or "none"})',
+        f'- **Instruction version(s):** {", ".join(_md_code_span(v) for v in chat["instruction_versions"]) or "none"}',
+        f'- **Recorded span (UTC):** {_md_inline(chat["first_timestamp"])} to {_md_inline(chat["last_timestamp"])}',
+        '',
+    ])
+    if mode == 'latest_path' and chat['branch_count'] > 0:
+        out.extend([
+            f'> Showing the latest path ({len(turns)} of {chat["total_turns"]} recorded turns). '
+            'All earlier edited and regenerated branches appear in full in the detailed appendix.',
+            '',
+        ])
+
+    for turn in turns:
+        eid = str(turn['entry_id'])
+        if redacted_entry_ids is not None and eid in redacted_entry_ids:
+            out.extend([
+                f'{h_turn} Turn {turn["turn_index"]} (Entry #{turn["seq"]}) — Withheld',
+                '',
+                f'- **Entry ID:** {_md_code_span(eid)}',
+                f'- **Status:** {withhold_notice}',
+                '',
+            ])
+            continue
+
+        is_user = turn['role'] == 'user'
+        speaker = f'{cleaned_author} prompt' if is_user else f'Assistant reply ({turn["level_label"]}, {turn["model"]})'
+        branch_tag = 'Latest path' if turn.get('on_latest_path') else 'Earlier branch'
+        out.extend([
+            f'{h_turn} Turn {turn["turn_index"]} (Entry #{turn["seq"]}) — {_md_inline(speaker)} [{branch_tag}]',
+            '',
+            f'- **Recorded (UTC):** {_md_inline(turn["timestamp"])}',
+            f'- **Turn ID / Entry ID:** {_md_code_span(turn["turn_id"])} / {_md_code_span(eid)}',
+            f'- **Provider / model / level:** {_md_inline(_assistant_chat_provider_label(turn["provider"]))} · '
+            f'{_md_code_span(turn["model"])} · {_md_inline(turn["level_label"])}',
+            f'- **Instruction version:** {_md_code_span(turn["instruction_version"])}',
+        ])
+        branch_notes = _assistant_chat_branch_notes(turn)
+        if branch_notes:
+            out.append(f'- **Branch reference:** {_md_inline("; ".join(branch_notes))}')
+        status_note = _assistant_chat_turn_status_note(turn)
+        status_segs, _ = apply_redactions_to_segments(
+            status_note,
+            entry_redactions.get((eid, 'details.status_reason'), []),
+        )
+        out.append(f'- **Outcome:** {_md_inline(_segments_to_text(status_segs))}')
+        og_note = _assistant_chat_outgoing_note(turn)
+        if og_note:
+            out.append(f'- **Outgoing-text check:** {_md_inline(og_note)}')
+
+        raw_body = str(turn.get('content') or '')
+        if raw_body.strip():
+            body_segs, _ = apply_redactions_to_segments(
+                raw_body,
+                entry_redactions.get((eid, 'details.content'), []),
+            )
+            out.append('')
+            out.append(_md_escaped_blockquote(_segments_to_text(body_segs)))
+            out.append('')
+        else:
+            out.extend([
+                '',
+                '_No reply wording received for this request._',
+                '',
+            ])
+
+
+def _render_html_assistant_chat(
+    chat: dict[str, Any],
+    *,
+    index: int,
+    mode: str,
+    author_label: str,
+    heading_level: int,
+    anchor_prefix: str,
+    entry_redactions: dict[tuple[str, str], list[ActiveRedaction]],
+    redacted_entry_ids: Mapping[str, list[str]] | None = None,
+    withhold_content: bool = False,
+    withhold_notice: str = _TAMPERED_ENTRY_WITHHELD_NOTICE,
+) -> str:
+    """Render one project assistant chat as accessible semantic HTML."""
+    chat_tag = f'h{min(6, max(2, heading_level))}'
+    turn_tag = f'h{min(6, max(3, heading_level + 1))}'
+    turns = list(chat['latest_path'] if mode == 'latest_path' else chat['all_turns'])
+    cleaned_author = author_label.strip() or 'Author'
+    scope_label = 'Latest path' if mode == 'latest_path' else 'Complete record — all branches'
+    chat_anchor = f'{anchor_prefix}-{index}'
+    heading_id = f'{chat_anchor}-heading'
+
+    if withhold_content:
+        return (
+            f'<li id="{_esc(chat_anchor)}"><article class="conversation-card" aria-labelledby="{_esc(heading_id)}">'
+            f'<{chat_tag} id="{_esc(heading_id)}">Project chat {index} ({_esc(scope_label)})</{chat_tag}>'
+            + _html_dl([
+                (
+                    'Recorded turns',
+                    f'{chat["total_turns"]} ({chat["latest_path_turn_count"]} on latest path, {chat["branch_count"]} branch event(s))',
+                ),
+            ])
+            + f'<p class="muted">{_esc(withhold_notice)}</p>'
+            '</article></li>'
+        )
+
+    chat_title = _visible_chat_title(
+        chat,
+        entry_redactions=entry_redactions,
+        redacted_entry_ids=redacted_entry_ids,
+        withhold_content=withhold_content,
+        withhold_notice=withhold_notice,
+    )
+    meta_pairs: list[tuple[str, str | _TrustedHtml]] = [
+        ('Assistant chat ID', _html_code(chat['chat_id'])),
+        (
+            'Recorded turns',
+            f'{chat["total_turns"]} total ({chat["latest_path_turn_count"]} on latest path, '
+            f'{chat["edit_branch_count"]} edited prompt(s), {chat["regenerate_branch_count"]} regenerated reply/ies, '
+            f'{chat["interrupted_or_failed_count"]} stopped/failed/interrupted)',
+        ),
+        (
+            'Providers and models',
+            _TrustedHtml(
+                f'{_esc(", ".join(_assistant_chat_provider_label(p) for p in chat["providers"]) or "Unknown")} '
+                f'({", ".join(_html_code(m).html for m in chat["models"]) or "none"})'
+            ),
+        ),
+        (
+            'Instruction version(s)',
+            _TrustedHtml(', '.join(_html_code(v).html for v in chat['instruction_versions']) or 'none'),
+        ),
+        (
+            'Recorded span (UTC)',
+            _TrustedHtml(f'{_html_time(chat["first_timestamp"]).html} to {_html_time(chat["last_timestamp"]).html}'),
+        ),
+    ]
+    summary_note = ''
+    if mode == 'latest_path' and chat['branch_count'] > 0:
+        summary_note = (
+            f'<p class="scope-note">Showing the latest path ({len(turns)} of {chat["total_turns"]} recorded turns). '
+            'All earlier edited and regenerated branches appear in full in the detailed appendix.</p>'
+        )
+
+    turn_items: list[str] = []
+    for turn in turns:
+        eid = str(turn['entry_id'])
+        turn_anchor = f'{chat_anchor}-turn-{turn["turn_index"]}'
+        turn_heading_id = f'{turn_anchor}-heading'
+        if redacted_entry_ids is not None and eid in redacted_entry_ids:
+            turn_items.append(
+                f'<li id="{_esc(turn_anchor)}"><article class="turn-card" aria-labelledby="{_esc(turn_heading_id)}">'
+                f'<{turn_tag} id="{_esc(turn_heading_id)}">Turn {turn["turn_index"]} (Entry #{turn["seq"]}) — Withheld</{turn_tag}>'
+                + _html_dl([('Entry ID', _html_code(eid))])
+                + f'<p class="withheld-box">{_esc(withhold_notice)}</p>'
+                '</article></li>'
+            )
+            continue
+
+        is_user = turn['role'] == 'user'
+        speaker = f'{cleaned_author} prompt' if is_user else f'Assistant reply ({turn["level_label"]}, {turn["model"]})'
+        branch_tag = 'Latest path' if turn.get('on_latest_path') else 'Earlier branch'
+        role_cls = 'turn-user' if is_user else 'turn-assistant'
+        role_attr = 'user' if is_user else 'assistant'
+        badges = (
+            f'<span class="badge">{_esc(speaker)}</span> '
+            f'<span class="badge">{_esc(branch_tag)}</span>'
+        )
+        t_pairs: list[tuple[str, str | _TrustedHtml]] = [
+            ('Recorded (UTC)', _html_time(turn['timestamp'])),
+            ('Turn / Entry ID', _TrustedHtml(f'{_html_code(turn["turn_id"]).html} / {_html_code(eid).html}')),
+            (
+                'Provider / model / level',
+                _TrustedHtml(
+                    f'{_esc(_assistant_chat_provider_label(turn["provider"]))} · '
+                    f'{_html_code(turn["model"]).html} · {_esc(turn["level_label"])}'
+                ),
+            ),
+            ('Instruction version', _html_code(turn['instruction_version'])),
+        ]
+        branch_notes = _assistant_chat_branch_notes(turn)
+        if branch_notes:
+            t_pairs.append(('Branch reference', '; '.join(branch_notes)))
+        status_note = _assistant_chat_turn_status_note(turn)
+        status_segs, _ = apply_redactions_to_segments(
+            status_note,
+            entry_redactions.get((eid, 'details.status_reason'), []),
+        )
+        t_pairs.append(('Outcome', _html_segments(status_segs)))
+        og_note = _assistant_chat_outgoing_note(turn)
+        if og_note:
+            t_pairs.append(('Outgoing-text check', og_note))
+
+        raw_body = str(turn.get('content') or '')
+        if raw_body.strip():
+            body_segs, _ = apply_redactions_to_segments(
+                raw_body,
+                entry_redactions.get((eid, 'details.content'), []),
+            )
+            body_block = f'<blockquote class="turn-text"><p class="multiline">{_html_segments(body_segs).html}</p></blockquote>'
+        else:
+            body_block = '<p class="muted">No reply wording received for this request.</p>'
+
+        turn_items.append(
+            f'<li id="{_esc(turn_anchor)}">'
+            f'<article class="turn-card {role_cls}" data-speaker-role="{role_attr}" aria-labelledby="{_esc(turn_heading_id)}">'
+            f'<div class="turn-header"><{turn_tag} id="{_esc(turn_heading_id)}">'
+            f'Turn {turn["turn_index"]} (Entry #{turn["seq"]}) — {_esc(speaker)} [{_esc(branch_tag)}]</{turn_tag}>'
+            f'<p>{badges}</p></div>'
+            f'{_html_dl(t_pairs)}'
+            f'{body_block}'
+            '</article></li>'
+        )
+
+    turns_html = f'<ol class="turn-list">{"".join(turn_items)}</ol>'
+    return (
+        f'<li id="{_esc(chat_anchor)}"><article class="conversation-card" aria-labelledby="{_esc(heading_id)}">'
+        f'<{chat_tag} id="{_esc(heading_id)}">Project chat {index}: {_esc(chat_title)} ({_esc(scope_label)})</{chat_tag}>'
+        f'{_html_dl(meta_pairs)}'
+        f'{summary_note}'
+        f'{turns_html}'
+        '</article></li>'
+    )
+
+
 def render_markdown(
     entries: list[WorkRecordEntry],
     verification: VerificationResult,
@@ -2435,6 +2849,8 @@ def render_markdown(
     generated_at = ctx.generated_at or utc_now()
     stats = summarize_entries(entries)
     notes_state = derive_work_notes(entries)
+    assistant_chats_state = derive_assistant_chats(entries)
+    assistant_chats = assistant_chats_state['chats']
     confirmed_work_notes = notes_state['confirmed']
     pending_work_notes = notes_state['pending']
     process_attachments = [att for att in attachments if att.kind == 'process_evidence']
@@ -2456,6 +2872,8 @@ def render_markdown(
             'conversation_unlinked',
             'work_note',
             'evidence_attached',
+            'assistant_chat_user_turn',
+            'assistant_chat_assistant_turn',
         )
     ]
     agent_cli_action_entries = [
@@ -2662,6 +3080,10 @@ def render_markdown(
         'and author-attested Manual AI entries are kept distinct. A Manual AI entry is attested by the author, not verified by the library.',
         '',
         f'- **Total AI-assistance entries:** {stats["ai_assistance_count"]}',
+        f'- **Project assistant chats (recorded live):** {stats["assistant_chat_count"]} chat(s), '
+        f'{stats["assistant_chat_turn_count"]} total turn(s) '
+        f'({stats["assistant_chat_branch_count"]} branch event(s), '
+        f'{stats["assistant_chat_interrupted_or_failed_count"]} stopped/failed/interrupted)',
         f'- **Manual AI entries (attested by author):** {stats["manual_ai_count"]}',
         f'- **Recorded agent actions:** {stats["agent_action_count"]}',
         f'- **Currently linked conversations:** {len(conversations)}',
@@ -2678,6 +3100,26 @@ def render_markdown(
     if stats['named_agents']:
         out.append(f'- **Named agents recorded:** {", ".join(_md_inline(a) for a in stats["named_agents"])}')
     out.append('')
+
+    if assistant_chats:
+        out.extend([
+            '### Project assistant chats (latest path summary)',
+            '',
+            'Each recorded project assistant chat appears below along its latest path; '
+            'the complete record including all edited and regenerated branches appears in full in the detailed appendix.',
+            '',
+        ])
+        for idx, chat in enumerate(assistant_chats, start=1):
+            _render_markdown_assistant_chat(
+                out,
+                chat,
+                index=idx,
+                mode='latest_path',
+                author_label=ctx.author_label,
+                heading_level=4,
+                entry_redactions=entry_redactions,
+                withhold_content=withhold_content,
+            )
 
     if pending_work_notes:
         out.extend(['### Unconfirmed agent-dictated Work notes (pending author confirmation)', ''])
@@ -2819,6 +3261,27 @@ def render_markdown(
             'No AI-assistance entries have been recorded in this chain.',
             '',
         ])
+
+    if assistant_chats:
+        out.extend([
+            '## Project assistant chats (complete record, all branches)',
+            '',
+            'Every project assistant chat recorded live in this work record appears in full below, '
+            'preserving every edited prompt, regenerated response, outgoing-text check event reference, '
+            'and interrupted or failed request in chronological order.',
+            '',
+        ])
+        for idx, chat in enumerate(assistant_chats, start=1):
+            _render_markdown_assistant_chat(
+                out,
+                chat,
+                index=idx,
+                mode='all_branches',
+                author_label=ctx.author_label,
+                heading_level=3,
+                entry_redactions=entry_redactions,
+                withhold_content=withhold_content,
+            )
 
     # Section 3: Linked agent conversations IN FULL (unexcerpted; visible redactions applied for export).
     out.extend([
@@ -4203,6 +4666,8 @@ def render_html(
     generated_at = ctx.generated_at or utc_now()
     stats = summarize_entries(entries)
     notes_state = derive_work_notes(entries)
+    assistant_chats_state = derive_assistant_chats(entries)
+    assistant_chats = assistant_chats_state['chats']
     confirmed_work_notes = notes_state['confirmed']
     pending_work_notes = notes_state['pending']
     process_attachments = [att for att in attachments if att.kind == 'process_evidence']
@@ -4224,6 +4689,8 @@ def render_html(
             'conversation_unlinked',
             'work_note',
             'evidence_attached',
+            'assistant_chat_user_turn',
+            'assistant_chat_assistant_turn',
         )
     ]
     agent_cli_action_entries = [
@@ -4403,6 +4870,12 @@ def render_html(
     # Section 2: AI assistance (SECOND).
     ai_meta: list[tuple[str, str | _TrustedHtml]] = [
         ('Total AI-assistance entries', str(stats['ai_assistance_count'])),
+        (
+            'Project assistant chats (recorded live)',
+            f'{stats["assistant_chat_count"]} chat(s), {stats["assistant_chat_turn_count"]} total turn(s) '
+            f'({stats["assistant_chat_branch_count"]} branch event(s), '
+            f'{stats["assistant_chat_interrupted_or_failed_count"]} stopped/failed/interrupted)',
+        ),
         ('Manual AI entries (attested by author)', str(stats['manual_ai_count'])),
         ('Recorded agent actions', str(stats['agent_action_count'])),
         ('Currently linked conversations', str(len(conversations))),
@@ -4418,6 +4891,28 @@ def render_html(
         ai_meta.append(('Named agents recorded', ', '.join(stats['named_agents'])))
 
     ai_body_parts: list[str] = []
+    if assistant_chats:
+        chat_summary_items = '\n'.join(
+            _render_html_assistant_chat(
+                chat,
+                index=idx,
+                mode='latest_path',
+                author_label=ctx.author_label,
+                heading_level=4,
+                anchor_prefix='assistant-chat-summary',
+                entry_redactions=entry_redactions,
+                withhold_content=withhold_content,
+            )
+            for idx, chat in enumerate(assistant_chats, start=1)
+        )
+        ai_body_parts.append(
+            '<section aria-labelledby="assistant-chats-summary-heading">'
+            '<h3 id="assistant-chats-summary-heading">Project assistant chats (latest path summary)</h3>'
+            '<p class="scope-note">Each recorded project assistant chat appears below along its latest path; '
+            'all edited and regenerated branches appear in full in the detailed appendix below.</p>'
+            f'<ol class="conversation-list">{chat_summary_items}</ol>'
+            '</section>'
+        )
     if pending_work_notes:
         pending_items = '\n'.join(
             _render_html_work_note(
@@ -4508,6 +5003,32 @@ def render_html(
         )
     if not ai_body_parts:
         ai_body_parts.append('<p class="muted">No AI-assistance entries have been recorded in this chain.</p>')
+
+    assistant_chats_appendix_section = ''
+    assistant_chats_nav_item = ''
+    if assistant_chats:
+        chat_appendix_items = '\n'.join(
+            _render_html_assistant_chat(
+                chat,
+                index=idx,
+                mode='all_branches',
+                author_label=ctx.author_label,
+                heading_level=3,
+                anchor_prefix='assistant-chat-full',
+                entry_redactions=entry_redactions,
+                withhold_content=withhold_content,
+            )
+            for idx, chat in enumerate(assistant_chats, start=1)
+        )
+        assistant_chats_nav_item = '<li><a href="#project-assistant-chats">Project assistant chats (all branches)</a></li>\n'
+        assistant_chats_appendix_section = (
+            '<section id="project-assistant-chats" aria-labelledby="project-assistant-chats-heading">\n'
+            '<h2 id="project-assistant-chats-heading">Project assistant chats (complete record, all branches)</h2>\n'
+            '<p class="scope-note">Every project assistant chat recorded live in this work record appears in full below, '
+            'preserving every edited prompt, regenerated response, outgoing-text check reference, and interrupted or failed request.</p>\n'
+            f'<ol class="conversation-list">{chat_appendix_items}</ol>\n'
+            '</section>\n'
+        )
 
     # Section 3: Linked agent conversations IN FULL (THIRD).
     if conversations:
@@ -4602,7 +5123,7 @@ def render_html(
 <ul>
 <li><a href="#authors-work">Process summary: Author’s work</a></li>
 <li><a href="#ai-assistance">AI assistance</a></li>
-<li><a href="#linked-conversations">Linked agent conversations</a></li>
+{assistant_chats_nav_item}<li><a href="#linked-conversations">Linked agent conversations</a></li>
 <li><a href="#complete-timeline">Complete evidence timeline</a></li>
 <li><a href="#chain-verification">Integrity and verification</a></li>
 </ul>
@@ -4620,7 +5141,7 @@ def render_html(
 {_html_dl(ai_meta)}
 {''.join(ai_body_parts)}
 </section>
-<section id="linked-conversations" aria-labelledby="linked-conversations-heading">
+{assistant_chats_appendix_section}<section id="linked-conversations" aria-labelledby="linked-conversations-heading">
 <h2 id="linked-conversations-heading">Linked agent conversations (full transcripts)</h2>
 <p class="scope-note">Each currently linked conversation is included in full from its byte-identical private archive copy, with author prompts visually and structurally distinguished from assistant responses and tool/system events. Unlinking appends an unlink entry without deleting the archived copy.</p>
 {conversations_html}

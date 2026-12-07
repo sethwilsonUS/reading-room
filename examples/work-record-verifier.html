@@ -360,10 +360,14 @@ const WorkRecordVerifier = (() => {
   const MAX_JSON_DEPTH = 64;
   const MAX_DETAIL_DEPTH = 8;
   const MAX_DETAILS_BYTES = 64000;
+  const MAX_ASSISTANT_CHAT_DETAILS_BYTES = 262144;
   const MAX_DETAIL_KEY = 120;
   const MAX_SUMMARY = 1000;
   const MAX_ACTOR_NAME = 160;
   const MAX_REDACTION_REASON = 1000;
+  const MAX_ASSISTANT_CHAT_TITLE = 200;
+  const MAX_ASSISTANT_CHAT_CONTENT_CHARS = 100000;
+  const MAX_ASSISTANT_CHAT_REASON = 1000;
   const MAX_EXPORT_SCOPE = 80;
   const MAX_FINGERPRINT_LENGTH = 512;
   const MAX_MANIFEST_BYTES = 32 * 1024 * 1024;
@@ -381,6 +385,21 @@ const WorkRecordVerifier = (() => {
   const CATEGORIES = new Set(['author_work', 'ai_assistance', 'record_event']);
   const ATTESTATIONS = new Set(['system_recorded', 'user_attested']);
   const REDACTION_TARGET_KINDS = new Set(['entry', 'conversation_turn', 'attachment']);
+  const ASSISTANT_CHAT_ENTRY_TYPES = new Set([
+    'assistant_chat_user_turn',
+    'assistant_chat_assistant_turn',
+  ]);
+  const ASSISTANT_CHAT_LEVELS = new Set(['everyday', 'careful', 'custom']);
+  const ASSISTANT_CHAT_ASSISTANT_STATUSES = new Set([
+    'completed',
+    'stopped',
+    'failed',
+    'interrupted',
+  ]);
+  const OUTGOING_FORBIDDEN_TEXT_KEYS = new Set([
+    'matched_text', 'original_text', 'raw_text', 'quote', 'quotation',
+    'excerpt', 'passage_text', 'source_text', 'snippet', 'restored_text',
+  ]);
   const EXPECTED_ENTRY_KEYS = [
     'schema_version', 'record_id', 'seq', 'entry_id', 'timestamp', 'actor',
     'producer', 'category', 'entry_type', 'attestation', 'summary', 'details',
@@ -401,6 +420,8 @@ const WorkRecordVerifier = (() => {
   const CONV_ID_RE = /^conv_[a-f0-9]{24}$/;
   const ATT_ID_RE = /^att_[a-f0-9]{24}$/;
   const SUB_ID_RE = /^sub_[a-f0-9]{24}$/;
+  const CHAT_ID_RE = /^chat_[a-f0-9]{20}$/;
+  const TURN_ID_RE = /^turn_[a-f0-9]{20}$/;
   const RECORD_TAG_RE = /^[a-f0-9]{16}$/;
   const SEQ_RE = /^[1-9][0-9]{0,11}$/;
   const UTC_FP_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})Z$/;
@@ -443,6 +464,8 @@ const WorkRecordVerifier = (() => {
     ['entry_metadata_mismatch', 'altered'],
     ['invalid_entry_id', 'altered'],
     ['duplicate_entry_id', 'altered'],
+    ['duplicate_chat_turn_id', 'altered'],
+    ['invalid_chat_turn_reference', 'altered'],
     ['entry_hash_mismatch', 'altered'],
     ['head_count_mismatch', 'missing'],
     ['head_hash_mismatch', 'altered'],
@@ -507,7 +530,8 @@ const WorkRecordVerifier = (() => {
     'sequence_gap', 'invalid_hash', 'chain_link_broken', 'redacted_content_leaked',
     'missing_redaction_notice', 'invalid_redacted_flag', 'invalid_entry_payload',
     'record_id_mismatch', 'entry_metadata_mismatch', 'invalid_entry_id',
-    'duplicate_entry_id', 'entry_hash_mismatch', 'head_count_mismatch',
+    'duplicate_entry_id', 'duplicate_chat_turn_id', 'invalid_chat_turn_reference',
+    'entry_hash_mismatch', 'head_count_mismatch',
     'head_hash_mismatch', 'missing_head', 'checkpoint_hash_mismatch',
     'head_timestamp_mismatch', 'invalid_head', 'invalid_export_scope',
     'unjustified_redaction_gap', 'redaction_ids_mismatch',
@@ -1253,15 +1277,44 @@ const WorkRecordVerifier = (() => {
     throw new Error(`Entry details contain an unsupported value type (${typeof value}).`);
   }
 
-  function validateDetails(value) {
+  function validateDetails(value, maxBytes = MAX_DETAILS_BYTES) {
     if (value === null || value === undefined) return {};
     if (!isPlainObject(value)) throw new Error('Entry details must be a JSON object.');
     const cleaned = validateJsonDetailValue(value, 0);
     const encoded = utf8EncodeStrict(canonicalJson(cleaned));
-    if (encoded.length > MAX_DETAILS_BYTES) {
-      throw new Error(`Entry details must be at most ${MAX_DETAILS_BYTES} bytes.`);
+    if (encoded.length > maxBytes) {
+      throw new Error(`Entry details must be at most ${maxBytes} bytes.`);
     }
     return cleaned;
+  }
+
+  function assertNoForbiddenOutgoingTextKeys(value, label) {
+    if (isPlainObject(value)) {
+      for (const k of Object.keys(value)) {
+        if (OUTGOING_FORBIDDEN_TEXT_KEYS.has(k.toLowerCase())) {
+          throw new Error(`${label} cannot include restricted source-text field '${k}'.`);
+        }
+        assertNoForbiddenOutgoingTextKeys(value[k], label);
+      }
+    } else if (Array.isArray(value)) {
+      for (const item of value) {
+        assertNoForbiddenOutgoingTextKeys(item, label);
+      }
+    }
+  }
+
+  function validateChatId(value, label) {
+    if (typeof value !== 'string' || !CHAT_ID_RE.test(value)) {
+      throw new Error(`${label} must be a valid chat identifier.`);
+    }
+    return value;
+  }
+
+  function validateTurnId(value, label) {
+    if (typeof value !== 'string' || !TURN_ID_RE.test(value)) {
+      throw new Error(`${label} must be a valid turn identifier.`);
+    }
+    return value;
   }
 
   function validateActor(raw) {
@@ -1352,6 +1405,121 @@ const WorkRecordVerifier = (() => {
       if (Object.prototype.hasOwnProperty.call(payload, 'reason')) {
         validateLine(payload.reason, 'Redaction removal reason', MAX_REDACTION_REASON, false);
       }
+    } else if (ASSISTANT_CHAT_ENTRY_TYPES.has(entryType)) {
+      if (category !== 'ai_assistance') {
+        throw new Error(`Entry type '${entryType}' must belong to category 'ai_assistance'.`);
+      }
+      if (attestation !== 'system_recorded') {
+        throw new Error(`Entry type '${entryType}' must use attestation 'system_recorded'.`);
+      }
+      const payload = isPlainObject(details) ? details : {};
+      validateChatId(payload.chat_id, 'Assistant chat details.chat_id');
+      const turnId = validateTurnId(payload.turn_id, 'Assistant chat details.turn_id');
+      if (!isStrictIntValue(payload.turn_index) || payload.turn_index < 1n) {
+        throw new Error('Assistant chat details.turn_index must be a positive integer.');
+      }
+      validateLine(payload.chat_title, 'Assistant chat title', MAX_ASSISTANT_CHAT_TITLE, true);
+      validateIdentifier(payload.provider, 'provider');
+      validateLine(payload.model, 'Assistant chat model', 200, true);
+      if (payload.requested_model !== undefined && payload.requested_model !== null) {
+        validateLine(payload.requested_model, 'Assistant chat requested_model', 200, true);
+      }
+      if (typeof payload.level !== 'string' || !ASSISTANT_CHAT_LEVELS.has(payload.level)) {
+        throw new Error("Assistant chat details.level must be 'everyday', 'careful', or 'custom'.");
+      }
+      validateIdentifier(payload.instruction_version, 'instruction version');
+      if (payload.outgoing_check !== undefined && payload.outgoing_check !== null) {
+        if (!isPlainObject(payload.outgoing_check)) {
+          throw new Error('Assistant chat details.outgoing_check must be a JSON object when provided.');
+        }
+        assertNoForbiddenOutgoingTextKeys(payload.outgoing_check, 'Assistant chat details.outgoing_check');
+      }
+
+      if (entryType === 'assistant_chat_user_turn') {
+        if (actor.kind !== 'user') {
+          throw new Error("An 'assistant_chat_user_turn' entry must be attributed to actor.kind 'user'.");
+        }
+        if (payload.role !== 'user') {
+          throw new Error("An 'assistant_chat_user_turn' entry must specify details.role = 'user'.");
+        }
+        if (payload.status !== 'sent') {
+          throw new Error("An 'assistant_chat_user_turn' entry must specify details.status = 'sent'.");
+        }
+        if (typeof payload.content !== 'string' || !payload.content.trim()) {
+          throw new Error("An 'assistant_chat_user_turn' entry must include non-empty details.content.");
+        }
+        assertNoUnpairedSurrogates(payload.content, 'Assistant chat prompt');
+        if (codePointLength(payload.content) > MAX_ASSISTANT_CHAT_CONTENT_CHARS) {
+          throw new Error('Assistant chat prompt exceeds maximum length.');
+        }
+        if (payload.parent_turn_id !== undefined && payload.parent_turn_id !== null) {
+          const parentId = validateTurnId(payload.parent_turn_id, 'Assistant chat parent_turn_id');
+          if (parentId === turnId) {
+            throw new Error('Assistant chat details.parent_turn_id cannot reference the turn itself.');
+          }
+        }
+        if (payload.replaces_turn_id !== undefined && payload.replaces_turn_id !== null) {
+          const replacesId = validateTurnId(payload.replaces_turn_id, 'Assistant chat replaces_turn_id');
+          if (replacesId === turnId) {
+            throw new Error('Assistant chat details.replaces_turn_id cannot reference the turn itself.');
+          }
+        }
+        if (payload.regenerates_turn_id !== undefined && payload.regenerates_turn_id !== null) {
+          throw new Error("An 'assistant_chat_user_turn' entry cannot set details.regenerates_turn_id.");
+        }
+      } else {
+        if (actor.kind !== 'agent') {
+          throw new Error("An 'assistant_chat_assistant_turn' entry must be attributed to actor.kind 'agent'.");
+        }
+        if (payload.role !== 'assistant') {
+          throw new Error("An 'assistant_chat_assistant_turn' entry must specify details.role = 'assistant'.");
+        }
+        const status = payload.status;
+        if (typeof status !== 'string' || !ASSISTANT_CHAT_ASSISTANT_STATUSES.has(status)) {
+          throw new Error(
+            "An 'assistant_chat_assistant_turn' entry must specify status 'completed', 'stopped', 'failed', or 'interrupted'.",
+          );
+        }
+        if (typeof payload.reply_received !== 'boolean') {
+          throw new Error("An 'assistant_chat_assistant_turn' entry must specify boolean details.reply_received.");
+        }
+        if (typeof payload.content !== 'string') {
+          throw new Error("An 'assistant_chat_assistant_turn' entry must specify string details.content.");
+        }
+        assertNoUnpairedSurrogates(payload.content, 'Assistant chat reply');
+        if (codePointLength(payload.content) > MAX_ASSISTANT_CHAT_CONTENT_CHARS) {
+          throw new Error('Assistant chat reply exceeds maximum length.');
+        }
+        const parentId = validateTurnId(payload.parent_turn_id, 'Assistant chat parent_turn_id');
+        if (parentId === turnId) {
+          throw new Error('Assistant chat details.parent_turn_id cannot reference the turn itself.');
+        }
+        if (payload.regenerates_turn_id !== undefined && payload.regenerates_turn_id !== null) {
+          const regenId = validateTurnId(payload.regenerates_turn_id, 'Assistant chat regenerates_turn_id');
+          if (regenId === turnId || regenId === parentId) {
+            throw new Error('Assistant chat turn regenerates_turn_id cannot reference itself or its parent.');
+          }
+        }
+        if (payload.replaces_turn_id !== undefined && payload.replaces_turn_id !== null) {
+          throw new Error("An 'assistant_chat_assistant_turn' entry cannot set details.replaces_turn_id.");
+        }
+        if (status === 'completed') {
+          if (!payload.reply_received || !payload.content.trim()) {
+            throw new Error("A completed 'assistant_chat_assistant_turn' must have reply_received=true and non-empty content.");
+          }
+          if (payload.status_reason !== undefined && payload.status_reason !== null) {
+            validateLine(payload.status_reason, 'Assistant chat status_reason', MAX_ASSISTANT_CHAT_REASON, false);
+          }
+        } else {
+          validateLine(payload.status_reason, 'Assistant chat status_reason', MAX_ASSISTANT_CHAT_REASON, true);
+          if (payload.reply_received && !payload.content.trim()) {
+            throw new Error("An 'assistant_chat_assistant_turn' with reply_received=true must include non-empty content.");
+          }
+          if (!payload.reply_received && payload.content.trim()) {
+            throw new Error("An 'assistant_chat_assistant_turn' with reply_received=false must have empty content.");
+          }
+        }
+      }
     }
   }
 
@@ -1372,7 +1540,10 @@ const WorkRecordVerifier = (() => {
     const category = validateCategory(raw.category);
     const entryType = validateEntryType(raw.entry_type);
     const attestation = validateAttestation(raw.attestation);
-    const details = validateDetails(raw.details);
+    const maxDetailsBytes = ASSISTANT_CHAT_ENTRY_TYPES.has(entryType)
+      ? MAX_ASSISTANT_CHAT_DETAILS_BYTES
+      : MAX_DETAILS_BYTES;
+    const details = validateDetails(raw.details, maxDetailsBytes);
     validateEntrySemanticsLenient(actor, category, entryType, attestation, details);
     return {
       schema_version: raw.schema_version,
@@ -2067,6 +2238,14 @@ const WorkRecordVerifier = (() => {
         return seqLabel
           ? `Entry ${seqLabel} repeats an entry identifier already used earlier in the record.`
           : 'An entry repeats an identifier already used earlier in the record.';
+      case 'duplicate_chat_turn_id':
+        return seqLabel
+          ? `Entry ${seqLabel} repeats a project-chat turn identifier already used earlier in the work record.`
+          : 'A project-chat entry repeats a turn identifier already used earlier in the work record.';
+      case 'invalid_chat_turn_reference':
+        return seqLabel
+          ? `Entry ${seqLabel} has an invalid project-chat branch reference.`
+          : 'A project-chat entry has an invalid branch reference.';
       case 'entry_hash_mismatch':
         return seqLabel
           ? `Entry ${seqLabel} failed integrity verification (altered).`
@@ -2564,6 +2743,103 @@ const WorkRecordVerifier = (() => {
     }
 
     const expectedCount = entriesList.length;
+    if (!contentWithheld) {
+      const redactedSeqList = redactedChainItems.map((item) => item[0]).sort((a, b) => a - b);
+      const earliestRedacted = redactedSeqList.length > 0 ? redactedSeqList[0] : null;
+      const allUnredactedTurns = new Map();
+      for (const pe of parsedUnredacted) {
+        if (!ASSISTANT_CHAT_ENTRY_TYPES.has(pe.entry_type)) continue;
+        const det = pe.details;
+        const cid = typeof det.chat_id === 'string' ? det.chat_id : '';
+        const tid = typeof det.turn_id === 'string' ? det.turn_id : '';
+        const role = typeof det.role === 'string' ? det.role : '';
+        const pid = typeof det.parent_turn_id === 'string' && det.parent_turn_id ? det.parent_turn_id : null;
+        if (tid && !allUnredactedTurns.has(tid)) {
+          allUnredactedTurns.set(tid, { cid, seq: pe.seq, role, pid });
+        }
+      }
+      const seenChatTurns = new Map();
+      for (const pe of parsedUnredacted) {
+        if (!ASSISTANT_CHAT_ENTRY_TYPES.has(pe.entry_type)) continue;
+        const det = pe.details;
+        const cid = typeof det.chat_id === 'string' ? det.chat_id : '';
+        const tid = typeof det.turn_id === 'string' ? det.turn_id : '';
+        const role = typeof det.role === 'string' ? det.role : '';
+        const pid = typeof det.parent_turn_id === 'string' && det.parent_turn_id ? det.parent_turn_id : null;
+        const replacesId =
+          typeof det.replaces_turn_id === 'string' && det.replaces_turn_id ? det.replaces_turn_id : null;
+        const regenId =
+          typeof det.regenerates_turn_id === 'string' && det.regenerates_turn_id ? det.regenerates_turn_id : null;
+        const hasRedactedBefore = earliestRedacted !== null && earliestRedacted < pe.seq;
+
+        if (seenChatTurns.has(tid)) {
+          issues.push({
+            code: 'duplicate_chat_turn_id',
+            seq: pe.seq,
+            entry_id: pe.entry_id,
+            message: `Entry #${pe.seq} repeats duplicate assistant chat turn_id '${tid}'.`,
+          });
+          continue;
+        }
+
+        const checkChatRef = (refId, fieldName, expectedRole, requireSameParent) => {
+          const target = seenChatTurns.get(refId);
+          if (!target) {
+            if (allUnredactedTurns.has(refId)) {
+              issues.push({
+                code: 'invalid_chat_turn_reference',
+                seq: pe.seq,
+                entry_id: pe.entry_id,
+                message: `Entry #${pe.seq} ${fieldName} references turn '${refId}' that appears later in the record.`,
+              });
+            } else if (!hasRedactedBefore) {
+              issues.push({
+                code: 'invalid_chat_turn_reference',
+                seq: pe.seq,
+                entry_id: pe.entry_id,
+                message: `Entry #${pe.seq} ${fieldName} references missing turn '${refId}'.`,
+              });
+            }
+            return;
+          }
+          if (target.cid !== cid) {
+            issues.push({
+              code: 'invalid_chat_turn_reference',
+              seq: pe.seq,
+              entry_id: pe.entry_id,
+              message: `Entry #${pe.seq} ${fieldName} references turn '${refId}' from another chat.`,
+            });
+            return;
+          }
+          if (target.role !== expectedRole) {
+            issues.push({
+              code: 'invalid_chat_turn_reference',
+              seq: pe.seq,
+              entry_id: pe.entry_id,
+              message: `Entry #${pe.seq} ${fieldName} expected a ${expectedRole} turn but referenced '${refId}' (${target.role}).`,
+            });
+            return;
+          }
+          if (requireSameParent && target.pid !== pid) {
+            issues.push({
+              code: 'invalid_chat_turn_reference',
+              seq: pe.seq,
+              entry_id: pe.entry_id,
+              message: `Entry #${pe.seq} ${fieldName} must share parent_turn_id with '${refId}'.`,
+            });
+          }
+        };
+
+        if (pe.entry_type === 'assistant_chat_user_turn') {
+          if (pid !== null) checkChatRef(pid, 'parent_turn_id', 'assistant', false);
+          if (replacesId !== null) checkChatRef(replacesId, 'replaces_turn_id', 'user', true);
+        } else {
+          if (pid !== null) checkChatRef(pid, 'parent_turn_id', 'user', false);
+          if (regenId !== null) checkChatRef(regenId, 'regenerates_turn_id', 'assistant', true);
+        }
+        seenChatTurns.set(tid, { cid, seq: pe.seq, role, pid });
+      }
+    }
     const expectedCountBig = BigInt(expectedCount);
     if (chain.entry_count !== expectedCountBig || chain.head_seq !== expectedCountBig) {
       issues.push({ code: 'head_count_mismatch', message: 'Manifest chain entry_count/head_seq mismatch.' });

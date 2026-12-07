@@ -55,7 +55,7 @@ Each line in private `.library/work-records/<record_id>/entries.jsonl` (split st
 | `entry_type` | string | `^[a-z][a-z0-9_.-]{1,80}$` |
 | `attestation` | string | `"system_recorded"` or `"user_attested"` |
 | `summary` | string | Non-empty single-line text, max 1,000 chars, no control chars |
-| `details` | object | JSON object, max nesting depth 8, max 64,000 canonical UTF-8 bytes |
+| `details` | object | JSON object, max nesting depth 8, max 64,000 canonical UTF-8 bytes (`262,144` bytes for `assistant_chat_user_turn` and `assistant_chat_assistant_turn`) |
 | `prev_hash` | string | 64-char lowercase hex SHA-256 (`000...000` for `seq = 1`, else previous `content_hash`) |
 | `content_hash` | string | 64-char lowercase hex SHA-256 of `canonical_json(entry without content_hash)` |
 
@@ -78,6 +78,19 @@ Genesis and chaining rules:
 | `checkpoint_hash` | string | 64-char lowercase hex SHA-256 of `canonical_json(head without checkpoint_hash)` |
 
 The checkpoint detects tail truncation or tail insertion when the private store or an unwithheld bundle manifest is verified.
+
+### Project assistant-chat turn entries (`assistant_chat_user_turn`, `assistant_chat_assistant_turn`)
+
+Live-recorded project chats append each turn directly into the project work record as it happens while keeping `schema_version = 1` and `bundle_format_version = 1` backward compatible with older records and Record packets:
+
+- **Shared metadata:** Both entry types MUST use `category = "ai_assistance"` and `attestation = "system_recorded"`, and may carry up to **262,144 canonical UTF-8 bytes** in `details` (up to 100,000 Unicode code points in `details.content`) so long prompts and replies stay whole without silent excerpting. Required `details` fields on both types are `chat_id` (`^chat_[a-f0-9]{20}$`), `turn_id` (`^turn_[a-f0-9]{20}$`, unique across the chain), `turn_index` (strict integer `>= 1`), `chat_title` (single-line, 1–200 chars), `provider` (`_ID_RE`), `model` (single-line, 1–200 chars), optional `requested_model` (single-line, 1–200 chars), `level` (`"everyday"` \| `"careful"` \| `"custom"`), and `instruction_version` (`_ID_RE`, e.g. `reading-room-project-v1`).
+- **`assistant_chat_user_turn`:** Recorded at send BEFORE provider network I/O. MUST have `actor.kind = "user"`, `details.role = "user"`, `details.status = "sent"`, and non-empty `details.content` (using withheld placeholders such as `[Quotation 1, kept on this computer]` when Local only quotations were withheld so restricted wording never enters the work record). Optional `parent_turn_id` (an earlier `assistant` turn in the same `chat_id`) and optional `replaces_turn_id` (an earlier `user` turn in the same `chat_id` sharing the same `parent_turn_id` for **Edit and resend** branches); `regenerates_turn_id` MUST be absent or `null`.
+- **`assistant_chat_assistant_turn`:** Recorded at completion, early stop, provider error, or interruption. MUST have `actor.kind = "agent"`, `details.role = "assistant"`, required `parent_turn_id` (the earlier `user` turn in the same `chat_id`), optional `regenerates_turn_id` (an earlier `assistant` turn in the same `chat_id` sharing the same `parent_turn_id` for **Regenerate** branches), and `replaces_turn_id` absent or `null`. `details.status` MUST be `"completed"`, `"stopped"`, `"failed"`, or `"interrupted"`, paired with boolean `details.reply_received`:
+  - `"completed"` requires `reply_received = true` and non-empty `content`.
+  - `"stopped"`, `"failed"`, and `"interrupted"` require non-empty single-line `status_reason` (max 1,000 chars); `reply_received = true` requires non-empty `content`, while `reply_received = false` requires empty `content` (`""`).
+- **Outgoing-check metadata (`details.outgoing_check`):** Optional JSON object recording wording-free match/withhold/remove counts and linked `outgoing_check_match_found` / `outgoing_text_withheld` / `outgoing_text_removed` entry IDs. Restricted source-text keys (`matched_text`, `original_text`, `raw_text`, `quote`, `quotation`, `excerpt`, `passage_text`, `source_text`, `snippet`, `restored_text`) are forbidden anywhere inside `details.outgoing_check`.
+- **Cross-entry branch verification and redaction gaps:** Verifiers check that unredacted assistant-chat `turn_id` values never duplicate (`duplicate_chat_turn_id`) and that `parent_turn_id`, `replaces_turn_id`, and `regenerates_turn_id` never reference future turns, wrong roles, other chats, or mismatched parents (`invalid_chat_turn_reference`). When an earlier chain entry is visibly redacted (withheld as a hash-only gap in a Record packet), references whose target sits inside an earlier redacted gap remain valid while any visible target is still verified strictly.
+- **Export views:** HTML and Markdown work-record exports and Record packets present the **latest branch/path** in the Part 1 AI-assistance summary and **all recorded branches whole** (with explicit branch references and honest failure/stop outcomes) in the Part 2 detailed appendix (`Project assistant chats`).
 
 ## 3. Submission seal fields
 

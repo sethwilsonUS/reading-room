@@ -451,6 +451,19 @@ def install_ui_routes(app: FastAPI, bundle_dir: Path) -> None:
             ("/api/chat/{chat_id}/cancel", "post"),
             ("/api/chat/{chat_id}/messages", "post"),
             ("/api/chat/{chat_id}/messages/stream", "post"),
+            ("/api/ui/projects/{project_id}/chat", "get"),
+            ("/api/ui/projects/{project_id}/chat/{chat_id}", "get"),
+            ("/api/projects/{project_id}/chats", "get"),
+            ("/api/projects/{project_id}/chats", "post"),
+            ("/api/projects/{project_id}/chats/{chat_id}", "get"),
+            ("/api/projects/{project_id}/chats/{chat_id}/rename", "post"),
+            ("/api/projects/{project_id}/chats/{chat_id}/level", "post"),
+            ("/api/projects/{project_id}/chats/{chat_id}/delete", "post"),
+            ("/api/projects/{project_id}/chats/{chat_id}/cancel", "post"),
+            ("/api/projects/{project_id}/chats/{chat_id}/messages", "post"),
+            ("/api/projects/{project_id}/chats/{chat_id}/messages/stream", "post"),
+            ("/api/projects/{project_id}/chats/{chat_id}/regenerate", "post"),
+            ("/api/projects/{project_id}/chats/{chat_id}/regenerate/stream", "post"),
         ):
             op = schema.get("paths", {}).get(activity_path, {}).get(method)
             if isinstance(op, dict) and isinstance(op.get("responses"), dict):

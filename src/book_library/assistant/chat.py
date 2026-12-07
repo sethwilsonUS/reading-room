@@ -114,7 +114,7 @@ _NOFOLLOW = getattr(os, 'O_NOFOLLOW', 0)
 
 ChatLevel = Literal['everyday', 'careful', 'custom']
 ChatTurnRole = Literal['user', 'assistant']
-ChatTurnStatus = Literal['completed', 'stopped', 'error']
+ChatTurnStatus = Literal['completed', 'stopped', 'failed', 'interrupted', 'error']
 
 _SCHEMA_SQL = '''
 PRAGMA journal_mode=DELETE;
@@ -123,6 +123,9 @@ PRAGMA foreign_keys=ON;
 CREATE TABLE IF NOT EXISTS chats(
     id TEXT PRIMARY KEY,
     home_kind TEXT NOT NULL DEFAULT 'private',
+    project_id TEXT,
+    course_id TEXT,
+    created_with_work_record INTEGER NOT NULL DEFAULT 0,
     title TEXT NOT NULL,
     title_custom INTEGER NOT NULL DEFAULT 0,
     level TEXT NOT NULL DEFAULT 'everyday',
@@ -130,6 +133,7 @@ CREATE TABLE IF NOT EXISTS chats(
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS chats_updated_idx ON chats(updated_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS chats_project_idx ON chats(home_kind, project_id, updated_at DESC, id DESC);
 CREATE TABLE IF NOT EXISTS chat_turns(
     id TEXT PRIMARY KEY,
     chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
@@ -151,11 +155,20 @@ CREATE TABLE IF NOT EXISTS chat_turns(
     cost_basis TEXT,
     outgoing_check_json TEXT,
     restore_map_json TEXT,
+    parent_turn_id TEXT,
+    replaces_turn_id TEXT,
+    regenerates_turn_id TEXT,
+    reply_received INTEGER NOT NULL DEFAULT 1,
+    status_reason TEXT,
+    work_record_entry_id TEXT,
+    work_record_seq INTEGER,
+    work_record_recorded INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     UNIQUE(chat_id, turn_index)
 );
 CREATE INDEX IF NOT EXISTS chat_turns_chat_idx ON chat_turns(chat_id, turn_index);
 CREATE INDEX IF NOT EXISTS chat_turns_request_idx ON chat_turns(request_id);
+CREATE INDEX IF NOT EXISTS chat_turns_parent_idx ON chat_turns(chat_id, parent_turn_id);
 '''
 
 
@@ -185,6 +198,7 @@ class PrivateChatStorageError(RuntimeError):
 class _ActiveChatRequest:
     request_id: str
     chat_id: str
+    project_id: str | None = None
     cancel_event: threading.Event = field(default_factory=threading.Event)
     settlement_lock: threading.Lock = field(default_factory=threading.Lock)
     dispatched: bool = False
@@ -218,7 +232,12 @@ _ACTIVE_BY_REQUEST: dict[str, _ActiveChatRequest] = {}
 _ACTIVE_BY_CHAT: dict[str, str] = {}
 
 
-def _register_active_request(chat_id: str, request_id: str) -> _ActiveChatRequest:
+def _register_active_request(
+    chat_id: str,
+    request_id: str,
+    *,
+    project_id: str | None = None,
+) -> _ActiveChatRequest:
     with _ACTIVE_LOCK:
         existing_req_id = _ACTIVE_BY_CHAT.get(chat_id)
         if existing_req_id is not None:
@@ -231,10 +250,19 @@ def _register_active_request(chat_id: str, request_id: str) -> _ActiveChatReques
             raise PrivateChatConflictError(
                 'That message request is already in progress.'
             )
-        active = _ActiveChatRequest(request_id=request_id, chat_id=chat_id)
+        active = _ActiveChatRequest(request_id=request_id, chat_id=chat_id, project_id=project_id)
         _ACTIVE_BY_REQUEST[request_id] = active
         _ACTIVE_BY_CHAT[chat_id] = request_id
         return active
+
+
+def has_active_project_chat_request(project_id: str) -> bool:
+    """Return True if any chat belonging to ``project_id`` currently has an active in-flight request."""
+    with _ACTIVE_LOCK:
+        for active in _ACTIVE_BY_REQUEST.values():
+            if not active.completed and active.project_id == project_id:
+                return True
+    return False
 
 
 def _unregister_active_request(active: _ActiveChatRequest) -> None:
@@ -246,13 +274,22 @@ def _unregister_active_request(active: _ActiveChatRequest) -> None:
             _ACTIVE_BY_CHAT.pop(active.chat_id, None)
 
 
-def cancel_chat_request(chat_id: str, request_id: str) -> dict[str, Any]:
+def cancel_chat_request(
+    chat_id: str,
+    request_id: str,
+    *,
+    project_id: str | None = None,
+) -> dict[str, Any]:
     """Signal cancellation for an active in-flight chat request."""
     clean_chat_id = validate_chat_id(chat_id)
     clean_req_id = validate_request_id(request_id)
     with _ACTIVE_LOCK:
         active = _ACTIVE_BY_REQUEST.get(clean_req_id)
-    if active is None or active.chat_id != clean_chat_id:
+    if (
+        active is None
+        or active.chat_id != clean_chat_id
+        or active.project_id != project_id
+    ):
         return {
             'ok': True,
             'found': False,
@@ -495,12 +532,36 @@ def _open_chat_db_rw(state_dir: Path):
     try:
         conn.row_factory = sqlite3.Row
         conn.executescript(_SCHEMA_SQL)
+        chat_cols = {
+            str(r['name'])
+            for r in conn.execute('PRAGMA table_info(chats)').fetchall()
+        }
+        if 'project_id' not in chat_cols:
+            conn.execute('ALTER TABLE chats ADD COLUMN project_id TEXT')
+        if 'course_id' not in chat_cols:
+            conn.execute('ALTER TABLE chats ADD COLUMN course_id TEXT')
+        if 'created_with_work_record' not in chat_cols:
+            conn.execute('ALTER TABLE chats ADD COLUMN created_with_work_record INTEGER NOT NULL DEFAULT 0')
+        conn.execute('CREATE INDEX IF NOT EXISTS chats_project_idx ON chats(home_kind, project_id, updated_at DESC, id DESC)')
+
         cols = {
             str(r['name'])
             for r in conn.execute('PRAGMA table_info(chat_turns)').fetchall()
         }
-        if 'restore_map_json' not in cols:
-            conn.execute('ALTER TABLE chat_turns ADD COLUMN restore_map_json TEXT')
+        for col_name, col_def in (
+            ('restore_map_json', 'TEXT'),
+            ('parent_turn_id', 'TEXT'),
+            ('replaces_turn_id', 'TEXT'),
+            ('regenerates_turn_id', 'TEXT'),
+            ('reply_received', 'INTEGER NOT NULL DEFAULT 1'),
+            ('status_reason', 'TEXT'),
+            ('work_record_entry_id', 'TEXT'),
+            ('work_record_seq', 'INTEGER'),
+            ('work_record_recorded', 'INTEGER NOT NULL DEFAULT 0'),
+        ):
+            if col_name not in cols:
+                conn.execute(f'ALTER TABLE chat_turns ADD COLUMN {col_name} {col_def}')
+        conn.execute('CREATE INDEX IF NOT EXISTS chat_turns_parent_idx ON chat_turns(chat_id, parent_turn_id)')
         conn.execute('PRAGMA foreign_keys=ON')
         return conn
     except (sqlite3.Error, OSError) as exc:
@@ -1423,6 +1484,25 @@ def error_payload_from_exception(
     except (ValueError, OSError) as meter_exc:
         meter = unavailable_assistant_budget_meter(str(meter_exc), provider=resolved_provider)
 
+    from ..work_record.models import WorkRecordIntegrityError
+
+    recorded_extras: dict[str, Any] = {}
+    if getattr(exc, 'recorded_chat', None) is not None:
+        recorded_extras['chat'] = getattr(exc, 'recorded_chat')
+    if getattr(exc, 'recorded_user_turn', None) is not None:
+        recorded_extras['user_turn'] = getattr(exc, 'recorded_user_turn')
+    if getattr(exc, 'recorded_assistant_turn', None) is not None:
+        recorded_extras['assistant_turn'] = getattr(exc, 'recorded_assistant_turn')
+
+    if isinstance(exc, WorkRecordIntegrityError):
+        return {
+            'type': 'error',
+            'status_code': 409,
+            'code': 'work_record_tampered',
+            'error': str(exc),
+            'budget': meter,
+            **recorded_extras,
+        }
     if isinstance(exc, AssistantBudgetExceededError):
         return {
             'type': 'error',
@@ -1497,6 +1577,7 @@ def error_payload_from_exception(
             'suggested_model_id': exc.suggested_model_id,
             'suggested_model_label': exc.suggested_model_label,
             'budget': meter,
+            **recorded_extras,
         }
     if isinstance(exc, ProviderAuthError):
         return {
@@ -1505,6 +1586,7 @@ def error_payload_from_exception(
             'code': exc.code,
             'error': exc.user_message,
             'budget': meter,
+            **recorded_extras,
         }
     if isinstance(exc, ProviderRateLimitError):
         return {
@@ -1514,6 +1596,7 @@ def error_payload_from_exception(
             'error': exc.user_message,
             'retry_after_seconds': exc.retry_after_seconds,
             'budget': meter,
+            **recorded_extras,
         }
     if isinstance(exc, ProviderContextTooLongError):
         return {
@@ -1522,6 +1605,7 @@ def error_payload_from_exception(
             'code': exc.code,
             'error': exc.user_message,
             'budget': meter,
+            **recorded_extras,
         }
     if isinstance(exc, (ProviderTimeoutError, ProviderNetworkError, ProviderResponseError, ProviderError)):
         return {
@@ -1531,6 +1615,7 @@ def error_payload_from_exception(
             'error': exc.user_message,
             'uncertain_cost': exc.uncertain_cost,
             'budget': meter,
+            **recorded_extras,
         }
     if isinstance(exc, PrivateChatNotFoundError):
         return {
@@ -1570,6 +1655,7 @@ def error_payload_from_exception(
         'code': 'unexpected_error',
         'error': 'The assistant request could not finish. Check AI assistant settings and try again.',
         'budget': meter,
+        **recorded_extras,
     }
 
 

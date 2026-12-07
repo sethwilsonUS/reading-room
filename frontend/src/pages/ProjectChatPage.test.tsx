@@ -1,0 +1,524 @@
+import { render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { AssistantBudgetMeterData } from '../api';
+import * as chatApi from '../chatApi';
+import {
+  ChatApiError,
+  type ProjectChatDetail,
+  type ProjectChatTurn,
+  type ProjectChatWorkspaceData,
+} from '../chatApi';
+import { ProjectChatPage } from './ProjectChatPage';
+
+const FORBIDDEN_EVERYDAY_RE = /\b(fingerprint\w*|bundle\w*|sha-?256|sha|hash\w*|pre-submission)\b/i;
+
+function makeMeter(overrides: Partial<AssistantBudgetMeterData> = {}): AssistantBudgetMeterData {
+  return {
+    accepted: true,
+    accepted_at: '2026-12-07T08:00:00Z',
+    approval_evidence: 'Accepted in settings',
+    suggested_monthly_usd: '10',
+    base_monthly_usd: '10',
+    raised_this_month_usd: '0',
+    effective_limit_usd: '10',
+    spent_or_reserved_usd: '0.12',
+    remaining_usd: '9.88',
+    spent_display: '$0.12',
+    limit_display: '$10',
+    remaining_display: '$9.88',
+    percent_used: 1.2,
+    threshold_level: 'normal',
+    at_limit: false,
+    can_spend: true,
+    paused_reason: null,
+    summary_text: 'AI assistant this month: $0.12 of $10',
+    announcement_text: null,
+    announcement_key: null,
+    period: '2026-12',
+    timezone: 'UTC',
+    timezone_inherited: true,
+    resets_at: '2027-01-01',
+    requests: 1,
+    actual_tokens: 120,
+    uncertain_reservations: 0,
+    estimated_holds: 0,
+    raises: [],
+    suggested_raise_usd: '5',
+    can_raise: true,
+    tool_step_cap: 8,
+    careful_cost_note: 'about 4× the cost per message',
+    unavailable: false,
+    error: null,
+    ...overrides,
+  };
+}
+
+function makeTurn(overrides: Partial<ProjectChatTurn> & { id: string }): ProjectChatTurn {
+  return {
+    id: overrides.id,
+    chat_id: overrides.chat_id ?? 'chat_11112222333344445555',
+    turn_index: overrides.turn_index ?? 1,
+    role: overrides.role ?? 'user',
+    content: overrides.content ?? 'Sample prompt',
+    provider: 'openai',
+    model: 'gpt-6.2-sol',
+    requested_model: 'gpt-6.2-sol',
+    level: 'everyday',
+    level_label: 'Everyday',
+    instruction_version: 'reading-room-project-v1',
+    status: overrides.status ?? 'completed',
+    reply_received: overrides.reply_received ?? true,
+    status_reason: overrides.status_reason ?? null,
+    finish_reason: 'stop',
+    request_id: 'chat_req_1',
+    parent_turn_id: overrides.parent_turn_id ?? null,
+    replaces_turn_id: overrides.replaces_turn_id ?? null,
+    regenerates_turn_id: overrides.regenerates_turn_id ?? null,
+    work_record_entry_id: overrides.work_record_entry_id ?? 'wre_11112222333344445555',
+    work_record_seq: overrides.work_record_seq ?? 1,
+    work_record_recorded: overrides.work_record_recorded ?? true,
+    usage: null,
+    cost_usd: '0.000400',
+    cost_basis: 'actual',
+    outgoing_check: null,
+    has_restored_withheld: false,
+    created_at: '2026-12-07T09:00:00Z',
+    branch_index: overrides.branch_index ?? 1,
+    branch_count: overrides.branch_count ?? 1,
+    sibling_turn_ids: overrides.sibling_turn_ids ?? [overrides.id],
+    on_latest_path: overrides.on_latest_path ?? true,
+    has_assistant_reply: overrides.has_assistant_reply ?? true,
+  };
+}
+
+function makeChatDetail(overrides: Partial<ProjectChatDetail> = {}): ProjectChatDetail {
+  const turns = overrides.turns ?? [];
+  const allTurns = overrides.all_turns ?? turns;
+  return {
+    id: overrides.id ?? 'chat_11112222333344445555',
+    home_kind: 'project',
+    project_id: overrides.project_id ?? 'proj_seminar_01',
+    title: overrides.title ?? 'Seminar outline questions',
+    title_custom: overrides.title_custom ?? false,
+    level: overrides.level ?? 'everyday',
+    level_label: overrides.level_label ?? 'Everyday',
+    turn_count: overrides.turn_count ?? allTurns.length,
+    latest_path_turn_count: overrides.latest_path_turn_count ?? turns.length,
+    recorded_turn_count:
+      overrides.recorded_turn_count ?? allTurns.filter((t) => t.work_record_recorded).length,
+    branch_count: overrides.branch_count ?? 0,
+    work_record_enabled: overrides.work_record_enabled ?? true,
+    belongs_to_work_record: overrides.belongs_to_work_record ?? true,
+    deletable: overrides.deletable ?? false,
+    delete_blocked_reason:
+      overrides.delete_blocked_reason ??
+      'Project chats cannot be deleted while this project’s work record is on.',
+    created_at: '2026-12-07T09:00:00Z',
+    updated_at: '2026-12-07T09:05:00Z',
+    turns,
+    all_turns: allTurns,
+    latest_path_turn_ids: overrides.latest_path_turn_ids ?? turns.map((t) => t.id),
+  };
+}
+
+function makeWorkspace(
+  overrides: Partial<ProjectChatWorkspaceData> = {},
+): ProjectChatWorkspaceData {
+  const workRecordEnabled = overrides.project?.work_record_enabled ?? true;
+  const active =
+    overrides.active_chat ??
+    makeChatDetail({
+      work_record_enabled: workRecordEnabled,
+      belongs_to_work_record: workRecordEnabled,
+      deletable: !workRecordEnabled,
+    });
+  return {
+    project: {
+      id: 'proj_seminar_01',
+      title: 'Seminar Essay',
+      archived: false,
+      course_id: null,
+      course_title: null,
+      work_record_enabled: workRecordEnabled,
+      work_record_valid: true,
+      work_record_status: workRecordEnabled ? 'verified' : 'empty',
+      work_record_entry_count: workRecordEnabled ? 2 : 0,
+      work_record_error: '',
+      recording_notice: workRecordEnabled
+        ? 'Project chats in this project are recorded live in the project work record as each turn happens. Edit and resend and Regenerate add new branches without removing earlier turns. There is no off-the-record mode here, and chats cannot be deleted individually while the work record is on.'
+        : 'This project’s work record is currently off. Project chats stay with this project, are unrecorded, and can be deleted after confirmation.',
+      ...overrides.project,
+    },
+    chats: overrides.chats ?? (active ? [active] : []),
+    active_chat: active,
+    chats_unavailable: false,
+    chats_error: '',
+    assistant: {
+      enabled: true,
+      provider: 'openai',
+      provider_display_name: 'OpenAI',
+      default_level: 'everyday',
+      credential_present: true,
+      credential_source_label: 'macOS Keychain',
+      keychain_error: null,
+      can_chat: true,
+      blocker_reason: '',
+      careful_cost_note: 'about 4× the cost per message',
+      level_options: [
+        {
+          level: 'everyday',
+          label: 'Everyday',
+          description: 'Fast everyday helper',
+          model_id: 'gpt-6.2-sol',
+          display_name: 'GPT-6.2 Sol',
+          input_usd_per_million: '2.00',
+          output_usd_per_million: '10.00',
+          cost_note: null,
+        },
+        {
+          level: 'careful',
+          label: 'Careful',
+          description: 'Deeper reasoning',
+          model_id: 'gpt-6.2-astra',
+          display_name: 'GPT-6.2 Astra',
+          input_usd_per_million: '8.00',
+          output_usd_per_million: '40.00',
+          cost_note: 'about 4× the cost per message',
+        },
+      ],
+      instruction_version: 'reading-room-project-v1',
+      instruction_doc_path: 'docs/assistant-instructions.md',
+      catalog_version: '2026-12-07',
+      ...overrides.assistant,
+    },
+    budget: overrides.budget ?? makeMeter(),
+  };
+}
+
+function renderProjectChat(route = '/projects/proj_seminar_01/chat/chat_11112222333344445555') {
+  return render(
+    <MemoryRouter initialEntries={[route]}>
+      <Routes>
+        <Route path="/projects/:projectId/chat" element={<ProjectChatPage />} />
+        <Route path="/projects/:projectId/chat/:chatId" element={<ProjectChatPage />} />
+        <Route path="/projects/:projectId" element={<h1>Project Detail Stub</h1>} />
+        <Route path="/chat" element={<h1>Private Chat Stub</h1>} />
+      </Routes>
+    </MemoryRouter>,
+  );
+}
+
+describe('ProjectChatPage', () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('shows live-recorded notice, no off-the-record toggle, no Delete button when work record is on, and clean plain-language copy', async () => {
+    const t1 = makeTurn({
+      id: 'turn_11111111111111111111',
+      turn_index: 1,
+      role: 'user',
+      content: 'First prompt',
+      work_record_seq: 1,
+    });
+    const t2 = makeTurn({
+      id: 'turn_22222222222222222222',
+      turn_index: 2,
+      role: 'assistant',
+      parent_turn_id: t1.id,
+      content: 'First assistant answer.',
+      work_record_seq: 2,
+    });
+    const detail = makeChatDetail({ turns: [t1, t2], all_turns: [t1, t2] });
+    const ws = makeWorkspace({ active_chat: detail, chats: [detail] });
+
+    vi.spyOn(chatApi, 'apiGetProjectChatWorkspace').mockResolvedValue(ws);
+    vi.spyOn(chatApi, 'apiGetProjectChat').mockResolvedValue(detail);
+
+    const { container } = renderProjectChat();
+    await screen.findByText('First assistant answer.');
+
+    const recordingBanner = screen.getByRole('region', { name: 'Work record status' });
+    expect(
+      within(recordingBanner).getByText(/Recorded live in this project’s work record\./i),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole('checkbox', { name: /off-the-record/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Delete /i })).not.toBeInTheDocument();
+    expect(screen.getByText(/Recorded in work record · Entry #2/)).toBeInTheDocument();
+
+    // Plain-language copy check: ZERO forbidden everyday terms anywhere in rendered UI!
+    expect(container.textContent ?? '').not.toMatch(FORBIDDEN_EVERYDAY_RE);
+  });
+
+  it('supports Edit and resend, Regenerate, branch switching, and Return to latest path', async () => {
+    const user = userEvent.setup();
+    const t1 = makeTurn({
+      id: 'turn_11111111111111111111',
+      turn_index: 1,
+      role: 'user',
+      content: 'Original prompt A',
+      work_record_seq: 1,
+    });
+    const t2 = makeTurn({
+      id: 'turn_22222222222222222222',
+      turn_index: 2,
+      role: 'assistant',
+      parent_turn_id: t1.id,
+      content: 'Original reply A1',
+      work_record_seq: 2,
+    });
+    const initial = makeChatDetail({ turns: [t1, t2], all_turns: [t1, t2] });
+    const ws = makeWorkspace({ active_chat: initial, chats: [initial] });
+
+    vi.spyOn(chatApi, 'apiGetProjectChatWorkspace').mockResolvedValue(ws);
+    vi.spyOn(chatApi, 'apiGetProjectChat').mockResolvedValue(initial);
+
+    // Regenerate returns response 2 of 2
+    const t2a: ProjectChatTurn = {
+      ...t2,
+      branch_index: 1,
+      branch_count: 2,
+      sibling_turn_ids: [t2.id, 'turn_33333333333333333333'],
+      on_latest_path: false,
+    };
+    const t3 = makeTurn({
+      id: 'turn_33333333333333333333',
+      turn_index: 3,
+      role: 'assistant',
+      parent_turn_id: t1.id,
+      regenerates_turn_id: t2.id,
+      content: 'Regenerated reply A2',
+      work_record_seq: 3,
+      branch_index: 2,
+      branch_count: 2,
+      sibling_turn_ids: [t2.id, 'turn_33333333333333333333'],
+      on_latest_path: true,
+    });
+    const afterRegen = makeChatDetail({
+      turns: [t1, t3],
+      all_turns: [t1, t2a, t3],
+      latest_path_turn_ids: [t1.id, t3.id],
+      branch_count: 1,
+    });
+
+    const regenSpy = vi.spyOn(chatApi, 'apiRegenerateProjectChatReply').mockResolvedValue({
+      status: 'completed',
+      allow_send_anyway: false,
+      outgoing_check: null,
+      request_id: 'chat_req_regen',
+      chat: afterRegen,
+      user_turn: t1,
+      assistant_turn: t3,
+      budget: makeMeter(),
+      settlement: null,
+      message: 'Assistant replied.',
+    });
+
+    // Edit and resend creates Version 2 of 2
+    const t1Old: ProjectChatTurn = {
+      ...t1,
+      branch_index: 1,
+      branch_count: 2,
+      sibling_turn_ids: [t1.id, 'turn_44444444444444444444'],
+      on_latest_path: false,
+    };
+    const t4 = makeTurn({
+      id: 'turn_44444444444444444444',
+      turn_index: 4,
+      role: 'user',
+      replaces_turn_id: t1.id,
+      content: 'Edited prompt B',
+      work_record_seq: 4,
+      branch_index: 2,
+      branch_count: 2,
+      sibling_turn_ids: [t1.id, 'turn_44444444444444444444'],
+      on_latest_path: true,
+    });
+    const t5 = makeTurn({
+      id: 'turn_55555555555555555555',
+      turn_index: 5,
+      role: 'assistant',
+      parent_turn_id: t4.id,
+      content: 'Reply to edited prompt B',
+      work_record_seq: 5,
+    });
+    const afterEdit = makeChatDetail({
+      turns: [t4, t5],
+      all_turns: [t1Old, t2a, t3, t4, t5],
+      latest_path_turn_ids: [t4.id, t5.id],
+      branch_count: 2,
+    });
+    const sendSpy = vi.spyOn(chatApi, 'apiSendProjectChatMessage').mockResolvedValue({
+      status: 'completed',
+      allow_send_anyway: false,
+      outgoing_check: null,
+      request_id: 'chat_req_edit',
+      chat: afterEdit,
+      user_turn: t4,
+      assistant_turn: t5,
+      budget: makeMeter(),
+      settlement: null,
+      message: 'Assistant replied.',
+    });
+
+    renderProjectChat();
+    await screen.findByText('Original reply A1');
+
+    // Click Regenerate
+    await user.click(screen.getByRole('button', { name: /Regenerate reply:/i }));
+    await screen.findByText('Regenerated reply A2');
+    expect(regenSpy).toHaveBeenCalledWith(
+      'proj_seminar_01',
+      initial.id,
+      expect.objectContaining({ turn_id: t2.id }),
+      expect.any(AbortSignal),
+    );
+    expect(screen.getByText('Response 2 of 2')).toBeInTheDocument();
+
+    // Switch back to earlier response 1 of 2 -> shows earlier branch banner
+    await user.click(screen.getByRole('button', { name: 'Previous assistant response' }));
+    expect(screen.getByText('Original reply A1')).toBeInTheDocument();
+    expect(screen.getByText(/Viewing an earlier branch/i)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Return to latest path' }));
+    expect(screen.getByText('Regenerated reply A2')).toBeInTheDocument();
+
+    // Click Edit and resend on prompt A -> submits replaces_turn_id
+    await user.click(screen.getByRole('button', { name: /Edit and resend:/i }));
+    const editBox = screen.getByLabelText(/Edit prompt/i);
+    await user.clear(editBox);
+    await user.type(editBox, 'Edited prompt B');
+    await user.click(screen.getByRole('button', { name: 'Send edited branch' }));
+
+    await screen.findByText('Reply to edited prompt B');
+    expect(sendSpy).toHaveBeenCalledWith(
+      'proj_seminar_01',
+      initial.id,
+      expect.objectContaining({ message: 'Edited prompt B', replaces_turn_id: t1.id }),
+      expect.any(AbortSignal),
+    );
+    expect(screen.getByText('Version 2 of 2')).toBeInTheDocument();
+  });
+
+  it('updates transcript immediately when a post-dispatch provider error records a failed turn live', async () => {
+    const user = userEvent.setup();
+    const emptyChat = makeChatDetail({ turns: [], all_turns: [] });
+    const ws = makeWorkspace({ active_chat: emptyChat, chats: [emptyChat] });
+    vi.spyOn(chatApi, 'apiGetProjectChatWorkspace').mockResolvedValue(ws);
+    vi.spyOn(chatApi, 'apiGetProjectChat').mockResolvedValue(emptyChat);
+
+    const tUser = makeTurn({
+      id: 'turn_u1111111111111111111',
+      turn_index: 1,
+      role: 'user',
+      content: 'Prompt before timeout',
+      work_record_seq: 1,
+    });
+    const tFail = makeTurn({
+      id: 'turn_f2222222222222222222',
+      turn_index: 2,
+      role: 'assistant',
+      parent_turn_id: tUser.id,
+      content: '',
+      status: 'failed',
+      reply_received: false,
+      status_reason: 'The OpenAI request timed out before a reply arrived.',
+      work_record_seq: 2,
+    });
+    const failedChat = makeChatDetail({ turns: [tUser, tFail], all_turns: [tUser, tFail] });
+
+    vi.spyOn(chatApi, 'apiSendProjectChatMessage').mockRejectedValue(
+      new ChatApiError(
+        'The OpenAI request timed out before a reply arrived.',
+        504,
+        'timeout',
+        makeMeter(),
+        undefined,
+        null,
+        null,
+        null,
+        true,
+        failedChat,
+        tUser,
+        tFail,
+      ),
+    );
+
+    renderProjectChat();
+    const composer = await screen.findByLabelText('Message', { exact: true });
+    await user.type(composer, 'Prompt before timeout');
+    await user.click(screen.getByRole('button', { name: 'Send' }));
+
+    await screen.findByText('No reply received.');
+    expect(screen.getByRole('alert')).toHaveTextContent(/timed out/i);
+    expect(screen.getByText('Prompt before timeout')).toBeInTheDocument();
+  });
+
+  it('shows unrecorded notice and allows deletion after confirmation when project work record is off', async () => {
+    const user = userEvent.setup();
+    const unrecChat = makeChatDetail({
+      id: 'chat_99998888777766665555',
+      title: 'Unrecorded brainstorm',
+      work_record_enabled: false,
+      belongs_to_work_record: false,
+      deletable: true,
+      delete_blocked_reason: '',
+      turns: [],
+      all_turns: [],
+    });
+    const ws = makeWorkspace({
+      project: {
+        id: 'proj_unrec_01',
+        title: 'Scratch Project',
+        archived: false,
+        course_id: null,
+        course_title: null,
+        work_record_enabled: false,
+        work_record_valid: true,
+        work_record_status: 'empty',
+        work_record_entry_count: 0,
+        work_record_error: '',
+        recording_notice:
+          'This project’s work record is currently off. Project chats stay with this project, are unrecorded, and can be deleted after confirmation.',
+      },
+      active_chat: unrecChat,
+      chats: [unrecChat],
+    });
+
+    vi.spyOn(chatApi, 'apiGetProjectChatWorkspace').mockResolvedValue(ws);
+    vi.spyOn(chatApi, 'apiGetProjectChat').mockResolvedValue(unrecChat);
+    const deleteSpy = vi.spyOn(chatApi, 'apiDeleteProjectChat').mockResolvedValue({
+      ok: true,
+      deleted_id: unrecChat.id,
+      deleted_title: unrecChat.title,
+      message: 'Deleted unrecorded project chat “Unrecorded brainstorm”.',
+    });
+
+    const { container } = renderProjectChat(`/projects/proj_unrec_01/chat/${unrecChat.id}`);
+    await screen.findByText(/Work record is off — project chats are unrecorded/i);
+    expect(container.textContent ?? '').not.toMatch(FORBIDDEN_EVERYDAY_RE);
+
+    await user.click(screen.getByRole('button', { name: 'Delete Unrecorded brainstorm' }));
+    expect(
+      screen.getByText(/Delete unrecorded project chat “Unrecorded brainstorm”\?/i),
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Confirm delete' }));
+
+    await waitFor(() => {
+      expect(deleteSpy).toHaveBeenCalledWith('proj_unrec_01', unrecChat.id, true);
+    });
+  });
+
+  it('rejects malformed project chat payloads cleanly in runtime validators', () => {
+    expect(() => chatApi.parseProjectChatSummary({ id: 'chat_1' })).toThrow(ChatApiError);
+    expect(() => chatApi.parseProjectChatTurn({ id: 'turn_1', role: 'invalid' })).toThrow(
+      ChatApiError,
+    );
+    expect(() => chatApi.parseProjectChatWorkspaceData({ chats: [] })).toThrow(ChatApiError);
+  });
+});
