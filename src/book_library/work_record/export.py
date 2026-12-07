@@ -150,6 +150,8 @@ def summarize_entries(entries: list[WorkRecordEntry]) -> dict[str, Any]:
         'assistant_chat_assistant_turn_count': assistant_chats_state['assistant_turn_count'],
         'assistant_chat_branch_count': assistant_chats_state['branch_event_count'],
         'assistant_chat_interrupted_or_failed_count': assistant_chats_state['interrupted_or_failed_count'],
+        'assistant_chat_policy_decline_count': assistant_chats_state['policy_decline_count'],
+        'policy_refusal_count': ai_type_counts.get('agent_policy_refusal', 0),
         'conversation_link_event_count': len(conversation_events),
         'linked_conversation_count': len(conversation_links['linked']),
         'work_note_confirmed_count': work_notes_state['counts']['confirmed'],
@@ -445,6 +447,21 @@ def _detail_pairs(entry: WorkRecordEntry) -> list[tuple[str, str, str]]:
         'cost_usd': 'Recorded cost (USD)',
         'cost_basis': 'Cost basis',
         'outgoing_check': 'Outgoing-text check summary',
+        'surface': 'Surface',
+        'refusal_kind': 'Refusal kind',
+        'enforcement': 'Enforcement mode',
+        'enforcement_label': 'Enforcement level',
+        'tool_name': 'Tool name',
+        'tool_call_id': 'Tool call ID',
+        'rule': 'Policy rule',
+        'rule_label': 'Policy rule label',
+        'policy_source': 'Policy source',
+        'override_allowed': 'Author override permitted',
+        'offered_alternative': 'Offered alternative',
+        'syllabus_statement_present': 'Syllabus AI statement present',
+        'syllabus_statement_quoted': 'Syllabus AI statement quoted',
+        'parent_user_turn_id': 'Author prompt turn ID',
+        'policy_decline_entry_ids': 'Linked policy decline entries',
     }
     is_conv_entry = entry.entry_type in ('conversation_linked', 'conversation_unlinked')
     ordered_keys = [
@@ -563,6 +580,7 @@ _SUMMARY_DETAIL_KEYS: frozenset[str] = frozenset({
     'cli_command',
     'override_id',
     'rule',
+    'rule_label',
     'reason',
     'revoked_reason',
     'note_id',
@@ -1155,6 +1173,45 @@ def _project_cli_activity_summary(
                         entry_map=entry_map,
                     )
             return None
+
+    if entry.entry_type == 'agent_policy_refusal':
+        refusal_kind = str(details.get('refusal_kind') or '')
+        rule = str(details.get('rule') or '')
+        reason = str(details.get('reason') or '')
+        if refusal_kind == 'activity_rule_decline':
+            chat_title = str(details.get('chat_title') or '')
+            rule_label = str(details.get('rule_label') or '')
+            if chat_title and rule_label and rule and reason:
+                return _project_collapsed_template_parts(
+                    summary_text,
+                    [
+                        (None, 'Assistant chat “', None),
+                        ('chat_title', chat_title, None),
+                        (None, '”: declined request under ', None),
+                        ('rule_label', rule_label, None),
+                        (None, ' (', None),
+                        ('rule', rule, None),
+                        (None, ') — ', None),
+                        ('reason', reason, None),
+                    ],
+                    summary_limit=MAX_SUMMARY,
+                    entry_id=entry.entry_id,
+                    entry_map=entry_map,
+                )
+        if rule == 'forbid_all_ai' and reason and summary_text.startswith('Assistant chat blocked under forbid_all_ai: '):
+            return _project_collapsed_template_parts(
+                summary_text,
+                [
+                    (None, 'Assistant chat blocked under ', None),
+                    ('rule', rule, None),
+                    (None, ': ', None),
+                    ('reason', reason, None),
+                ],
+                summary_limit=MAX_SUMMARY,
+                entry_id=entry.entry_id,
+                entry_map=entry_map,
+            )
+        return None
 
     if entry.entry_type == 'policy_override_recorded':
         rule = str(details.get('rule') or '')
@@ -2152,10 +2209,7 @@ def _entry_summary_segments(
             if entry.entry_type in ('policy_override_recorded', 'policy_override_revoked')
             else (
                 899
-                if (
-                    entry.entry_type == 'agent_policy_refusal'
-                    or (isinstance(details.get('cli_command'), str) and bool(details.get('cli_command')))
-                )
+                if (isinstance(details.get('cli_command'), str) and bool(details.get('cli_command')))
                 else MAX_SUMMARY - 1
             )
         )
@@ -2813,6 +2867,16 @@ def _visible_chat_header_metadata(
     return providers, models, versions
 
 
+def _policy_source_display_label_stdlib(source: str) -> str:
+    return {
+        'course': 'Course',
+        'project': 'Project',
+        'course_and_project': 'Course & Project',
+        'overridden': 'Author override',
+        'none': 'None',
+    }.get(str(source or '').strip(), str(source or 'Project'))
+
+
 def _render_markdown_assistant_chat(
     out: list[str],
     chat: dict[str, Any],
@@ -2900,7 +2964,13 @@ def _render_markdown_assistant_chat(
         f'- **Assistant chat ID:** {chat_id_md}',
         f'- **Recorded turns:** {chat["total_turns"]} total ({chat["latest_path_turn_count"]} on latest path, '
         f'{chat["edit_branch_count"]} edited prompt(s), {chat["regenerate_branch_count"]} regenerated reply/ies, '
-        f'{chat["interrupted_or_failed_count"]} stopped/failed/interrupted)',
+        f'{chat["interrupted_or_failed_count"]} stopped/failed/interrupted'
+        + (
+            f', {chat["policy_decline_count"]} policy decline(s)'
+            if chat.get('policy_decline_count')
+            else ''
+        )
+        + ')',
         f'- **Providers / models:** {providers_md} ({models_md})',
         f'- **Instruction version(s):** {versions_md}',
         f'- **Recorded span (UTC):** {_md_inline(chat["first_timestamp"])} to {_md_inline(chat["last_timestamp"])}',
@@ -2985,6 +3055,50 @@ def _render_markdown_assistant_chat(
         og_note = _assistant_chat_outgoing_note(turn)
         if og_note:
             out.append(f'- **Outgoing-text check:** {_md_inline(og_note)}')
+        for dec in turn.get('policy_declines') or []:
+            dec_eid = str(dec.get('entry_id') or '')
+            dec_seq = dec.get('seq')
+            if redacted_entry_ids is not None and dec_eid in redacted_entry_ids:
+                out.append(f'- **Policy decline (Entry #{dec_seq}):** {withhold_notice}')
+                continue
+            r_label_text, _r_lbl_segs, _r_lbl_red = _turn_field_display(
+                dec_eid,
+                'details.rule_label',
+                str(dec.get('rule_label') or dec.get('rule') or ''),
+                entry_redactions,
+            )
+            r_key_text, _r_key_segs, r_key_red = _turn_field_display(
+                dec_eid,
+                'details.rule',
+                str(dec.get('rule') or ''),
+                entry_redactions,
+            )
+            reason_text, _reason_segs, _reason_red = _turn_field_display(
+                dec_eid,
+                'details.reason',
+                str(dec.get('reason') or ''),
+                entry_redactions,
+            )
+            src_text, _src_segs, _src_red = _turn_field_display(
+                dec_eid,
+                'details.policy_source',
+                str(dec.get('policy_source') or ''),
+                entry_redactions,
+                unredacted_formatter=_policy_source_display_label_stdlib,
+            )
+            enf_text, _enf_segs, _enf_red = _turn_field_display(
+                dec_eid,
+                'details.enforcement_label',
+                str(dec.get('enforcement_label') or 'Instruction the assistant follows'),
+                entry_redactions,
+            )
+            r_key_md = _md_inline(r_key_text) if r_key_red else _md_code_span(r_key_text)
+            syl_note = ' · Course syllabus AI statement quoted' if dec.get('syllabus_statement_quoted') else ''
+            reason_suffix = f' — {_md_inline(reason_text)}' if reason_text.strip() else ''
+            out.append(
+                f'- **Policy decline recorded (Entry #{dec_seq}):** {_md_inline(r_label_text)} '
+                f'({r_key_md}; source: {_md_inline(src_text)}; {_md_inline(enf_text)}{syl_note}){reason_suffix}'
+            )
 
         raw_body = str(turn.get('content') or '')
         if raw_body.strip():
@@ -3107,7 +3221,13 @@ def _render_html_assistant_chat(
             'Recorded turns',
             f'{chat["total_turns"]} total ({chat["latest_path_turn_count"]} on latest path, '
             f'{chat["edit_branch_count"]} edited prompt(s), {chat["regenerate_branch_count"]} regenerated reply/ies, '
-            f'{chat["interrupted_or_failed_count"]} stopped/failed/interrupted)',
+            f'{chat["interrupted_or_failed_count"]} stopped/failed/interrupted'
+            + (
+                f', {chat["policy_decline_count"]} policy decline(s)'
+                if chat.get('policy_decline_count')
+                else ''
+            )
+            + ')',
         ),
         (
             'Providers and models',
@@ -3216,6 +3336,59 @@ def _render_html_assistant_chat(
         og_note = _assistant_chat_outgoing_note(turn)
         if og_note:
             t_pairs.append(('Outgoing-text check', og_note))
+        for dec in turn.get('policy_declines') or []:
+            dec_eid = str(dec.get('entry_id') or '')
+            dec_seq = dec.get('seq')
+            if redacted_entry_ids is not None and dec_eid in redacted_entry_ids:
+                t_pairs.append((f'Policy decline (Entry #{dec_seq})', withhold_notice))
+                continue
+            r_label_text, r_lbl_segs, r_lbl_red = _turn_field_display(
+                dec_eid,
+                'details.rule_label',
+                str(dec.get('rule_label') or dec.get('rule') or ''),
+                entry_redactions,
+            )
+            r_key_text, r_key_segs, r_key_red = _turn_field_display(
+                dec_eid,
+                'details.rule',
+                str(dec.get('rule') or ''),
+                entry_redactions,
+            )
+            reason_text, reason_segs, reason_red = _turn_field_display(
+                dec_eid,
+                'details.reason',
+                str(dec.get('reason') or ''),
+                entry_redactions,
+            )
+            src_text, src_segs, src_red = _turn_field_display(
+                dec_eid,
+                'details.policy_source',
+                str(dec.get('policy_source') or ''),
+                entry_redactions,
+                unredacted_formatter=_policy_source_display_label_stdlib,
+            )
+            enf_text, enf_segs, enf_red = _turn_field_display(
+                dec_eid,
+                'details.enforcement_label',
+                str(dec.get('enforcement_label') or 'Instruction the assistant follows'),
+                entry_redactions,
+            )
+            r_lbl_html = _html_segments(r_lbl_segs).html if r_lbl_red else _esc(r_label_text)
+            r_key_html = _html_segments(r_key_segs).html if r_key_red else _html_code(r_key_text).html
+            src_html = _html_segments(src_segs).html if src_red else _esc(src_text)
+            enf_html = _html_segments(enf_segs).html if enf_red else _esc(enf_text)
+            syl_html = ' · Course syllabus AI statement quoted' if dec.get('syllabus_statement_quoted') else ''
+            reason_html = ''
+            if reason_text.strip():
+                reason_inner = _html_segments(reason_segs).html if reason_red else _esc(reason_text)
+                reason_html = f' — {reason_inner}'
+            t_pairs.append((
+                f'Policy decline (Entry #{dec_seq})',
+                _TrustedHtml(
+                    f'<strong>{r_lbl_html}</strong> ({r_key_html}; source: {src_html}; '
+                    f'{enf_html}{syl_html}){reason_html}'
+                ),
+            ))
 
         raw_body = str(turn.get('content') or '')
         if raw_body.strip():
@@ -3534,6 +3707,10 @@ def render_markdown(
         f'- **Currently linked conversations:** {len(conversations)}',
         f'- **External-chat attachments:** {len(external_chat_attachments)}',
     ])
+    if stats['policy_refusal_count']:
+        out.append(
+            f'- **Policy refusals & activity-rule declines:** {stats["policy_refusal_count"]}'
+        )
     if stats['work_note_pending_count']:
         out.append(
             f'- **Pending agent-dictated Work notes (unconfirmed):** {stats["work_note_pending_count"]}'
@@ -5326,6 +5503,8 @@ def render_html(
         ('Currently linked conversations', str(len(conversations))),
         ('External-chat attachments', str(len(external_chat_attachments))),
     ]
+    if stats['policy_refusal_count']:
+        ai_meta.append(('Policy refusals & activity-rule declines', str(stats['policy_refusal_count'])))
     if stats['work_note_pending_count']:
         ai_meta.append(('Pending agent-dictated Work notes (unconfirmed)', str(stats['work_note_pending_count'])))
     if stats['conversation_link_event_count']:

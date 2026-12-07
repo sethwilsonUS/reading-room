@@ -76,9 +76,11 @@ ALL_OVERRIDABLE_POLICY_RULES: tuple[str, ...] = ALL_RESTRICTION_KEYS + ACTIVITY_
 
 ACTIVITY_RULE_ENFORCEMENT_LABEL = 'Instruction the assistant follows'
 ACTIVITY_RULE_ENFORCEMENT_NOTE = (
-    'Activity rules are instructions the assistant follows, unlike tool rules enforced in code. '
-    'They will take effect when the in-app assistant ships; external agent hosts receive them '
-    'through `agent context` as instructions only.'
+    'Activity rules are instructions the assistant follows in project chats (and planned course '
+    'chats), unlike tool rules enforced in code. A determined prompt can sometimes defeat '
+    'instructions, so declines are recorded as policy refusals and every turn is recorded when '
+    'the work record is on; external agent hosts receive them through `agent context` as '
+    'instructions only.'
 )
 TOOL_RULE_ENFORCEMENT_LABEL = 'Enforced in code'
 
@@ -133,7 +135,7 @@ SOURCE_PERMISSION_RULES: frozenset[str] = frozenset({
 })
 
 RESTRICTION_DESCRIPTIONS: dict[str, str] = {
-    'forbid_all_ai': 'Forbids all AI assistance (Agent CLI library commands and in-app AI proofreading) for this project.',
+    'forbid_all_ai': 'Forbids all AI assistance (Agent CLI library commands, in-app project chats, and in-app AI proofreading) for this project.',
     'forbid_search': 'Forbids agent library search (`search`) for this project.',
     'forbid_semantic_search': 'Forbids non-exact semantic search in agent mode; wholly local exact-text search (`--exact`) remains allowed.',
     'forbid_reading': 'Forbids agent reading of source passages and units (`read`, `read-unit`, and `search --with-context`).',

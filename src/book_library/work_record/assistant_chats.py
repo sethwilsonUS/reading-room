@@ -282,6 +282,30 @@ def derive_assistant_chats(entries: Sequence[WorkRecordEntry]) -> dict[str, Any]
     grouped: dict[str, list[dict[str, Any]]] = {}
     chat_order: list[str] = []
     chat_titles: dict[str, str] = {}
+    declines_by_turn: dict[tuple[str, str], list[dict[str, Any]]] = {}
+
+    for entry in entries:
+        if entry.entry_type != 'agent_policy_refusal':
+            continue
+        det = entry.details if isinstance(entry.details, dict) else {}
+        chat_id = str(det.get('chat_id') or '').strip()
+        turn_id = str(det.get('turn_id') or '').strip()
+        if not chat_id or not turn_id:
+            continue
+        declines_by_turn.setdefault((chat_id, turn_id), []).append({
+            'seq': entry.seq,
+            'entry_id': entry.entry_id,
+            'timestamp': entry.timestamp,
+            'rule': str(det.get('rule') or ''),
+            'rule_label': str(det.get('rule_label') or det.get('rule') or ''),
+            'policy_source': str(det.get('policy_source') or ''),
+            'enforcement': str(det.get('enforcement') or 'instruction'),
+            'enforcement_label': str(det.get('enforcement_label') or 'Instruction the assistant follows'),
+            'reason': str(det.get('reason') or ''),
+            'offered_alternative': str(det.get('offered_alternative') or ''),
+            'syllabus_statement_present': bool(det.get('syllabus_statement_present')),
+            'syllabus_statement_quoted': bool(det.get('syllabus_statement_quoted')),
+        })
 
     for entry in entries:
         if entry.entry_type not in ASSISTANT_CHAT_ENTRY_TYPES:
@@ -344,6 +368,7 @@ def derive_assistant_chats(entries: Sequence[WorkRecordEntry]) -> dict[str, Any]
             'cost_usd': str(det['cost_usd']) if isinstance(det.get('cost_usd'), str) else None,
             'cost_basis': str(det['cost_basis']) if isinstance(det.get('cost_basis'), str) else None,
             'outgoing_check': outgoing_check,
+            'policy_declines': list(declines_by_turn.get((chat_id, turn_id), [])),
         })
 
     chats: list[dict[str, Any]] = []
@@ -353,6 +378,7 @@ def derive_assistant_chats(entries: Sequence[WorkRecordEntry]) -> dict[str, Any]
     total_edit_branches = 0
     total_regenerate_branches = 0
     total_interrupted_or_failed = 0
+    total_policy_declines = 0
 
     for chat_id in chat_order:
         turns = grouped[chat_id]
@@ -390,6 +416,7 @@ def derive_assistant_chats(entries: Sequence[WorkRecordEntry]) -> dict[str, Any]
             sum(1 for t in assistant_turns if t['status'] in ('stopped', 'failed', 'interrupted'))
             + len(unanswered_users)
         )
+        chat_policy_decline_count = sum(len(t.get('policy_declines') or []) for t in turns)
 
         total_turns += len(turns)
         total_user_turns += len(user_turns)
@@ -397,6 +424,7 @@ def derive_assistant_chats(entries: Sequence[WorkRecordEntry]) -> dict[str, Any]
         total_edit_branches += edit_count
         total_regenerate_branches += regen_count
         total_interrupted_or_failed += interrupted_failed_count
+        total_policy_declines += chat_policy_decline_count
 
         chats.append({
             'chat_id': chat_id,
@@ -413,6 +441,7 @@ def derive_assistant_chats(entries: Sequence[WorkRecordEntry]) -> dict[str, Any]
             'regenerate_branch_count': regen_count,
             'branch_count': edit_count + regen_count,
             'interrupted_or_failed_count': interrupted_failed_count,
+            'policy_decline_count': chat_policy_decline_count,
             'unanswered_user_turn_ids': unanswered_users,
             'providers': sorted({t['provider'] for t in turns if t['provider']}),
             'models': sorted({t['model'] for t in turns if t['model']}),
@@ -432,4 +461,5 @@ def derive_assistant_chats(entries: Sequence[WorkRecordEntry]) -> dict[str, Any]
         'regenerate_branch_count': total_regenerate_branches,
         'branch_event_count': total_edit_branches + total_regenerate_branches,
         'interrupted_or_failed_count': total_interrupted_or_failed,
+        'policy_decline_count': total_policy_declines,
     }

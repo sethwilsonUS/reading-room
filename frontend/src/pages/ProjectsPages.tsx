@@ -493,8 +493,9 @@ function ActivityRulesFieldset({
       <legend>{legend}</legend>
       <p className="hint policy-activity-intro">
         Each activity rule is an <strong>instruction the assistant follows</strong>, unlike tool
-        rules enforced in code. These rules take effect when the in-app assistant ships; external
-        agent hosts receive them through <code>agent context</code> as instructions only.
+        rules enforced in code. These rules apply in project chats now (and in planned course chats
+        when they arrive); external agent hosts receive them through <code>agent context</code> as
+        instructions only.
       </p>
       {blockedByForbidAllAi && (
         <p className="notice policy-hard-block-note">

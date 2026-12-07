@@ -238,6 +238,13 @@ class _BrowserFakeAssistantProvider(FakeAssistantProvider):
 
     def stream_complete(self, request, *, api_key: str, on_delta, cancel_event):
         self.last_request_messages = [m.content for m in request.messages]
+        if self.scripted_responses:
+            return super().stream_complete(
+                request,
+                api_key=api_key,
+                on_delta=on_delta,
+                cancel_event=cancel_event,
+            )
         # Reuse normal error checks when any failure mode is active.
         if (
             self.timeout_on_connect
@@ -371,6 +378,7 @@ async def configure_testing_assistant(request_body: dict):
             if target.exists():
                 target.unlink()
         for fake in assistant_fake_providers.values():
+            fake.scripted_responses.clear()
             fake.stream_chunks = []
             fake.hold_after_first_chunk = False
             fake.stream_held_event.clear()
@@ -401,6 +409,57 @@ async def configure_testing_assistant(request_body: dict):
             monthly_usd=str(request_body.get("monthly_usd", "10")),
             timezone="UTC",
             approval_evidence="Browser chat fixture budget",
+        )
+    queue_decline = request_body.get("queue_decline")
+    if isinstance(queue_decline, dict):
+        from book_library.assistant import CompletionResponse, TokenUsage, ToolCall
+        from book_library.assistant.chat_policy import DECLINE_ACTIVITY_TOOL_NAME
+
+        rule_key = str(queue_decline.get("rule") or "outlining")
+        reason_text = str(queue_decline.get("reason") or f"Declined under {rule_key}.")
+        alt_text = str(
+            queue_decline.get("offered_alternative")
+            or "We can brainstorm questions or discuss your thesis instead."
+        )
+        quoted_syl = bool(queue_decline.get("quoted_syllabus_statement", True))
+        reply_text = str(
+            queue_decline.get("reply_text")
+            or f"I cannot help with {rule_key} under the effective chat activity rules."
+        )
+        model_id = str(queue_decline.get("model") or "gpt-6.2-sol")
+        fake_openai = assistant_fake_providers["openai"]
+        fake_openai.scripted_responses.clear()
+        fake_openai.queue_response(
+            CompletionResponse(
+                provider="openai",
+                model=model_id,
+                requested_model=model_id,
+                text="",
+                tool_calls=(
+                    ToolCall(
+                        id="call_e2e_decline_01",
+                        name=DECLINE_ACTIVITY_TOOL_NAME,
+                        arguments={
+                            "rule": rule_key,
+                            "reason": reason_text,
+                            "offered_alternative": alt_text,
+                            "quoted_syllabus_statement": quoted_syl,
+                        },
+                    ),
+                ),
+                finish_reason="tool_calls",
+                usage=TokenUsage(input_tokens=160, output_tokens=40, total_tokens=200),
+            )
+        )
+        fake_openai.queue_response(
+            CompletionResponse(
+                provider="openai",
+                model=model_id,
+                requested_model=model_id,
+                text=reply_text,
+                finish_reason="stop",
+                usage=TokenUsage(input_tokens=220, output_tokens=70, total_tokens=290),
+            )
         )
     spend_usd = request_body.get("record_spend_usd")
     if spend_usd is not None:

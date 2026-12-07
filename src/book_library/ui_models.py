@@ -976,6 +976,65 @@ class ProjectChatSummary(Record):
     updated_at: str
 
 
+class ProjectChatActivityRuleDetail(Record):
+    key: Literal["brainstorming_and_qa", "outlining", "draft_feedback", "writing_paper_text"]
+    label: str
+    description: str
+    allowed: bool
+    course_allowed: bool | None = None
+    project_allowed: bool | None = None
+    source: Literal["course", "project", "course_and_project", "overridden", "none"]
+    source_label: str
+    enforcement: Literal["instruction"] = "instruction"
+    enforcement_label: str
+    blocked_by_forbid_all_ai: bool = False
+
+
+class ProjectChatPolicyInfo(Record):
+    scope_kind: Literal["project", "course"] = "project"
+    scope_id: str
+    scope_title: str
+    course_id: str | None = None
+    course_title: str | None = None
+    forbid_all_ai: bool = False
+    forbid_all_ai_source: Literal["course", "project", "course_and_project", "overridden", "none"] = "none"
+    forbid_all_ai_source_label: str = "None"
+    forbid_all_ai_reason: str | None = None
+    forbid_proofreading: bool = False
+    forbid_proofreading_source: Literal["course", "project", "course_and_project", "overridden", "none"] = "none"
+    forbid_proofreading_source_label: str = "None"
+    tool_rule_enforcement_label: str
+    activity_rule_enforcement_label: str
+    activity_rule_enforcement_note: str
+    activity_rules: list[ProjectChatActivityRuleDetail] = Field(default_factory=list)
+    effective_activity_rules: dict[str, bool] = Field(default_factory=dict)
+    activity_rule_sources: dict[str, str] = Field(default_factory=dict)
+    disallowed_activity_rules: list[str] = Field(default_factory=list)
+    allowed_activity_rules: list[str] = Field(default_factory=list)
+    syllabus_ai_statement: str = ""
+    project_ai_policy_text: str = ""
+    effective_citation_style: str = "turabian"
+    effective_citation_style_label: str = "Turabian"
+    active_override_count: int = 0
+    active_override_rules: list[str] = Field(default_factory=list)
+
+
+class ProjectChatPolicyDecline(Record):
+    rule: str
+    rule_label: str
+    policy_source: str
+    policy_source_label: str
+    enforcement: Literal["instruction", "code"] = "instruction"
+    enforcement_label: str
+    reason: str
+    offered_alternative: str = ""
+    syllabus_statement_present: bool = False
+    syllabus_statement_quoted: bool = False
+    tool_call_id: str | None = None
+    work_record_entry_id: str | None = None
+    work_record_seq: int | None = None
+
+
 class ProjectChatTurn(Record):
     id: str
     chat_id: str
@@ -1004,6 +1063,7 @@ class ProjectChatTurn(Record):
     cost_basis: str | None = None
     outgoing_check: dict[str, JsonValue] | None = None
     has_restored_withheld: bool = False
+    policy_declines: list[ProjectChatPolicyDecline] = Field(default_factory=list)
     created_at: str
     branch_index: int = 1
     branch_count: int = 1
@@ -1020,6 +1080,7 @@ class ProjectChatDetail(ProjectChatSummary):
 
 class ProjectChatWorkspaceResponse(Record):
     project: ProjectChatScopeInfo
+    policy: ProjectChatPolicyInfo
     chats: list[ProjectChatSummary] = Field(default_factory=list)
     active_chat: ProjectChatDetail | None = None
     chats_unavailable: bool = False
@@ -1568,6 +1629,7 @@ class ProjectChatSendResponse(Record):
     user_turn: ProjectChatTurn | None = None
     assistant_turn: ProjectChatTurn | None = None
     budget: AssistantBudgetMeter | None = None
+    policy: ProjectChatPolicyInfo | None = None
     settlement: dict[str, JsonValue] | None = None
     message: str = ""
 
