@@ -35,6 +35,17 @@ New intakes of licensed library e-resources (such as institutional library copie
 
 Changing a source from **Local only** to **External AI allowed** is less restrictive and requires explicit confirmation (the confirmation step in the interface, or `--confirm-less-restrictive` on the command line). Allowing external AI on a source never starts paid processing automatically; semantic indexing and metadata review still require separate feature authorization and accepted spending limits. Existing authorizations and cached embeddings are preserved when permissions change.
 
+### Pointer-only checkpoint mode (in-app foundation)
+
+The shared checkpoint (`agent_checkpoint.py` and `passage_pointers.py`) also supports an explicit pointer-only dispatch mode (`dispatch_mode="in_app_pointer"`) built for the planned in-app assistant while leaving the existing Agent CLI mode (`dispatch_mode="agent_cli"`) unchanged:
+
+- **Local only sources (zero wording):** Across every payload kind the checkpoint handles (search, read, read-unit, contents, citations, selections and quotation receipts, Zotero records, Scripture passage matches, usage and work-record payloads, book and status views, page witnesses, corrections, quotation checks, and pre-submission reports), **Local only** and unresolved sources return **Passage pointers** with zero source wording — only bibliographic metadata (source title and creator), a structural heading (headings that quote or repeat body or note wording are withheld), a wording-free citation locator following the locator ladder, and an opaque handle (`pp_...`). Private filesystem paths and personal Bookshare Web Reader URLs are also withheld from outgoing payloads.
+- **Local handle resolution:** Opaque handles are mapped privately inside `.library/passage-pointers.sqlite3` without storing passage wording and resolve locally back to the passage in the Reading Room reader or the Bookshare Web Reader handoff for the author's own reading.
+- **External AI allowed size limits:** In pointer-only mode, **External AI allowed** sources are returned in full within documented per-request bounds: at most **12,000 characters** and **40 blocks** per `read` or `read-unit` call (preserving explicit continuation when permitted), and at most **2,000 characters per hit** / **16,000 characters total** across multi-result queries such as `search`.
+- **Project AI policy narrowing:** Project AI policy can narrow either case — for example, `require_local_only` reduces **External AI allowed** results to pointer-only as well, and `max_excerpt_chars` / `max_excerpt_blocks` tighten **External AI allowed** bounds and disable continuation — and never broadens **Local only**.
+
+The in-app assistant interface, provider adapters, and outgoing draft quotation checks are planned in follow-up work; pointer-only mode currently establishes the single checkpoint enforcement layer underneath them.
+
 ## Configure credentials
 
 Use your own OpenAI API key. Reading Room checks `OPENAI_API_KEY`, then the file named by `LIBRARY_OPENAI_ENV`, then `openai_env_file` in the library's private configuration. See the [configuration reference](configuration.md#credentials) for safe file setup and precedence.

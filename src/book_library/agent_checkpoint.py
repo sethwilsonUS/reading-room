@@ -20,6 +20,7 @@ import bisect
 import copy
 from dataclasses import dataclass
 import hashlib
+import html as html_lib
 import json
 import os
 import re
@@ -49,6 +50,35 @@ from .ai_policy import (
     reject_json_constant,
     truncate_excerpt,
     validate_json_depth,
+)
+from .passage_pointers import (
+    DISPATCH_MODE_AGENT_CLI,
+    DISPATCH_MODE_IN_APP_POINTER,
+    IN_APP_EXTERNAL_MAX_BLOCKS,
+    IN_APP_EXTERNAL_MAX_CHARS,
+    IN_APP_EXTERNAL_SEARCH_HIT_MAX_CHARS,
+    IN_APP_EXTERNAL_SEARCH_TOTAL_CHARS,
+    POINTER_ONLY_PROJECT_REASON,
+    POINTER_ONLY_UNRESOLVED_REASON,
+    POINTER_ONLY_WITHHELD_REASON,
+    VALID_DISPATCH_MODES,
+    DispatchMode,
+    PointerScope,
+    WorkBodyIndex,
+    build_passage_pointer,
+    build_pointer_target,
+    build_work_body_index,
+    extract_source_bibliographic_summary,
+    mint_pointer_handle,
+    persist_pointer_targets,
+    resolve_passage_pointer,
+    sanitize_pointer_attribution,
+    sanitize_pointer_heading,
+    sanitize_pointer_locator,
+    unavailable_pointer_locator,
+    validate_dispatch_mode,
+    validate_in_app_limit,
+    validate_pointer_handle,
 )
 from .projects import get_project, load_store
 from .research import (
@@ -145,8 +175,17 @@ class SourcePolicyDecision:
     max_excerpt_chars: int | None
     max_excerpt_blocks: int | None
     bound_reason: str | None
-    bound_scope: Literal['none', 'source_permission', 'project_policy', 'source_permission_and_project_policy']
+    bound_scope: Literal[
+        'none',
+        'source_permission',
+        'project_policy',
+        'source_permission_and_project_policy',
+        'in_app_size_limit',
+        'in_app_size_limit_and_project_policy',
+    ]
     override_allowed: bool
+    pointer_only: bool = False
+    navigation_restricted: bool = False
 
 
 def assert_author_only_cli(command: str, *, action_label: str, agent_name: str | None = None) -> None:
@@ -530,11 +569,13 @@ def build_agent_context(
     *,
     project_id: str,
     agent_name: str | None = None,
+    dispatch_mode: DispatchMode = DISPATCH_MODE_AGENT_CLI,
 ) -> dict[str, Any]:
     """Read-only snapshot of active project metadata, Project AI policy, and work-record status.
 
     Creates no directories or files and appends no work-record entries.
     """
+    validated_mode = validate_dispatch_mode(dispatch_mode)
     actor = Actor.agent(agent_name) if agent_name is not None else None
     agent_settings = verify_private_policy_state(lib, check_projects=True)
     project = get_project(lib, project_id)
@@ -544,7 +585,7 @@ def build_agent_context(
         )
     inspected = work_record_store(lib).inspect(project['id'])
     verification = dict(inspected.get('verification') or {})
-    return {
+    context: dict[str, Any] = {
         'project': {
             'id': project['id'],
             'title': project['title'],
@@ -595,6 +636,17 @@ def build_agent_context(
             'local_only_bounded_excerpts': True,
         },
     }
+    if validated_mode == DISPATCH_MODE_IN_APP_POINTER:
+        context['dispatch_mode'] = DISPATCH_MODE_IN_APP_POINTER
+        context['ai_policy']['in_app_external_limits'] = {
+            'max_chars': IN_APP_EXTERNAL_MAX_CHARS,
+            'max_blocks': IN_APP_EXTERNAL_MAX_BLOCKS,
+            'search_hit_max_chars': IN_APP_EXTERNAL_SEARCH_HIT_MAX_CHARS,
+            'search_total_chars': IN_APP_EXTERNAL_SEARCH_TOTAL_CHARS,
+        }
+        context['agent_defaults']['local_only_bounded_excerpts'] = False
+        context['agent_defaults']['local_only_pointer_only'] = True
+    return context
 
 
 def _policy_source_phrase(policy_source: str) -> str:
@@ -702,6 +754,63 @@ def resolve_agent_cli_checkpoint(
     )
 
 
+def resolve_in_app_checkpoint(
+    lib,
+    *,
+    project_id: str | None = None,
+    agent_name: str = 'Reading Room Assistant',
+    producer: str = 'in_app_assistant',
+    log_refusals: bool = True,
+    readonly: bool = False,
+    persist_pointers: bool | None = None,
+    external_allowed_max_chars: int | None = None,
+    external_allowed_max_blocks: int | None = None,
+    external_allowed_search_hit_max_chars: int | None = None,
+    external_allowed_search_total_chars: int | None = None,
+) -> AgentCheckpoint:
+    """Return an ``AgentCheckpoint`` configured for in-app pointer-only dispatch (ADR 0018).
+
+    Uses the exact same single checkpoint enforcement path as Agent CLI, switching to
+    ``dispatch_mode='in_app_pointer'`` so **Local only** sources emit zero wording (only
+    Passage pointers with opaque handles) and **External AI allowed** sources stay within
+    documented in-app size limits (narrowable by Project AI policy).
+    """
+    from .projects import get_project
+    from .work_records import preflight_project_activity
+
+    agent_actor = Actor.agent(agent_name)
+    project = None
+    if project_id is not None:
+        if not isinstance(project_id, str) or not project_id.strip():
+            raise ValueError('Provide a valid project ID.')
+        cleaned_pid = project_id.strip()
+        if readonly:
+            project = get_project(lib, cleaned_pid)
+        else:
+            project = preflight_project_activity(
+                lib,
+                cleaned_pid,
+                actor=agent_actor,
+                producer=producer,
+                require_enabled=False,
+                return_disabled=True,
+            )
+    effective_persist = (not readonly) if persist_pointers is None else bool(persist_pointers)
+    return AgentCheckpoint(
+        lib,
+        actor=agent_actor,
+        project=project,
+        producer=producer,
+        log_refusals=bool(log_refusals) and not readonly,
+        dispatch_mode=DISPATCH_MODE_IN_APP_POINTER,
+        persist_pointers=effective_persist,
+        external_allowed_max_chars=external_allowed_max_chars,
+        external_allowed_max_blocks=external_allowed_max_blocks,
+        external_allowed_search_hit_max_chars=external_allowed_search_hit_max_chars,
+        external_allowed_search_total_chars=external_allowed_search_total_chars,
+    )
+
+
 def _resolve_work_record_entry_work_id(
     lib,
     entry: dict[str, Any],
@@ -789,7 +898,7 @@ def _clip_text_fields_in_budget(
 
 
 class AgentCheckpoint:
-    """Single Agent CLI enforcement checkpoint for source permissions and Project AI policy."""
+    """Single checkpoint for Agent CLI bounded excerpts and in-app pointer-only dispatch."""
 
     def __init__(
         self,
@@ -799,9 +908,53 @@ class AgentCheckpoint:
         project: dict[str, Any] | None = None,
         producer: str = CLI_PRODUCER,
         log_refusals: bool = True,
+        dispatch_mode: DispatchMode = DISPATCH_MODE_AGENT_CLI,
+        persist_pointers: bool = True,
+        external_allowed_max_chars: int | None = None,
+        external_allowed_max_blocks: int | None = None,
+        external_allowed_search_hit_max_chars: int | None = None,
+        external_allowed_search_total_chars: int | None = None,
     ) -> None:
         if actor.kind != 'agent':
             raise ValueError('AgentCheckpoint requires an agent actor.')
+        self.dispatch_mode: DispatchMode = validate_dispatch_mode(dispatch_mode)
+        self._persist_pointers: bool = bool(persist_pointers)
+        self.in_app_external_max_chars: int = (
+            validate_in_app_limit(
+                external_allowed_max_chars,
+                name='external_allowed_max_chars',
+                maximum=IN_APP_EXTERNAL_MAX_CHARS,
+            )
+            if external_allowed_max_chars is not None
+            else IN_APP_EXTERNAL_MAX_CHARS
+        )
+        self.in_app_external_max_blocks: int = (
+            validate_in_app_limit(
+                external_allowed_max_blocks,
+                name='external_allowed_max_blocks',
+                maximum=IN_APP_EXTERNAL_MAX_BLOCKS,
+            )
+            if external_allowed_max_blocks is not None
+            else IN_APP_EXTERNAL_MAX_BLOCKS
+        )
+        self.in_app_search_hit_max_chars: int = (
+            validate_in_app_limit(
+                external_allowed_search_hit_max_chars,
+                name='external_allowed_search_hit_max_chars',
+                maximum=IN_APP_EXTERNAL_SEARCH_HIT_MAX_CHARS,
+            )
+            if external_allowed_search_hit_max_chars is not None
+            else IN_APP_EXTERNAL_SEARCH_HIT_MAX_CHARS
+        )
+        self.in_app_search_total_chars: int = (
+            validate_in_app_limit(
+                external_allowed_search_total_chars,
+                name='external_allowed_search_total_chars',
+                maximum=IN_APP_EXTERNAL_SEARCH_TOTAL_CHARS,
+            )
+            if external_allowed_search_total_chars is not None
+            else IN_APP_EXTERNAL_SEARCH_TOTAL_CHARS
+        )
         self.lib = lib
         self.actor = actor
         self.project = project
@@ -830,6 +983,519 @@ class AgentCheckpoint:
         self._source_cache: dict[str, SourcePolicyDecision] = {}
         self._segment_notes_by_passage: dict[str, set[str]] | None = None
         self._segment_notes_cache_key: tuple[int, int] | None = None
+        self._pointer_registry: dict[str, dict[str, Any]] = {}
+        self._work_body_index_cache: dict[str, WorkBodyIndex | None] = {}
+        self._work_bib_cache: dict[str, dict[str, Any]] = {}
+
+    @property
+    def is_pointer_mode(self) -> bool:
+        """Return True when this checkpoint enforces in-app pointer-only dispatch."""
+        return self.dispatch_mode == DISPATCH_MODE_IN_APP_POINTER
+
+    def pointer_registry(self) -> dict[str, dict[str, Any]]:
+        """Return a defensive copy of opaque Passage pointer targets minted in this session."""
+        return copy.deepcopy(self._pointer_registry)
+
+    def resolve_pointer(self, handle: str) -> dict[str, Any]:
+        """Resolve an opaque Passage pointer handle locally back to reader or Bookshare handoff."""
+        return resolve_passage_pointer(self.lib, handle, registry=self._pointer_registry)
+
+    def _work_body_index(self, work_id: str) -> WorkBodyIndex | None:
+        if not isinstance(work_id, str) or not work_id.strip():
+            return None
+        wid = work_id.strip()
+        if wid not in self._work_body_index_cache:
+            self._work_body_index_cache[wid] = build_work_body_index(self.lib, wid)
+        return self._work_body_index_cache[wid]
+
+    def _work_bib_summary(
+        self,
+        work_id: str,
+        *,
+        work_dict: dict[str, Any] | None = None,
+        fallback_title: str = '',
+        fallback_creator: str = '',
+        fallback_edition: Any = None,
+    ) -> dict[str, Any]:
+        wid = work_id.strip() if isinstance(work_id, str) else ''
+        if work_dict is None and wid and wid in self._work_bib_cache:
+            cached = copy.deepcopy(self._work_bib_cache[wid])
+            if not cached.get('title') and fallback_title:
+                cached['title'] = fallback_title
+            if not cached.get('creator') and fallback_creator:
+                cached['creator'] = fallback_creator
+                cached['creators'] = [fallback_creator]
+            return cached
+        cat_work = None
+        if wid and self._catalog is not None and isinstance(self._catalog.get('works'), dict):
+            raw_w = self._catalog['works'].get(wid)
+            if isinstance(raw_w, dict):
+                cat_work = raw_w
+        merged: dict[str, Any] = {}
+        if isinstance(cat_work, dict):
+            merged.update(cat_work)
+        if isinstance(work_dict, dict):
+            for k, v in work_dict.items():
+                if v is not None and (k not in merged or not merged[k]):
+                    merged[k] = v
+            if isinstance(cat_work, dict) and isinstance(cat_work.get('metadata'), dict) and isinstance(work_dict.get('metadata'), dict):
+                merged['metadata'] = {**cat_work['metadata'], **work_dict['metadata']}
+        summary = extract_source_bibliographic_summary(
+            merged or None,
+            fallback_title=fallback_title,
+            fallback_creator=fallback_creator,
+            fallback_edition=fallback_edition,
+        )
+        if wid and work_dict is None:
+            self._work_bib_cache[wid] = copy.deepcopy(summary)
+        return summary
+
+    def _resolve_pointer_locator(
+        self,
+        work_id: str,
+        *,
+        passage_id: str | None = None,
+        unit_id: str | None = None,
+        section_id: str | None = None,
+        heading: str = '',
+        raw_locator: Any = None,
+        body_index: WorkBodyIndex | None = None,
+    ) -> dict[str, Any]:
+        if isinstance(raw_locator, dict) and raw_locator:
+            return sanitize_pointer_locator(raw_locator, body_index=body_index)
+        from . import block_records, citations
+        from .exact_index import resolve_work_db
+
+        wid = work_id.strip() if isinstance(work_id, str) else ''
+        if wid:
+            try:
+                with self.lib._db() as db:
+                    target_db = resolve_work_db(db, wid)
+                    if target_db is not None:
+                        w_row = target_db.execute('SELECT data FROM works WHERE id=?', (wid,)).fetchone()
+                        work_data = None
+                        if w_row is not None and w_row[0]:
+                            parsed_w = json.loads(w_row[0], parse_constant=reject_json_constant)
+                            validate_json_depth(parsed_w, 'Indexed work record')
+                            if isinstance(parsed_w, dict):
+                                work_data = parsed_w
+                        blk_rows: list[dict[str, Any]] = []
+                        sec_dict: dict[str, Any] = {'title': heading} if heading else {}
+                        witness_targets: list[tuple[str, str]] = []
+                        if isinstance(passage_id, str) and passage_id.strip():
+                            pid = passage_id.strip()
+                            prow = target_db.execute(
+                                'SELECT section_id, first_ordinal, last_ordinal FROM passages WHERE id=? AND work_id=?',
+                                (pid, wid),
+                            ).fetchone()
+                            if prow is not None:
+                                blk_rows = block_records.blocks_in_range(
+                                    target_db, wid, prow['first_ordinal'], prow['last_ordinal'], limit=200
+                                )
+                                sid = str(prow['section_id']) if prow['section_id'] else section_id
+                                if sid:
+                                    srow = target_db.execute('SELECT data FROM sections WHERE id=?', (sid,)).fetchone()
+                                    if srow is not None and srow['data']:
+                                        parsed_s = json.loads(srow['data'], parse_constant=reject_json_constant)
+                                        validate_json_depth(parsed_s, 'Indexed section record')
+                                        if isinstance(parsed_s, dict):
+                                            sec_dict = parsed_s
+                                witness_targets = [('passage', pid)] + ([('section', sid)] if sid else [])
+                        elif isinstance(unit_id, str) and unit_id.strip():
+                            uid = unit_id.strip()
+                            blk_rows = block_records.blocks_for_unit(target_db, uid)[:200]
+                            sec_dict = {'title': heading, 'structure_role': 'chapter'}
+                            witness_targets = [('unit', uid)]
+                        elif isinstance(section_id, str) and section_id.strip():
+                            sid = section_id.strip()
+                            srow = target_db.execute('SELECT data FROM sections WHERE id=?', (sid,)).fetchone()
+                            if srow is not None and srow['data']:
+                                parsed_s = json.loads(srow['data'], parse_constant=reject_json_constant)
+                                validate_json_depth(parsed_s, 'Indexed section record')
+                                if isinstance(parsed_s, dict):
+                                    sec_dict = parsed_s
+                            blk_rows = block_records.blocks_for_section(target_db, sid, limit=200)
+                            witness_targets = [('section', sid)]
+                        if blk_rows or sec_dict:
+                            computed = citations.resolve_locator_ladder(
+                                self.lib,
+                                blk_rows,
+                                sec_dict,
+                                warnings=[],
+                                work_id=wid,
+                                edition_id=work_data.get('edition_id') if isinstance(work_data, dict) else None,
+                                witness_targets=witness_targets,
+                                work=work_data if isinstance(work_data, dict) else None,
+                            )
+                            return sanitize_pointer_locator(computed, body_index=body_index)
+            except (ValueError, sqlite3.Error, OSError, PolicyConfigurationError):
+                pass
+        if heading:
+            return sanitize_pointer_locator(
+                {
+                    'type': 'section',
+                    'value': heading,
+                    'display': f'sec. “{heading}”',
+                    'verified': False,
+                    'origin': 'indexed_heading',
+                    'origin_label': 'Chapter or section heading',
+                    'rung': 'chapter_or_section',
+                },
+                body_index=body_index,
+            )
+        return unavailable_pointer_locator()
+
+    def _flush_pointer_targets(self, targets: list[dict[str, Any]]) -> None:
+        if not self._persist_pointers or not targets:
+            return
+        try:
+            persist_pointer_targets(self.lib, targets)
+        except (PolicyConfigurationError, OSError) as exc:
+            raise PolicyStateError(
+                'Refused pointer-mode dispatch because the local passage pointer store could not be safely updated: '
+                f'{_format_policy_error(exc)}'
+            ) from None
+
+    def _mint_pointer(
+        self,
+        *,
+        scope: PointerScope,
+        target_id: str,
+        work_id: str,
+        decision: SourcePolicyDecision,
+        heading: Any = '',
+        raw_locator: Any = None,
+        work_dict: dict[str, Any] | None = None,
+        fallback_title: str = '',
+        fallback_creator: str = '',
+        fallback_edition: Any = None,
+        passage_id: str | None = None,
+        unit_id: str | None = None,
+        section_id: str | None = None,
+        selection_id: str | None = None,
+        block_id: str | None = None,
+        pending_targets: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        target = build_pointer_target(
+            scope=scope,
+            target_id=target_id,
+            work_id=work_id,
+            passage_id=passage_id,
+            unit_id=unit_id,
+            section_id=section_id,
+            selection_id=selection_id,
+            block_id=block_id,
+        )
+        self._pointer_registry[target['handle']] = target
+        if pending_targets is not None:
+            pending_targets.append(target)
+        else:
+            self._flush_pointer_targets([target])
+
+        body_index = self._work_body_index(work_id) if decision.pointer_only else None
+        if decision.pointer_only:
+            safe_heading, heading_withheld = sanitize_pointer_heading(heading, body_index=body_index)
+        else:
+            raw_h = str(heading or '').strip()
+            safe_heading, heading_withheld = raw_h[:240], False
+        locator = self._resolve_pointer_locator(
+            work_id,
+            passage_id=passage_id,
+            unit_id=unit_id,
+            section_id=section_id,
+            heading=safe_heading,
+            raw_locator=raw_locator,
+            body_index=body_index,
+        )
+        source_bib = self._work_bib_summary(
+            work_id,
+            work_dict=work_dict,
+            fallback_title=fallback_title,
+            fallback_creator=fallback_creator,
+            fallback_edition=fallback_edition,
+        )
+        if decision.pointer_only:
+            clean_creator = sanitize_pointer_attribution(source_bib.get('creator', ''), body_index=body_index)
+            clean_creators = [
+                c
+                for c in (
+                    sanitize_pointer_attribution(item, body_index=body_index)
+                    for item in (source_bib.get('creators') or [])
+                )
+                if c
+            ]
+            source_bib['creator'] = clean_creator or '; '.join(clean_creators)
+            source_bib['creators'] = clean_creators
+        reason = (
+            POINTER_ONLY_WITHHELD_REASON
+            if decision.source_permission == LOCAL_ONLY
+            else POINTER_ONLY_PROJECT_REASON
+        ) if decision.pointer_only else None
+        return build_passage_pointer(
+            handle=target['handle'],
+            scope=scope,
+            pointer_only=decision.pointer_only,
+            source=source_bib,
+            heading=safe_heading,
+            heading_withheld=heading_withheld,
+            locator=locator,
+            source_permission=decision.source_permission,
+            wording_withheld_reason=reason,
+        )
+
+    @staticmethod
+    def _sanitize_pointer_heading_fields(
+        container: dict[str, Any],
+        *,
+        body_index: WorkBodyIndex | None = None,
+    ) -> list[tuple[str, str]]:
+        """Sanitize heading/title fields on a Local only pointer-mode container."""
+        replacements: list[tuple[str, str]] = []
+        for key in (
+            'heading',
+            'section_title',
+            'unit_title',
+            'contextual_title',
+            'contribution_title',
+            'contribution_short_title',
+        ):
+            raw_val = container.get(key)
+            if isinstance(raw_val, str) and raw_val.strip():
+                safe_val, changed = sanitize_pointer_heading(raw_val, body_index=body_index)
+                if changed:
+                    replacements.append((raw_val, safe_val))
+                container[key] = safe_val
+        if isinstance(container.get('heading_path'), list):
+            clean_path: list[str] = []
+            for seg in container['heading_path']:
+                if isinstance(seg, str) and seg.strip():
+                    safe_seg, changed = sanitize_pointer_heading(seg, body_index=body_index)
+                    if changed:
+                        replacements.append((seg, safe_seg))
+                    if safe_seg:
+                        clean_path.append(safe_seg)
+            container['heading_path'] = clean_path
+        return replacements
+
+    @staticmethod
+    def _strip_in_app_private_paths(container: dict[str, Any]) -> None:
+        """Recursively remove local filesystem paths and personal Bookshare URLs from outgoing in-app payloads."""
+        private_keys = (
+            'path',
+            'folder',
+            'root',
+            'library_root',
+            'state_dir',
+            'db_path',
+            'catalog_path',
+            'stored_path',
+            'source_path',
+            'archive_path',
+            'file_path',
+            'previous_paths',
+            'source_paths',
+            'source_files',
+            'missing_files',
+            'cache',
+            'bookshare_reader_url',
+            'bookshare_reader_href',
+            'bookshare_reader_scope',
+            'bookshare_reader_label',
+            'read_url',
+            'read_path',
+            'cite_url',
+            'cite_path',
+            'spot_check_url',
+            'local_url',
+        )
+        private_link_keys = (
+            'source_files',
+            'local_passage',
+            'local_citation',
+            'local_unit',
+            'local_selection',
+            'local_preview',
+        )
+        stack: list[Any] = [container]
+        seen: set[int] = set()
+        while stack:
+            current = stack.pop()
+            obj_id = id(current)
+            if obj_id in seen:
+                continue
+            seen.add(obj_id)
+            if isinstance(current, dict):
+                for key in private_keys:
+                    current.pop(key, None)
+                links = current.get('links')
+                if isinstance(links, dict):
+                    for lkey in private_link_keys:
+                        links.pop(lkey, None)
+                for key in list(current.keys()):
+                    val = current.get(key)
+                    if isinstance(val, str) and 'read.bookshare.org' in val.casefold():
+                        current.pop(key, None)
+                    elif isinstance(val, (dict, list)):
+                        stack.append(val)
+            elif isinstance(current, list):
+                for item in current:
+                    if isinstance(item, (dict, list)):
+                        stack.append(item)
+
+    @classmethod
+    def _filter_static_warnings(cls, warnings: Any) -> list[str]:
+        if not isinstance(warnings, list):
+            return []
+        return [
+            w
+            for w in warnings
+            if isinstance(w, str) and w and cls._is_static_citation_warning(w)
+        ]
+
+    @staticmethod
+    def _scrub_rendered_citation_strings(
+        container: dict[str, Any],
+        replacements: list[tuple[str, str]],
+    ) -> None:
+        """Replace or remove unsanitized heading/locator strings across plain, HTML, and Markdown citation text."""
+        if not replacements:
+            return
+
+        def _apply_str(text: str, *, is_html: bool = False) -> str:
+            updated = text
+            for raw_val, safe_val in replacements:
+                if not raw_val:
+                    continue
+                target_raw = html_lib.escape(raw_val, quote=True) if is_html else raw_val
+                target_safe = html_lib.escape(safe_val, quote=True) if is_html else safe_val
+                for candidate_raw in dict.fromkeys((target_raw, raw_val)):
+                    if not candidate_raw or candidate_raw not in updated:
+                        continue
+                    if target_safe:
+                        updated = updated.replace(candidate_raw, target_safe)
+                    else:
+                        updated = updated.replace(f', {candidate_raw}', '')
+                        updated = updated.replace(candidate_raw, '')
+            updated = re.sub(r'\s{2,}', ' ', updated).strip()
+            updated = re.sub(r',\s*\.', '.', updated)
+            return updated
+
+        for key in ('full_note', 'short_note', 'bibliography'):
+            if isinstance(container.get(key), str) and container[key]:
+                container[key] = _apply_str(container[key], is_html=False)
+        for fmt_key, is_html in (('html', True), ('markdown', False)):
+            block = container.get(fmt_key)
+            if isinstance(block, dict):
+                for key in ('full_note', 'short_note', 'bibliography'):
+                    if isinstance(block.get(key), str) and block[key]:
+                        block[key] = _apply_str(block[key], is_html=is_html)
+
+    def _sanitize_work_for_pointer_mode(
+        self,
+        book: dict[str, Any],
+        decision: SourcePolicyDecision,
+        *,
+        pending_targets: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Sanitize a book/work dict in ``in_app_pointer`` mode."""
+        work_id = decision.work_id
+        if decision.pointer_only:
+            body_index = self._work_body_index(work_id)
+            bib = self._work_bib_summary(work_id, work_dict=book)
+            pointer = self._mint_pointer(
+                scope='work',
+                target_id=work_id,
+                work_id=work_id,
+                decision=decision,
+                work_dict=book,
+                pending_targets=pending_targets,
+            )
+            raw_meta = book.get('metadata') if isinstance(book.get('metadata'), dict) else {}
+            safe_meta = {
+                k: raw_meta[k]
+                for k in ('edition', 'publication_year', 'year', 'publisher', 'isbn', 'language')
+                if raw_meta.get(k) is not None
+            }
+            clean_work: dict[str, Any] = {
+                'id': work_id,
+                'title': bib['title'],
+                'author': bib['creator'],
+                'contributors': bib['creators'],
+                'metadata': safe_meta,
+                'pointer_only': True,
+                'handle': pointer['handle'],
+                'passage_pointer': pointer,
+                'source_permission': decision.source_permission,
+                'bounded': True,
+                'bound_reason': decision.bound_reason,
+                'bound_scope': decision.bound_scope,
+                'max_excerpt_chars': 0,
+                'max_excerpt_blocks': 0,
+            }
+            for safe_id_key in ('edition_id', 'volume_id'):
+                if book.get(safe_id_key) is not None:
+                    clean_work[safe_id_key] = book[safe_id_key]
+            if isinstance(book.get('sections'), list):
+                safe_sections: list[dict[str, Any]] = []
+                for sec in book['sections']:
+                    if not isinstance(sec, dict):
+                        continue
+                    sec_id = str(sec.get('id') or '').strip()
+                    safe_title, title_withheld = sanitize_pointer_heading(sec.get('title'), body_index=body_index)
+                    sec_entry: dict[str, Any] = {
+                        'id': sec_id,
+                        'title': safe_title,
+                        'heading_withheld': title_withheld,
+                        'attribution': sanitize_pointer_attribution(sec.get('attribution'), body_index=body_index),
+                        'pointer_only': True,
+                    }
+                    if sec_id:
+                        sec_ptr = self._mint_pointer(
+                            scope='section',
+                            target_id=sec_id,
+                            work_id=work_id,
+                            decision=decision,
+                            heading=sec.get('title'),
+                            work_dict=book,
+                            section_id=sec_id,
+                            pending_targets=pending_targets,
+                        )
+                        sec_entry['handle'] = sec_ptr['handle']
+                        sec_entry['passage_pointer'] = sec_ptr
+                    safe_sections.append(sec_entry)
+                clean_work['sections'] = safe_sections
+            return clean_work
+
+        item = copy.deepcopy(book)
+        self._strip_in_app_private_paths(item)
+        if 'structure' in item:
+            item['structure'] = self._scrub_structure_for_pointer_mode(item['structure'])
+        remaining = decision.max_excerpt_chars
+        if remaining is not None:
+            if isinstance(item.get('notes'), str):
+                _, used_notes = _clip_text_fields_in_budget(item, ('notes',), remaining)
+                remaining = max(0, remaining - used_notes)
+            used_item_meta = self._bound_section_metadata(item, remaining)
+            remaining = max(0, remaining - used_item_meta)
+            sections = item.get('sections')
+            if isinstance(sections, list):
+                for sec in sections:
+                    if isinstance(sec, dict):
+                        used_sec = self._bound_section_metadata(sec, remaining)
+                        remaining = max(0, remaining - used_sec)
+        pointer = self._mint_pointer(
+            scope='work',
+            target_id=work_id,
+            work_id=work_id,
+            decision=decision,
+            work_dict=book,
+            pending_targets=pending_targets,
+        )
+        item['pointer_only'] = False
+        item['handle'] = pointer['handle']
+        item['passage_pointer'] = pointer
+        item['source_permission'] = decision.source_permission
+        return item
 
     def _log_refusal(
         self,
@@ -1169,6 +1835,114 @@ class AgentCheckpoint:
         proj_chars = eff['max_excerpt_chars']
         proj_blocks = eff['max_excerpt_blocks']
 
+        if self.is_pointer_mode:
+            if is_local:
+                narrowed_by_project = proj_require_local or proj_chars is not None or proj_blocks is not None
+                bound_scope_ptr: Literal[
+                    'none',
+                    'source_permission',
+                    'project_policy',
+                    'source_permission_and_project_policy',
+                    'in_app_size_limit',
+                    'in_app_size_limit_and_project_policy',
+                ] = 'source_permission_and_project_policy' if narrowed_by_project else 'source_permission'
+                reason_suffix = f' ({source_origin_label}: {source_reason})' if source_reason else f' ({source_origin_label})'
+                decision = SourcePolicyDecision(
+                    work_id=work_id,
+                    source_permission=source_permission,
+                    source_origin=source_origin,
+                    source_origin_label=source_origin_label,
+                    source_reason=source_reason,
+                    excerpt_bounded=True,
+                    max_excerpt_chars=0,
+                    max_excerpt_blocks=0,
+                    bound_reason=(
+                        f'Passage pointer only because this source’s AI processing permission is '
+                        f'Local only{reason_suffix}. Zero source wording is sent to in-app AI providers.'
+                    ),
+                    bound_scope=bound_scope_ptr,
+                    override_allowed=False,
+                    pointer_only=True,
+                    navigation_restricted=True,
+                )
+            elif proj_require_local:
+                decision = SourcePolicyDecision(
+                    work_id=work_id,
+                    source_permission=source_permission,
+                    source_origin=source_origin,
+                    source_origin_label=source_origin_label,
+                    source_reason=source_reason,
+                    excerpt_bounded=True,
+                    max_excerpt_chars=0,
+                    max_excerpt_blocks=0,
+                    bound_reason=(
+                        'Passage pointer only because Project AI policy enforces require_local_only. '
+                        'Zero source wording is sent to in-app AI providers.'
+                    ),
+                    bound_scope='project_policy',
+                    override_allowed=True,
+                    pointer_only=True,
+                    navigation_restricted=True,
+                )
+            else:
+                eff_chars = (
+                    min(self.in_app_external_max_chars, proj_chars)
+                    if proj_chars is not None
+                    else self.in_app_external_max_chars
+                )
+                eff_blocks = (
+                    min(self.in_app_external_max_blocks, proj_blocks)
+                    if proj_blocks is not None
+                    else self.in_app_external_max_blocks
+                )
+                has_proj_cap = proj_chars is not None or proj_blocks is not None
+                if has_proj_cap:
+                    rules_used = [
+                        rule
+                        for rule, active in (
+                            ('max_excerpt_chars', proj_chars is not None),
+                            ('max_excerpt_blocks', proj_blocks is not None),
+                        )
+                        if active
+                    ]
+                    bound_reason_ext = (
+                        f'External AI allowed source bounded by in-app size limits and Project AI policy '
+                        f'({", ".join(rules_used)}): at most {eff_chars} characters and {eff_blocks} '
+                        f'{"block" if eff_blocks == 1 else "blocks"} per call; continuation is disabled by project policy.'
+                    )
+                    ext_scope: Literal[
+                        'none',
+                        'source_permission',
+                        'project_policy',
+                        'source_permission_and_project_policy',
+                        'in_app_size_limit',
+                        'in_app_size_limit_and_project_policy',
+                    ] = 'in_app_size_limit_and_project_policy'
+                else:
+                    bound_reason_ext = (
+                        f'External AI allowed source bounded by in-app request size limits: '
+                        f'at most {eff_chars} characters and {eff_blocks} '
+                        f'{"block" if eff_blocks == 1 else "blocks"} per call.'
+                    )
+                    ext_scope = 'in_app_size_limit'
+                decision = SourcePolicyDecision(
+                    work_id=work_id,
+                    source_permission=source_permission,
+                    source_origin=source_origin,
+                    source_origin_label=source_origin_label,
+                    source_reason=source_reason,
+                    excerpt_bounded=True,
+                    max_excerpt_chars=eff_chars,
+                    max_excerpt_blocks=eff_blocks,
+                    bound_reason=bound_reason_ext,
+                    bound_scope=ext_scope,
+                    override_allowed=True,
+                    pointer_only=False,
+                    navigation_restricted=has_proj_cap,
+                )
+            self._source_cache[work_id] = decision
+            return decision
+
         if is_local:
             eff_chars = min(lib_chars, proj_chars) if proj_chars is not None else lib_chars
             eff_blocks = min(lib_blocks, proj_blocks) if proj_blocks is not None else lib_blocks
@@ -1181,6 +1955,8 @@ class AgentCheckpoint:
                 'source_permission',
                 'project_policy',
                 'source_permission_and_project_policy',
+                'in_app_size_limit',
+                'in_app_size_limit_and_project_policy',
             ] = 'source_permission_and_project_policy' if narrowed_by_project else 'source_permission'
             extra = (
                 ' Project AI policy narrows the excerpt cap further.'
@@ -1206,6 +1982,8 @@ class AgentCheckpoint:
                 bound_reason=bound_reason,
                 bound_scope=bound_scope,
                 override_allowed=False,
+                pointer_only=False,
+                navigation_restricted=True,
             )
         elif proj_require_local or proj_chars is not None or proj_blocks is not None:
             if proj_require_local:
@@ -1245,6 +2023,8 @@ class AgentCheckpoint:
                 bound_reason=bound_reason,
                 bound_scope='project_policy',
                 override_allowed=True,
+                pointer_only=False,
+                navigation_restricted=True,
             )
         else:
             decision = SourcePolicyDecision(
@@ -1259,6 +2039,8 @@ class AgentCheckpoint:
                 bound_reason=None,
                 bound_scope='none',
                 override_allowed=True,
+                pointer_only=False,
+                navigation_restricted=False,
             )
 
         self._source_cache[work_id] = decision
@@ -1273,14 +2055,19 @@ class AgentCheckpoint:
         cursor: int = 0,
         anchor: str | None = None,
     ) -> None:
-        """Prevent sequential offset/cursor/anchor extraction past excerpt bounds."""
-        if not source_policy.excerpt_bounded:
+        """Prevent sequential offset/cursor/anchor extraction past excerpt or pointer-only bounds."""
+        restricted = (
+            source_policy.navigation_restricted
+            if self.is_pointer_mode
+            else source_policy.excerpt_bounded
+        )
+        if not restricted:
             return
         if not (offset > 0 or cursor > 0 or anchor is not None):
             return
         is_source_bound = source_policy.source_permission == LOCAL_ONLY
         if is_source_bound:
-            rule = 'local_only_excerpt_bound'
+            rule = 'local_only_pointer_only' if source_policy.pointer_only else 'local_only_excerpt_bound'
             scope: Literal['project_policy', 'source_permission'] = 'source_permission'
             policy_source = 'source_ai_permission'
             override_allowed = False
@@ -1304,8 +2091,13 @@ class AgentCheckpoint:
         else:
             action_desc = 'jumping to a specific block anchor inside a reading unit'
 
+        boundary_phrase = (
+            'restricted to passage pointers only'
+            if source_policy.pointer_only
+            else 'restricted to bounded excerpts'
+        )
         explanation = (
-            f'Refused {action_desc} because this source is restricted to bounded excerpts '
+            f'Refused {action_desc} because this source is {boundary_phrase} '
             f'({source_policy.bound_reason})'
         )
         self.refuse(
@@ -1388,6 +2180,23 @@ class AgentCheckpoint:
             if remaining is not None:
                 remaining -= block_cost
         return bounded, truncated, consumed_chars
+
+    @staticmethod
+    def _scrub_structure_for_pointer_mode(value: Any) -> Any:
+        """Remove all heading/excerpt/sample evidence from structure diagnostics for in-app pointer mode."""
+        if isinstance(value, dict):
+            cleaned: dict[str, Any] = {}
+            for key, item in value.items():
+                if key in ('boundary_samples', 'contents_evidence', 'evidence'):
+                    cleaned[key] = []
+                elif key in ('excerpt', 'heading', 'label', 'text', 'snippet', 'sample'):
+                    continue
+                else:
+                    cleaned[key] = AgentCheckpoint._scrub_structure_for_pointer_mode(item)
+            return cleaned
+        if isinstance(value, list):
+            return [AgentCheckpoint._scrub_structure_for_pointer_mode(item) for item in value]
+        return value
 
     @staticmethod
     def _scrub_structure_excerpts(value: Any) -> Any:
@@ -2120,6 +2929,248 @@ class AgentCheckpoint:
             section['scripture_credit'] = sc_copy
         return used_total
 
+    def _apply_read_pointer_mode(
+        self,
+        raw: dict[str, Any],
+        source_policy: SourcePolicyDecision,
+        *,
+        max_chars_override: int | None = None,
+        max_blocks_override: int | None = None,
+    ) -> dict[str, Any]:
+        result = copy.deepcopy(raw)
+        pending_targets: list[dict[str, Any]] = []
+        passage_raw = result.get('passage') if isinstance(result.get('passage'), dict) else {}
+        section_raw = result.get('section') if isinstance(result.get('section'), dict) else {}
+        work_raw = result.get('work') if isinstance(result.get('work'), dict) else {}
+        passage_id = str(passage_raw.get('id') or '').strip()
+        section_id = str(passage_raw.get('section_id') or section_raw.get('id') or '').strip() or None
+        raw_blocks = list(result.get('blocks') or [])
+        first_block_id = next(
+            (
+                str(b['id'])
+                for b in raw_blocks
+                if isinstance(b, dict)
+                and isinstance(b.get('id'), str)
+                and b['id']
+                and b.get('kind') != 'pagebreak'
+                and not b.get('is_boilerplate')
+            ),
+            None,
+        )
+        raw_heading = passage_raw.get('heading') or section_raw.get('title') or ''
+
+        if source_policy.pointer_only:
+            pointer = self._mint_pointer(
+                scope='passage' if passage_id else 'work',
+                target_id=passage_id or source_policy.work_id,
+                work_id=source_policy.work_id,
+                decision=source_policy,
+                heading=raw_heading,
+                work_dict=work_raw or None,
+                fallback_title=str(passage_raw.get('title') or work_raw.get('title') or ''),
+                fallback_creator=str(work_raw.get('author') or passage_raw.get('attribution') or ''),
+                fallback_edition=passage_raw.get('edition'),
+                passage_id=passage_id or None,
+                section_id=section_id,
+                block_id=first_block_id,
+                pending_targets=pending_targets,
+            )
+            body_index = self._work_body_index(source_policy.work_id)
+            safe_sec_title, sec_withheld = sanitize_pointer_heading(section_raw.get('title'), body_index=body_index)
+            safe_passage_attr = sanitize_pointer_attribution(passage_raw.get('attribution'), body_index=body_index)
+            safe_sec_attr = sanitize_pointer_attribution(section_raw.get('attribution'), body_index=body_index)
+            clean_work = (
+                self._sanitize_work_for_pointer_mode(work_raw, source_policy, pending_targets=pending_targets)
+                if work_raw
+                else {
+                    'id': source_policy.work_id,
+                    'title': pointer['source']['title'],
+                    'author': pointer['source']['creator'],
+                    'contributors': pointer['source']['creators'],
+                    'pointer_only': True,
+                    'handle': pointer['handle'],
+                }
+            )
+            self._flush_pointer_targets(pending_targets)
+            warnings = self._filter_static_warnings(result.get('warnings'))
+            if source_policy.bound_reason and source_policy.bound_reason not in warnings:
+                warnings.append(source_policy.bound_reason)
+            clean_passage: dict[str, Any] = {
+                'id': passage_id,
+                'work_id': source_policy.work_id,
+                'section_id': section_id,
+                'title': pointer['source']['title'],
+                'edition': pointer['source'].get('edition'),
+                'attribution': safe_passage_attr,
+                'heading': pointer['heading'],
+                'heading_withheld': pointer['heading_withheld'],
+                'locator': pointer['locator'],
+                'text': '',
+                'limitations': self._filter_static_warnings(passage_raw.get('limitations')),
+                'text_type': passage_raw.get('text_type', 'unknown'),
+                'text_types': list(passage_raw.get('text_types') or [passage_raw.get('text_type', 'unknown')]),
+                'text_type_status': passage_raw.get('text_type_status', 'unknown'),
+                'pointer_only': True,
+                'handle': pointer['handle'],
+                'passage_pointer': pointer,
+                'source_permission': source_policy.source_permission,
+            }
+            return {
+                'dispatch_mode': DISPATCH_MODE_IN_APP_POINTER,
+                'pointer_only': True,
+                'handle': pointer['handle'],
+                'passage_pointer': pointer,
+                'passage': clean_passage,
+                'blocks': [],
+                'work': clean_work,
+                'section': {
+                    'id': section_id,
+                    'title': safe_sec_title,
+                    'heading_withheld': sec_withheld,
+                    'attribution': safe_sec_attr,
+                },
+                'previous': None,
+                'next': None,
+                'context_limit': 0,
+                'truncated': True,
+                'warnings': warnings,
+                'offset': 0,
+                'next_offset': None,
+                'previous_offset': None,
+                'passage_chars': 0,
+                'max_chars': 0,
+                'bounded': True,
+                'bound_reason': source_policy.bound_reason,
+                'bound_scope': source_policy.bound_scope,
+                'source_permission': source_policy.source_permission,
+                'max_excerpt_chars': 0,
+                'max_excerpt_blocks': 0,
+            }
+
+        # External AI allowed in in_app_pointer mode: bounded by documented in-app size limits (narrowable by project policy).
+        eff_max_chars = source_policy.max_excerpt_chars
+        if max_chars_override is not None and is_strict_int(max_chars_override) and max_chars_override >= 1:
+            eff_max_chars = min(eff_max_chars, max_chars_override) if eff_max_chars is not None else max_chars_override
+        eff_max_blocks = source_policy.max_excerpt_blocks
+        if max_blocks_override is not None and is_strict_int(max_blocks_override) and max_blocks_override >= 1:
+            eff_max_blocks = min(eff_max_blocks, max_blocks_override) if eff_max_blocks is not None else max_blocks_override
+
+        if source_policy.navigation_restricted and any(isinstance(b, dict) and 'selected' in b for b in raw_blocks):
+            blocks = [b for b in raw_blocks if isinstance(b, dict) and b.get('selected') is True]
+        else:
+            blocks = raw_blocks
+        bounded_blocks, blocks_truncated, blocks_used_chars = self._bound_blocks(
+            blocks,
+            max_chars=eff_max_chars,
+            max_blocks=eff_max_blocks,
+        )
+        passage = dict(passage_raw)
+        raw_passage_text = str(passage.get('text') or '')
+        joined_text = '\n\n'.join(str(b.get('text') or '') for b in bounded_blocks if str(b.get('text') or ''))
+        source_text = joined_text if raw_blocks else raw_passage_text
+        if eff_max_chars is not None:
+            bounded_text, text_clipped = truncate_excerpt(source_text, eff_max_chars)
+        else:
+            bounded_text, text_clipped = source_text, False
+        passage['text'] = bounded_text
+        self._strip_in_app_private_paths(passage)
+
+        rem_after_body = (
+            max(0, eff_max_chars - max(len(bounded_text), blocks_used_chars))
+            if eff_max_chars is not None
+            else None
+        )
+        if rem_after_body is not None:
+            used_p_notes = self._bound_notes_and_segments(passage, rem_after_body)
+            rem_after_body = max(0, rem_after_body - used_p_notes)
+            if isinstance(result.get('segments'), list):
+                used_top_segs = self._bound_notes_and_segments({'segments': result['segments']}, rem_after_body)
+                rem_after_body = max(0, rem_after_body - used_top_segs)
+            if isinstance(result.get('section'), dict):
+                used_sec = self._bound_section_metadata(result['section'], rem_after_body)
+                rem_after_body = max(0, rem_after_body - used_sec)
+
+        if isinstance(result.get('work'), dict):
+            result['work'] = self._sanitize_work_for_pointer_mode(
+                result['work'], source_policy, pending_targets=pending_targets
+            )
+
+        pointer = self._mint_pointer(
+            scope='passage' if passage_id else 'work',
+            target_id=passage_id or source_policy.work_id,
+            work_id=source_policy.work_id,
+            decision=source_policy,
+            heading=raw_heading,
+            work_dict=work_raw or None,
+            fallback_title=str(passage_raw.get('title') or work_raw.get('title') or ''),
+            fallback_creator=str(work_raw.get('author') or passage_raw.get('attribution') or ''),
+            fallback_edition=passage_raw.get('edition'),
+            passage_id=passage_id or None,
+            section_id=section_id,
+            block_id=first_block_id,
+            pending_targets=pending_targets,
+        )
+        self._flush_pointer_targets(pending_targets)
+
+        passage_chars = int(result.get('passage_chars') or len(raw_passage_text))
+        offset_val = int(result.get('offset') or 0)
+        pre_ellipsis_len = len(bounded_text[:-1] if bounded_text.endswith('…') else bounded_text)
+        was_truncated = (
+            bool(result.get('truncated'))
+            or blocks_truncated
+            or text_clipped
+            or (offset_val + pre_ellipsis_len) < passage_chars
+        )
+        result['dispatch_mode'] = DISPATCH_MODE_IN_APP_POINTER
+        result['pointer_only'] = False
+        result['handle'] = pointer['handle']
+        result['passage_pointer'] = pointer
+        result['passage'] = passage
+        result['blocks'] = bounded_blocks
+        self._strip_in_app_private_paths(result)
+        if 'ocr' in result:
+            from .pdf_ocr import summarize_blocks_ocr
+
+            bounded_ocr = summarize_blocks_ocr(bounded_blocks)
+            if bounded_ocr is not None:
+                result['ocr'] = bounded_ocr
+            else:
+                result.pop('ocr', None)
+        result['truncated'] = was_truncated
+        if source_policy.navigation_restricted:
+            result['previous'] = None
+            result['next'] = None
+            result['context_limit'] = 0
+            result['offset'] = 0
+            result['next_offset'] = None
+            result['previous_offset'] = None
+            warnings = [
+                str(w)
+                for w in (result.get('warnings') or [])
+                if not str(w).startswith(_LOCAL_ONLY_CONTINUATION_WARNING_PREFIXES)
+            ]
+        else:
+            warnings = [str(w) for w in (result.get('warnings') or [])]
+            if (blocks_truncated or text_clipped) and (offset_val + pre_ellipsis_len) < passage_chars:
+                result['next_offset'] = offset_val + max(1, pre_ellipsis_len)
+        if source_policy.bound_reason and source_policy.bound_reason not in warnings:
+            warnings.append(source_policy.bound_reason)
+        result['warnings'] = warnings
+        if eff_max_chars is not None:
+            existing_max = result.get('max_chars')
+            result['max_chars'] = (
+                min(existing_max, eff_max_chars)
+                if is_strict_int(existing_max)
+                else eff_max_chars
+            )
+        result['bounded'] = True
+        result['bound_reason'] = source_policy.bound_reason
+        result['bound_scope'] = source_policy.bound_scope
+        result['source_permission'] = source_policy.source_permission
+        result['max_excerpt_chars'] = eff_max_chars
+        result['max_excerpt_blocks'] = eff_max_blocks
+        return result
+
     def apply_read_bounds(
         self,
         raw: dict[str, Any],
@@ -2128,7 +3179,14 @@ class AgentCheckpoint:
         max_chars_override: int | None = None,
         max_blocks_override: int | None = None,
     ) -> dict[str, Any]:
-        """Apply bounded-excerpt enforcement and explicit `bounded` metadata to a `Library.read` payload."""
+        """Apply bounded-excerpt or in-app pointer-only enforcement to a `Library.read` payload."""
+        if self.is_pointer_mode:
+            return self._apply_read_pointer_mode(
+                raw,
+                source_policy,
+                max_chars_override=max_chars_override,
+                max_blocks_override=max_blocks_override,
+            )
         result = copy.deepcopy(raw)
         if not source_policy.excerpt_bounded:
             result['bounded'] = False
@@ -2245,12 +3303,128 @@ class AgentCheckpoint:
         result['max_excerpt_blocks'] = source_policy.max_excerpt_blocks
         return result
 
+    def _apply_contents_pointer_mode(
+        self,
+        raw: dict[str, Any],
+        source_policy: SourcePolicyDecision,
+    ) -> dict[str, Any]:
+        result = copy.deepcopy(raw)
+        pending_targets: list[dict[str, Any]] = []
+        work_raw = result.get('work') if isinstance(result.get('work'), dict) else {}
+        work_id = source_policy.work_id
+        body_index = self._work_body_index(work_id) if source_policy.pointer_only else None
+
+        def _sanitize_node(node: Any) -> dict[str, Any] | None:
+            if not isinstance(node, dict):
+                return None
+            node_id = str(node.get('id') or '').strip()
+            unit_id = str(node.get('unit_id') or '').strip() or None
+            section_id = str(node.get('section_id') or '').strip() or None
+            raw_title = node.get('title')
+            if source_policy.pointer_only:
+                safe_title, title_withheld = sanitize_pointer_heading(raw_title, body_index=body_index)
+            else:
+                safe_title, title_withheld = str(raw_title or '').strip()[:240], False
+            clean_children: list[dict[str, Any]] = []
+            for child in node.get('children') or []:
+                cleaned_child = _sanitize_node(child)
+                if cleaned_child is not None:
+                    clean_children.append(cleaned_child)
+            clean_node: dict[str, Any] = {
+                'id': node_id,
+                'title': safe_title,
+                'heading_withheld': title_withheld,
+                'parent_id': node.get('parent_id'),
+                'depth': node.get('depth'),
+                'ordinal': node.get('ordinal'),
+                'unit_id': unit_id,
+                'has_content': bool(node.get('has_content', bool(unit_id))),
+                'continued': bool(node.get('continued', False)),
+                'children': clean_children,
+                'pointer_only': source_policy.pointer_only,
+            }
+            if unit_id:
+                node_ptr = self._mint_pointer(
+                    scope='unit',
+                    target_id=unit_id,
+                    work_id=work_id,
+                    decision=source_policy,
+                    heading=raw_title,
+                    work_dict=work_raw or None,
+                    unit_id=unit_id,
+                    section_id=section_id,
+                    pending_targets=pending_targets,
+                )
+                clean_node['handle'] = node_ptr['handle']
+                clean_node['passage_pointer'] = node_ptr
+            elif section_id:
+                node_ptr = self._mint_pointer(
+                    scope='section',
+                    target_id=section_id,
+                    work_id=work_id,
+                    decision=source_policy,
+                    heading=raw_title,
+                    work_dict=work_raw or None,
+                    section_id=section_id,
+                    pending_targets=pending_targets,
+                )
+                clean_node['handle'] = node_ptr['handle']
+                clean_node['passage_pointer'] = node_ptr
+            return clean_node
+
+        clean_nodes = [
+            cn
+            for cn in (_sanitize_node(n) for n in (result.get('nodes') or []))
+            if cn is not None
+        ]
+        clean_work = (
+            self._sanitize_work_for_pointer_mode(work_raw, source_policy, pending_targets=pending_targets)
+            if work_raw
+            else {'id': work_id, 'pointer_only': source_policy.pointer_only}
+        )
+        work_pointer = clean_work.get('passage_pointer') or self._mint_pointer(
+            scope='work',
+            target_id=work_id,
+            work_id=work_id,
+            decision=source_policy,
+            work_dict=work_raw or None,
+            pending_targets=pending_targets,
+        )
+        self._flush_pointer_targets(pending_targets)
+        report = (
+            self._scrub_structure_for_pointer_mode(result['report'])
+            if isinstance(result.get('report'), dict)
+            else {}
+        )
+        self._strip_in_app_private_paths(report)
+        return {
+            'dispatch_mode': DISPATCH_MODE_IN_APP_POINTER,
+            'pointer_only': source_policy.pointer_only,
+            'handle': work_pointer['handle'],
+            'passage_pointer': work_pointer,
+            'work': clean_work,
+            'nodes': clean_nodes,
+            'report': report,
+            'offset': result.get('offset', 0),
+            'total_nodes': result.get('total_nodes', len(clean_nodes)),
+            'next_offset': result.get('next_offset'),
+            'previous_offset': result.get('previous_offset'),
+            'bounded': True,
+            'bound_reason': source_policy.bound_reason,
+            'bound_scope': source_policy.bound_scope,
+            'source_permission': source_policy.source_permission,
+            'max_excerpt_chars': source_policy.max_excerpt_chars,
+            'max_excerpt_blocks': source_policy.max_excerpt_blocks,
+        }
+
     def apply_contents_bounds(
         self,
         raw: dict[str, Any],
         source_policy: SourcePolicyDecision,
     ) -> dict[str, Any]:
-        """Strip prose boundary_samples/excerpts and bound metadata evidence in `contents` on bounded works."""
+        """Strip prose boundary_samples/excerpts and enforce pointer mode on `contents`."""
+        if self.is_pointer_mode:
+            return self._apply_contents_pointer_mode(raw, source_policy)
         result = copy.deepcopy(raw)
         if not source_policy.excerpt_bounded:
             result['bounded'] = False
@@ -2268,6 +3442,185 @@ class AgentCheckpoint:
         result['source_permission'] = source_policy.source_permission
         return result
 
+    def _apply_read_unit_pointer_mode(
+        self,
+        raw: dict[str, Any],
+        source_policy: SourcePolicyDecision,
+        *,
+        max_chars_override: int | None = None,
+    ) -> dict[str, Any]:
+        result = copy.deepcopy(raw)
+        pending_targets: list[dict[str, Any]] = []
+        unit_raw = result.get('unit') if isinstance(result.get('unit'), dict) else {}
+        work_raw = result.get('work') if isinstance(result.get('work'), dict) else {}
+        unit_id = str(unit_raw.get('id') or '').strip()
+        work_id = source_policy.work_id
+        raw_blocks = list(result.get('blocks') or [])
+        first_block_id = next(
+            (
+                str(b['id'])
+                for b in raw_blocks
+                if isinstance(b, dict)
+                and isinstance(b.get('id'), str)
+                and b['id']
+                and b.get('kind') != 'pagebreak'
+                and not b.get('is_boilerplate')
+            ),
+            None,
+        )
+
+        if source_policy.pointer_only:
+            body_index = self._work_body_index(work_id)
+            safe_title, title_withheld = sanitize_pointer_heading(unit_raw.get('title'), body_index=body_index)
+            safe_ctx_title, _ = sanitize_pointer_heading(unit_raw.get('contextual_title'), body_index=body_index)
+            pointer = self._mint_pointer(
+                scope='unit' if unit_id else 'work',
+                target_id=unit_id or work_id,
+                work_id=work_id,
+                decision=source_policy,
+                heading=unit_raw.get('title'),
+                work_dict=work_raw or None,
+                unit_id=unit_id or None,
+                block_id=first_block_id,
+                pending_targets=pending_targets,
+            )
+            clean_work = (
+                self._sanitize_work_for_pointer_mode(work_raw, source_policy, pending_targets=pending_targets)
+                if work_raw
+                else {
+                    'id': work_id,
+                    'title': pointer['source']['title'],
+                    'author': pointer['source']['creator'],
+                    'contributors': pointer['source']['creators'],
+                    'pointer_only': True,
+                    'handle': pointer['handle'],
+                }
+            )
+            clean_ancestors: list[dict[str, Any]] = []
+            for anc in result.get('ancestors') or []:
+                if not isinstance(anc, dict):
+                    continue
+                anc_title, anc_withheld = sanitize_pointer_heading(anc.get('title'), body_index=body_index)
+                clean_ancestors.append({
+                    'id': anc.get('id'),
+                    'title': anc_title,
+                    'heading_withheld': anc_withheld,
+                    'depth': anc.get('depth'),
+                    'unit_id': anc.get('unit_id'),
+                })
+            self._flush_pointer_targets(pending_targets)
+            limitations = self._filter_static_warnings(result.get('limitations'))
+            if source_policy.bound_reason and source_policy.bound_reason not in limitations:
+                limitations.append(source_policy.bound_reason)
+            return {
+                'dispatch_mode': DISPATCH_MODE_IN_APP_POINTER,
+                'pointer_only': True,
+                'handle': pointer['handle'],
+                'passage_pointer': pointer,
+                'unit': {
+                    'id': unit_id,
+                    'work_id': work_id,
+                    'title': safe_title,
+                    'heading_withheld': title_withheld,
+                    'contextual_title': safe_ctx_title or safe_title,
+                    'node_id': unit_raw.get('node_id'),
+                    'ordinal': unit_raw.get('ordinal'),
+                    'pointer_only': True,
+                    'handle': pointer['handle'],
+                },
+                'work': clean_work,
+                'ancestors': clean_ancestors,
+                'blocks': [],
+                'previous': None,
+                'next': None,
+                'cursor': 0,
+                'next_cursor': None,
+                'previous_cursor': None,
+                'anchor': None,
+                'source_ranges': [],
+                'limitations': limitations,
+                'total_chars': 0,
+                'truncated': True,
+                'bounded': True,
+                'bound_reason': source_policy.bound_reason,
+                'bound_scope': source_policy.bound_scope,
+                'source_permission': source_policy.source_permission,
+                'max_excerpt_chars': 0,
+                'max_excerpt_blocks': 0,
+            }
+
+        eff_max_chars = source_policy.max_excerpt_chars
+        if max_chars_override is not None and is_strict_int(max_chars_override) and max_chars_override >= 1:
+            eff_max_chars = min(eff_max_chars, max_chars_override) if eff_max_chars is not None else max_chars_override
+        had_continuation = result.get('next_cursor') is not None
+        bounded_blocks, blocks_truncated, blocks_used_chars = self._bound_blocks(
+            raw_blocks,
+            max_chars=eff_max_chars,
+            max_blocks=source_policy.max_excerpt_blocks,
+        )
+        if isinstance(result.get('work'), dict):
+            result['work'] = self._sanitize_work_for_pointer_mode(
+                result['work'], source_policy, pending_targets=pending_targets
+            )
+        pointer = self._mint_pointer(
+            scope='unit' if unit_id else 'work',
+            target_id=unit_id or work_id,
+            work_id=work_id,
+            decision=source_policy,
+            heading=unit_raw.get('title'),
+            work_dict=work_raw or None,
+            unit_id=unit_id or None,
+            block_id=first_block_id,
+            pending_targets=pending_targets,
+        )
+        self._flush_pointer_targets(pending_targets)
+        result['dispatch_mode'] = DISPATCH_MODE_IN_APP_POINTER
+        result['pointer_only'] = False
+        result['handle'] = pointer['handle']
+        result['passage_pointer'] = pointer
+        result['blocks'] = bounded_blocks
+        self._strip_in_app_private_paths(result)
+        if 'ocr' in result:
+            from .pdf_ocr import summarize_blocks_ocr
+
+            bounded_ocr = summarize_blocks_ocr(bounded_blocks)
+            if bounded_ocr is not None:
+                result['ocr'] = bounded_ocr
+            else:
+                result.pop('ocr', None)
+        if source_policy.navigation_restricted:
+            limitations = [
+                str(item)
+                for item in (result.get('limitations') or [])
+                if not str(item).startswith(_LOCAL_ONLY_CONTINUATION_WARNING_PREFIXES)
+            ]
+            result['next_cursor'] = None
+            result['previous_cursor'] = None
+            result['previous'] = None
+            result['next'] = None
+        else:
+            limitations = [str(item) for item in (result.get('limitations') or [])]
+            if blocks_truncated and bounded_blocks:
+                cursor_val = int(result.get('cursor') or 0)
+                total_chars_val = int(result.get('total_chars') or 0)
+                advanced = sum(
+                    max(1, len(str(b.get('text') or '').rstrip('…')))
+                    for b in bounded_blocks
+                )
+                candidate_next = cursor_val + max(1, advanced)
+                result['next_cursor'] = candidate_next if (not total_chars_val or candidate_next < total_chars_val) else None
+        if source_policy.bound_reason and source_policy.bound_reason not in limitations:
+            limitations.append(source_policy.bound_reason)
+        result['limitations'] = limitations
+        result['truncated'] = bool(blocks_truncated or had_continuation)
+        result['bounded'] = True
+        result['bound_reason'] = source_policy.bound_reason
+        result['bound_scope'] = source_policy.bound_scope
+        result['source_permission'] = source_policy.source_permission
+        result['max_excerpt_chars'] = eff_max_chars
+        result['max_excerpt_blocks'] = source_policy.max_excerpt_blocks
+        return result
+
     def apply_read_unit_bounds(
         self,
         raw: dict[str, Any],
@@ -2275,7 +3628,13 @@ class AgentCheckpoint:
         *,
         max_chars_override: int | None = None,
     ) -> dict[str, Any]:
-        """Apply bounded-excerpt enforcement and explicit `bounded` metadata to `Library.read_unit`."""
+        """Apply bounded-excerpt or in-app pointer-only enforcement to `Library.read_unit`."""
+        if self.is_pointer_mode:
+            return self._apply_read_unit_pointer_mode(
+                raw,
+                source_policy,
+                max_chars_override=max_chars_override,
+            )
         result = copy.deepcopy(raw)
         if not source_policy.excerpt_bounded:
             result['bounded'] = False
@@ -2472,6 +3831,283 @@ class AgentCheckpoint:
                         exposed.append(bid)
         return exposed
 
+    def _apply_cite_pointer_mode(
+        self,
+        raw: dict[str, Any],
+        source_policy: SourcePolicyDecision,
+        *,
+        segment_requested: bool = False,
+        max_chars_override: int | None = None,
+        max_blocks_override: int | None = None,
+        already_returned_block_ids: set[str] | None = None,
+        passage_id: str | None = None,
+        pending_targets: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        result = copy.deepcopy(raw)
+        self._extract_embedded_warning_notes(result, strip=True)
+        local_pending: list[dict[str, Any]] = []
+        target_sink = pending_targets if pending_targets is not None else local_pending
+
+        work_id = source_policy.work_id
+        si = result.get('source_identity') if isinstance(result.get('source_identity'), dict) else {}
+        res_passage_id = (
+            (passage_id.strip() if isinstance(passage_id, str) and passage_id.strip() else None)
+            or (str(si['passage_id']).strip() if isinstance(si.get('passage_id'), str) and si['passage_id'].strip() else None)
+            or (
+                str(result['target_id']).strip()
+                if result.get('target_scope') == 'passage'
+                and isinstance(result.get('target_id'), str)
+                and result['target_id'].strip()
+                else None
+            )
+        )
+        res_unit_id = (
+            (str(si['unit_id']).strip() if isinstance(si.get('unit_id'), str) and si['unit_id'].strip() else None)
+            or (
+                str(result['target_id']).strip()
+                if result.get('target_scope') == 'unit'
+                and isinstance(result.get('target_id'), str)
+                and result['target_id'].strip()
+                else None
+            )
+        )
+        res_selection_id = (
+            (str(result['selection_id']).strip() if isinstance(result.get('selection_id'), str) and result['selection_id'].strip() else None)
+            or (
+                str(result['target_id']).strip()
+                if result.get('target_scope') == 'selection'
+                and isinstance(result.get('target_id'), str)
+                and result['target_id'].strip()
+                else None
+            )
+        )
+        res_section_id = (
+            str(si['section_id']).strip()
+            if isinstance(si.get('section_id'), str) and si['section_id'].strip()
+            else None
+        )
+        raw_block_ids = si.get('source_block_ids') if isinstance(si.get('source_block_ids'), list) else []
+        first_block_id = next((str(b) for b in raw_block_ids if isinstance(b, str) and b.strip()), None)
+
+        if res_selection_id:
+            ptr_scope: PointerScope = 'selection'
+            ptr_target_id = res_selection_id
+        elif res_passage_id:
+            ptr_scope = 'passage'
+            ptr_target_id = res_passage_id
+        elif res_unit_id:
+            ptr_scope = 'unit'
+            ptr_target_id = res_unit_id
+        elif res_section_id:
+            ptr_scope = 'section'
+            ptr_target_id = res_section_id
+        else:
+            ptr_scope = 'work'
+            ptr_target_id = work_id
+
+        meta_raw = result.get('metadata') if isinstance(result.get('metadata'), dict) else {}
+        raw_heading = (
+            meta_raw.get('contribution_title')
+            or (result['locator'].get('value') if isinstance(result.get('locator'), dict) and result['locator'].get('rung') == 'chapter_or_section' else '')
+            or ''
+        )
+
+        if source_policy.pointer_only:
+            from . import citations as citations_mod
+
+            body_index = self._work_body_index(work_id)
+            pointer = self._mint_pointer(
+                scope=ptr_scope,
+                target_id=ptr_target_id,
+                work_id=work_id,
+                decision=source_policy,
+                heading=raw_heading,
+                raw_locator=result.get('locator') if isinstance(result.get('locator'), dict) else None,
+                fallback_title=str(meta_raw.get('title') or ''),
+                passage_id=res_passage_id,
+                unit_id=res_unit_id,
+                section_id=res_section_id,
+                selection_id=res_selection_id,
+                block_id=first_block_id,
+                pending_targets=target_sink,
+            )
+
+            def _clean_cite_container(container: dict[str, Any]) -> None:
+                replacements: list[tuple[str, str]] = []
+                for field in ('quotation', 'excerpt', 'segment_notes'):
+                    if field in container:
+                        container[field] = ''
+                raw_loc = container.get('locator') if isinstance(container.get('locator'), dict) else None
+                raw_loc_val = str(raw_loc.get('value') or '') if raw_loc else ''
+                raw_loc_disp = str(raw_loc.get('display') or '') if raw_loc else ''
+                clean_loc = sanitize_pointer_locator(raw_loc, body_index=body_index) if raw_loc is not None else unavailable_pointer_locator()
+                if raw_loc_disp and raw_loc_disp != clean_loc.get('display', ''):
+                    replacements.append((raw_loc_disp, str(clean_loc.get('display') or '')))
+                if raw_loc_val and raw_loc_val != str(clean_loc.get('value') or ''):
+                    replacements.append((raw_loc_val, str(clean_loc.get('value') or '')))
+
+                if 'locator' in container:
+                    container['locator'] = copy.deepcopy(clean_loc)
+                if isinstance(container.get('citation_locator'), dict):
+                    container['citation_locator'] = copy.deepcopy(clean_loc)
+                replacements.extend(self._sanitize_pointer_heading_fields(container, body_index=body_index))
+                if isinstance(container.get('source_identity'), dict):
+                    container['source_identity'] = copy.deepcopy(container['source_identity'])
+                    if 'locator' in container['source_identity']:
+                        container['source_identity']['locator'] = copy.deepcopy(clean_loc)
+                    replacements.extend(
+                        self._sanitize_pointer_heading_fields(container['source_identity'], body_index=body_index)
+                    )
+                if isinstance(container.get('attribution'), str):
+                    container['attribution'] = sanitize_pointer_attribution(
+                        container['attribution'], body_index=body_index
+                    )
+                provenance = container.get('provenance')
+                if isinstance(provenance, dict):
+                    for prov in provenance.values():
+                        if isinstance(prov, dict) and isinstance(prov.get('evidence'), str):
+                            prov['evidence'] = ''
+                rcpt = container.get('quotation_receipt')
+                if isinstance(rcpt, dict):
+                    rcpt['bounded'] = True
+                    rcpt['pointer_only'] = True
+                    rcpt['handle'] = pointer['handle']
+                    rcpt['passage_pointer'] = copy.deepcopy(pointer)
+                    for prose_key in ('quotation', 'excerpt'):
+                        rcpt.pop(prose_key, None)
+                    replacements.extend(self._sanitize_pointer_heading_fields(rcpt, body_index=body_index))
+                    if 'locator' in rcpt:
+                        rcpt['locator'] = copy.deepcopy(clean_loc)
+                    if isinstance(rcpt.get('component_locators'), list):
+                        for comp_loc in rcpt['component_locators']:
+                            if isinstance(comp_loc, dict) and 'locator' in comp_loc:
+                                comp_loc['locator'] = sanitize_pointer_locator(
+                                    comp_loc.get('locator'), body_index=body_index
+                                )
+                    if isinstance(rcpt.get('locator_warnings'), list):
+                        rcpt['locator_warnings'] = self._filter_static_warnings(rcpt['locator_warnings'])
+                if isinstance(container.get('warnings'), list):
+                    container['warnings'] = self._filter_static_warnings(container['warnings'])
+
+                meta = container.get('metadata')
+                rerendered = False
+                if isinstance(meta, dict):
+                    meta = copy.deepcopy(meta)
+                    meta['locator'] = copy.deepcopy(clean_loc)
+                    for title_key in ('contribution_title', 'contribution_short_title'):
+                        raw_ct = meta.get(title_key)
+                        if isinstance(raw_ct, str) and raw_ct.strip():
+                            safe_ct, ct_changed = sanitize_pointer_heading(raw_ct, body_index=body_index)
+                            if ct_changed:
+                                replacements.append((raw_ct, safe_ct))
+                            meta[title_key] = safe_ct
+                    container['metadata'] = meta
+                    required_render_keys = {
+                        'type', 'title', 'short_title', 'contribution_title',
+                        'contribution_short_title', 'authors', 'editors',
+                        'translators', 'publisher', 'year', 'access', 'locator',
+                    }
+                    if (
+                        meta.get('type') != 'mixed'
+                        and isinstance(container.get('full_note'), str)
+                        and container['full_note']
+                        and (meta.get('type') == 'scripture' or required_render_keys.issubset(meta.keys()))
+                    ):
+                        render_meta = dict(meta)
+                        if render_meta.get('type') not in ('book', 'scripture') and not render_meta.get('contribution_title'):
+                            render_meta['type'] = 'book'
+                        try:
+                            plain_rendered = citations_mod._render(render_meta, 'plain')
+                            container['full_note'] = plain_rendered['full_note']
+                            container['short_note'] = plain_rendered['short_note']
+                            container['bibliography'] = plain_rendered['bibliography']
+                            if isinstance(container.get('html'), dict):
+                                container['html'] = citations_mod._render(render_meta, 'html')
+                            if isinstance(container.get('markdown'), dict):
+                                container['markdown'] = citations_mod._render(render_meta, 'markdown')
+                            rerendered = True
+                        except (KeyError, TypeError, ValueError):
+                            rerendered = False
+                if replacements and not rerendered:
+                    self._scrub_rendered_citation_strings(container, replacements)
+                elif replacements:
+                    # Belt-and-suspenders scrub in case any extra field retained a raw string.
+                    self._scrub_rendered_citation_strings(container, replacements)
+                self._strip_in_app_private_paths(container)
+
+            _clean_cite_container(result)
+            components = result.get('component_citations')
+            if isinstance(components, list):
+                for comp in components:
+                    if isinstance(comp, dict):
+                        _clean_cite_container(comp)
+
+            if source_policy.bound_reason:
+                warnings = list(result.get('warnings') or [])
+                note = f'Passage pointer only: {source_policy.bound_reason}'
+                if note not in warnings:
+                    warnings.append(note)
+                result['warnings'] = warnings
+
+            if pending_targets is None:
+                self._flush_pointer_targets(local_pending)
+
+            result['dispatch_mode'] = DISPATCH_MODE_IN_APP_POINTER
+            result['pointer_only'] = True
+            result['handle'] = pointer['handle']
+            result['passage_pointer'] = pointer
+            result['bounded'] = True
+            result['bound_reason'] = source_policy.bound_reason
+            result['bound_scope'] = source_policy.bound_scope
+            result['source_permission'] = source_policy.source_permission
+            result['max_excerpt_chars'] = 0
+            result['max_excerpt_blocks'] = 0
+            return result
+
+        # External AI allowed in pointer mode: apply size-bounded cite enforcement, strip local paths, attach handle.
+        saved_mode = self.dispatch_mode
+        try:
+            self.dispatch_mode = DISPATCH_MODE_AGENT_CLI
+            bounded = self.apply_cite_bounds(
+                raw,
+                source_policy,
+                segment_requested=segment_requested,
+                max_chars_override=max_chars_override,
+                max_blocks_override=max_blocks_override,
+                already_returned_block_ids=already_returned_block_ids,
+                passage_id=passage_id,
+            )
+        finally:
+            self.dispatch_mode = saved_mode
+
+        pointer = self._mint_pointer(
+            scope=ptr_scope,
+            target_id=ptr_target_id,
+            work_id=work_id,
+            decision=source_policy,
+            heading=raw_heading,
+            raw_locator=bounded.get('locator') if isinstance(bounded.get('locator'), dict) else None,
+            fallback_title=str(meta_raw.get('title') or ''),
+            passage_id=res_passage_id,
+            unit_id=res_unit_id,
+            section_id=res_section_id,
+            selection_id=res_selection_id,
+            block_id=first_block_id,
+            pending_targets=target_sink,
+        )
+        if pending_targets is None:
+            self._flush_pointer_targets(local_pending)
+        self._strip_in_app_private_paths(bounded)
+        if isinstance(bounded.get('component_citations'), list):
+            for comp in bounded['component_citations']:
+                if isinstance(comp, dict):
+                    self._strip_in_app_private_paths(comp)
+        bounded['dispatch_mode'] = DISPATCH_MODE_IN_APP_POINTER
+        bounded['pointer_only'] = False
+        bounded['handle'] = pointer['handle']
+        bounded['passage_pointer'] = pointer
+        return bounded
+
     def apply_cite_bounds(
         self,
         raw: dict[str, Any],
@@ -2490,6 +4126,16 @@ class AgentCheckpoint:
         and every ``component_citations`` entry so total returned prose never exceeds the ceiling.
         Also enforces ``max_excerpt_blocks`` across selections and ``component_citations``.
         """
+        if self.is_pointer_mode:
+            return self._apply_cite_pointer_mode(
+                raw,
+                source_policy,
+                segment_requested=segment_requested,
+                max_chars_override=max_chars_override,
+                max_blocks_override=max_blocks_override,
+                already_returned_block_ids=already_returned_block_ids,
+                passage_id=passage_id,
+            )
         result = copy.deepcopy(raw)
         embedded_notes, has_embedded_provenance = self._extract_embedded_warning_notes(result, strip=True)
         if not source_policy.excerpt_bounded:
@@ -2910,12 +4556,235 @@ class AgentCheckpoint:
         result['max_excerpt_chars'] = max_chars
         return result
 
+    _ZOTERO_STATIC_WARNINGS: frozenset[str] = frozenset({
+        'Catalog authors retain their supplied name order. Verify structured names before academic submission.',
+        'Catalog editors retain their supplied name order. Verify structured names before academic submission.',
+        'Catalog translators retain their supplied name order. Verify structured names before academic submission.',
+        'One or more local source files for this book are currently unavailable on disk.',
+        'No structured bibliography correction is recorded for this work; catalog details are unverified candidates, not verified bibliographic data.',
+    })
+    _ZOTERO_SAFE_NOTE_PREFIXES: tuple[str, ...] = (
+        'Reading Room passage ID:',
+        'Reading Room selection ID:',
+        'Reading Room unit ID:',
+        'Reading Room section ID:',
+        'Reading Room work ID:',
+        'Reading Room segment ID:',
+        'Reading Room edition:',
+        'Reading Room cited page:',
+        'Reading Room unverified page locator',
+        'Reading Room containing-book DOI',
+        'Reading Room unverified DOI',
+        'Reading Room unverified URL',
+        'Reading Room verification:',
+        'Reading Room locator rung:',
+        'Reading Room source extent:',
+    )
+
+    @classmethod
+    def _is_static_zotero_warning(cls, warning: Any) -> bool:
+        if not isinstance(warning, str) or not warning:
+            return False
+        if warning in cls._ZOTERO_STATIC_WARNINGS or cls._is_static_citation_warning(warning):
+            return True
+        if (
+            warning.startswith('This target contains ')
+            and warning.endswith(' separately credited components exported as separate CSL-JSON items; their credits were not merged.')
+        ):
+            return True
+        return False
+
+    def _apply_zotero_pointer_mode(
+        self,
+        raw: dict[str, Any],
+        source_policy: SourcePolicyDecision,
+    ) -> dict[str, Any]:
+        result = copy.deepcopy(raw)
+        target = result.get('export') if isinstance(result.get('export'), dict) else result
+        self._extract_embedded_warning_notes(target, strip=True)
+        if target is not result:
+            self._extract_embedded_warning_notes(result, strip=True)
+
+        work_id = source_policy.work_id
+        raw_scope = str(target.get('target_scope') or '').strip()
+        raw_tid = str(target.get('target_id') or '').strip()
+        section_id = str(target.get('section_id') or '').strip() or None
+        if raw_scope in ('passage', 'segment') and raw_tid:
+            ptr_scope: PointerScope = 'passage'
+            ptr_tid = raw_tid
+            pid_arg: str | None = raw_tid
+            uid_arg: str | None = None
+            sid_arg: str | None = None
+        elif raw_scope == 'unit' and raw_tid:
+            ptr_scope = 'unit'
+            ptr_tid = raw_tid
+            pid_arg, uid_arg, sid_arg = None, raw_tid, None
+        elif raw_scope == 'selection' and raw_tid:
+            ptr_scope = 'selection'
+            ptr_tid = raw_tid
+            pid_arg, uid_arg, sid_arg = None, None, raw_tid
+        elif raw_scope == 'section' and raw_tid:
+            ptr_scope = 'section'
+            ptr_tid = raw_tid
+            pid_arg, uid_arg, sid_arg = None, None, None
+            section_id = raw_tid
+        else:
+            ptr_scope = 'work'
+            ptr_tid = work_id
+            pid_arg, uid_arg, sid_arg = None, None, None
+
+        pointer = self._mint_pointer(
+            scope=ptr_scope,
+            target_id=ptr_tid,
+            work_id=work_id,
+            decision=source_policy,
+            passage_id=pid_arg,
+            unit_id=uid_arg,
+            section_id=section_id,
+            selection_id=sid_arg,
+        )
+
+        if source_policy.pointer_only:
+            body_index = self._work_body_index(work_id)
+            work_bib = self._work_bib_summary(work_id)
+            work_title_norm = work_bib['title'].casefold()
+
+            unverified = target.get('unverified_fields')
+            if isinstance(unverified, list):
+                for item in unverified:
+                    if isinstance(item, dict) and isinstance(item.get('evidence'), str):
+                        item['evidence'] = ''
+            provenance = target.get('provenance')
+            if isinstance(provenance, dict):
+                for val in provenance.values():
+                    if isinstance(val, dict):
+                        if 'evidence' in val and isinstance(val['evidence'], str):
+                            val['evidence'] = ''
+                        else:
+                            for nested in val.values():
+                                if isinstance(nested, dict) and isinstance(nested.get('evidence'), str):
+                                    nested['evidence'] = ''
+
+            if isinstance(target.get('warnings'), list):
+                target['warnings'] = [w for w in target['warnings'] if self._is_static_zotero_warning(w)]
+
+            def _clean_note_lines(text_val: str) -> str:
+                kept: list[str] = []
+                for line in text_val.splitlines():
+                    stripped_line = line.strip()
+                    if not stripped_line:
+                        continue
+                    if stripped_line.startswith('Reading Room warning: '):
+                        body = stripped_line[len('Reading Room warning: '):]
+                        if self._is_static_zotero_warning(body):
+                            kept.append(stripped_line)
+                        continue
+                    if stripped_line.startswith('Reading Room locator: '):
+                        safe_disp = str(pointer['locator'].get('display') or '').strip()
+                        if safe_disp:
+                            status_suffix = ''
+                            m_tail = re.search(r'\(([^()]+)\)\s*$', stripped_line)
+                            if m_tail:
+                                status_suffix = f' ({m_tail.group(1)})'
+                            kept.append(f'Reading Room locator: {safe_disp}{status_suffix}')
+                        continue
+                    if stripped_line.startswith(self._ZOTERO_SAFE_NOTE_PREFIXES):
+                        if body_index is not None and body_index.overlaps(stripped_line):
+                            continue
+                        kept.append(stripped_line)
+                return '\n'.join(kept)
+
+            filename_needs_reset = False
+            if isinstance(target.get('items'), list):
+                for item in target['items']:
+                    if not isinstance(item, dict):
+                        continue
+                    for drop_key in ('abstract', 'annote'):
+                        item.pop(drop_key, None)
+                    if isinstance(item.get('note'), str):
+                        item['note'] = _clean_note_lines(item['note'])
+                    is_chapter = item.get('type') != 'book' or (
+                        isinstance(item.get('title'), str)
+                        and work_title_norm
+                        and item['title'].strip().casefold() != work_title_norm
+                    )
+                    if is_chapter:
+                        for tkey in ('title', 'title-short'):
+                            if isinstance(item.get(tkey), str) and item[tkey].strip():
+                                safe_t, t_changed = sanitize_pointer_heading(item[tkey], body_index=body_index)
+                                if t_changed:
+                                    filename_needs_reset = True
+                                item[tkey] = safe_t
+
+            if isinstance(target.get('zotero_items'), list):
+                for zitem in target['zotero_items']:
+                    if not isinstance(zitem, dict):
+                        continue
+                    zitem.pop('abstractNote', None)
+                    if isinstance(zitem.get('extra'), str):
+                        zitem['extra'] = _clean_note_lines(zitem['extra'])
+                    is_chapter = zitem.get('itemType') != 'book' or (
+                        isinstance(zitem.get('title'), str)
+                        and work_title_norm
+                        and zitem['title'].strip().casefold() != work_title_norm
+                    )
+                    if is_chapter:
+                        for tkey in ('title', 'shortTitle'):
+                            if isinstance(zitem.get(tkey), str) and zitem[tkey].strip():
+                                safe_t, t_changed = sanitize_pointer_heading(zitem[tkey], body_index=body_index)
+                                if t_changed:
+                                    filename_needs_reset = True
+                                zitem[tkey] = safe_t
+
+            if isinstance(target.get('filename'), str):
+                fn_check, fn_changed = sanitize_pointer_heading(
+                    target['filename'].replace('-', ' ').replace('_', ' '),
+                    body_index=body_index,
+                )
+                if filename_needs_reset or fn_changed or not fn_check:
+                    target['filename'] = f"{pointer['handle']}.csl.json"
+
+            for container in (result, target) if target is not result else (result,):
+                self._sanitize_pointer_heading_fields(container, body_index=body_index)
+                if isinstance(container.get('quotation_receipt'), dict):
+                    self._sanitize_pointer_heading_fields(container['quotation_receipt'], body_index=body_index)
+                self._strip_in_app_private_paths(container)
+                container['dispatch_mode'] = DISPATCH_MODE_IN_APP_POINTER
+                container['pointer_only'] = True
+                container['handle'] = pointer['handle']
+                container['passage_pointer'] = pointer
+                container['bounded'] = True
+                container['bound_reason'] = source_policy.bound_reason
+                container['bound_scope'] = source_policy.bound_scope
+                container['source_permission'] = source_policy.source_permission
+                container['max_excerpt_chars'] = 0
+                container['max_excerpt_blocks'] = 0
+            return result
+
+        # External AI allowed in pointer mode: apply size-bounded Zotero pass, strip local URLs, attach handle.
+        saved_mode = self.dispatch_mode
+        try:
+            self.dispatch_mode = DISPATCH_MODE_AGENT_CLI
+            bounded = self.apply_zotero_bounds(raw, source_policy)
+        finally:
+            self.dispatch_mode = saved_mode
+        b_target = bounded.get('export') if isinstance(bounded.get('export'), dict) else bounded
+        for container in (bounded, b_target) if b_target is not bounded else (bounded,):
+            self._strip_in_app_private_paths(container)
+            container['dispatch_mode'] = DISPATCH_MODE_IN_APP_POINTER
+            container['pointer_only'] = False
+            container['handle'] = pointer['handle']
+            container['passage_pointer'] = pointer
+        return bounded
+
     def apply_zotero_bounds(
         self,
         raw: dict[str, Any],
         source_policy: SourcePolicyDecision,
     ) -> dict[str, Any]:
-        """Keep Zotero CSL-JSON bibliographic records intact while bounding evidence and segment notes."""
+        """Keep Zotero CSL-JSON bibliographic records intact while enforcing excerpt or pointer bounds."""
+        if self.is_pointer_mode:
+            return self._apply_zotero_pointer_mode(raw, source_policy)
         result = copy.deepcopy(raw)
         target = result.get('export') if isinstance(result.get('export'), dict) else result
         embedded_notes, has_embedded = self._extract_embedded_warning_notes(target, strip=True)
@@ -3243,6 +5112,413 @@ class AgentCheckpoint:
                     item['read_url'] = self._strip_read_url_match_params(item['read_url'])
         return item, snippet_bounded
 
+    def _apply_search_pointer_mode(
+        self,
+        raw: dict[str, Any],
+        *,
+        query: str = '',
+        with_context: bool = False,
+        context_passages: int = DEFAULT_CONTEXT_PASSAGES,
+        hit_max_chars: int = DEFAULT_HIT_CHARS,
+        total_chars: int = DEFAULT_TOTAL_CHARS,
+    ) -> dict[str, Any]:
+        result = copy.deepcopy(raw)
+        pending_targets: list[dict[str, Any]] = []
+        work_used_chars: dict[str, int] = {}
+        work_used_blocks: dict[str, int] = {}
+        work_returned_block_ids: dict[str, set[str]] = {}
+        any_bounded = False
+        any_pointer_only = False
+        bound_reasons: list[str] = []
+
+        clamped_total = min(
+            max(1, int(total_chars)) if with_context else self.in_app_search_total_chars,
+            self.in_app_search_total_chars,
+        )
+        per_hit_cap = min(
+            max(1, int(hit_max_chars)) if with_context else self.in_app_search_hit_max_chars,
+            self.in_app_search_hit_max_chars,
+        )
+        remaining_total = clamped_total
+
+        for key in ('direct', 'connections'):
+            updated_hits: list[dict[str, Any]] = []
+            for raw_hit in result.get(key) or []:
+                if not isinstance(raw_hit, dict):
+                    continue
+                work_id = str(raw_hit.get('work_id') or '')
+                decision = self.resolve_source_policy(work_id)
+                hit_id = str(raw_hit.get('id') or '').strip()
+                section_id = str(raw_hit.get('section_id') or '').strip() or None
+                unit_id = str(raw_hit.get('unit_id') or '').strip() or None
+                raw_ranges = raw_hit.get('source_ranges') if isinstance(raw_hit.get('source_ranges'), list) else []
+                first_block_id = next(
+                    (
+                        str(r['block_id'])
+                        for r in raw_ranges
+                        if isinstance(r, dict) and isinstance(r.get('block_id'), str) and r['block_id'].strip()
+                    ),
+                    None,
+                )
+
+                pointer = self._mint_pointer(
+                    scope='passage' if hit_id else 'work',
+                    target_id=hit_id or work_id,
+                    work_id=work_id,
+                    decision=decision,
+                    heading=raw_hit.get('heading'),
+                    raw_locator=raw_hit.get('locator') if isinstance(raw_hit.get('locator'), dict) else None,
+                    fallback_title=str(raw_hit.get('title') or ''),
+                    fallback_creator=str(raw_hit.get('attribution') or ''),
+                    fallback_edition=raw_hit.get('edition'),
+                    passage_id=hit_id or None,
+                    unit_id=unit_id,
+                    section_id=section_id,
+                    block_id=first_block_id,
+                    pending_targets=pending_targets,
+                )
+
+                if decision.pointer_only:
+                    any_bounded = True
+                    any_pointer_only = True
+                    if decision.bound_reason and decision.bound_reason not in bound_reasons:
+                        bound_reasons.append(decision.bound_reason)
+                    reason_text = (
+                        'Direct match (Local only — wording withheld; open passage pointer locally to read).'
+                        if key == 'direct'
+                        else 'Possible connection (Local only — wording withheld; open passage pointer locally to inspect).'
+                    )
+                    clean_hit: dict[str, Any] = {
+                        'id': hit_id,
+                        'work_id': work_id,
+                        'section_id': section_id,
+                        **({'unit_id': unit_id} if unit_id else {}),
+                        'handle': pointer['handle'],
+                        'passage_pointer': pointer,
+                        'pointer_only': True,
+                        'title': pointer['source']['title'],
+                        'creator': pointer['source']['creator'],
+                        'creators': pointer['source']['creators'],
+                        'edition': pointer['source'].get('edition'),
+                        'heading': pointer['heading'],
+                        'heading_withheld': pointer['heading_withheld'],
+                        'locator': pointer['locator'],
+                        'text': '',
+                        'score': raw_hit.get('score', 0),
+                        'match_kind': raw_hit.get('match_kind') or ('direct' if key == 'direct' else 'connection'),
+                        'reason': reason_text,
+                        'limitations': self._filter_static_warnings(raw_hit.get('limitations')),
+                        'text_type': raw_hit.get('text_type', 'unknown'),
+                        'text_types': list(raw_hit.get('text_types') or [raw_hit.get('text_type', 'unknown')]),
+                        'text_type_status': raw_hit.get('text_type_status', 'unknown'),
+                        'bounded': True,
+                        'bound_reason': decision.bound_reason,
+                        'bound_scope': decision.bound_scope,
+                        'source_permission': decision.source_permission,
+                        'max_excerpt_chars': 0,
+                        'max_excerpt_blocks': 0,
+                    }
+                    if with_context:
+                        clean_hit['context'] = {
+                            'before': '',
+                            'passage': '',
+                            'after': '',
+                            'chars': 0,
+                            'section': pointer['heading'],
+                            'location': str(pointer['locator'].get('display') or ''),
+                            'truncated': True,
+                            'offset': 0,
+                            'previous_offset': None,
+                            'next_offset': None,
+                            'previous_passage': None,
+                            'next_passage': None,
+                            'warnings': [decision.bound_reason] if decision.bound_reason else [],
+                            'bounded': True,
+                            'pointer_only': True,
+                            'handle': pointer['handle'],
+                            'passage_pointer': pointer,
+                            'bound_reason': decision.bound_reason,
+                            'bound_scope': decision.bound_scope,
+                            'source_permission': decision.source_permission,
+                            'max_excerpt_chars': 0,
+                            'max_excerpt_blocks': 0,
+                        }
+                        try:
+                            try:
+                                raw_cite = citation_summary(self.lib, hit_id, _include_warning_provenance=True)
+                            except TypeError as exc:
+                                if '_include_warning_provenance' not in str(exc):
+                                    raise
+                                raw_cite = citation_summary(self.lib, hit_id)
+                            clean_hit['citation'] = self._apply_cite_pointer_mode(
+                                raw_cite,
+                                decision,
+                                passage_id=hit_id,
+                                pending_targets=pending_targets,
+                            )
+                        except ValueError as exc:
+                            clean_hit['citation'] = None
+                            clean_hit['citation_error'] = str(exc)
+                    updated_hits.append(clean_hit)
+                    continue
+
+                # External AI allowed hit in pointer mode: enforce per-hit, total, and project policy caps.
+                any_bounded = True
+                if decision.bound_reason and decision.bound_reason not in bound_reasons:
+                    bound_reasons.append(decision.bound_reason)
+                hit = copy.deepcopy(raw_hit)
+                self._strip_in_app_private_paths(hit)
+                hit['pointer_only'] = False
+                hit['handle'] = pointer['handle']
+                hit['passage_pointer'] = pointer
+                hit['source_permission'] = decision.source_permission
+                hit['bound_scope'] = decision.bound_scope
+                hit['bounded'] = True
+                hit['bound_reason'] = decision.bound_reason
+
+                used_before = work_used_chars.get(work_id, 0)
+                work_remaining = (
+                    max(0, decision.max_excerpt_chars - used_before)
+                    if decision.max_excerpt_chars is not None
+                    else remaining_total
+                )
+                hit_allowance = min(per_hit_cap, remaining_total, work_remaining)
+                hit['max_excerpt_chars'] = hit_allowance
+                hit['max_excerpt_blocks'] = decision.max_excerpt_blocks
+
+                if not with_context:
+                    if hit_allowance <= 0:
+                        hit['text'] = ''
+                        self._bound_notes_and_segments(hit, 0)
+                    else:
+                        if decision.navigation_restricted:
+                            narrow_decision = SourcePolicyDecision(
+                                work_id=decision.work_id,
+                                source_permission=decision.source_permission,
+                                source_origin=decision.source_origin,
+                                source_origin_label=decision.source_origin_label,
+                                source_reason=decision.source_reason,
+                                excerpt_bounded=True,
+                                max_excerpt_chars=used_before + hit_allowance,
+                                max_excerpt_blocks=decision.max_excerpt_blocks,
+                                bound_reason=decision.bound_reason,
+                                bound_scope=decision.bound_scope,
+                                override_allowed=decision.override_allowed,
+                                pointer_only=False,
+                                navigation_restricted=True,
+                            )
+                            hit, _ = self._apply_snippet_bounds(
+                                hit,
+                                narrow_decision,
+                                work_used_chars=work_used_chars,
+                                work_used_blocks=work_used_blocks,
+                            )
+                            self._strip_in_app_private_paths(hit)
+                            hit['pointer_only'] = False
+                            hit['handle'] = pointer['handle']
+                            hit['passage_pointer'] = pointer
+                            consumed = max(0, work_used_chars.get(work_id, 0) - used_before)
+                            remaining_total = max(0, remaining_total - consumed)
+                        else:
+                            clipped_text, _ = truncate_excerpt(str(hit.get('text') or ''), hit_allowance)
+                            hit['text'] = clipped_text
+                            used_notes = self._bound_notes_and_segments(hit, max(0, hit_allowance - len(clipped_text)))
+                            consumed = len(clipped_text) + used_notes
+                            work_used_chars[work_id] = used_before + consumed
+                            remaining_total = max(0, remaining_total - consumed)
+                    updated_hits.append(hit)
+                    continue
+
+                # with_context=True on External AI allowed hit
+                used_blocks_before = work_used_blocks.get(work_id, 0)
+                work_blocks_remaining = (
+                    max(0, decision.max_excerpt_blocks - used_blocks_before)
+                    if decision.max_excerpt_blocks is not None
+                    else None
+                )
+                if hit_allowance <= 0 or (work_blocks_remaining is not None and work_blocks_remaining <= 0):
+                    hit['text'] = ''
+                    self._bound_notes_and_segments(hit, 0)
+                    hit['context'] = None
+                    hit['context_omitted'] = 'The in-app request size budget was used by earlier results.'
+                elif decision.navigation_restricted:
+                    try:
+                        raw_reading = self.lib.read(
+                            hit_id,
+                            context=0,
+                            offset=0,
+                            max_chars=max(MIN_HIT_CHARS, min(hit_allowance, 45_000)),
+                        )
+                        bounded_reading = self._apply_read_pointer_mode(
+                            raw_reading,
+                            decision,
+                            max_chars_override=hit_allowance,
+                            max_blocks_override=work_blocks_remaining,
+                        )
+                        passage_text = str(bounded_reading['passage'].get('text') or '')
+                        hit['text'] = passage_text
+                        hit['context'] = {
+                            'before': '',
+                            'passage': passage_text,
+                            'after': '',
+                            'chars': len(passage_text),
+                            'section': str(bounded_reading.get('section', {}).get('title') or ''),
+                            'location': str(pointer['locator'].get('display') or ''),
+                            'truncated': bool(bounded_reading.get('truncated', False)),
+                            'offset': 0,
+                            'previous_offset': None,
+                            'next_offset': None,
+                            'previous_passage': None,
+                            'next_passage': None,
+                            'warnings': list(bounded_reading.get('warnings') or []),
+                            'bounded': True,
+                            'pointer_only': False,
+                            'handle': pointer['handle'],
+                            'bound_reason': decision.bound_reason,
+                            'bound_scope': decision.bound_scope,
+                            'source_permission': decision.source_permission,
+                            'max_excerpt_chars': hit_allowance,
+                            'max_excerpt_blocks': work_blocks_remaining,
+                        }
+                        remaining_total = max(0, remaining_total - len(passage_text))
+                        work_used_chars[work_id] = used_before + len(passage_text)
+                        used_hit_notes = self._bound_notes_and_segments(
+                            hit, min(max(0, hit_allowance - len(passage_text)), remaining_total)
+                        )
+                        work_used_chars[work_id] += used_hit_notes
+                        remaining_total = max(0, remaining_total - used_hit_notes)
+                        returned_blocks = bounded_reading.get('blocks') or []
+                        work_used_blocks[work_id] = used_blocks_before + (
+                            len(returned_blocks) if returned_blocks else (1 if passage_text else 0)
+                        )
+                        returned_ids = work_returned_block_ids.setdefault(work_id, set())
+                        for blk_obj in returned_blocks:
+                            if isinstance(blk_obj, dict) and isinstance(blk_obj.get('id'), str) and blk_obj['id']:
+                                returned_ids.add(blk_obj['id'])
+                    except ValueError as exc:
+                        clipped_text, _ = truncate_excerpt(str(hit.get('text') or ''), hit_allowance)
+                        hit['text'] = clipped_text
+                        work_used_chars[work_id] = used_before + len(clipped_text)
+                        remaining_total = max(0, remaining_total - len(clipped_text))
+                        hit['context'] = None
+                        hit['context_error'] = str(exc)
+                elif hit_allowance < MIN_HIT_CHARS:
+                    clipped_text, _ = truncate_excerpt(str(hit.get('text') or ''), hit_allowance)
+                    hit['text'] = clipped_text
+                    work_used_chars[work_id] = used_before + len(clipped_text)
+                    remaining_total = max(0, remaining_total - len(clipped_text))
+                    hit['context'] = None
+                    hit['context_omitted'] = 'The in-app request size budget was used by earlier results.'
+                else:
+                    try:
+                        offset = _context_offset(hit, query, hit_allowance)
+                        ctx_payload = source_context(
+                            self.lib,
+                            hit_id,
+                            context=context_passages,
+                            max_chars=hit_allowance,
+                            offset=offset,
+                        )
+                        end = ctx_payload['next_offset']
+                        if end is not None:
+                            anchor = _context_anchor(hit, query)
+                            if end <= anchor:
+                                ctx_payload = source_context(
+                                    self.lib,
+                                    hit_id,
+                                    context=context_passages,
+                                    max_chars=hit_allowance,
+                                    offset=max(offset, anchor - 180),
+                                )
+                        # Ensure before+passage+after strictly stays within hit_allowance.
+                        ctx_rem = hit_allowance
+                        for ck in ('passage', 'before', 'after'):
+                            raw_c = str(ctx_payload.get(ck) or '')
+                            if ctx_rem <= 0:
+                                ctx_payload[ck] = ''
+                            elif len(raw_c) > ctx_rem:
+                                ctx_payload[ck], _ = truncate_excerpt(raw_c, ctx_rem)
+                                ctx_rem = 0
+                            else:
+                                ctx_rem -= len(raw_c)
+                        ctx_payload['chars'] = sum(len(str(ctx_payload.get(ck) or '')) for ck in ('before', 'passage', 'after'))
+                        ctx_payload['bounded'] = True
+                        ctx_payload['pointer_only'] = False
+                        ctx_payload['handle'] = pointer['handle']
+                        ctx_payload['bound_reason'] = decision.bound_reason
+                        ctx_payload['bound_scope'] = decision.bound_scope
+                        ctx_payload['source_permission'] = decision.source_permission
+                        self._strip_in_app_private_paths(ctx_payload)
+                        hit['context'] = ctx_payload
+                        clipped_snip, _ = truncate_excerpt(str(hit.get('text') or ''), hit_allowance)
+                        hit['text'] = clipped_snip
+                        consumed = max(ctx_payload['chars'], len(clipped_snip))
+                        work_used_chars[work_id] = used_before + consumed
+                        remaining_total = max(0, remaining_total - consumed)
+                    except ValueError as exc:
+                        hit['context'] = None
+                        hit['context_error'] = str(exc)
+
+                try:
+                    try:
+                        raw_cite = citation_summary(self.lib, hit_id, _include_warning_provenance=True)
+                    except TypeError as exc:
+                        if '_include_warning_provenance' not in str(exc):
+                            raise
+                        raw_cite = citation_summary(self.lib, hit_id)
+                    cite_budget = min(
+                        max(0, decision.max_excerpt_chars - work_used_chars.get(work_id, 0))
+                        if decision.max_excerpt_chars is not None
+                        else remaining_total,
+                        remaining_total,
+                    )
+                    hit['citation'] = self._apply_cite_pointer_mode(
+                        raw_cite,
+                        decision,
+                        max_chars_override=cite_budget,
+                        already_returned_block_ids=work_returned_block_ids.get(work_id, set()),
+                        passage_id=hit_id,
+                        pending_targets=pending_targets,
+                    )
+                except ValueError as exc:
+                    hit['citation'] = None
+                    hit['citation_error'] = str(exc)
+
+                updated_hits.append(hit)
+            result[key] = updated_hits
+
+        self._flush_pointer_targets(pending_targets)
+        result['dispatch_mode'] = DISPATCH_MODE_IN_APP_POINTER
+        result['pointer_only_mode'] = True
+        result['has_pointer_only_results'] = any_pointer_only
+        result['in_app_budget'] = {
+            'total_chars': clamped_total,
+            'used_chars': clamped_total - remaining_total,
+            'per_hit_chars': per_hit_cap,
+        }
+        if with_context:
+            result['context_budget'] = {
+                'total_chars': clamped_total,
+                'used_chars': clamped_total - remaining_total,
+                'per_hit_chars': per_hit_cap,
+                'context_passages': int(context_passages),
+            }
+        result['bounded'] = any_bounded
+        if any_bounded:
+            summary_reason = (
+                bound_reasons[0]
+                if len(bound_reasons) == 1
+                else 'Local only search results are returned as passage pointers with zero wording; External AI allowed results are bounded by in-app size limits.'
+            )
+            result['bound_reason'] = summary_reason
+            warnings = list(result.get('warnings') or [])
+            if summary_reason not in warnings:
+                warnings.append(summary_reason)
+            result['warnings'] = warnings
+        else:
+            result['bound_reason'] = None
+        return result
+
     def apply_search_bounds(
         self,
         raw: dict[str, Any],
@@ -3254,6 +5530,15 @@ class AgentCheckpoint:
         total_chars: int = DEFAULT_TOTAL_CHARS,
     ) -> dict[str, Any]:
         """Enforce live per-source and project bounds on `search` (including `--with-context`)."""
+        if self.is_pointer_mode:
+            return self._apply_search_pointer_mode(
+                raw,
+                query=query,
+                with_context=with_context,
+                context_passages=context_passages,
+                hit_max_chars=hit_max_chars,
+                total_chars=total_chars,
+            )
         result = copy.deepcopy(raw)
         work_used_chars: dict[str, int] = {}
         work_used_blocks: dict[str, int] = {}
@@ -3674,9 +5959,247 @@ class AgentCheckpoint:
     def _project_excerpt_cap(self) -> int | None:
         eff = self.effective_restrictions
         if eff['require_local_only']:
+            if self.is_pointer_mode:
+                return 0
             lib_cap = self.agent_settings['local_only_max_excerpt_chars']
             return min(lib_cap, eff['max_excerpt_chars']) if eff['max_excerpt_chars'] is not None else lib_cap
+        if self.is_pointer_mode:
+            proj_c = eff['max_excerpt_chars']
+            return (
+                min(self.in_app_search_total_chars, proj_c)
+                if proj_c is not None
+                else self.in_app_search_total_chars
+            )
         return eff['max_excerpt_chars']
+
+    def _clear_work_record_entry_pointer_only(
+        self,
+        entry: dict[str, Any],
+        *,
+        work_id: str | None = None,
+        pointer: dict[str, Any] | None = None,
+        body_index: WorkBodyIndex | None = None,
+    ) -> None:
+        """Remove all wording from a work-record entry dict in pointer-only mode."""
+        details = entry.get('details')
+        if isinstance(details, dict):
+            for field in _WORK_RECORD_DETAIL_PROSE_FIELDS:
+                if isinstance(details.get(field), str):
+                    details[field] = ''
+            for extra_prose in ('notes', 'query', 'source_path', 'source_record'):
+                if extra_prose in details:
+                    details[extra_prose] = '' if isinstance(details[extra_prose], str) else None
+            for heading_key in ('location', 'unit_title', 'locator_value', 'heading', 'section_title'):
+                if isinstance(details.get(heading_key), str) and details[heading_key]:
+                    safe_h, _ = sanitize_pointer_heading(details[heading_key], body_index=body_index)
+                    details[heading_key] = safe_h
+            raw_outcomes = details.get('outcomes')
+            if isinstance(raw_outcomes, list):
+                for outcome in raw_outcomes:
+                    if isinstance(outcome, dict):
+                        for ok in ('observed_text', 'before', 'after', 'note', 'reason'):
+                            if isinstance(outcome.get(ok), str):
+                                outcome[ok] = ''
+            self._strip_in_app_private_paths(details)
+            if pointer is not None:
+                details['pointer_only'] = True
+                details['handle'] = pointer['handle']
+                details['passage_pointer'] = pointer
+        etype = str(entry.get('entry_type') or 'work_record_entry')
+        if pointer is not None:
+            title_part = pointer['source'].get('title') or work_id or 'source'
+            entry['summary'] = f'{etype} on “{title_part}” (Local only — wording withheld; handle {pointer["handle"]}).'
+            entry['pointer_only'] = True
+            entry['handle'] = pointer['handle']
+            entry['passage_pointer'] = pointer
+        else:
+            entry['summary'] = f'{etype} (wording withheld per pointer-only policy).'
+            entry['pointer_only'] = True
+
+    def _pointer_for_event_dict(
+        self,
+        event: dict[str, Any],
+        work_id: str,
+        decision: SourcePolicyDecision,
+        *,
+        pending_targets: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        sel_id = event.get('selection_id') or (
+            event.get('target_id') if event.get('target_scope') == 'selection' or event.get('scope') == 'selection' else None
+        )
+        pid = event.get('passage_id') or event.get('source_passage_id') or (
+            event.get('target_id') if event.get('target_scope') == 'passage' or event.get('scope') == 'passage' else None
+        )
+        uid = event.get('unit_id') or (
+            event.get('target_id') if event.get('target_scope') == 'unit' or event.get('scope') == 'unit' else None
+        )
+        sid = event.get('section_id') or (
+            event.get('target_id') if event.get('target_scope') == 'section' or event.get('scope') == 'section' else None
+        )
+        sel_str = str(sel_id).strip() if isinstance(sel_id, str) and sel_id.strip() else None
+        pid_str = str(pid).strip() if isinstance(pid, str) and pid.strip() else None
+        uid_str = str(uid).strip() if isinstance(uid, str) and uid.strip() else None
+        sid_str = str(sid).strip() if isinstance(sid, str) and sid.strip() else None
+        if sel_str:
+            scope: PointerScope = 'selection'
+            tid = sel_str
+        elif pid_str:
+            scope = 'passage'
+            tid = pid_str
+        elif uid_str:
+            scope = 'unit'
+            tid = uid_str
+        elif sid_str:
+            scope = 'section'
+            tid = sid_str
+        else:
+            scope = 'work'
+            tid = work_id
+        return self._mint_pointer(
+            scope=scope,
+            target_id=tid,
+            work_id=work_id,
+            decision=decision,
+            heading=event.get('heading') or event.get('unit_title') or event.get('section_title') or '',
+            raw_locator=event.get('locator') if isinstance(event.get('locator'), dict) else None,
+            passage_id=pid_str,
+            unit_id=uid_str,
+            section_id=sid_str,
+            selection_id=sel_str,
+            pending_targets=pending_targets,
+        )
+
+    def _apply_usage_record_pointer_mode(
+        self,
+        saved_event: dict[str, Any],
+        *,
+        work_id: str | None = None,
+        work_used_chars: dict[str, int] | None = None,
+        work_used_blocks: dict[str, int] | None = None,
+        selections_by_id: dict[str, dict[str, Any]] | _LazySelectionCache | None = None,
+        strict_missing_work: bool = True,
+        pending_targets: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        event_copy = copy.deepcopy(saved_event)
+        resolved_work_id = (
+            work_id
+            if (isinstance(work_id, str) and work_id.strip())
+            else resolve_usage_work_id(self.lib, event_copy, selections_by_id=selections_by_id)
+        )
+        missing_in_catalog = (
+            bool(resolved_work_id)
+            and not strict_missing_work
+            and self._catalog is not None
+            and not self._work_exists_in_catalog(resolved_work_id)
+        )
+        if not resolved_work_id or missing_in_catalog:
+            # Fail closed to zero wording on any unresolved or missing source in pointer mode.
+            has_unresolved = missing_in_catalog or any(
+                isinstance(event_copy.get(key), str) and event_copy[key].strip()
+                for key in ('work_id', 'passage_id', 'unit_id', 'selection_id', 'target_id')
+            )
+            must_zero = has_unresolved or bool(self.effective_restrictions['require_local_only'])
+            if must_zero:
+                for field in _USAGE_PROSE_FIELDS:
+                    if isinstance(event_copy.get(field), str):
+                        event_copy[field] = ''
+                event_copy.pop('source_record', None)
+                event_copy.pop('source_path', None)
+                self._strip_in_app_private_paths(event_copy)
+                if isinstance(event_copy.get('location'), str):
+                    event_copy['location'] = ''
+                if isinstance(event_copy.get('work_record_entry'), dict):
+                    self._clear_work_record_entry_pointer_only(event_copy['work_record_entry'])
+                event_copy['dispatch_mode'] = DISPATCH_MODE_IN_APP_POINTER
+                event_copy['pointer_only'] = True
+                event_copy['bounded'] = True
+                event_copy['bound_reason'] = (
+                    POINTER_ONLY_UNRESOLVED_REASON if has_unresolved else POINTER_ONLY_PROJECT_REASON
+                )
+                event_copy['max_excerpt_chars'] = 0
+                event_copy['max_excerpt_blocks'] = 0
+                return event_copy
+            # Unlinked project-level event with no source reference: cap within in-app total budget.
+            cap = self._project_excerpt_cap()
+            if cap is not None:
+                bucket_key = '__unresolved__'
+                remaining = max(0, cap - work_used_chars.get(bucket_key, 0)) if work_used_chars is not None else cap
+                _, used = _clip_text_fields_in_budget(event_copy, _USAGE_PROSE_FIELDS, remaining)
+                _, entry_used = self._bound_attached_work_record_entry(event_copy, max(0, remaining - used))
+                if work_used_chars is not None:
+                    work_used_chars[bucket_key] = work_used_chars.get(bucket_key, 0) + used + entry_used
+            event_copy.pop('source_path', None)
+            self._strip_in_app_private_paths(event_copy)
+            event_copy['dispatch_mode'] = DISPATCH_MODE_IN_APP_POINTER
+            event_copy['pointer_only'] = False
+            event_copy['bounded'] = True
+            event_copy['bound_reason'] = f'Bounded by in-app size limit ({cap} characters).'
+            return event_copy
+
+        source_policy = self.resolve_source_policy(resolved_work_id)
+        local_pending: list[dict[str, Any]] = []
+        sink = pending_targets if pending_targets is not None else local_pending
+        pointer = self._pointer_for_event_dict(event_copy, resolved_work_id, source_policy, pending_targets=sink)
+        if pending_targets is None:
+            self._flush_pointer_targets(local_pending)
+
+        if source_policy.pointer_only:
+            body_index = self._work_body_index(resolved_work_id)
+            for field in _USAGE_PROSE_FIELDS:
+                if isinstance(event_copy.get(field), str):
+                    event_copy[field] = ''
+            event_copy.pop('source_record', None)
+            event_copy.pop('source_path', None)
+            self._strip_in_app_private_paths(event_copy)
+            if isinstance(event_copy.get('location'), str):
+                event_copy['location'] = str(pointer['locator'].get('display') or '')
+            if isinstance(event_copy.get('locator'), dict):
+                event_copy['locator'] = copy.deepcopy(pointer['locator'])
+            if isinstance(event_copy.get('work_record_entry'), dict):
+                self._clear_work_record_entry_pointer_only(
+                    event_copy['work_record_entry'],
+                    work_id=resolved_work_id,
+                    pointer=pointer,
+                    body_index=body_index,
+                )
+            event_copy['dispatch_mode'] = DISPATCH_MODE_IN_APP_POINTER
+            event_copy['pointer_only'] = True
+            event_copy['handle'] = pointer['handle']
+            event_copy['passage_pointer'] = pointer
+            event_copy['bounded'] = True
+            event_copy['bound_reason'] = source_policy.bound_reason
+            event_copy['bound_scope'] = source_policy.bound_scope
+            event_copy['source_permission'] = source_policy.source_permission
+            event_copy['max_excerpt_chars'] = 0
+            event_copy['max_excerpt_blocks'] = 0
+            return event_copy
+
+        # External AI allowed usage event: enforce shared per-work & total cap, strip local paths.
+        event_copy.pop('source_path', None)
+        self._strip_in_app_private_paths(event_copy)
+        total_cap = self._project_excerpt_cap()
+        work_cap = source_policy.max_excerpt_chars
+        eff_cap = min(work_cap, total_cap) if (work_cap is not None and total_cap is not None) else (work_cap or total_cap)
+        if eff_cap is not None:
+            used_for_work = work_used_chars.get(resolved_work_id, 0) if work_used_chars is not None else 0
+            used_total = work_used_chars.get('__in_app_total__', 0) if work_used_chars is not None else 0
+            rem = max(0, eff_cap - used_for_work)
+            if total_cap is not None:
+                rem = min(rem, max(0, total_cap - used_total))
+            _, used = _clip_text_fields_in_budget(event_copy, _USAGE_PROSE_FIELDS, rem)
+            _, entry_used = self._bound_attached_work_record_entry(event_copy, max(0, rem - used))
+            if work_used_chars is not None:
+                work_used_chars[resolved_work_id] = used_for_work + used + entry_used
+                work_used_chars['__in_app_total__'] = used_total + used + entry_used
+        event_copy['dispatch_mode'] = DISPATCH_MODE_IN_APP_POINTER
+        event_copy['pointer_only'] = False
+        event_copy['handle'] = pointer['handle']
+        event_copy['passage_pointer'] = pointer
+        event_copy['bounded'] = True
+        event_copy['bound_reason'] = source_policy.bound_reason
+        event_copy['bound_scope'] = source_policy.bound_scope
+        event_copy['source_permission'] = source_policy.source_permission
+        return event_copy
 
     def apply_usage_record_bounds(
         self,
@@ -3688,12 +6211,21 @@ class AgentCheckpoint:
         selections_by_id: dict[str, dict[str, Any]] | _LazySelectionCache | None = None,
         strict_missing_work: bool = True,
     ) -> dict[str, Any]:
-        """Return a safe agent CLI response copy of a usage event without leaking unbounded prose.
+        """Return a safe agent CLI or in-app response copy of a usage event without leaking unbounded prose.
 
         Shares one single character budget across ``quotation``, ``evidence``, and ``notes``
         AND any attached ``work_record_entry`` echo, plus enforces cumulative per-work
         character and block budgets when ``work_used_chars`` / ``work_used_blocks`` are supplied.
         """
+        if self.is_pointer_mode:
+            return self._apply_usage_record_pointer_mode(
+                saved_event,
+                work_id=work_id,
+                work_used_chars=work_used_chars,
+                work_used_blocks=work_used_blocks,
+                selections_by_id=selections_by_id,
+                strict_missing_work=strict_missing_work,
+            )
         event_copy = copy.deepcopy(saved_event)
         resolved_work_id = (
             work_id
@@ -3876,6 +6408,22 @@ class AgentCheckpoint:
         sel_cache: dict[str, dict[str, Any]] | _LazySelectionCache = (
             selections_by_id if selections_by_id is not None else _LazySelectionCache(self.lib)
         )
+        if self.is_pointer_mode:
+            pending_targets: list[dict[str, Any]] = []
+            out = [
+                self._apply_usage_record_pointer_mode(
+                    item,
+                    work_id=resolve_usage_work_id(self.lib, item, selections_by_id=sel_cache),
+                    work_used_chars=budget,
+                    work_used_blocks=block_budget,
+                    selections_by_id=sel_cache,
+                    strict_missing_work=False,
+                    pending_targets=pending_targets,
+                )
+                for item in items
+            ]
+            self._flush_pointer_targets(pending_targets)
+            return out
         return [
             self.apply_usage_record_bounds(
                 item,
@@ -3888,6 +6436,217 @@ class AgentCheckpoint:
             for item in items
         ]
 
+    def _apply_work_record_pointer_mode(
+        self,
+        record: dict[str, Any],
+        *,
+        work_used_chars: dict[str, int] | None = None,
+        work_used_blocks: dict[str, int] | None = None,
+        selections_by_id: dict[str, dict[str, Any]] | _LazySelectionCache | None = None,
+    ) -> dict[str, Any]:
+        result = copy.deepcopy(record)
+        entries = result.get('entries')
+        if not isinstance(entries, list):
+            result['dispatch_mode'] = DISPATCH_MODE_IN_APP_POINTER
+            result['pointer_only_mode'] = True
+            return result
+        pending_targets: list[dict[str, Any]] = []
+        budget = work_used_chars if work_used_chars is not None else {}
+        sel_cache: dict[str, dict[str, Any]] | _LazySelectionCache = (
+            selections_by_id if selections_by_id is not None else _LazySelectionCache(self.lib)
+        )
+        proj_cap = self._project_excerpt_cap()
+        require_local = bool(self.effective_restrictions['require_local_only'])
+        any_bounded = False
+        any_pointer_only = False
+        bound_reasons: list[str] = []
+
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            details = entry.get('details') if isinstance(entry.get('details'), dict) else {}
+            resolved_wid = _resolve_work_record_entry_work_id(self.lib, entry, selections_by_id=sel_cache)
+            missing_in_catalog = (
+                bool(resolved_wid)
+                and self._catalog is not None
+                and not self._work_exists_in_catalog(resolved_wid)
+            )
+            if resolved_wid and not missing_in_catalog:
+                source_policy = self.resolve_source_policy(resolved_wid)
+                pointer = self._pointer_for_event_dict(
+                    details, resolved_wid, source_policy, pending_targets=pending_targets
+                )
+                if source_policy.pointer_only:
+                    any_bounded = True
+                    any_pointer_only = True
+                    if source_policy.bound_reason and source_policy.bound_reason not in bound_reasons:
+                        bound_reasons.append(source_policy.bound_reason)
+                    body_index = self._work_body_index(resolved_wid)
+                    self._clear_work_record_entry_pointer_only(
+                        entry,
+                        work_id=resolved_wid,
+                        pointer=pointer,
+                        body_index=body_index,
+                    )
+                else:
+                    any_bounded = True
+                    if source_policy.bound_reason and source_policy.bound_reason not in bound_reasons:
+                        bound_reasons.append(source_policy.bound_reason)
+                    cap = source_policy.max_excerpt_chars
+                    if proj_cap is not None and cap is not None:
+                        cap = min(cap, proj_cap)
+                    elif proj_cap is not None:
+                        cap = proj_cap
+                    if cap is not None:
+                        rem = max(0, cap - budget.get(resolved_wid, 0))
+                        if proj_cap is not None:
+                            rem = min(rem, max(0, proj_cap - budget.get('__in_app_total__', 0)))
+                        _, used = self._bound_work_record_entry_dict(entry, rem)
+                        budget[resolved_wid] = budget.get(resolved_wid, 0) + used
+                        budget['__in_app_total__'] = budget.get('__in_app_total__', 0) + used
+                    self._strip_in_app_private_paths(details)
+                    entry['pointer_only'] = False
+                    entry['handle'] = pointer['handle']
+                    entry['passage_pointer'] = pointer
+            else:
+                # Check multi-passage entries (e.g. agent_search listing direct/connection passage IDs).
+                search_pids = [
+                    pid
+                    for list_key in ('direct_passage_ids', 'connection_passage_ids')
+                    if isinstance(details.get(list_key), list)
+                    for pid in details[list_key]
+                    if isinstance(pid, str) and pid.strip()
+                ]
+                has_local_search_hit = False
+                if search_pids:
+                    search_pointers: list[dict[str, Any]] = []
+                    for pid in search_pids:
+                        p_wid = lookup_passage_work_id(self.lib, pid.strip())
+                        if p_wid and self._work_exists_in_catalog(p_wid):
+                            p_dec = self.resolve_source_policy(p_wid)
+                            if p_dec.pointer_only:
+                                has_local_search_hit = True
+                            p_ptr = self._mint_pointer(
+                                scope='passage',
+                                target_id=pid.strip(),
+                                work_id=p_wid,
+                                decision=p_dec,
+                                passage_id=pid.strip(),
+                                pending_targets=pending_targets,
+                            )
+                            search_pointers.append(p_ptr)
+                        else:
+                            has_local_search_hit = True
+                    if search_pointers:
+                        details['passage_pointers'] = search_pointers
+
+                has_unresolved = missing_in_catalog or bool(details.get('unresolved_target')) or any(
+                    isinstance(details.get(key), str) and details[key].strip()
+                    for key in (
+                        'work_id',
+                        'passage_id',
+                        'unit_id',
+                        'selection_id',
+                        'target_id',
+                        'source_work_id',
+                        'source_passage_id',
+                    )
+                )
+                if has_unresolved or require_local or has_local_search_hit:
+                    any_bounded = True
+                    any_pointer_only = True
+                    reason = (
+                        POINTER_ONLY_UNRESOLVED_REASON
+                        if has_unresolved
+                        else (POINTER_ONLY_PROJECT_REASON if require_local else POINTER_ONLY_WITHHELD_REASON)
+                    )
+                    if reason not in bound_reasons:
+                        bound_reasons.append(reason)
+                    self._clear_work_record_entry_pointer_only(entry)
+                elif proj_cap is not None:
+                    any_bounded = True
+                    rem = max(0, proj_cap - budget.get('__in_app_total__', 0))
+                    _, used = self._bound_work_record_entry_dict(entry, rem)
+                    budget['__in_app_total__'] = budget.get('__in_app_total__', 0) + used
+                    self._strip_in_app_private_paths(details)
+
+        # Apply shared in-app / require_local_only cap to latest_fingerprint, proofreading_passes,
+        # work_notes, attachments, and submissions.
+        remaining_proj = 0 if require_local else max(0, (proj_cap or 0) - budget.get('__in_app_total__', 0))
+        latest_fp = result.get('latest_fingerprint')
+        if isinstance(latest_fp, dict):
+            _, used_fp = _clip_text_fields_in_budget(latest_fp, ('note',), remaining_proj)
+            remaining_proj = max(0, remaining_proj - used_fp)
+        passes = result.get('proofreading_passes')
+        if isinstance(passes, list):
+            for p_item in passes:
+                if not isinstance(p_item, dict):
+                    continue
+                for edit_item in p_item.get('edits') or []:
+                    if isinstance(edit_item, dict):
+                        _, u = _clip_text_fields_in_budget(
+                            edit_item, ('before', 'after', 'anchor', 'context', 'note', 'observed_text'), remaining_proj
+                        )
+                        remaining_proj = max(0, remaining_proj - u)
+                for comment_item in p_item.get('comments') or []:
+                    if isinstance(comment_item, dict):
+                        _, u = _clip_text_fields_in_budget(
+                            comment_item, ('comment', 'anchor', 'topic'), remaining_proj
+                        )
+                        remaining_proj = max(0, remaining_proj - u)
+                rec_targets: list[dict[str, Any]] = []
+                if isinstance(p_item.get('reconciliations'), list):
+                    rec_targets.extend(r for r in p_item['reconciliations'] if isinstance(r, dict))
+                if isinstance(p_item.get('latest_reconciliation'), dict):
+                    rec_targets.append(p_item['latest_reconciliation'])
+                for rec_item in rec_targets:
+                    for outcome in rec_item.get('outcomes') or []:
+                        if isinstance(outcome, dict):
+                            _, u = _clip_text_fields_in_budget(
+                                outcome, ('observed_text', 'before', 'after'), remaining_proj
+                            )
+                            remaining_proj = max(0, remaining_proj - u)
+        for list_key in ('work_notes', 'pending_work_notes'):
+            for note_item in result.get(list_key) or []:
+                if not isinstance(note_item, dict):
+                    continue
+                _, u = _clip_text_fields_in_budget(note_item, ('text', 'source', 'dismiss_reason'), remaining_proj)
+                remaining_proj = max(0, remaining_proj - u)
+                for rev in note_item.get('revisions') or []:
+                    if isinstance(rev, dict):
+                        _, ur = _clip_text_fields_in_budget(rev, ('text', 'source', 'note'), remaining_proj)
+                        remaining_proj = max(0, remaining_proj - ur)
+        _, remaining_proj = self._bound_attachment_lists_in_budget(
+            result,
+            (
+                ('evidence_attachments', ('source_label', 'note')),
+                ('unlinked_evidence_attachments', ('source_label', 'note', 'unlink_reason')),
+                ('evidence_history', ('source_label', 'note', 'reason')),
+                ('submissions', ('disclosure_text', 'note')),
+            ),
+            remaining_proj,
+        )
+        latest_sub = result.get('latest_submission')
+        if isinstance(latest_sub, dict):
+            _, us = _clip_text_fields_in_budget(latest_sub, ('disclosure_text', 'note'), remaining_proj)
+            remaining_proj = max(0, remaining_proj - us)
+
+        self._flush_pointer_targets(pending_targets)
+        result['dispatch_mode'] = DISPATCH_MODE_IN_APP_POINTER
+        result['pointer_only_mode'] = True
+        result['has_pointer_only_entries'] = any_pointer_only
+        result['bounded'] = True
+        result['bound_reason'] = (
+            bound_reasons[0]
+            if len(bound_reasons) == 1
+            else (
+                'Local only work-record entries carry passage pointers with zero wording; remaining entries are bounded by in-app size limits.'
+                if any_pointer_only
+                else f'Work-record entries bounded by in-app size limit ({proj_cap} characters).'
+            )
+        )
+        return result
+
     def apply_work_record_bounds(
         self,
         record: dict[str, Any],
@@ -3897,6 +6656,13 @@ class AgentCheckpoint:
         selections_by_id: dict[str, dict[str, Any]] | _LazySelectionCache | None = None,
     ) -> dict[str, Any]:
         """Bound every entry in a Project work-record snapshot under per-work char and block ceilings."""
+        if self.is_pointer_mode:
+            return self._apply_work_record_pointer_mode(
+                record,
+                work_used_chars=work_used_chars,
+                work_used_blocks=work_used_blocks,
+                selections_by_id=selections_by_id,
+            )
         result = copy.deepcopy(record)
         entries = result.get('entries')
         if not isinstance(entries, list):
@@ -4230,7 +6996,87 @@ class AgentCheckpoint:
         return result
 
     def apply_proofread_reconciliation_bounds(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """Apply Project AI policy excerpt bounds to agent-mode ``reconcile-proofread`` output."""
+        """Apply Project AI policy and pointer-mode bounds to ``reconcile-proofread`` output."""
+        if self.is_pointer_mode:
+            result = copy.deepcopy(payload)
+            self._strip_in_app_private_paths(result)
+            entry = result.get('entry') if isinstance(result.get('entry'), dict) else None
+            resolved_wid = (
+                _resolve_work_record_entry_work_id(self.lib, entry)
+                if entry is not None
+                else None
+            )
+            require_local = bool(self.effective_restrictions['require_local_only'])
+            is_pointer_only = require_local
+            pointer: dict[str, Any] | None = None
+            body_index: WorkBodyIndex | None = None
+            bound_reason: str | None = None
+            if resolved_wid:
+                if not self._work_exists_in_catalog(resolved_wid):
+                    is_pointer_only = True
+                    bound_reason = POINTER_ONLY_UNRESOLVED_REASON
+                else:
+                    decision = self.resolve_source_policy(resolved_wid)
+                    is_pointer_only = is_pointer_only or decision.pointer_only
+                    bound_reason = decision.bound_reason
+                    details = entry.get('details') if isinstance(entry, dict) and isinstance(entry.get('details'), dict) else {}
+                    pointer = self._pointer_for_event_dict(details, resolved_wid, decision)
+                    if is_pointer_only:
+                        body_index = self._work_body_index(resolved_wid)
+            if is_pointer_only:
+                outcomes = result.get('outcomes')
+                if isinstance(outcomes, list):
+                    for outcome in outcomes:
+                        if isinstance(outcome, dict):
+                            for ok in ('observed_text', 'before', 'after', 'note', 'reason'):
+                                if isinstance(outcome.get(ok), str):
+                                    outcome[ok] = ''
+                if entry is not None:
+                    self._clear_work_record_entry_pointer_only(
+                        entry,
+                        work_id=resolved_wid,
+                        pointer=pointer,
+                        body_index=body_index,
+                    )
+                result['dispatch_mode'] = DISPATCH_MODE_IN_APP_POINTER
+                result['pointer_only'] = True
+                if pointer is not None:
+                    result['handle'] = pointer['handle']
+                    result['passage_pointer'] = pointer
+                result['bounded'] = True
+                result['bound_reason'] = (
+                    bound_reason
+                    or 'Proofread reconciliation wording withheld under pointer-only policy.'
+                )
+                return result
+            proj_cap = self._project_excerpt_cap()
+            cap = proj_cap if proj_cap is not None else self.in_app_external_max_chars
+            remaining = cap
+            outcomes = result.get('outcomes')
+            if isinstance(outcomes, list):
+                for outcome in outcomes:
+                    if isinstance(outcome, dict):
+                        _, used = _clip_text_fields_in_budget(
+                            outcome,
+                            ('observed_text', 'before', 'after'),
+                            remaining,
+                        )
+                        remaining = max(0, remaining - used)
+            if entry is not None:
+                _, used = self._bound_work_record_entry_dict(entry, remaining)
+                remaining = max(0, remaining - used)
+            result['dispatch_mode'] = DISPATCH_MODE_IN_APP_POINTER
+            result['pointer_only'] = False
+            if pointer is not None:
+                result['handle'] = pointer['handle']
+                result['passage_pointer'] = pointer
+            result['bounded'] = True
+            result['bound_reason'] = (
+                bound_reason
+                or f'Bounded by in-app size limit ({cap} characters).'
+            )
+            return result
+
         proj_cap = self._project_excerpt_cap()
         if proj_cap is None:
             return payload
@@ -4282,6 +7128,53 @@ class AgentCheckpoint:
 
     def apply_attachment_list_bounds(self, result: dict[str, Any]) -> dict[str, Any]:
         """Bound evidence attachment listings returned by ``work-record list-evidence`` under Project AI policy."""
+        if self.is_pointer_mode:
+            out = copy.deepcopy(result)
+            self._strip_in_app_private_paths(out)
+            require_local = bool(self.effective_restrictions['require_local_only'])
+            proj_cap = self._project_excerpt_cap()
+            remaining = proj_cap if proj_cap is not None else self.in_app_external_max_chars
+            any_pointer_only = False
+            list_specs = (
+                ('linked_attachments', ('source_label', 'note')),
+                ('unlinked_attachments', ('source_label', 'note', 'unlink_reason')),
+                ('history', ('source_label', 'note', 'reason')),
+            )
+            for list_key, fields in list_specs:
+                items = out.get(list_key)
+                if not isinstance(items, list):
+                    continue
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    wid = resolve_usage_work_id(self.lib, item)
+                    is_local = require_local
+                    if wid:
+                        if not self._work_exists_in_catalog(wid):
+                            is_local = True
+                        else:
+                            is_local = is_local or self.resolve_source_policy(wid).pointer_only
+                    if is_local:
+                        any_pointer_only = True
+                        for fk in (*fields, 'excerpt', 'quotation'):
+                            if isinstance(item.get(fk), str):
+                                item[fk] = ''
+                        item['pointer_only'] = True
+                    else:
+                        _, used = _clip_text_fields_in_budget(item, fields, remaining)
+                        remaining = max(0, remaining - used)
+                        item['pointer_only'] = False
+            out['dispatch_mode'] = DISPATCH_MODE_IN_APP_POINTER
+            out['pointer_only_mode'] = True
+            out['has_pointer_only_results'] = any_pointer_only
+            out['bounded'] = True
+            out['bound_reason'] = (
+                'Attachment notes referencing Local only sources were withheld; remaining attachment notes are bounded by in-app size limits.'
+                if any_pointer_only
+                else f'Attachment notes bounded by in-app size limit ({proj_cap if proj_cap is not None else self.in_app_external_max_chars} characters).'
+            )
+            return out
+
         proj_cap = self._project_excerpt_cap()
         if proj_cap is None:
             result['bounded'] = False
@@ -4618,6 +7511,43 @@ class AgentCheckpoint:
         result['source_permission'] = source_policy.source_permission
         result['max_excerpt_chars'] = 0 if forbid_reading else source_policy.max_excerpt_chars
         result['max_excerpt_blocks'] = 0 if forbid_reading else source_policy.max_excerpt_blocks
+        if self.is_pointer_mode:
+            if isinstance(result.get('target'), dict):
+                self._strip_in_app_private_paths(result['target'])
+                if source_policy.pointer_only:
+                    corr_body_index = self._work_body_index(source_policy.work_id)
+                    self._sanitize_pointer_heading_fields(result['target'], body_index=corr_body_index)
+                    if isinstance(result['target'].get('title'), str):
+                        safe_t, _ = sanitize_pointer_heading(
+                            result['target']['title'],
+                            body_index=corr_body_index,
+                        )
+                        result['target']['title'] = safe_t
+            if isinstance(result.get('evidence'), list):
+                for ev in result['evidence']:
+                    if isinstance(ev, dict):
+                        self._strip_in_app_private_paths(ev)
+            self._strip_in_app_private_paths(result)
+            t_scope_raw = target.get('scope') if isinstance(target, dict) else None
+            t_id_raw = str(target.get('id') or '').strip() if isinstance(target, dict) else ''
+            if t_scope_raw in ('passage', 'section', 'work') and t_id_raw:
+                ptr_scope_c: PointerScope = t_scope_raw
+                ptr_tid_c = t_id_raw
+            else:
+                ptr_scope_c = 'work'
+                ptr_tid_c = source_policy.work_id
+            pointer = self._mint_pointer(
+                scope=ptr_scope_c,
+                target_id=ptr_tid_c,
+                work_id=source_policy.work_id,
+                decision=source_policy,
+                passage_id=ptr_tid_c if ptr_scope_c == 'passage' else None,
+                section_id=ptr_tid_c if ptr_scope_c == 'section' else None,
+            )
+            result['dispatch_mode'] = DISPATCH_MODE_IN_APP_POINTER
+            result['pointer_only'] = source_policy.pointer_only
+            result['handle'] = pointer['handle']
+            result['passage_pointer'] = pointer
         return result
 
     def apply_correction_preview_bounds(self, raw: dict[str, Any], target_id: str) -> dict[str, Any]:
@@ -4681,7 +7611,155 @@ class AgentCheckpoint:
         result['source_permission'] = source_policy.source_permission
         result['max_excerpt_chars'] = 0 if forbid_reading else source_policy.max_excerpt_chars
         result['max_excerpt_blocks'] = 0 if forbid_reading else source_policy.max_excerpt_blocks
+        if self.is_pointer_mode:
+            if source_policy.pointer_only:
+                preview_body_index = self._work_body_index(source_policy.work_id)
+                for prose_key in ('evidence', 'notes', 'note', 'excerpt', 'quotation', 'text'):
+                    if isinstance(result.get(prose_key), str):
+                        result[prose_key] = ''
+                self._sanitize_pointer_heading_fields(result, body_index=preview_body_index)
+                if isinstance(result.get('target'), dict):
+                    self._sanitize_pointer_heading_fields(result['target'], body_index=preview_body_index)
+                if isinstance(result.get('changes'), list):
+                    for ch in result['changes']:
+                        if isinstance(ch, dict):
+                            for ck in ('before', 'after', 'evidence', 'notes', 'note'):
+                                if isinstance(ch.get(ck), str):
+                                    ch[ck] = ''
+            if isinstance(result.get('citation'), dict):
+                result['citation'] = self._apply_cite_pointer_mode(result['citation'], source_policy)
+            self._strip_in_app_private_paths(result)
+            clean_tid = target_id.strip() if isinstance(target_id, str) and target_id.strip() else source_policy.work_id
+            ptr_scope_p: PointerScope = (
+                'work'
+                if clean_tid == source_policy.work_id
+                else ('section' if lookup_section_work_id(self.lib, clean_tid) else 'passage')
+            )
+            pointer = self._mint_pointer(
+                scope=ptr_scope_p,
+                target_id=clean_tid,
+                work_id=source_policy.work_id,
+                decision=source_policy,
+                passage_id=clean_tid if ptr_scope_p == 'passage' else None,
+                section_id=clean_tid if ptr_scope_p == 'section' else None,
+            )
+            result['dispatch_mode'] = DISPATCH_MODE_IN_APP_POINTER
+            result['pointer_only'] = source_policy.pointer_only
+            result['handle'] = pointer['handle']
+            result['passage_pointer'] = pointer
         return result
+
+    def _apply_selection_pointer_mode(
+        self,
+        raw: dict[str, Any],
+        source_policy: SourcePolicyDecision,
+    ) -> dict[str, Any]:
+        result = copy.deepcopy(raw)
+        work_id = source_policy.work_id
+        sel_id = str(result.get('id') or result.get('selection_id') or '').strip()
+        unit_id = str(result.get('unit_id') or '').strip() or None
+        raw_ranges = result.get('source_ranges') if isinstance(result.get('source_ranges'), list) else []
+        first_block_id = next(
+            (
+                str(r['block_id'])
+                for r in raw_ranges
+                if isinstance(r, dict) and isinstance(r.get('block_id'), str) and r['block_id'].strip()
+            ),
+            None,
+        )
+        raw_loc = (
+            result.get('locator')
+            if isinstance(result.get('locator'), dict)
+            else (result.get('citation_locator') if isinstance(result.get('citation_locator'), dict) else None)
+        )
+        raw_heading = result.get('unit_title') or result.get('title')
+        pointer = self._mint_pointer(
+            scope='selection' if sel_id else ('unit' if unit_id else 'work'),
+            target_id=sel_id or unit_id or work_id,
+            work_id=work_id,
+            decision=source_policy,
+            heading=raw_heading,
+            raw_locator=raw_loc,
+            unit_id=unit_id,
+            selection_id=sel_id or None,
+            block_id=first_block_id,
+        )
+
+        if source_policy.pointer_only:
+            body_index = self._work_body_index(work_id)
+            clean_loc = pointer['locator']
+            for field in ('quotation', 'excerpt', 'notes'):
+                if field in result:
+                    result[field] = ''
+            self._sanitize_pointer_heading_fields(result, body_index=body_index)
+            if isinstance(result.get('title'), str) and result['title'].strip():
+                safe_sel_title, _ = sanitize_pointer_heading(result['title'], body_index=body_index)
+                result['title'] = safe_sel_title
+            if isinstance(result.get('source_identity'), dict):
+                self._sanitize_pointer_heading_fields(result['source_identity'], body_index=body_index)
+            if 'locator' in result:
+                result['locator'] = copy.deepcopy(clean_loc)
+            if 'citation_locator' in result:
+                result['citation_locator'] = copy.deepcopy(clean_loc)
+            if isinstance(result.get('component_locators'), list):
+                for comp_loc in result['component_locators']:
+                    if isinstance(comp_loc, dict) and 'locator' in comp_loc:
+                        comp_loc['locator'] = sanitize_pointer_locator(comp_loc.get('locator'), body_index=body_index)
+            rcpt = result.get('quotation_receipt')
+            if isinstance(rcpt, dict):
+                rcpt['bounded'] = True
+                rcpt['pointer_only'] = True
+                rcpt['handle'] = pointer['handle']
+                rcpt['passage_pointer'] = copy.deepcopy(pointer)
+                for prose_key in ('quotation', 'excerpt', 'notes'):
+                    rcpt.pop(prose_key, None)
+                self._sanitize_pointer_heading_fields(rcpt, body_index=body_index)
+                if 'locator' in rcpt:
+                    rcpt['locator'] = copy.deepcopy(clean_loc)
+                if isinstance(rcpt.get('component_locators'), list):
+                    for comp_loc in rcpt['component_locators']:
+                        if isinstance(comp_loc, dict) and 'locator' in comp_loc:
+                            comp_loc['locator'] = sanitize_pointer_locator(
+                                comp_loc.get('locator'), body_index=body_index
+                            )
+                if isinstance(rcpt.get('locator_warnings'), list):
+                    rcpt['locator_warnings'] = self._filter_static_warnings(rcpt['locator_warnings'])
+            if isinstance(result.get('locator_warnings'), list):
+                result['locator_warnings'] = self._filter_static_warnings(result['locator_warnings'])
+            if isinstance(result.get('warnings'), list):
+                result['warnings'] = self._filter_static_warnings(result['warnings'])
+            if isinstance(result.get('work_record_entry'), dict):
+                self._clear_work_record_entry_pointer_only(
+                    result['work_record_entry'],
+                    work_id=work_id,
+                    pointer=pointer,
+                    body_index=body_index,
+                )
+            self._strip_in_app_private_paths(result)
+            result['dispatch_mode'] = DISPATCH_MODE_IN_APP_POINTER
+            result['pointer_only'] = True
+            result['handle'] = pointer['handle']
+            result['passage_pointer'] = pointer
+            result['bounded'] = True
+            result['bound_reason'] = source_policy.bound_reason
+            result['bound_scope'] = source_policy.bound_scope
+            result['source_permission'] = source_policy.source_permission
+            result['max_excerpt_chars'] = 0
+            result['max_excerpt_blocks'] = 0
+            return result
+
+        saved_mode = self.dispatch_mode
+        try:
+            self.dispatch_mode = DISPATCH_MODE_AGENT_CLI
+            bounded = self.apply_selection_bounds(raw, source_policy)
+        finally:
+            self.dispatch_mode = saved_mode
+        self._strip_in_app_private_paths(bounded)
+        bounded['dispatch_mode'] = DISPATCH_MODE_IN_APP_POINTER
+        bounded['pointer_only'] = False
+        bounded['handle'] = pointer['handle']
+        bounded['passage_pointer'] = pointer
+        return bounded
 
     def apply_selection_bounds(
         self,
@@ -4689,6 +7767,8 @@ class AgentCheckpoint:
         source_policy: SourcePolicyDecision,
     ) -> dict[str, Any]:
         """Bound quotation prose returned by `selection` or `create-selection` on bounded works."""
+        if self.is_pointer_mode:
+            return self._apply_selection_pointer_mode(raw, source_policy)
         result = copy.deepcopy(raw)
         if not source_policy.excerpt_bounded:
             result['bounded'] = False
@@ -4871,7 +7951,33 @@ class AgentCheckpoint:
         *,
         unit_id: str | None = None,
     ) -> None:
-        """Prevent agents from extracting beyond the head excerpt window via `create-selection`."""
+        """Prevent agents from extracting beyond excerpt or pointer-only bounds via `create-selection`."""
+        if source_policy.pointer_only:
+            is_source_bound = source_policy.source_permission == LOCAL_ONLY
+            if is_source_bound:
+                rule = 'local_only_pointer_only'
+                scope_p: Literal['project_policy', 'source_permission'] = 'source_permission'
+                policy_source_p = 'source_ai_permission'
+                override_allowed_p = False
+            else:
+                rule = 'require_local_only'
+                scope_p = 'project_policy'
+                policy_source_p = self.restriction_sources.get(rule, 'project')
+                if policy_source_p not in ('course', 'project', 'course_and_project'):
+                    policy_source_p = 'project'
+                override_allowed_p = True
+            self.refuse(
+                command_name='create-selection',
+                rule=rule,
+                scope=scope_p,
+                policy_source=policy_source_p,
+                explanation=(
+                    'Refused creating a quotation selection in pointer-only mode on this restricted source '
+                    f'({source_policy.bound_reason}). Direct the author to open the passage pointer locally and select text.'
+                ),
+                override_allowed=override_allowed_p,
+                work_id=source_policy.work_id,
+            )
         if not source_policy.excerpt_bounded or not isinstance(source_ranges, list):
             return
         too_many_blocks = (
@@ -4892,7 +7998,12 @@ class AgentCheckpoint:
 
         outside_head_blocks = False
         outside_head_chars = False
-        if isinstance(unit_id, str) and unit_id.strip():
+        enforce_head_window = (
+            source_policy.navigation_restricted
+            if self.is_pointer_mode
+            else source_policy.excerpt_bounded
+        )
+        if enforce_head_window and isinstance(unit_id, str) and unit_id.strip():
             selectable_blocks = _unit_selectable_blocks(self.lib, unit_id.strip())
             if selectable_blocks:
                 all_block_ids = {str(b['id']) for b in selectable_blocks if isinstance(b.get('id'), str)}
@@ -4994,10 +8105,12 @@ class AgentCheckpoint:
             if not isinstance(work_id, str) or not work_id.strip():
                 return item
             decision = self.resolve_source_policy(work_id)
+        if self.is_pointer_mode:
+            return self._sanitize_work_for_pointer_mode(item, decision)
         if not decision.excerpt_bounded:
             return item
         if 'structure' in item:
-            item['structure'] = self._scrub_structure_excerpts(item['structure'])
+            item['structure'] = self._scrub_structure_for_pointer_mode(item['structure'])
         remaining = remaining_chars if remaining_chars is not None else decision.max_excerpt_chars
         if remaining is not None:
             if isinstance(item.get('notes'), str):
@@ -5039,6 +8152,11 @@ class AgentCheckpoint:
     def apply_status_bounds(self, raw: dict[str, Any]) -> dict[str, Any]:
         """Scrub embedded structure prose diagnostics from `library status` for bounded works."""
         result = copy.deepcopy(raw)
+        if self.is_pointer_mode:
+            for path_key in ('root', 'state', 'path', 'library_root', 'state_dir'):
+                result.pop(path_key, None)
+            self._strip_in_app_private_paths(result)
+            result['dispatch_mode'] = DISPATCH_MODE_IN_APP_POINTER
         structure = result.get('structure')
         if not isinstance(structure, dict):
             return result
@@ -5053,6 +8171,9 @@ class AgentCheckpoint:
                     continue
                 work_id = report.get('work_id')
                 should_scrub = True
+                if self.is_pointer_mode:
+                    scrubbed.append(self._scrub_structure_for_pointer_mode(report))
+                    continue
                 if isinstance(work_id, str) and work_id.strip() and self._work_exists_in_catalog(work_id.strip()):
                     decision = self.resolve_source_policy(work_id.strip())
                     should_scrub = decision.excerpt_bounded
@@ -5069,8 +8190,10 @@ class AgentCheckpoint:
         """Enforce per-work policy and cumulative per-work excerpt bounds on `library page-witness list`."""
         budget = work_used_chars if work_used_chars is not None else {}
         bounded_list: list[dict[str, Any]] = []
+        pending_targets: list[dict[str, Any]] = []
         any_bounded = False
         bound_reasons: list[str] = []
+        total_cap = self._project_excerpt_cap() if self.is_pointer_mode else None
         for item in witnesses:
             entry = copy.deepcopy(item)
             work_id = entry.get('work_id')
@@ -5081,15 +8204,25 @@ class AgentCheckpoint:
                 raise PolicyStateError(
                     'Refused agent page-witness list because a witness record is missing its work_id.'
                 )
+            if self.is_pointer_mode:
+                pointer = self._pointer_for_event_dict(entry, wid, decision, pending_targets=pending_targets)
+                self._strip_in_app_private_paths(entry)
+                entry['pointer_only'] = decision.pointer_only
+                entry['handle'] = pointer['handle']
+                entry['passage_pointer'] = pointer
             if decision.excerpt_bounded:
                 if decision.max_excerpt_chars is not None:
                     remaining = max(0, decision.max_excerpt_chars - budget.get(wid, 0))
+                    if total_cap is not None and not decision.pointer_only:
+                        remaining = min(remaining, max(0, total_cap - budget.get('__in_app_total__', 0)))
                     clipped, used = _clip_text_fields_in_budget(
                         entry,
                         ('edition_evidence', 'notes', 'revocation_reason'),
                         remaining,
                     )
                     budget[wid] = budget.get(wid, 0) + used
+                    if total_cap is not None and not decision.pointer_only:
+                        budget['__in_app_total__'] = budget.get('__in_app_total__', 0) + used
                 else:
                     clipped = False
                 entry['bounded'] = True
@@ -5105,7 +8238,10 @@ class AgentCheckpoint:
                 entry['bounded'] = False
                 entry['source_permission'] = decision.source_permission
             bounded_list.append(entry)
+        if self.is_pointer_mode:
+            self._flush_pointer_targets(pending_targets)
         result: dict[str, Any] = {
+            **({'dispatch_mode': DISPATCH_MODE_IN_APP_POINTER} if self.is_pointer_mode else {}),
             'witnesses': bounded_list,
             'count': len(bounded_list),
             'bounded': any_bounded,
@@ -5121,8 +8257,169 @@ class AgentCheckpoint:
         }
         return result
 
+    def _apply_scripture_passage_pointer_mode(self, raw: dict[str, Any]) -> dict[str, Any]:
+        result = copy.deepcopy(raw)
+        pending_targets: list[dict[str, Any]] = []
+        any_bounded = False
+        any_pointer_only = False
+        bound_reasons: list[str] = []
+        bounded_books: list[dict[str, Any]] = []
+        remaining_total = self._project_excerpt_cap()
+        if remaining_total is None:
+            remaining_total = self.in_app_search_total_chars
+
+        for raw_book in result.get('books') or []:
+            if not isinstance(raw_book, dict):
+                continue
+            book_entry = copy.deepcopy(raw_book)
+            raw_work_id = book_entry.get('work_id')
+            if not isinstance(raw_work_id, str) or not raw_work_id.strip():
+                raise PolicyStateError(
+                    'Refused agent scripture passage query because a matched book entry is missing its work_id.'
+                )
+            work_id = raw_work_id.strip()
+            decision = self.resolve_source_policy(work_id)
+            self._strip_in_app_private_paths(book_entry)
+            book_entry['source_permission'] = decision.source_permission
+            book_entry['bound_scope'] = decision.bound_scope
+            book_entry['bounded'] = True
+            book_entry['pointer_only'] = decision.pointer_only
+            book_entry['bound_reason'] = decision.bound_reason
+            book_entry['max_excerpt_chars'] = decision.max_excerpt_chars
+            book_entry['max_excerpt_blocks'] = decision.max_excerpt_blocks
+            any_bounded = True
+            if decision.pointer_only:
+                any_pointer_only = True
+            if decision.bound_reason and decision.bound_reason not in bound_reasons:
+                bound_reasons.append(decision.bound_reason)
+
+            body_index = self._work_body_index(work_id) if decision.pointer_only else None
+            used_chars = 0
+            seen_blocks: set[str] = set()
+            bounded_matches: list[dict[str, Any]] = []
+
+            for raw_match in book_entry.get('matches') or []:
+                if not isinstance(raw_match, dict):
+                    continue
+                match = copy.deepcopy(raw_match)
+                pid = str(match.get('passage_id') or '').strip() or None
+                uid = str(match.get('unit_id') or '').strip() or None
+                sid = str(match.get('section_id') or '').strip() or None
+                bid = str(match.get('block_id') or '').strip() or None
+                if pid:
+                    m_scope: PointerScope = 'passage'
+                    m_tid = pid
+                elif uid:
+                    m_scope = 'unit'
+                    m_tid = uid
+                elif sid:
+                    m_scope = 'section'
+                    m_tid = sid
+                else:
+                    m_scope = 'work'
+                    m_tid = work_id
+                pointer = self._mint_pointer(
+                    scope=m_scope,
+                    target_id=m_tid,
+                    work_id=work_id,
+                    decision=decision,
+                    heading=match.get('section_title') or match.get('inferred_from_heading') or '',
+                    raw_locator=match.get('locator') if isinstance(match.get('locator'), dict) else None,
+                    passage_id=pid,
+                    unit_id=uid,
+                    section_id=sid,
+                    block_id=bid,
+                    pending_targets=pending_targets,
+                )
+                self._strip_in_app_private_paths(match)
+                match['source_permission'] = decision.source_permission
+                match['bound_scope'] = decision.bound_scope
+                match['bounded'] = True
+                match['pointer_only'] = decision.pointer_only
+                match['handle'] = pointer['handle']
+                match['passage_pointer'] = pointer
+
+                if decision.pointer_only:
+                    match['raw_text'] = ''
+                    safe_sec, _ = sanitize_pointer_heading(match.get('section_title'), body_index=body_index)
+                    match['section_title'] = safe_sec
+                    if 'inferred_from_heading' in match:
+                        safe_inf, _ = sanitize_pointer_heading(match.get('inferred_from_heading'), body_index=body_index)
+                        match['inferred_from_heading'] = safe_inf
+                    match['locator'] = copy.deepcopy(pointer['locator'])
+                    match['bound_reason'] = decision.bound_reason
+                    match['max_excerpt_chars'] = 0
+                    match['max_excerpt_blocks'] = 0
+                    match['excerpt_exhausted'] = True
+                else:
+                    block_key = str(match.get('block_id') or match.get('id') or len(bounded_matches))
+                    blocks_exhausted = False
+                    if block_key not in seen_blocks:
+                        if decision.max_excerpt_blocks is not None and len(seen_blocks) >= decision.max_excerpt_blocks:
+                            blocks_exhausted = True
+                        else:
+                            seen_blocks.add(block_key)
+                    work_rem = (
+                        max(0, decision.max_excerpt_chars - used_chars)
+                        if decision.max_excerpt_chars is not None
+                        else remaining_total
+                    )
+                    rem_eff = min(work_rem, remaining_total)
+                    match['max_excerpt_chars'] = decision.max_excerpt_chars
+                    match['max_excerpt_blocks'] = decision.max_excerpt_blocks
+                    if blocks_exhausted or rem_eff <= 0:
+                        match['raw_text'] = ''
+                        match['excerpt_exhausted'] = True
+                        match['bound_reason'] = 'In-app request size budget reached for this Scripture passage query.'
+                    else:
+                        match['excerpt_exhausted'] = False
+                        match['bound_reason'] = decision.bound_reason
+                        _, used_a = _clip_text_fields_in_budget(
+                            match, ('raw_text', 'section_title', 'inferred_from_heading'), rem_eff
+                        )
+                        used_chars += used_a
+                        remaining_total = max(0, remaining_total - used_a)
+                        loc = match.get('locator')
+                        if isinstance(loc, dict):
+                            rem_loc = min(
+                                max(0, decision.max_excerpt_chars - used_chars)
+                                if decision.max_excerpt_chars is not None
+                                else remaining_total,
+                                remaining_total,
+                            )
+                            _, used_b = _clip_text_fields_in_budget(loc, ('evidence',), rem_loc)
+                            used_chars += used_b
+                            remaining_total = max(0, remaining_total - used_b)
+                bounded_matches.append(match)
+
+            book_entry['matches'] = bounded_matches
+            if 'text_type_groups' in book_entry:
+                from .exact_index import _group_matches_by_text_type
+
+                book_entry['text_type_groups'] = _group_matches_by_text_type(bounded_matches)
+            bounded_books.append(book_entry)
+
+        self._flush_pointer_targets(pending_targets)
+        result['dispatch_mode'] = DISPATCH_MODE_IN_APP_POINTER
+        result['pointer_only_mode'] = True
+        result['has_pointer_only_results'] = any_pointer_only
+        result['books'] = bounded_books
+        result['bounded'] = any_bounded
+        result['bound_reason'] = (
+            bound_reasons[0]
+            if len(bound_reasons) == 1
+            else (
+                'Local only Scripture matches are returned as passage pointers with zero wording; External AI allowed matches are bounded by in-app size limits.'
+                if any_pointer_only
+                else (bound_reasons[0] if bound_reasons else None)
+            )
+        )
+        return result
+
     def apply_scripture_passage_bounds(self, raw: dict[str, Any]) -> dict[str, Any]:
-        """Enforce live per-source and project excerpt bounds on `scripture passage`."""
+        """Enforce live per-source and project excerpt or pointer-only bounds on `scripture passage`."""
+        if self.is_pointer_mode:
+            return self._apply_scripture_passage_pointer_mode(raw)
         result = copy.deepcopy(raw)
         any_bounded = False
         bound_reasons: list[str] = []
@@ -5345,7 +8642,7 @@ class AgentCheckpoint:
         lib_chars = self.agent_settings['local_only_max_excerpt_chars']
         lib_blocks = self.agent_settings['local_only_max_blocks']
 
-        raw_wid = ack_entry.get('source_work_id')
+        raw_wid = ack_entry.get('source_work_id') or ack_entry.get('work_id')
         wid_str = raw_wid.strip() if isinstance(raw_wid, str) and raw_wid.strip() else ''
         effective_wid = wid_str or (fallback_work_id.strip() if isinstance(fallback_work_id, str) and fallback_work_id.strip() else '')
 
@@ -5360,6 +8657,15 @@ class AgentCheckpoint:
                 decision.source_permission,
             )
         if effective_wid:
+            if self.is_pointer_mode:
+                return (
+                    True,
+                    '__unresolved__',
+                    0,
+                    0,
+                    POINTER_ONLY_UNRESOLVED_REASON,
+                    'local_only',
+                )
             init_chars = min(lib_chars, proj_chars) if proj_chars is not None else lib_chars
             init_blocks = min(lib_blocks, proj_blocks) if proj_blocks is not None else lib_blocks
             return (
@@ -5369,6 +8675,34 @@ class AgentCheckpoint:
                 init_blocks,
                 'Bounded excerpt enforced because the acknowledged work could not be verified in the catalog.',
                 'local_only',
+            )
+        if self.is_pointer_mode:
+            if proj_require_local:
+                return (
+                    True,
+                    '__project_fallback__',
+                    0,
+                    0,
+                    POINTER_ONLY_PROJECT_REASON,
+                    'local_only',
+                )
+            in_app_cap = (
+                min(self.in_app_search_total_chars, proj_chars)
+                if proj_chars is not None
+                else self.in_app_search_total_chars
+            )
+            in_app_blocks = (
+                min(self.in_app_external_max_blocks, proj_blocks)
+                if proj_blocks is not None
+                else self.in_app_external_max_blocks
+            )
+            return (
+                True,
+                '__project_fallback__',
+                in_app_cap,
+                in_app_blocks,
+                f'Bounded by in-app size limit ({in_app_cap} characters).',
+                'default',
             )
         if proj_require_local or proj_chars is not None or proj_blocks is not None:
             if proj_require_local:
@@ -5430,8 +8764,246 @@ class AgentCheckpoint:
             bound_reasons.append(reason)
         return True
 
+    def _apply_quotation_check_pointer_mode(self, raw_report: dict[str, Any]) -> dict[str, Any]:
+        report = copy.deepcopy(raw_report)
+        items = report.get('items')
+        if not isinstance(items, list):
+            report['dispatch_mode'] = DISPATCH_MODE_IN_APP_POINTER
+            report['pointer_only_mode'] = True
+            return report
+
+        pending_targets: list[dict[str, Any]] = []
+        any_bounded = False
+        any_pointer_only = False
+        bound_reasons: list[str] = []
+        char_budgets: dict[str, int | None] = {}
+        block_budgets: dict[str, int | None] = {}
+        remaining_total = self._project_excerpt_cap()
+        if remaining_total is None:
+            remaining_total = self.in_app_search_total_chars
+        require_local = bool(self.effective_restrictions['require_local_only'])
+
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            src = item.get('source_match')
+            wid = (
+                src['work_id'].strip()
+                if isinstance(src, dict) and isinstance(src.get('work_id'), str) and src['work_id'].strip()
+                else ''
+            )
+            if not wid:
+                if require_local:
+                    any_bounded = True
+                    any_pointer_only = True
+                    for qk in ('quote_text', 'context'):
+                        if isinstance(item.get(qk), str):
+                            item[qk] = ''
+                    item['pointer_only'] = True
+                else:
+                    _, used_unmatched = _clip_text_fields_in_budget(item, ('quote_text', 'context'), remaining_total)
+                    remaining_total = max(0, remaining_total - used_unmatched)
+                    item['pointer_only'] = False
+                item['bounded'] = True
+                for nested_key in ('acknowledgment', 'expired_acknowledgment'):
+                    nested_ack = item.get(nested_key)
+                    if isinstance(nested_ack, dict):
+                        if self._bound_ack_dict_in_budgets(
+                            nested_ack,
+                            char_budgets=char_budgets,
+                            block_budgets=block_budgets,
+                            bound_reasons=bound_reasons,
+                        ):
+                            any_bounded = True
+                continue
+
+            if not self._work_exists_in_catalog(wid):
+                # Unresolved matched work fails closed to zero wording.
+                any_bounded = True
+                any_pointer_only = True
+                if POINTER_ONLY_UNRESOLVED_REASON not in bound_reasons:
+                    bound_reasons.append(POINTER_ONLY_UNRESOLVED_REASON)
+                self._scrub_quotation_item_pointer_only(item, work_id=wid, pointer=None, body_index=None)
+                continue
+
+            decision = self.resolve_source_policy(wid)
+            pid = str(src.get('passage_id') or '').strip() if isinstance(src, dict) else ''
+            uid = str(src.get('unit_id') or '').strip() if isinstance(src, dict) else ''
+            b_ids = src.get('block_ids') if isinstance(src, dict) and isinstance(src.get('block_ids'), list) else []
+            first_bid = next((str(b) for b in b_ids if isinstance(b, str) and b.strip()), None)
+            raw_loc = (
+                item['locator_check'].get('source_locator')
+                if isinstance(item.get('locator_check'), dict)
+                and isinstance(item['locator_check'].get('source_locator'), dict)
+                else None
+            )
+            pointer = self._mint_pointer(
+                scope='passage' if pid else ('unit' if uid else 'work'),
+                target_id=pid or uid or wid,
+                work_id=wid,
+                decision=decision,
+                heading=(src.get('heading') or src.get('section_title')) if isinstance(src, dict) else '',
+                raw_locator=raw_loc,
+                passage_id=pid or None,
+                unit_id=uid or None,
+                block_id=first_bid,
+                pending_targets=pending_targets,
+            )
+
+            if decision.pointer_only:
+                any_bounded = True
+                any_pointer_only = True
+                if decision.bound_reason and decision.bound_reason not in bound_reasons:
+                    bound_reasons.append(decision.bound_reason)
+                body_index = self._work_body_index(wid)
+                self._scrub_quotation_item_pointer_only(
+                    item, work_id=wid, pointer=pointer, body_index=body_index
+                )
+                item['bound_reason'] = decision.bound_reason
+                item['bound_scope'] = decision.bound_scope
+                item['source_permission'] = decision.source_permission
+                item['max_excerpt_chars'] = 0
+                item['max_excerpt_blocks'] = 0
+                continue
+
+            # External AI allowed item in pointer mode: bound within in-app budget & strip local URLs.
+            any_bounded = True
+            if decision.bound_reason and decision.bound_reason not in bound_reasons:
+                bound_reasons.append(decision.bound_reason)
+            if isinstance(src, dict):
+                self._strip_in_app_private_paths(src)
+                src['handle'] = pointer['handle']
+            work_rem = (
+                max(0, decision.max_excerpt_chars - char_budgets.get(wid, 0))
+                if decision.max_excerpt_chars is not None
+                else remaining_total
+            )
+            eff_rem = min(work_rem, remaining_total)
+            used_item = 0
+            _, uq = _clip_text_fields_in_budget(item, ('quote_text', 'context'), eff_rem)
+            used_item += uq
+            eff_rem = max(0, eff_rem - uq)
+            wording = item.get('wording_check')
+            if isinstance(wording, dict):
+                _, uw = _clip_text_fields_in_budget(wording, ('matched_source_text', 'diff_summary'), eff_rem)
+                used_item += uw
+                eff_rem = max(0, eff_rem - uw)
+                for diff in wording.get('differences') or []:
+                    if isinstance(diff, dict):
+                        _, ud = _clip_text_fields_in_budget(diff, ('source', 'draft'), eff_rem)
+                        used_item += ud
+                        eff_rem = max(0, eff_rem - ud)
+            quoted_in = item.get('quoted_in')
+            if isinstance(quoted_in, dict):
+                _, uqi = _clip_text_fields_in_budget(quoted_in, ('evidence',), eff_rem)
+                used_item += uqi
+                eff_rem = max(0, eff_rem - uqi)
+            char_budgets[wid] = char_budgets.get(wid, 0) + used_item
+            remaining_total = max(0, remaining_total - used_item)
+            for nested_key in ('acknowledgment', 'expired_acknowledgment'):
+                nested_ack = item.get(nested_key)
+                if isinstance(nested_ack, dict):
+                    self._bound_ack_dict_in_budgets(
+                        nested_ack,
+                        char_budgets=char_budgets,
+                        block_budgets=block_budgets,
+                        bound_reasons=bound_reasons,
+                        fallback_work_id=wid,
+                    )
+            item['pointer_only'] = False
+            item['handle'] = pointer['handle']
+            item['passage_pointer'] = pointer
+            item['bounded'] = True
+            item['bound_reason'] = decision.bound_reason
+            item['bound_scope'] = decision.bound_scope
+            item['source_permission'] = decision.source_permission
+
+        self._flush_pointer_targets(pending_targets)
+        report['dispatch_mode'] = DISPATCH_MODE_IN_APP_POINTER
+        report['pointer_only_mode'] = True
+        report['has_pointer_only_results'] = any_pointer_only
+        report['bounded'] = any_bounded
+        report['bound_reason'] = (
+            bound_reasons[0]
+            if len(bound_reasons) == 1
+            else (
+                'Local only quotation-check matches carry passage pointers with zero wording; remaining items are bounded by in-app size limits.'
+                if any_pointer_only
+                else (bound_reasons[0] if bound_reasons else None)
+            )
+        )
+        return report
+
+    def _scrub_quotation_item_pointer_only(
+        self,
+        item: dict[str, Any],
+        *,
+        work_id: str,
+        pointer: dict[str, Any] | None,
+        body_index: WorkBodyIndex | None,
+    ) -> None:
+        for qk in ('quote_text', 'context', 'draft_text'):
+            if isinstance(item.get(qk), str):
+                item[qk] = ''
+        src = item.get('source_match')
+        if isinstance(src, dict):
+            self._strip_in_app_private_paths(src)
+            self._sanitize_pointer_heading_fields(src, body_index=body_index)
+            if pointer is not None:
+                src['pointer_only'] = True
+                src['handle'] = pointer['handle']
+                src['passage_pointer'] = pointer
+        wording = item.get('wording_check')
+        if isinstance(wording, dict):
+            if 'matched_source_text' in wording:
+                wording['matched_source_text'] = ''
+            if 'draft_text' in wording:
+                wording['draft_text'] = ''
+            diffs = wording.get('differences')
+            if isinstance(diffs, list):
+                for diff in diffs:
+                    if isinstance(diff, dict):
+                        if 'source' in diff:
+                            diff['source'] = ''
+                        if 'draft' in diff:
+                            diff['draft'] = ''
+            if 'diff_summary' in wording:
+                wording['diff_summary'] = 'Source wording differences omitted because this source is Local only.'
+        loc_check = item.get('locator_check')
+        if isinstance(loc_check, dict):
+            if isinstance(loc_check.get('source_locator'), dict):
+                loc_check['source_locator'] = sanitize_pointer_locator(
+                    loc_check['source_locator'], body_index=body_index
+                )
+            if isinstance(loc_check.get('warnings'), list):
+                loc_check['warnings'] = self._filter_static_warnings(loc_check['warnings'])
+            if isinstance(loc_check.get('reason'), str) and loc_check['reason']:
+                _, reason_changed = sanitize_pointer_heading(loc_check['reason'], body_index=body_index)
+                if reason_changed:
+                    loc_check['reason'] = (
+                        'Locator check result summarized without source heading wording (Local only source).'
+                    )
+        self._strip_in_app_private_paths(item)
+        quoted_in = item.get('quoted_in')
+        if isinstance(quoted_in, dict) and isinstance(quoted_in.get('evidence'), str):
+            quoted_in['evidence'] = ''
+        for nested_key in ('acknowledgment', 'expired_acknowledgment'):
+            nested_ack = item.get(nested_key)
+            if isinstance(nested_ack, dict):
+                if isinstance(nested_ack.get('quote_excerpt'), str):
+                    nested_ack['quote_excerpt'] = ''
+                nested_ack['bounded'] = True
+                nested_ack['pointer_only'] = True
+        item['bounded'] = True
+        item['pointer_only'] = True
+        if pointer is not None:
+            item['handle'] = pointer['handle']
+            item['passage_pointer'] = pointer
+
     def apply_quotation_check_bounds(self, raw_report: dict[str, Any]) -> dict[str, Any]:
-        """Enforce per-work local-only and Project AI policy excerpt bounds on quotation-check reports."""
+        """Enforce per-work local-only and Project AI policy excerpt or pointer bounds on quotation-check reports."""
+        if self.is_pointer_mode:
+            return self._apply_quotation_check_pointer_mode(raw_report)
         report = copy.deepcopy(raw_report)
         items = report.get('items')
         if not isinstance(items, list):
@@ -5647,8 +9219,11 @@ class AgentCheckpoint:
                 bound_reasons=bound_reasons,
             ):
                 any_bounded = True
+            if self.is_pointer_mode:
+                self._strip_in_app_private_paths(entry)
+                entry['pointer_only'] = entry.get('max_excerpt_chars') == 0
             bounded_list.append(entry)
-        return {
+        out: dict[str, Any] = {
             'acknowledgments': bounded_list,
             'count': len(bounded_list),
             'bounded': any_bounded,
@@ -5662,14 +9237,64 @@ class AgentCheckpoint:
                 )
             ),
         }
+        if self.is_pointer_mode:
+            out['dispatch_mode'] = DISPATCH_MODE_IN_APP_POINTER
+            out['pointer_only_mode'] = True
+        return out
 
     def apply_pre_submission_bounds(self, raw_result: dict[str, Any]) -> dict[str, Any]:
-        """Apply source and Project AI policy excerpt bounds across the entire pre-submission response."""
+        """Apply source and Project AI policy excerpt or pointer bounds across the entire pre-submission response."""
         result = copy.deepcopy(raw_result)
         sections = result.get('sections')
+        if (
+            self.is_pointer_mode
+            and isinstance(sections, dict)
+            and isinstance(sections.get('quotations'), dict)
+            and sections['quotations'].get('dispatch_mode') != DISPATCH_MODE_IN_APP_POINTER
+        ):
+            sections['quotations'] = self.apply_quotation_check_bounds(sections['quotations'])
+        if (
+            self.is_pointer_mode
+            and isinstance(sections, dict)
+            and isinstance(sections.get('work_record'), dict)
+            and sections['work_record'].get('dispatch_mode') != DISPATCH_MODE_IN_APP_POINTER
+        ):
+            sections['work_record'] = self.apply_work_record_bounds(sections['work_record'])
+        if (
+            self.is_pointer_mode
+            and isinstance(sections, dict)
+            and isinstance(sections.get('usage'), list)
+        ):
+            sections['usage'] = self.apply_usage_list_bounds(sections['usage'])
         quot_sec = sections.get('quotations') if isinstance(sections, dict) else None
         q_bounded = bool(isinstance(quot_sec, dict) and quot_sec.get('bounded'))
         q_reason = quot_sec.get('bound_reason') if isinstance(quot_sec, dict) else None
+
+        if self.is_pointer_mode:
+            # Scrub any finding targeting a local-only or unresolved work before applying general cap.
+            findings_pre = result.get('findings')
+            if isinstance(findings_pre, list):
+                for finding in findings_pre:
+                    if not isinstance(finding, dict):
+                        continue
+                    f_target = finding.get('target') if isinstance(finding.get('target'), dict) else {}
+                    f_wid = resolve_usage_work_id(self.lib, f_target)
+                    is_local_finding = False
+                    if f_wid:
+                        if not self._work_exists_in_catalog(f_wid):
+                            is_local_finding = True
+                        else:
+                            is_local_finding = self.resolve_source_policy(f_wid).pointer_only
+                    if is_local_finding:
+                        for tk in ('quote_text', 'cited_locator', 'citation_text', 'before', 'after', 'text', 'source'):
+                            if isinstance(f_target.get(tk), str):
+                                f_target[tk] = ''
+                        if isinstance(finding.get('summary'), str):
+                            finding['summary'] = 'Finding references a Local only source (wording withheld).'
+                        finding['pointer_only'] = True
+            self._strip_in_app_private_paths(result)
+            result['dispatch_mode'] = DISPATCH_MODE_IN_APP_POINTER
+            result['pointer_only_mode'] = True
 
         proj_cap = self._project_excerpt_cap()
         any_bounded = q_bounded
@@ -5794,3 +9419,281 @@ class AgentCheckpoint:
                 'Returned excerpts were bounded per source or Project AI policy.'
             )
         return result
+
+    @staticmethod
+    def _strict_int_kwarg(kwargs: dict[str, Any], key: str, default: int, *, minimum: int = 0) -> int:
+        raw_val = kwargs.get(key, default)
+        if raw_val is None:
+            return default
+        if not is_strict_int(raw_val) or raw_val < minimum:
+            raise ValueError(f'{key} must be an integer >= {minimum}.')
+        return raw_val
+
+    def dispatch(self, tool_name: str, **kwargs: Any) -> Any:
+        """Execute a library tool through this single checkpoint (policy + bounds or pointer mode).
+
+        Supports: ``search``, ``read``, ``read_unit``, ``contents``, ``cite``,
+        ``cite_unit``, ``cite_selection``, ``selection``, ``create_selection``,
+        ``zotero_export``, ``scripture_passage``, ``usage_list``, ``work_record``,
+        ``book``, ``books``, ``status``, and ``quotation_check``.
+        """
+        if not isinstance(tool_name, str) or not tool_name.strip():
+            raise ValueError('Provide a valid library tool name to dispatch.')
+        tool = tool_name.strip()
+
+        if tool == 'search':
+            query = str(kwargs['query'])
+            exact_flag = bool(kwargs.get('exact', False))
+            semantic_flag = bool(kwargs.get('semantic', False))
+            engine_arg = kwargs.get('engine')
+            with_context = bool(kwargs.get('with_context', False))
+            effective_engine, _ = self.resolve_search_engine(
+                exact_flag=exact_flag,
+                semantic_flag=semantic_flag,
+                engine_arg=engine_arg,
+                with_context=with_context,
+            )
+            raw = self.lib.search(
+                query,
+                focus=kwargs.get('focus'),
+                mode=kwargs.get('mode'),
+                filters=kwargs.get('filters'),
+                limit=self._strict_int_kwarg(kwargs, 'limit', 12, minimum=1),
+                connections=self._strict_int_kwarg(kwargs, 'connections', 5, minimum=0),
+                engine=effective_engine,
+            )
+            return self.apply_search_bounds(
+                raw,
+                query=query,
+                with_context=with_context,
+                context_passages=self._strict_int_kwarg(kwargs, 'context_passages', DEFAULT_CONTEXT_PASSAGES, minimum=0),
+                hit_max_chars=self._strict_int_kwarg(kwargs, 'hit_max_chars', DEFAULT_HIT_CHARS, minimum=1),
+                total_chars=self._strict_int_kwarg(kwargs, 'total_chars', DEFAULT_TOTAL_CHARS, minimum=1),
+            )
+
+        if tool == 'read':
+            self.enforce_project_policy('read')
+            passage_id = str(kwargs['passage_id'])
+            offset = self._strict_int_kwarg(kwargs, 'offset', 0, minimum=0)
+            context = self._strict_int_kwarg(kwargs, 'context', 3, minimum=0)
+            max_chars = kwargs.get('max_chars')
+            if max_chars is not None and (not is_strict_int(max_chars) or max_chars < 1):
+                raise ValueError('max_chars must be an integer >= 1.')
+            work_id = lookup_passage_work_id(self.lib, passage_id)
+            source_policy = self.resolve_source_policy(work_id) if work_id is not None else None
+            if source_policy is not None:
+                self.enforce_read_navigation('read', source_policy, offset=offset)
+            read_context = (
+                0
+                if (source_policy is None or source_policy.navigation_restricted)
+                else context
+            )
+            read_max = (
+                MIN_HIT_CHARS
+                if (source_policy is not None and source_policy.pointer_only)
+                else (max_chars if max_chars is not None else 20_000)
+            )
+            raw = self.lib.read(passage_id, context=read_context, offset=offset, max_chars=read_max)
+            if source_policy is None:
+                resolved_wid = str((raw.get('passage') or {}).get('work_id') or (raw.get('work') or {}).get('id') or '')
+                source_policy = self.resolve_source_policy(resolved_wid)
+                self.enforce_read_navigation('read', source_policy, offset=offset)
+            return self.apply_read_bounds(raw, source_policy, max_chars_override=max_chars)
+
+        if tool == 'read_unit':
+            self.enforce_project_policy('read-unit')
+            unit_id = str(kwargs['unit_id'])
+            cursor = self._strict_int_kwarg(kwargs, 'cursor', 0, minimum=0)
+            anchor = kwargs.get('anchor')
+            max_chars = kwargs.get('max_chars')
+            if max_chars is not None and (not is_strict_int(max_chars) or max_chars < 1):
+                raise ValueError('max_chars must be an integer >= 1.')
+            work_id = lookup_unit_work_id(self.lib, unit_id)
+            source_policy = self.resolve_source_policy(work_id) if work_id is not None else None
+            if source_policy is not None:
+                self.enforce_read_navigation('read-unit', source_policy, cursor=cursor, anchor=anchor)
+            read_max = (
+                MIN_HIT_CHARS
+                if (source_policy is not None and source_policy.pointer_only)
+                else (max_chars if max_chars is not None else 200_000)
+            )
+            raw = self.lib.read_unit(unit_id, anchor=anchor, cursor=cursor, max_chars=read_max)
+            if source_policy is None:
+                resolved_wid = str((raw.get('unit') or {}).get('work_id') or (raw.get('work') or {}).get('id') or '')
+                source_policy = self.resolve_source_policy(resolved_wid)
+                self.enforce_read_navigation('read-unit', source_policy, cursor=cursor, anchor=anchor)
+            return self.apply_read_unit_bounds(raw, source_policy, max_chars_override=max_chars)
+
+        if tool == 'contents':
+            self.enforce_project_policy('contents')
+            work_id = str(kwargs['work_id'])
+            raw = self.lib.contents(
+                work_id,
+                offset=self._strict_int_kwarg(kwargs, 'offset', 0, minimum=0),
+                limit=self._strict_int_kwarg(kwargs, 'limit', 100, minimum=1),
+            )
+            resolved_wid = str((raw.get('work') or {}).get('id') or work_id)
+            source_policy = self.resolve_source_policy(resolved_wid)
+            return self.apply_contents_bounds(raw, source_policy)
+
+        if tool == 'cite':
+            self.enforce_project_policy('cite')
+            passage_id = str(kwargs['passage_id'])
+            locator = kwargs.get('locator')
+            segment_id = kwargs.get('segment_id')
+            work_id = lookup_passage_work_id(self.lib, passage_id)
+            try:
+                raw = self.lib.cite(
+                    passage_id,
+                    locator=locator,
+                    segment_id=segment_id,
+                    _include_warning_provenance=True,
+                )
+            except TypeError as exc:
+                if '_include_warning_provenance' not in str(exc):
+                    raise
+                raw = self.lib.cite(passage_id, locator=locator, segment_id=segment_id)
+            resolved_wid = work_id or str((raw.get('source_identity') or {}).get('work_id') or '')
+            source_policy = self.resolve_source_policy(resolved_wid)
+            return self.apply_cite_bounds(
+                raw,
+                source_policy,
+                segment_requested=bool(segment_id),
+                passage_id=passage_id,
+            )
+
+        if tool == 'cite_unit':
+            self.enforce_project_policy('cite-unit')
+            unit_id = str(kwargs['unit_id'])
+            locator = kwargs.get('locator')
+            work_id = lookup_unit_work_id(self.lib, unit_id)
+            raw = self.lib.cite_unit(unit_id, locator=locator)
+            resolved_wid = work_id or str((raw.get('source_identity') or {}).get('work_id') or '')
+            source_policy = self.resolve_source_policy(resolved_wid)
+            return self.apply_cite_bounds(raw, source_policy)
+
+        if tool == 'cite_selection':
+            self.enforce_project_policy('cite-selection')
+            selection_id = str(kwargs['selection_id'])
+            locator = kwargs.get('locator')
+            work_id = lookup_selection_work_id(self.lib, selection_id)
+            raw = self.lib.cite_selection(selection_id, locator=locator)
+            resolved_wid = work_id or str((raw.get('source_identity') or {}).get('work_id') or '')
+            source_policy = self.resolve_source_policy(resolved_wid)
+            return self.apply_cite_bounds(raw, source_policy)
+
+        if tool == 'selection':
+            self.enforce_project_policy('selection')
+            selection_id = str(kwargs['selection_id'])
+            work_id = lookup_selection_work_id(self.lib, selection_id)
+            raw = self.lib.selection(selection_id)
+            resolved_wid = work_id or str(raw.get('work_id') or '')
+            source_policy = self.resolve_source_policy(resolved_wid)
+            return self.apply_selection_bounds(raw, source_policy)
+
+        if tool == 'create_selection':
+            self.enforce_project_policy('create-selection')
+            unit_id = str(kwargs['unit_id'])
+            source_ranges = kwargs['source_ranges']
+            work_id = lookup_unit_work_id(self.lib, unit_id)
+            source_policy = self.resolve_source_policy(work_id) if work_id is not None else None
+            if source_policy is not None:
+                self.enforce_selection_creation_bounds(source_policy, source_ranges, unit_id=unit_id)
+            raw = self.lib.create_selection(
+                unit_id,
+                source_ranges,
+                project_id=self.project['id'] if self.project is not None else None,
+                actor=self.actor,
+                producer=self.producer,
+            )
+            if source_policy is None:
+                source_policy = self.resolve_source_policy(str(raw.get('work_id') or ''))
+                self.enforce_selection_creation_bounds(source_policy, source_ranges, unit_id=unit_id)
+            return self.apply_selection_bounds(raw, source_policy)
+
+        if tool == 'zotero_export':
+            from .zotero_export import export_csl_json
+
+            self.enforce_project_policy('zotero')
+            raw = export_csl_json(
+                self.lib,
+                str(kwargs['target_id']),
+                scope=kwargs.get('scope'),
+                locator=kwargs.get('locator'),
+                segment_id=kwargs.get('segment_id'),
+                _include_warning_provenance=True,
+            )
+            source_policy = self.resolve_source_policy(str(raw.get('work_id') or ''))
+            return self.apply_zotero_bounds(raw, source_policy)
+
+        if tool == 'scripture_passage':
+            self.enforce_project_policy('scripture passage', exact=True)
+            raw = self.lib.scripture_passage(
+                str(kwargs['reference']),
+                book=kwargs.get('book'),
+                work_id=kwargs.get('work_id'),
+                limit=self._strict_int_kwarg(kwargs, 'limit', 100, minimum=1),
+                source_kind=kwargs.get('source_kind'),
+                text_type=kwargs.get('text_type'),
+                resolution_kind=kwargs.get('resolution_kind'),
+            )
+            return self.apply_scripture_passage_bounds(raw)
+
+        if tool == 'usage_list':
+            self.enforce_project_policy('usage')
+            pid = kwargs.get('project_id')
+            if pid is None and self.project is not None:
+                pid = self.project['id']
+            raw = self.lib.usage(self._strict_int_kwarg(kwargs, 'limit', 50, minimum=1), project_id=pid)
+            return self.apply_usage_list_bounds(raw)
+
+        if tool == 'work_record':
+            self.enforce_project_policy('work-record')
+            pid = kwargs.get('project_id')
+            if pid is None:
+                if self.project is None:
+                    raise ValueError('Provide project_id or bind a project to dispatch work_record.')
+                pid = self.project['id']
+            raw = self.lib.project_work_record(str(pid))
+            return self.apply_work_record_bounds(raw)
+
+        if tool == 'book':
+            self.enforce_project_policy('book')
+            raw = self.lib.book(
+                str(kwargs['work_id']),
+                self._strict_int_kwarg(kwargs, 'section_offset', 0, minimum=0),
+                self._strict_int_kwarg(kwargs, 'section_limit', 200, minimum=1),
+            )
+            return self.apply_book_structure_bounds(raw)
+
+        if tool == 'books':
+            self.enforce_project_policy('books')
+            raw_books = self.lib.books(
+                str(kwargs.get('query', '')),
+                limit=self._strict_int_kwarg(kwargs, 'limit', 50, minimum=1),
+                offset=self._strict_int_kwarg(kwargs, 'offset', 0, minimum=0),
+            )
+            return [self.apply_book_structure_bounds(b) for b in raw_books]
+
+        if tool == 'status':
+            self.enforce_project_policy('status')
+            return self.apply_status_bounds(self.lib.status())
+
+        if tool == 'quotation_check':
+            from .quotation_check import check_quotations
+
+            self.enforce_project_policy('quotation-check')
+            pid = kwargs.get('project_id')
+            if pid is None and self.project is not None:
+                pid = self.project['id']
+            raw = check_quotations(
+                self.lib,
+                raw_bytes=kwargs.get('raw_bytes'),
+                text=kwargs.get('text'),
+                fmt=kwargs.get('fmt'),
+                filename=str(kwargs.get('filename', 'draft.md')),
+                project_id=pid,
+            )
+            return self.apply_quotation_check_bounds(raw)
+
+        raise ValueError(f'Unsupported checkpoint tool {tool!r}.')
