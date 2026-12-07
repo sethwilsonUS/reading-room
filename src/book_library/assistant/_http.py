@@ -1,10 +1,12 @@
 """Shared HTTP, error-classification, and formatting helpers for provider adapters."""
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 import logging
 import math
 import socket
+import threading
 from typing import Any
 
 import httpx
@@ -33,6 +35,18 @@ class BoundedHttpResponse:
     headers: httpx.Headers
     body: bytes
     truncated: bool = False
+
+
+class StreamCancelledSignal(Exception):
+    """Internal signal raised when an SSE stream is cancelled via cancel_event."""
+
+
+@dataclass(frozen=True)
+class SseEvent:
+    """One parsed Server-Sent Events frame."""
+
+    event: str
+    data: str
 
 
 def is_confirmed_pre_connect_error(exc: Exception) -> bool:
@@ -302,6 +316,129 @@ def map_connection_error_result(
         message=mapped.user_message,
         checked_at=checked_at,
     )
+
+
+def iter_sse_events(
+    client: httpx.Client,
+    method: str,
+    url: str,
+    *,
+    headers: dict[str, str],
+    params: dict[str, Any] | None = None,
+    json_body: dict[str, Any] | None = None,
+    cancel_event: threading.Event | None = None,
+    register_close_hook: Callable[[Callable[[], None]], None] | None = None,
+    provider_id: str,
+    provider_label: str,
+    model: str,
+    max_total_bytes: int = MAX_PROVIDER_RESPONSE_BYTES,
+    max_error_bytes: int = MAX_PROVIDER_ERROR_BYTES,
+) -> Iterator[SseEvent | BoundedHttpResponse]:
+    """Stream an SSE HTTP response with explicit byte caps and cancellation hooks.
+
+    For non-200 responses, yields one ``BoundedHttpResponse`` carrying the bounded
+    error payload and returns so the caller can invoke its standard HTTP error mapper.
+    For HTTP 200 responses, yields ``SseEvent`` frames as lines arrive, closing the
+    underlying HTTP stream immediately if ``cancel_event`` fires.
+    """
+    if cancel_event is not None and cancel_event.is_set():
+        raise StreamCancelledSignal()
+
+    def _close_client() -> None:
+        try:
+            client.close()
+        except Exception:
+            pass
+
+    if register_close_hook is not None:
+        register_close_hook(_close_client)
+    try:
+        with client.stream(
+            method,
+            url,
+            headers=headers,
+            params=params,
+            json=json_body,
+        ) as response:
+            def _close_stream() -> None:
+                try:
+                    response.close()
+                except Exception:
+                    pass
+
+            if register_close_hook is not None:
+                register_close_hook(_close_stream)
+
+            status_code = response.status_code
+            resp_headers = httpx.Headers(response.headers)
+            if status_code != 200:
+                chunks: list[bytes] = []
+                total = 0
+                truncated = False
+                for chunk in response.iter_bytes(chunk_size=65536):
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > max_error_bytes:
+                        truncated = True
+                        break
+                    chunks.append(chunk)
+                yield BoundedHttpResponse(
+                    status_code=status_code,
+                    headers=resp_headers,
+                    body=b'' if truncated else b''.join(chunks),
+                    truncated=truncated,
+                )
+                return
+
+            total_bytes = 0
+            event_name = ''
+            data_lines: list[str] = []
+            for raw_line in response.iter_lines():
+                if cancel_event is not None and cancel_event.is_set():
+                    raise StreamCancelledSignal()
+                line = raw_line.rstrip('\r')
+                total_bytes += len(line.encode('utf-8')) + 1
+                if total_bytes > max_total_bytes:
+                    raise ProviderResponseError(
+                        f'{provider_label} returned an unexpectedly large streaming response.',
+                        provider=provider_id,
+                        model=model,
+                        http_status=status_code,
+                        uncertain_cost=True,
+                    )
+                if line == '':
+                    if data_lines:
+                        yield SseEvent(
+                            event=event_name or 'message',
+                            data='\n'.join(data_lines),
+                        )
+                        event_name = ''
+                        data_lines = []
+                    continue
+                if line.startswith(':'):
+                    continue
+                field, sep, value = line.partition(':')
+                if sep and value.startswith(' '):
+                    value = value[1:]
+                if field == 'event':
+                    event_name = value
+                elif field == 'data':
+                    data_lines.append(value)
+
+            if cancel_event is not None and cancel_event.is_set():
+                raise StreamCancelledSignal()
+            if data_lines:
+                yield SseEvent(
+                    event=event_name or 'message',
+                    data='\n'.join(data_lines),
+                )
+    except StreamCancelledSignal:
+        raise
+    except Exception:
+        if cancel_event is not None and cancel_event.is_set():
+            raise StreamCancelledSignal() from None
+        raise
 
 
 def infer_curated_level(info: Any, model_id: str) -> str:

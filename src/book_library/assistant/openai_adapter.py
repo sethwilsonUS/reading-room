@@ -13,20 +13,27 @@ from __future__ import annotations
 
 import copy
 import json
+import threading
 from typing import Any, Callable
 
 import httpx
 
 from ..storage import now
 from ._http import (
+    BoundedHttpResponse,
+    SseEvent,
+    StreamCancelledSignal,
     close_client_safely,
     infer_curated_level,
     is_confirmed_pre_connect_error,
+    iter_sse_events,
     parse_retry_after_header,
+    try_parse_error_json,
 )
 from .catalog import get_provider_info
 from .keychain import redact_secret
 from .provider import (
+    ChatRequestCancelledError,
     CompletionRequest,
     CompletionResponse,
     ConnectionTestResult,
@@ -932,6 +939,300 @@ class OpenAIAdapter:
             tool_calls=tuple(tool_calls),
             continuation_items=tuple(continuation_items),
             structured_data=structured_data,
+            finish_reason=finish_reason,
+            usage=usage,
+        )
+
+    def _map_stream_http_error(
+        self,
+        response: BoundedHttpResponse,
+        *,
+        model: str,
+        level: str,
+        secret: str | None = None,
+    ) -> ProviderError:
+        status = response.status_code
+        body = try_parse_error_json(response)
+        err = body.get('error') if isinstance(body, dict) and isinstance(body.get('error'), dict) else (body or {})
+        code = str(err.get('code') or err.get('type') or '').casefold() if isinstance(err, dict) else ''
+        msg = str(err.get('message') or '').casefold() if isinstance(err, dict) else ''
+        if status == 401:
+            return ProviderAuthError(
+                'OpenAI rejected this API key. Check that the key is active and enabled for API use.',
+                provider=self.provider_id,
+                model=model,
+                http_status=401,
+            )
+        if status == 403:
+            return ProviderAuthError(
+                'OpenAI denied access for this API key. Check your OpenAI project permissions and API billing status.',
+                provider=self.provider_id,
+                model=model,
+                http_status=403,
+            )
+        if status == 429:
+            return ProviderRateLimitError(
+                'OpenAI rate-limited this request. Wait a moment and try again.',
+                provider=self.provider_id,
+                model=model,
+                http_status=429,
+                retry_after_seconds=parse_retry_after_header(response.headers),
+            )
+        if _is_model_unavailable_error(status, code, msg):
+            alt_level, alt_model_id, alt_label = suggest_alternative_model(self.provider_id, level, model)
+            offer = (
+                f' You can switch to the {alt_label} level ({alt_model_id}) in AI assistant settings.'
+                if alt_label and alt_model_id
+                else ''
+            )
+            return ProviderModelUnavailableError(
+                f'The selected OpenAI model ({model}) is unavailable or retired on this account. '
+                f'Reading Room did not substitute another model.{offer}',
+                provider=self.provider_id,
+                model=model,
+                http_status=status,
+                suggested_level=alt_level,
+                suggested_model_id=alt_model_id,
+                suggested_model_label=alt_label,
+            )
+        if _is_context_length_error(status, code, msg):
+            return ProviderContextTooLongError(
+                'This request exceeded the selected OpenAI model’s context limit. Shorten the message or start a new chat.',
+                provider=self.provider_id,
+                model=model,
+                http_status=status,
+            )
+        if status in (408, 504):
+            return ProviderTimeoutError(
+                'The request to OpenAI timed out before a complete reply arrived.',
+                provider=self.provider_id,
+                model=model,
+                http_status=status,
+                uncertain_cost=True,
+            )
+        summary = redact_secret(str(err.get('message') or '') if isinstance(err, dict) else '', secret)[:240]
+        return ProviderError(
+            f'OpenAI returned an error (HTTP {status}). {summary}'.strip(),
+            provider=self.provider_id,
+            model=model,
+            retryable=status >= 500,
+            http_status=status,
+            uncertain_cost=status >= 500,
+        )
+
+    def stream_complete(
+        self,
+        request: CompletionRequest,
+        *,
+        api_key: str,
+        on_delta: Callable[[str], None],
+        cancel_event: threading.Event | None = None,
+        register_close_hook: Callable[[Callable[[], None]], None] | None = None,
+    ) -> CompletionResponse:
+        """Stream one plain-conversation turn via OpenAI Responses SSE."""
+        if request.tools or request.structured_output is not None:
+            return self.complete(request, api_key=api_key)
+        payload = self._build_responses_payload(request)
+        payload['stream'] = True
+        info = get_provider_info(self.provider_id)
+        inferred_level = infer_curated_level(info, request.model)
+        http_client = httpx.Client(
+            base_url=self.base_url.rstrip('/'),
+            timeout=httpx.Timeout(float(request.timeout_seconds), connect=min(10.0, float(request.timeout_seconds))),
+            transport=self._transport,
+            follow_redirects=False,
+        )
+        headers = {
+            'Authorization': f'Bearer {api_key}',
+            'Content-Type': 'application/json',
+            'Accept': 'text/event-stream',
+        }
+        text_parts: list[str] = []
+        refusal_parts: list[str] = []
+        reported_model = request.model
+        final_response_obj: dict[str, Any] | None = None
+        try:
+            try:
+                for item in iter_sse_events(
+                    http_client,
+                    'POST',
+                    '/responses',
+                    headers=headers,
+                    json_body=payload,
+                    cancel_event=cancel_event,
+                    register_close_hook=register_close_hook,
+                    provider_id=self.provider_id,
+                    provider_label='OpenAI',
+                    model=request.model,
+                ):
+                    if isinstance(item, BoundedHttpResponse):
+                        raise self._map_stream_http_error(
+                            item,
+                            model=request.model,
+                            level=inferred_level,
+                            secret=api_key,
+                        )
+                    if not isinstance(item, SseEvent):
+                        continue
+                    raw_data = item.data.strip()
+                    if not raw_data or raw_data == '[DONE]':
+                        continue
+                    try:
+                        obj = loads_strict_json(raw_data)
+                    except ValueError as exc:
+                        raise ProviderResponseError(
+                            'OpenAI returned an unreadable streaming event.',
+                            provider=self.provider_id,
+                            model=request.model,
+                            usage=None,
+                            uncertain_cost=True,
+                        ) from exc
+                    if not isinstance(obj, dict):
+                        continue
+                    ev_type = str(obj.get('type') or item.event or '')
+                    if ev_type == 'response.output_text.delta':
+                        delta = obj.get('delta')
+                        if isinstance(delta, str) and delta:
+                            text_parts.append(delta)
+                            on_delta(delta)
+                    elif ev_type == 'response.refusal.delta':
+                        delta = obj.get('delta')
+                        if isinstance(delta, str) and delta:
+                            refusal_parts.append(delta)
+                    elif ev_type in ('response.created', 'response.in_progress'):
+                        resp_obj = obj.get('response')
+                        if isinstance(resp_obj, dict) and isinstance(resp_obj.get('model'), str) and resp_obj['model'].strip():
+                            reported_model = resp_obj['model'].strip()
+                    elif ev_type in ('response.completed', 'response.incomplete'):
+                        resp_obj = obj.get('response')
+                        if isinstance(resp_obj, dict):
+                            final_response_obj = resp_obj
+                            if isinstance(resp_obj.get('model'), str) and resp_obj['model'].strip():
+                                reported_model = resp_obj['model'].strip()
+                    elif ev_type in ('response.failed', 'error'):
+                        resp_obj = obj.get('response') if isinstance(obj.get('response'), dict) else {}
+                        err_obj = (
+                            resp_obj.get('error')
+                            if isinstance(resp_obj.get('error'), dict)
+                            else (obj.get('error') if isinstance(obj.get('error'), dict) else obj)
+                        )
+                        usage_err = (
+                            _extract_usage(resp_obj.get('usage'))
+                            if resp_obj and resp_obj.get('usage') is not None
+                            else None
+                        )
+                        err_code = str(err_obj.get('code') or '').casefold() if isinstance(err_obj, dict) else ''
+                        err_msg = str(err_obj.get('message') or '').casefold() if isinstance(err_obj, dict) else ''
+                        if _is_model_unavailable_error(404 if 'model' in err_code else None, err_code, err_msg):
+                            alt_level, alt_model_id, alt_label = suggest_alternative_model(
+                                self.provider_id, inferred_level, request.model
+                            )
+                            raise ProviderModelUnavailableError(
+                                f'The selected OpenAI model ({request.model}) is unavailable or retired on this account. '
+                                'Reading Room did not substitute another model.',
+                                provider=self.provider_id,
+                                model=request.model,
+                                suggested_level=alt_level,
+                                suggested_model_id=alt_model_id,
+                                suggested_model_label=alt_label,
+                            )
+                        if _is_context_length_error(400, err_code, err_msg):
+                            raise ProviderContextTooLongError(
+                                'This request exceeded the selected OpenAI model’s context limit. Shorten the message or start a new chat.',
+                                provider=self.provider_id,
+                                model=request.model,
+                                http_status=400,
+                            )
+                        if err_code == 'rate_limit_exceeded':
+                            raise ProviderRateLimitError(
+                                'OpenAI rate-limited this request. Wait a moment and try again.',
+                                provider=self.provider_id,
+                                model=request.model,
+                            )
+                        raise ProviderError(
+                            'OpenAI reported that this streaming request failed before completing.',
+                            provider=self.provider_id,
+                            model=request.model,
+                            usage=usage_err if usage_err is not None and usage_err.complete else None,
+                            uncertain_cost=not (usage_err is not None and usage_err.complete),
+                        )
+            except StreamCancelledSignal:
+                usage_cancel = (
+                    _extract_usage(final_response_obj.get('usage'))
+                    if isinstance(final_response_obj, dict) and final_response_obj.get('usage') is not None
+                    else None
+                )
+                raise ChatRequestCancelledError(
+                    'Stopped while streaming from OpenAI.',
+                    dispatched=True,
+                    partial_text=''.join(text_parts),
+                    usage=usage_cancel if usage_cancel is not None and usage_cancel.complete else None,
+                    reported_model=reported_model,
+                ) from None
+            except ProviderError:
+                raise
+            except Exception as exc:
+                raise self._map_exception(
+                    exc,
+                    model=request.model,
+                    level=inferred_level,
+                    secret=api_key,
+                    billable=True,
+                ) from None
+        finally:
+            close_client_safely(http_client, label='OpenAI stream HTTP')
+
+        if final_response_obj is None:
+            raise ProviderResponseError(
+                'OpenAI stream ended before returning completion details.',
+                provider=self.provider_id,
+                model=request.model,
+                usage=None,
+                uncertain_cost=True,
+            )
+
+        usage = _extract_usage(final_response_obj.get('usage'))
+        status = final_response_obj.get('status')
+        incomplete = (
+            final_response_obj.get('incomplete_details')
+            if isinstance(final_response_obj.get('incomplete_details'), dict)
+            else {}
+        )
+        incomplete_reason = incomplete.get('reason')
+        text = ''.join(text_parts)
+        if not text and isinstance(final_response_obj.get('output'), list):
+            fallback_parts: list[str] = []
+            for out_item in final_response_obj['output']:
+                if isinstance(out_item, dict) and out_item.get('type') == 'message':
+                    for part in out_item.get('content') or []:
+                        if isinstance(part, dict) and part.get('type') == 'output_text' and isinstance(part.get('text'), str):
+                            fallback_parts.append(part['text'])
+            text = '\n'.join(fallback_parts)
+        refusal_text = ''.join(refusal_parts).strip() or None
+        finish_reason: FinishReason
+        if status == 'incomplete':
+            if incomplete_reason == 'max_output_tokens':
+                finish_reason = 'length'
+            elif incomplete_reason == 'content_filter':
+                finish_reason = 'content_filter'
+            else:
+                finish_reason = 'unknown'
+        elif refusal_text is not None and not text.strip():
+            finish_reason = 'refusal'
+        elif status == 'completed':
+            finish_reason = 'stop'
+        else:
+            finish_reason = 'unknown'
+
+        return CompletionResponse(
+            provider=self.provider_id,
+            model=reported_model,
+            requested_model=request.model,
+            text=text,
+            refusal=refusal_text,
+            tool_calls=(),
+            continuation_items=(),
+            structured_data=None,
             finish_reason=finish_reason,
             usage=usage,
         )

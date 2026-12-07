@@ -3224,10 +3224,13 @@ def apply_outgoing_decisions(
     check_id: str,
     decision: str | None = None,
     match_decisions: Mapping[str, str] | None = None,
+    min_placeholder_number: int = 1,
 ) -> dict[str, Any]:
     """Apply explicit `withhold` and/or `remove` choices to matched Local only spans."""
     _check_text_utf8_no_nul(checked_text, 'Outgoing text')
     validate_identifier(check_id, 'outgoing check')
+    if not is_strict_int(min_placeholder_number) or min_placeholder_number < 1:
+        raise OutgoingCheckError('min_placeholder_number must be a positive integer.')
 
     if not matches:
         return {
@@ -3235,6 +3238,7 @@ def apply_outgoing_decisions(
             'action_required': False,
             'decision': 'clear',
             'prepared_text': checked_text,
+            'baseline_text': checked_text,
             'withheld_count': 0,
             'removed_count': 0,
             'withheld_matches': [],
@@ -3272,6 +3276,7 @@ def apply_outgoing_decisions(
             'action_required': True,
             'decision': 'pending',
             'prepared_text': None,
+            'baseline_text': None,
             'withheld_count': 0,
             'removed_count': 0,
             'withheld_matches': [],
@@ -3332,6 +3337,7 @@ def apply_outgoing_decisions(
             'action_required': False,
             'decision': 'remove',
             'prepared_text': baseline_text,
+            'baseline_text': baseline_text,
             'withheld_count': 0,
             'removed_count': len(removed_matches),
             'withheld_matches': [],
@@ -3339,7 +3345,7 @@ def apply_outgoing_decisions(
             'restore_map': None,
         }
 
-    placeholder_start = _next_safe_placeholder_start(baseline_text)
+    placeholder_start = max(_next_safe_placeholder_start(baseline_text), min_placeholder_number)
     used_numbers: set[int] = set()
     prepared_parts: list[str] = []
     b_cursor = 0
@@ -3349,7 +3355,11 @@ def apply_outgoing_decisions(
 
     for idx, (m, b_start, b_end, orig_slice) in enumerate(withheld_plan):
         raw_num = m.get('number')
-        preferred_num = raw_num if is_strict_int(raw_num) and raw_num >= 1 else (placeholder_start + idx)
+        preferred_num = (
+            raw_num
+            if is_strict_int(raw_num) and raw_num >= placeholder_start
+            else (placeholder_start + idx)
+        )
         placeholder = format_placeholder(preferred_num)
         if (
             preferred_num in used_numbers
@@ -3410,6 +3420,7 @@ def apply_outgoing_decisions(
         'action_required': False,
         'decision': overall_decision,
         'prepared_text': prepared_text,
+        'baseline_text': baseline_text,
         'withheld_count': len(final_withheld_matches),
         'removed_count': len(removed_matches),
         'withheld_matches': final_withheld_matches,
@@ -3433,6 +3444,7 @@ def prepare_outgoing_text(
     record_events: bool = False,
     request_id: str | None = None,
     producer: str = 'reading_room',
+    min_placeholder_number: int = 1,
 ) -> dict[str, Any]:
     """Check outgoing text and apply explicit `withhold` / `remove` choices (never send anyway)."""
     if decision is not None:
@@ -3470,6 +3482,7 @@ def prepare_outgoing_text(
         check_id=check_result['check_id'],
         decision=decision,
         match_decisions=match_decisions,
+        min_placeholder_number=min_placeholder_number,
     )
 
     events_with_raw: list[tuple[dict[str, Any], Sequence[Mapping[str, Any]]]] = []
@@ -3540,6 +3553,7 @@ def prepare_outgoing_text(
         'decision': applied['decision'],
         'allow_send_anyway': False,
         'prepared_text': applied['prepared_text'],
+        'baseline_text': applied['baseline_text'],
         'withheld_count': applied['withheld_count'],
         'removed_count': applied['removed_count'],
         'restore_map': applied['restore_map'],

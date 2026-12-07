@@ -8,6 +8,7 @@ from pathlib import Path
 import socket
 import sys
 from tempfile import TemporaryDirectory
+import threading
 from zipfile import ZipFile
 
 # Isolate the disposable browser fixture from any developer provider credentials
@@ -27,11 +28,18 @@ sys.path[:0] = [str(ROOT / "src"), str(ROOT / "tests")]
 
 from book_library.service import Library
 from book_library.web import create_app
-from book_library import review_ai, studio as studio_module
+from book_library import ai_permissions, review_ai, studio as studio_module
 from book_library.assistant import (
+    ChatRequestCancelledError,
+    CompletionResponse,
     FakeAssistantProvider,
     MemoryKeychainBackend,
+    PRIVATE_CHAT_DB_FILENAME,
+    PRIVATE_CHAT_LOCK_FILENAME,
+    accept_assistant_budget,
     get_provider_info,
+    save_provider_key,
+    set_assistant_enabled,
     supported_providers,
 )
 from test_service import docx
@@ -124,6 +132,10 @@ with ZipFile(scripture_epub, "w") as zf:
 local_homilies = docx(root / "Local Homilies" / "Homilies.docx", [
     ("Heading1", "Sermon on Patience"), "Compare Rom 8:25 on patient hope.",
 ])
+restricted_canal = docx(root / "Quiet Canal Notes" / "Canal.docx", [
+    ("Heading1", "Chapter One"),
+    "Velvet lanterns drift slowly across the quiet northern canal before dawn breaks.",
+])
 (root / ".catalog").mkdir()
 (root / ".catalog" / "library.json").write_text(json.dumps({"books": [
     {"title": "The River and the Thread", "author": "Jane Doe", "folder": str(source.parent), "files": [{"path": str(source), "name": source.name, "format": "docx"}]},
@@ -131,9 +143,18 @@ local_homilies = docx(root / "Local Homilies" / "Homilies.docx", [
     {"title": "Cedar Bridge", "author": "Morgan Reed", "bookshare_id": "5559876", "folder": str(bks_docx.parent), "files": [{"path": str(bks_docx), "name": bks_docx.name, "format": "docx"}]},
     {"title": "Romans Reflections", "author": "Hannah Mercer", "bookshare_id": "5554321", "folder": str(scripture_epub.parent), "files": [{"path": str(scripture_epub), "name": scripture_epub.name, "format": "epub"}]},
     {"title": "Local Homilies", "author": "Samuel Hart", "folder": str(local_homilies.parent), "files": [{"path": str(local_homilies), "name": local_homilies.name, "format": "docx"}]},
+    {"title": "Quiet Canal Notes", "author": "Mira Vance", "folder": str(restricted_canal.parent), "files": [{"path": str(restricted_canal), "name": restricted_canal.name, "format": "docx"}]},
 ]}))
 library = Library(root)
 library.sync(semantic=False)
+_canal_work = next(b for b in library.books() if b["title"] == "Quiet Canal Notes")
+ai_permissions.set_work_permission(
+    library,
+    _canal_work["id"],
+    permission="local_only",
+    origin="institutional_license",
+    reason="Synthetic restricted book for browser outgoing-text check tests.",
+)
 _romans_work = next(b for b in library.books() if b["title"] == "Romans Reflections")
 with library._db() as _db:
     for _pid, _ptext in _db.shard_for_work(_romans_work["id"]).execute(
@@ -200,10 +221,76 @@ _CAREFUL_ONLY_TEST_MODELS: dict[str, set[str]] = {
     "claude": {"claude-opus-5-5"},
     "gemini": {"gemini-4-carbon"},
 }
-assistant_fake_providers: dict[str, FakeAssistantProvider] = {
-    pid: FakeAssistantProvider(provider_id=pid, available_models=set(models))
+
+
+class _BrowserFakeAssistantProvider(FakeAssistantProvider):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.stream_chunks: list[str] = []
+        self.hold_after_first_chunk: bool = False
+        self.stream_held_event = threading.Event()
+        self.stream_release_event = threading.Event()
+        self.last_request_messages: list[str] = []
+
+    def complete(self, request, *, api_key: str):
+        self.last_request_messages = [m.content for m in request.messages]
+        return super().complete(request, api_key=api_key)
+
+    def stream_complete(self, request, *, api_key: str, on_delta, cancel_event):
+        self.last_request_messages = [m.content for m in request.messages]
+        # Reuse normal error checks when any failure mode is active.
+        if (
+            self.timeout_on_connect
+            or self.network_unavailable
+            or self.reject_all_keys
+            or self.rate_limited
+            or request.model not in self._default_available_models()
+        ):
+            return super().complete(request, api_key=api_key)
+        chunks = list(self.stream_chunks) if self.stream_chunks else [self.default_reply_text]
+        collected: list[str] = []
+        for idx, chunk in enumerate(chunks):
+            if cancel_event.is_set():
+                raise ChatRequestCancelledError(
+                    "Stopped mid-stream.",
+                    dispatched=True,
+                    partial_text="".join(collected),
+                    usage=None,
+                    reported_model=request.model,
+                )
+            collected.append(chunk)
+            on_delta(chunk)
+            if self.hold_after_first_chunk and idx == 0:
+                self.stream_held_event.set()
+                while not cancel_event.is_set() and not self.stream_release_event.is_set():
+                    cancel_event.wait(timeout=0.02)
+                if cancel_event.is_set():
+                    raise ChatRequestCancelledError(
+                        "Stopped mid-stream.",
+                        dispatched=True,
+                        partial_text="".join(collected),
+                        usage=None,
+                        reported_model=request.model,
+                    )
+        return CompletionResponse(
+            provider=self.provider_id,
+            model=request.model,
+            requested_model=request.model,
+            text="".join(collected),
+            finish_reason="stop",
+            usage=self.default_usage,
+        )
+
+
+assistant_fake_providers: dict[str, _BrowserFakeAssistantProvider] = {
+    pid: _BrowserFakeAssistantProvider(
+        provider_id=pid,
+        available_models=set(models),
+        default_reply_text="Synthetic reply paragraph one.\n\nSynthetic reply paragraph two.",
+    )
     for pid, models in _DEFAULT_TEST_MODELS.items()
 }
+assistant_fake_provider = assistant_fake_providers["openai"]
 library._assistant_keychain = assistant_keychain
 library._assistant_adapters = assistant_fake_providers
 
@@ -259,9 +346,39 @@ async def configure_testing_assistant(request_body: dict):
             fake.available_models = set(_CAREFUL_ONLY_TEST_MODELS[pid])
         else:
             fake.available_models = set(_DEFAULT_TEST_MODELS[pid])
+        if "reply_text" in request_body and isinstance(request_body["reply_text"], str):
+            fake.default_reply_text = request_body["reply_text"]
+        if "stream_chunks" in request_body and isinstance(request_body["stream_chunks"], list):
+            fake.stream_chunks = [str(c) for c in request_body["stream_chunks"]]
+        if "hold_after_first_chunk" in request_body:
+            fake.hold_after_first_chunk = bool(request_body["hold_after_first_chunk"])
+            fake.stream_held_event.clear()
+            fake.stream_release_event.clear()
+        if request_body.get("release_stream"):
+            fake.stream_release_event.set()
     if request_body.get("reset_keychain") or request_body.get("reset"):
         for pid in assistant_fake_providers:
             assistant_keychain.delete_key(pid)
+    if request_body.get("reset") or request_body.get("reset_chats"):
+        for fname in (
+            PRIVATE_CHAT_DB_FILENAME,
+            PRIVATE_CHAT_LOCK_FILENAME,
+            f"{PRIVATE_CHAT_DB_FILENAME}-journal",
+            f"{PRIVATE_CHAT_DB_FILENAME}-wal",
+            f"{PRIVATE_CHAT_DB_FILENAME}-shm",
+        ):
+            target = library.state / fname
+            if target.exists():
+                target.unlink()
+        for fake in assistant_fake_providers.values():
+            fake.stream_chunks = []
+            fake.hold_after_first_chunk = False
+            fake.stream_held_event.clear()
+            fake.stream_release_event.clear()
+            fake.default_reply_text = (
+                "Synthetic reply paragraph one.\n\nSynthetic reply paragraph two."
+            )
+            fake.last_request_messages = []
     if request_body.get("reset"):
         from book_library.assistant.budget import ASSISTANT_COSTS_FILENAME, default_assistant_budget_config
         from book_library.assistant.settings import default_assistant_config
@@ -276,6 +393,15 @@ async def configure_testing_assistant(request_body: dict):
             ledger = library.state / ASSISTANT_COSTS_FILENAME
             if ledger.exists():
                 ledger.unlink()
+    if request_body.get("enable_ready"):
+        save_provider_key(library, "openai", "synthetic-browser-chat-key-4321")
+        set_assistant_enabled(library, True, consent_evidence="Browser chat fixture consent")
+        accept_assistant_budget(
+            library,
+            monthly_usd=str(request_body.get("monthly_usd", "10")),
+            timezone="UTC",
+            approval_evidence="Browser chat fixture budget",
+        )
     spend_usd = request_body.get("record_spend_usd")
     if spend_usd is not None:
         from decimal import Decimal
@@ -334,7 +460,19 @@ async def configure_testing_assistant(request_body: dict):
                     "created_at": ts,
                 },
             )
-    return {"mode": mode}
+    return {
+        "mode": mode,
+        "stream_held": assistant_fake_provider.stream_held_event.is_set(),
+        "last_request_messages": list(assistant_fake_provider.last_request_messages),
+    }
+
+
+@app.get("/__testing/assistant/state")
+async def testing_assistant_state():
+    return {
+        "stream_held": assistant_fake_provider.stream_held_event.is_set(),
+        "last_request_messages": list(assistant_fake_provider.last_request_messages),
+    }
 
 
 @app.post("/__testing/studio-downloads-mode")

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
-import { useLocation } from 'react-router-dom';
+import { Link, useLocation } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import {
   ApiError,
@@ -719,8 +719,20 @@ export function AiSettingsPage() {
           citation work stay available without any API key or spending limit.
         </p>
         <p className="hint">
-          In-app chat arrives in a later update. Completing setup here verifies your key, records
-          your separate monthly budget, and sets your tool-step limit without spending money.
+          {pageData.chat_available ? (
+            <>
+              Private chat is available for plain conversation once setup is complete.{' '}
+              <Link to="/chat">Open Private chat</Link>. Completing setup here verifies your key,
+              records your separate monthly budget, and sets your tool-step limit without spending
+              money.
+            </>
+          ) : (
+            <>
+              In-app chat arrives in a later update. Completing setup here verifies your key,
+              records your separate monthly budget, and sets your tool-step limit without spending
+              money.
+            </>
+          )}
         </p>
       </section>
 

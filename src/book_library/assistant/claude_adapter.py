@@ -16,7 +16,8 @@ from __future__ import annotations
 import copy
 from datetime import date
 import json
-from typing import Any
+import threading
+from typing import Any, Callable
 from urllib.parse import quote
 
 import httpx
@@ -24,9 +25,12 @@ import httpx
 from ..storage import now
 from ._http import (
     BoundedHttpResponse,
+    SseEvent,
+    StreamCancelledSignal,
     close_client_safely,
     infer_curated_level,
     is_confirmed_pre_connect_error,
+    iter_sse_events,
     map_connection_error_result,
     parse_json_response_object,
     parse_retry_after_header,
@@ -36,6 +40,7 @@ from ._http import (
 from .catalog import get_provider_info
 from .keychain import redact_secret
 from .provider import (
+    ChatRequestCancelledError,
     CompletionRequest,
     CompletionResponse,
     ConnectionTestResult,
@@ -971,6 +976,168 @@ class ClaudeAdapter:
             tool_calls=tuple(tool_calls),
             continuation_items=tuple(continuation_items),
             structured_data=structured_data,
+            finish_reason=finish_reason,
+            usage=usage,
+        )
+
+    def stream_complete(
+        self,
+        request: CompletionRequest,
+        *,
+        api_key: str,
+        on_delta: Callable[[str], None],
+        cancel_event: threading.Event | None = None,
+        register_close_hook: Callable[[Callable[[], None]], None] | None = None,
+    ) -> CompletionResponse:
+        """Stream one plain-conversation turn via Anthropic Messages SSE."""
+        if request.tools or request.structured_output is not None:
+            return self.complete(request, api_key=api_key)
+        payload = self._build_messages_payload(request)
+        payload['stream'] = True
+        info = get_provider_info(self.provider_id)
+        inferred_level = infer_curated_level(info, request.model)
+        client = self._open_client(request.timeout_seconds)
+        headers = {**self._headers(api_key), 'Accept': 'text/event-stream'}
+        text_parts: list[str] = []
+        reported_model = request.model
+        raw_usage: dict[str, Any] = {}
+        stop_reason: str | None = None
+        saw_message_stop = False
+        try:
+            try:
+                for item in iter_sse_events(
+                    client,
+                    'POST',
+                    '/messages',
+                    headers=headers,
+                    json_body=payload,
+                    cancel_event=cancel_event,
+                    register_close_hook=register_close_hook,
+                    provider_id=self.provider_id,
+                    provider_label='Claude',
+                    model=request.model,
+                ):
+                    if isinstance(item, BoundedHttpResponse):
+                        raise self._map_http_error(
+                            item,
+                            model=request.model,
+                            level=inferred_level,
+                            secret=api_key,
+                            billable=True,
+                        )
+                    if not isinstance(item, SseEvent):
+                        continue
+                    raw_data = item.data.strip()
+                    if not raw_data:
+                        continue
+                    try:
+                        obj = loads_strict_json(raw_data)
+                    except ValueError as exc:
+                        raise ProviderResponseError(
+                            'Claude returned an unreadable streaming event.',
+                            provider=self.provider_id,
+                            model=request.model,
+                            usage=None,
+                            uncertain_cost=True,
+                        ) from exc
+                    if not isinstance(obj, dict):
+                        continue
+                    ev_type = str(obj.get('type') or item.event or '')
+                    if ev_type == 'message_start':
+                        msg = obj.get('message')
+                        if isinstance(msg, dict):
+                            if isinstance(msg.get('model'), str) and msg['model'].strip():
+                                reported_model = msg['model'].strip()
+                            if isinstance(msg.get('usage'), dict):
+                                raw_usage.update(msg['usage'])
+                    elif ev_type == 'content_block_delta':
+                        delta = obj.get('delta')
+                        if isinstance(delta, dict) and delta.get('type') == 'text_delta':
+                            chunk = delta.get('text')
+                            if isinstance(chunk, str) and chunk:
+                                text_parts.append(chunk)
+                                on_delta(chunk)
+                    elif ev_type == 'message_delta':
+                        delta = obj.get('delta')
+                        if isinstance(delta, dict) and isinstance(delta.get('stop_reason'), str):
+                            stop_reason = delta['stop_reason']
+                        if isinstance(obj.get('usage'), dict):
+                            for uk, uv in obj['usage'].items():
+                                if uv is not None:
+                                    raw_usage[uk] = uv
+                    elif ev_type == 'message_stop':
+                        saw_message_stop = True
+                    elif ev_type == 'error':
+                        err_bytes = json.dumps(obj, ensure_ascii=False).encode('utf-8')
+                        synthetic = BoundedHttpResponse(
+                            status_code=500,
+                            headers=httpx.Headers({}),
+                            body=err_bytes,
+                            truncated=False,
+                        )
+                        raise self._map_http_error(
+                            synthetic,
+                            model=request.model,
+                            level=inferred_level,
+                            secret=api_key,
+                            billable=True,
+                        )
+            except StreamCancelledSignal:
+                usage_cancel = (
+                    _extract_usage(raw_usage) if saw_message_stop and raw_usage else None
+                )
+                raise ChatRequestCancelledError(
+                    'Stopped while streaming from Claude.',
+                    dispatched=True,
+                    partial_text=''.join(text_parts),
+                    usage=usage_cancel if usage_cancel is not None and usage_cancel.complete else None,
+                    reported_model=reported_model,
+                ) from None
+            except ProviderError:
+                raise
+            except Exception as exc:
+                raise self._map_transport_exception(
+                    exc,
+                    model=request.model,
+                    secret=api_key,
+                    billable=True,
+                ) from None
+        finally:
+            close_client_safely(client, label='Claude stream')
+
+        if not saw_message_stop:
+            raise ProviderResponseError(
+                'Claude stream ended before completing.',
+                provider=self.provider_id,
+                model=request.model,
+                usage=None,
+                uncertain_cost=True,
+            )
+
+        usage = _extract_usage(raw_usage)
+        text = ''.join(text_parts)
+        is_truncated = stop_reason in ('max_tokens', 'model_context_window_exceeded')
+        is_refusal = stop_reason == 'refusal'
+        refusal_text: str | None = (text.strip() or 'Claude refused this request.') if is_refusal else None
+        finish_reason: FinishReason
+        if is_truncated:
+            finish_reason = 'length'
+        elif is_refusal:
+            finish_reason = 'refusal'
+        elif stop_reason in ('end_turn', 'stop_sequence'):
+            finish_reason = 'stop'
+        else:
+            finish_reason = 'unknown'
+
+        return CompletionResponse(
+            provider=self.provider_id,
+            model=reported_model,
+            requested_model=request.model,
+            text=text,
+            refusal=refusal_text,
+            tool_calls=(),
+            continuation_items=(),
+            structured_data=None,
             finish_reason=finish_reason,
             usage=usage,
         )

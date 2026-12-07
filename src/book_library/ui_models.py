@@ -839,7 +839,7 @@ class AiSettingsData(Record):
     catalog: AiModelCatalog
     budget: AssistantBudgetMeter
     test_result: AiConnectionTestResult | None = None
-    chat_available: bool = False
+    chat_available: bool = True
     message: str = ""
     error: str = ""
 
@@ -847,6 +847,97 @@ class AiSettingsData(Record):
 class AiSettingsPage(Page):
     page: Literal["ai_settings"]
     data: AiSettingsData
+
+
+ChatLevelOptionKind = Literal["everyday", "careful", "custom"]
+
+
+class ChatLevelOption(Record):
+    level: ChatLevelOptionKind
+    label: str
+    description: str
+    model_id: str
+    display_name: str
+    input_usd_per_million: str | None = None
+    output_usd_per_million: str | None = None
+    cost_note: str | None = None
+
+
+class ChatAssistantInfo(Record):
+    enabled: bool = False
+    provider: str = "openai"
+    provider_display_name: str = "OpenAI"
+    default_level: ChatLevelOptionKind = "everyday"
+    credential_present: bool = False
+    credential_source_label: str = "Not configured"
+    keychain_error: str | None = None
+    can_chat: bool = False
+    blocker_reason: str = ""
+    careful_cost_note: str | None = None
+    level_options: list[ChatLevelOption] = Field(default_factory=list)
+    instruction_version: str = ""
+    instruction_doc_path: str = ""
+    catalog_version: str = ""
+
+
+class PrivateChatSummary(Record):
+    id: str
+    home_kind: Literal["private"] = "private"
+    title: str
+    title_custom: bool = False
+    level: ChatLevelOptionKind = "everyday"
+    level_label: str = "Everyday"
+    turn_count: int = 0
+    belongs_to_work_record: Literal[False] = False
+    deletable: Literal[True] = True
+    created_at: str
+    updated_at: str
+
+
+class PrivateChatTurn(Record):
+    id: str
+    chat_id: str
+    turn_index: int
+    role: Literal["user", "assistant"]
+    content: str
+    provider: str
+    model: str
+    requested_model: str
+    level: ChatLevelOptionKind
+    level_label: str
+    instruction_version: str
+    status: Literal["completed", "stopped", "error"] = "completed"
+    finish_reason: str | None = None
+    request_id: str | None = None
+    usage: dict[str, JsonValue] | None = None
+    cost_usd: str | None = None
+    cost_basis: str | None = None
+    outgoing_check: dict[str, JsonValue] | None = None
+    has_restored_withheld: bool = False
+    created_at: str
+
+
+class PrivateChatDetail(PrivateChatSummary):
+    turns: list[PrivateChatTurn] = Field(default_factory=list)
+
+
+class ChatWorkspaceResponse(Record):
+    chats: list[PrivateChatSummary] = Field(default_factory=list)
+    active_chat: PrivateChatDetail | None = None
+    chats_unavailable: bool = False
+    chats_error: str = ""
+    assistant: ChatAssistantInfo
+    budget: AssistantBudgetMeter
+
+
+class ChatPageData(ChatWorkspaceResponse):
+    message: str = ""
+    error: str = ""
+
+
+class ChatPage(Page):
+    page: Literal["chat"]
+    data: ChatPageData
 
 
 class StatusPage(Page):
@@ -876,7 +967,7 @@ UiPage = Annotated[Union[
     IntakeListPage, IntakeDetailPage, TaxonomyPage, TaxonomyBooksPage,
     TaxonomyTermPage, FocusesPage, FocusPage, FocusBooksPage, MetadataPage,
     HistoryPage, ProjectsPage, CoursePage, ProjectPage,
-    QuotationCheckPage, StudioPage, ScripturePage, AiSettingsPage,
+    QuotationCheckPage, StudioPage, ScripturePage, AiSettingsPage, ChatPage,
     StatusPage, EvaluationPage, IllustrationPage, ErrorPage,
 ], Field(discriminator="page")]
 PAGE_ADAPTER = TypeAdapter(UiPage)
@@ -1221,6 +1312,79 @@ class OutgoingEventRecordResponse(BaseModel):
     event_type: OutgoingEventType
     message: str
     entry: dict[str, JsonValue] | None = None
+
+
+class ChatCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    title: str | None = None
+    level: ChatLevelOptionKind | None = None
+
+
+class ChatRenameRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    title: str
+
+
+class ChatLevelRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    level: ChatLevelOptionKind
+
+
+class ChatDeleteRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    confirmed: bool
+
+
+class ChatDeleteResponse(Record):
+    ok: bool = True
+    deleted_id: str
+    deleted_title: str
+    message: str
+
+
+class ChatCancelRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    request_id: str
+
+
+class ChatCancelResponse(Record):
+    ok: bool = True
+    found: bool
+    cancelled: bool
+    request_id: str
+    chat_id: str
+
+
+class ChatSendRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    message: str
+    level: ChatLevelOptionKind | None = None
+    outgoing_decision: OutgoingDecision | None = None
+    match_decisions: dict[str, OutgoingDecision] | None = None
+    request_id: str | None = None
+
+
+class ChatOutgoingPrompt(Record):
+    check_id: str
+    match_count: int
+    matches: list[OutgoingMatch] = Field(default_factory=list)
+    allowed_decisions: list[OutgoingDecision] = Field(default_factory=list)
+    allow_send_anyway: Literal[False] = False
+    scope_note: str
+    coverage: OutgoingCoverage
+
+
+class ChatSendResponse(Record):
+    status: Literal["completed", "stopped", "outgoing_check_required"]
+    allow_send_anyway: Literal[False] = False
+    outgoing_check: ChatOutgoingPrompt | None = None
+    request_id: str = ""
+    chat: PrivateChatDetail | None = None
+    user_turn: PrivateChatTurn | None = None
+    assistant_turn: PrivateChatTurn | None = None
+    budget: AssistantBudgetMeter | None = None
+    settlement: dict[str, JsonValue] | None = None
+    message: str = ""
 
 
 UiResponse = Union[UiPage, UiRedirect]

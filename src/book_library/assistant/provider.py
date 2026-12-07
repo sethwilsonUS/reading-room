@@ -264,6 +264,25 @@ class ProviderResponseError(ProviderError):
         )
 
 
+class ChatRequestCancelledError(Exception):
+    """Raised when an active assistant chat request is stopped by the user."""
+
+    def __init__(
+        self,
+        message: str = 'Stopped by user.',
+        *,
+        dispatched: bool = False,
+        partial_text: str = '',
+        usage: TokenUsage | None = None,
+        reported_model: str = '',
+    ) -> None:
+        super().__init__(message)
+        self.dispatched = bool(dispatched)
+        self.partial_text = partial_text
+        self.usage = usage
+        self.reported_model = reported_model
+
+
 @dataclass(frozen=True)
 class ToolDefinition:
     name: str

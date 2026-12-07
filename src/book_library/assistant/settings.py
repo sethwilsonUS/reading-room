@@ -317,7 +317,7 @@ def assistant_settings_view(
         'catalog': catalog.to_public_dict(),
         'budget': budget_meter,
         'test_result': test_result.to_public_dict() if test_result is not None else None,
-        'chat_available': False,
+        'chat_available': True,
     }
 
 

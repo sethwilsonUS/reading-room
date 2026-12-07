@@ -17,7 +17,8 @@ from __future__ import annotations
 
 import copy
 import json
-from typing import Any
+import threading
+from typing import Any, Callable
 from urllib.parse import quote
 
 import httpx
@@ -25,9 +26,12 @@ import httpx
 from ..storage import now
 from ._http import (
     BoundedHttpResponse,
+    SseEvent,
+    StreamCancelledSignal,
     close_client_safely,
     infer_curated_level,
     is_confirmed_pre_connect_error,
+    iter_sse_events,
     map_connection_error_result,
     parse_json_response_object,
     parse_retry_after_header,
@@ -37,6 +41,7 @@ from ._http import (
 from .catalog import get_provider_info
 from .keychain import redact_secret
 from .provider import (
+    ChatRequestCancelledError,
     CompletionRequest,
     CompletionResponse,
     ConnectionTestResult,
@@ -1099,6 +1104,203 @@ class GeminiAdapter:
             tool_calls=tuple(tool_calls),
             continuation_items=tuple(continuation_items),
             structured_data=structured_data,
+            finish_reason=finish_reason,
+            usage=usage,
+        )
+
+    def stream_complete(
+        self,
+        request: CompletionRequest,
+        *,
+        api_key: str,
+        on_delta: Callable[[str], None],
+        cancel_event: threading.Event | None = None,
+        register_close_hook: Callable[[Callable[[], None]], None] | None = None,
+    ) -> CompletionResponse:
+        """Stream one plain-conversation turn via Gemini streamGenerateContent SSE."""
+        if request.tools or request.structured_output is not None:
+            return self.complete(request, api_key=api_key)
+        model_slug = _normalize_model_slug(request.model)
+        payload = self._build_generate_content_payload(request)
+        info = get_provider_info(self.provider_id)
+        inferred_level = infer_curated_level(info, model_slug)
+        encoded_slug = quote(model_slug, safe='')
+        client = self._open_client(request.timeout_seconds)
+        headers = {**self._headers(api_key), 'Accept': 'text/event-stream'}
+        text_parts: list[str] = []
+        reported_model = request.model
+        last_usage_meta: dict[str, Any] | None = None
+        last_finish_upper = ''
+        block_reason: str | None = None
+        saw_any_chunk = False
+        saw_candidate = False
+        try:
+            try:
+                for item in iter_sse_events(
+                    client,
+                    'POST',
+                    f'/models/{encoded_slug}:streamGenerateContent',
+                    headers=headers,
+                    params={'alt': 'sse'},
+                    json_body=payload,
+                    cancel_event=cancel_event,
+                    register_close_hook=register_close_hook,
+                    provider_id=self.provider_id,
+                    provider_label='Gemini',
+                    model=request.model,
+                ):
+                    if isinstance(item, BoundedHttpResponse):
+                        raise self._map_http_error(
+                            item,
+                            model=request.model,
+                            level=inferred_level,
+                            secret=api_key,
+                            billable=True,
+                        )
+                    if not isinstance(item, SseEvent):
+                        continue
+                    raw_data = item.data.strip()
+                    if not raw_data or raw_data == '[DONE]':
+                        continue
+                    try:
+                        obj = loads_strict_json(raw_data)
+                    except ValueError as exc:
+                        raise ProviderResponseError(
+                            'Gemini returned an unreadable streaming event.',
+                            provider=self.provider_id,
+                            model=request.model,
+                            usage=None,
+                            uncertain_cost=True,
+                        ) from exc
+                    if not isinstance(obj, dict):
+                        continue
+                    if isinstance(obj.get('error'), dict):
+                        err_bytes = json.dumps(obj, ensure_ascii=False).encode('utf-8')
+                        synthetic = BoundedHttpResponse(
+                            status_code=500,
+                            headers=httpx.Headers({}),
+                            body=err_bytes,
+                            truncated=False,
+                        )
+                        raise self._map_http_error(
+                            synthetic,
+                            model=request.model,
+                            level=inferred_level,
+                            secret=api_key,
+                            billable=True,
+                        )
+                    saw_any_chunk = True
+                    if isinstance(obj.get('modelVersion'), str) and obj['modelVersion'].strip():
+                        reported_model = obj['modelVersion'].strip()
+                    if isinstance(obj.get('usageMetadata'), dict):
+                        last_usage_meta = obj['usageMetadata']
+                    pf = obj.get('promptFeedback')
+                    if isinstance(pf, dict) and isinstance(pf.get('blockReason'), str) and pf['blockReason'].strip():
+                        block_reason = pf['blockReason'].strip()
+                    candidates = obj.get('candidates')
+                    if isinstance(candidates, list) and candidates and isinstance(candidates[0], dict):
+                        saw_candidate = True
+                        cand = candidates[0]
+                        raw_fin = cand.get('finishReason')
+                        if isinstance(raw_fin, str) and raw_fin.strip():
+                            last_finish_upper = raw_fin.strip().upper()
+                        content_obj = cand.get('content')
+                        raw_parts = content_obj.get('parts') if isinstance(content_obj, dict) else []
+                        if isinstance(raw_parts, list):
+                            for part in raw_parts:
+                                if not isinstance(part, dict) or part.get('thought') is True:
+                                    continue
+                                chunk = part.get('text')
+                                if isinstance(chunk, str) and chunk:
+                                    text_parts.append(chunk)
+                                    on_delta(chunk)
+            except StreamCancelledSignal:
+                raise ChatRequestCancelledError(
+                    'Stopped while streaming from Gemini.',
+                    dispatched=True,
+                    partial_text=''.join(text_parts),
+                    usage=None,
+                    reported_model=reported_model,
+                ) from None
+            except ProviderError:
+                raise
+            except Exception as exc:
+                raise self._map_transport_exception(
+                    exc,
+                    model=request.model,
+                    secret=api_key,
+                    billable=True,
+                ) from None
+        finally:
+            close_client_safely(client, label='Gemini stream')
+
+        if not saw_any_chunk:
+            raise ProviderResponseError(
+                'Gemini stream ended before returning any response chunks.',
+                provider=self.provider_id,
+                model=request.model,
+                usage=None,
+                uncertain_cost=True,
+            )
+
+        if not saw_candidate:
+            if block_reason:
+                usage_blocked = _extract_usage(last_usage_meta, allow_zero_candidates=True)
+                return CompletionResponse(
+                    provider=self.provider_id,
+                    model=reported_model,
+                    requested_model=request.model,
+                    text='',
+                    refusal=f'Gemini blocked this request ({block_reason}).',
+                    tool_calls=(),
+                    continuation_items=(),
+                    structured_data=None,
+                    finish_reason='content_filter',
+                    usage=usage_blocked,
+                )
+            raise ProviderResponseError(
+                'Gemini returned no response candidates.',
+                provider=self.provider_id,
+                model=request.model,
+                usage=_extract_usage(last_usage_meta),
+            )
+
+        if not last_finish_upper:
+            raise ProviderResponseError(
+                'Gemini stream ended before returning a finish reason.',
+                provider=self.provider_id,
+                model=request.model,
+                usage=None,
+                uncertain_cost=True,
+            )
+
+        is_truncated = last_finish_upper == 'MAX_TOKENS'
+        is_filtered = last_finish_upper in _FILTERED_FINISH_REASONS
+        usage = _extract_usage(last_usage_meta)
+        if is_filtered and not usage.complete:
+            usage = _extract_usage(last_usage_meta, allow_zero_candidates=True)
+        text = ''.join(text_parts)
+        refusal_text: str | None = None
+        finish_reason: FinishReason
+        if is_truncated:
+            finish_reason = 'length'
+        elif is_filtered:
+            finish_reason = 'content_filter'
+            refusal_text = text.strip() or f'Gemini filtered this response ({last_finish_upper}).'
+        elif last_finish_upper == 'STOP':
+            finish_reason = 'stop'
+        else:
+            finish_reason = 'unknown'
+
+        return CompletionResponse(
+            provider=self.provider_id,
+            model=reported_model,
+            requested_model=request.model,
+            text=text,
+            refusal=refusal_text,
+            tool_calls=(),
+            continuation_items=(),
+            structured_data=None,
             finish_reason=finish_reason,
             usage=usage,
         )

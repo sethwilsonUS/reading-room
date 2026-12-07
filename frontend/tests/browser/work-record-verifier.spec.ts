@@ -12,6 +12,7 @@ const VERIFIER_HTML_PATH = path.join(REPO_ROOT, 'examples', 'work-record-verifie
 const VECTORS_PATH = path.join(REPO_ROOT, 'tests', 'vectors', 'work_record_bundle_vectors.json');
 
 function getPythonBin(): string {
+  if (process.env.READING_ROOM_PYTHON) return process.env.READING_ROOM_PYTHON;
   const venvPy = path.join(REPO_ROOT, '.venv', 'bin', 'python');
   return fs.existsSync(venvPy) ? venvPy : 'python3';
 }

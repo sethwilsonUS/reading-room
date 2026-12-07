@@ -43,6 +43,9 @@ _OUTGOING_CHECK_UPLOAD_PATH_RE = re.compile(
 _OUTGOING_CHECK_EVENT_PATH_RE = re.compile(
     r"^/api/projects/[A-Za-z0-9_.:-]+/outgoing-check/events$"
 )
+_CHAT_API_PATH_RE = re.compile(
+    r"^/api/chat(?:/[A-Za-z0-9_.:-]+(?:/(?:rename|level|delete|cancel|messages(?:/stream)?))?)?$"
+)
 MODES = ("focused", "balanced", "exploratory")
 FACET_FIELDS = {"subjects", "disciplines", "themes", "motifs", "questions", "forms", "people", "places", "works", "artworks", "biblical_references", "periods", "cultures", "traditions", "media", "approaches"}
 EDIT_FIELDS = sorted(FACET_FIELDS | {"title", "author", "attribution", "notes"})
@@ -140,6 +143,7 @@ def create_app(library: Library | None = None, *, enable_intake_worker: bool | N
             if _origin(source) != _origin(str(request.url)):
                 return secure_response(error_response(request, 403, "Open the reading room on this computer and submit the form again.", "Request not accepted"))
             try:
+                from .chat_web import MAX_CHAT_BODY
                 from .outgoing_check_web import MAX_OUTGOING_CHECK_BODY, MAX_OUTGOING_EVENT_BODY
                 from .quotation_check_web import MAX_QUOTATION_UPLOAD_BODY
                 if _QUOTATION_CHECK_UPLOAD_PATH_RE.fullmatch(request.url.path):
@@ -148,6 +152,8 @@ def create_app(library: Library | None = None, *, enable_intake_worker: bool | N
                     body_limit = MAX_OUTGOING_CHECK_BODY
                 elif _OUTGOING_CHECK_EVENT_PATH_RE.fullmatch(request.url.path):
                     body_limit = MAX_OUTGOING_EVENT_BODY
+                elif _CHAT_API_PATH_RE.fullmatch(request.url.path):
+                    body_limit = MAX_CHAT_BODY
                 else:
                     body_limit = MAX_BODY
                 length = int(request.headers.get("content-length", "0"))
@@ -925,5 +931,7 @@ def create_app(library: Library | None = None, *, enable_intake_worker: bool | N
     register_scripture_routes(app, library, page, call, _identifier)
     from .assistant_web import register_assistant_routes
     register_assistant_routes(app, library, page, form)
+    from .chat_web import register_chat_routes
+    register_chat_routes(app, library, page)
     install_ui_routes(app, frontend_dir or HERE / "frontend_dist")
     return app

@@ -1,0 +1,528 @@
+"""Local-only web and JSON routes for private AI assistant chats (ADRs 0017–0019).
+
+Security invariants:
+- GET routes (/chat, /chat/{chat_id}, /api/chat, /api/chat/{chat_id}) are strictly
+  read-only: they never spend money, mutate storage, or contact external providers.
+- Every state-changing or billable route is POST with application/json,
+  streaming body-size enforcement, strict JSON depth/constant checks, and
+  localhost Host, Origin/Referer, and CSRF verification.
+- Matched Local only text cannot be bypassed (no ``send anyway`` value accepted).
+"""
+from __future__ import annotations
+
+import asyncio
+import contextvars
+from copy import deepcopy
+import hmac
+import json
+import re
+import threading
+from typing import Any
+
+from fastapi import HTTPException, Request
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import ValidationError
+from starlette.concurrency import run_in_threadpool
+
+from .ai_policy import PolicyConfigurationError, reject_json_constant, validate_json_depth
+from .assistant.budget import AssistantBudgetExceededError
+from .assistant.chat import (
+    PrivateChatConflictError,
+    PrivateChatError,
+    PrivateChatNotFoundError,
+    PrivateChatStorageError,
+    cancel_chat_request,
+    chat_workspace_view,
+    create_private_chat,
+    delete_private_chat,
+    error_payload_from_exception,
+    get_private_chat,
+    rename_private_chat,
+    send_private_chat_message,
+    set_private_chat_level,
+    stream_private_chat_message,
+    validate_chat_id,
+)
+from .assistant.keychain import KeychainError
+from .assistant.provider import (
+    AssistantBudgetRequiredError,
+    AssistantDisabledError,
+    ProviderError,
+)
+from .budget import PaidRequestsDisabledError
+from .outgoing_check import (
+    OUTGOING_DECISIONS,
+    OutgoingCheckBypassProhibitedError,
+    OutgoingCheckError,
+    OutgoingCheckPermissionError,
+)
+from .ui_models import (
+    ChatCancelRequest,
+    ChatCancelResponse,
+    ChatCreateRequest,
+    ChatDeleteRequest,
+    ChatDeleteResponse,
+    ChatLevelRequest,
+    ChatRenameRequest,
+    ChatSendRequest,
+    ChatSendResponse,
+    ChatWorkspaceResponse,
+    PrivateChatDetail,
+    UiError,
+)
+
+COOKIE = 'book_library_csrf'
+MAX_CHAT_BODY = 256 * 1024  # Allows multi-paragraph chat prompts while keeping JSON bounded.
+
+CHAT_UI_GET_ROUTES = frozenset({'ui_chat_page', 'ui_chat_detail_page'})
+
+
+def _json_post_openapi(model: type[Any]) -> dict[str, Any]:
+    schema = deepcopy(model.model_json_schema(ref_template='#/components/schemas/{model}'))
+    schema.pop('$defs', None)
+    return {
+        'requestBody': {
+            'required': True,
+            'content': {'application/json': {'schema': schema}},
+        },
+        'parameters': [
+            {
+                'in': 'header',
+                'name': 'X-CSRF-Token',
+                'required': True,
+                'schema': {'type': 'string'},
+            }
+        ],
+    }
+
+
+_CHAT_GET_RESPONSES: dict[int | str, dict[str, Any]] = {
+    400: {'model': UiError, 'description': 'Invalid chat identifier or assistant settings'},
+    404: {'model': UiError, 'description': 'Private chat not found'},
+    500: {'model': UiError, 'description': 'Private chat storage unavailable'},
+}
+
+_CHAT_MUTATION_RESPONSES: dict[int | str, dict[str, Any]] = {
+    400: {'model': UiError, 'description': 'Invalid private chat request'},
+    403: {'model': UiError, 'description': 'CSRF or origin check failed'},
+    404: {'model': UiError, 'description': 'Private chat not found'},
+    409: {'model': UiError, 'description': 'Chat conflict, assistant disabled, budget paused, or permission check failed'},
+    413: {'model': UiError, 'description': 'Request body too large'},
+    415: {'model': UiError, 'description': 'Unsupported request content type'},
+    500: {'model': UiError, 'description': 'Private chat storage error'},
+}
+
+_CHAT_SEND_RESPONSES: dict[int | str, dict[str, Any]] = {
+    **_CHAT_MUTATION_RESPONSES,
+    424: {'model': UiError, 'description': 'Configured model unavailable on provider account (no silent substitution)'},
+    429: {'model': UiError, 'description': 'Provider rate-limited the request'},
+    502: {'model': UiError, 'description': 'Provider request failed'},
+    503: {'model': UiError, 'description': 'macOS Keychain unavailable or locked'},
+}
+
+
+async def _parse_chat_json_body(
+    request: Request,
+    *,
+    max_bytes: int = MAX_CHAT_BODY,
+    label: str = 'Chat request',
+) -> Any:
+    content_type = request.headers.get('content-type', '').split(';')[0].strip().lower()
+    if content_type != 'application/json':
+        raise HTTPException(415, 'Submit this request as application/json from the Reading Room.')
+
+    token = request.headers.get('x-csrf-token', '')
+    cookie = request.cookies.get(COOKIE, '')
+    if not re.fullmatch(r'[a-f0-9]{64}', cookie) or not hmac.compare_digest(token, cookie):
+        raise HTTPException(403, 'This session token has expired. Open the Reading Room again and retry.')
+
+    body = bytearray()
+    async for chunk in request.stream():
+        body.extend(chunk)
+        if len(body) > max_bytes:
+            raise HTTPException(413, f'{label} exceeds the safety size limit.')
+
+    try:
+        raw_text = bytes(body).decode('utf-8')
+        parsed = json.loads(raw_text, parse_constant=reject_json_constant)
+        validate_json_depth(parsed, label)
+    except (UnicodeDecodeError, ValueError, PolicyConfigurationError, RecursionError):
+        raise HTTPException(400, f'{label} could not be read as valid JSON.') from None
+    return parsed
+
+
+def _check_raw_chat_bypass_attempt(parsed: Any) -> None:
+    if not isinstance(parsed, dict):
+        return
+    raw_decision = parsed.get('outgoing_decision')
+    if raw_decision is not None:
+        if not isinstance(raw_decision, str) or raw_decision.strip().lower() not in OUTGOING_DECISIONS:
+            raise HTTPException(
+                400,
+                "Matched Local only text cannot be sent as-is. Choose 'withhold' to replace "
+                "matched quotations with placeholders, or 'remove' to remove the matched text before sending.",
+            )
+    raw_map = parsed.get('match_decisions')
+    if isinstance(raw_map, dict):
+        for val in raw_map.values():
+            if not isinstance(val, str) or val.strip().lower() not in OUTGOING_DECISIONS:
+                raise HTTPException(
+                    400,
+                    "Matched Local only text cannot be sent as-is. Choose 'withhold' to replace "
+                    "matched quotations with placeholders, or 'remove' to remove the matched text before sending.",
+                )
+
+
+def _json_error_from_exc(exc: Exception, library: Any) -> JSONResponse:
+    payload = error_payload_from_exception(exc, lib=library)
+    status_code = int(payload.pop('status_code', 500))
+    payload.pop('type', None)
+    return JSONResponse(payload, status_code=status_code)
+
+
+def register_chat_routes(app: Any, library: Any, page: Any) -> None:
+    """Register private chat SPA shell and JSON routes before install_ui_routes."""
+
+    def _render_chat_page(
+        request: Request,
+        view: dict[str, Any],
+        *,
+        status_code: int = 200,
+        message: str = '',
+        error: str = '',
+    ) -> Any:
+        active = view.get('active_chat')
+        page_title = (
+            f"{active['title']} · Private chat"
+            if isinstance(active, dict) and active.get('title')
+            else 'Private chat'
+        )
+        return page(
+            request,
+            'chat.html',
+            status_code=status_code,
+            title=page_title,
+            nav='chat',
+            **view,
+            message=message,
+            error=error,
+        )
+
+    @app.get('/chat', name='chat_page')
+    async def chat_page(request: Request) -> Any:
+        try:
+            view = await run_in_threadpool(chat_workspace_view, library)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        return _render_chat_page(request, view)
+
+    @app.get('/chat/{chat_id}', name='chat_detail_page')
+    async def chat_detail_page(request: Request, chat_id: str) -> Any:
+        try:
+            clean_id = validate_chat_id(chat_id)
+            view = await run_in_threadpool(chat_workspace_view, library, chat_id=clean_id)
+        except PrivateChatNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from None
+        except PrivateChatStorageError as exc:
+            raise HTTPException(500, str(exc)) from None
+        except (PrivateChatError, ValueError) as exc:
+            raise HTTPException(400, str(exc)) from None
+        return _render_chat_page(request, view)
+
+    @app.get(
+        '/api/chat',
+        name='api_chat_workspace',
+        response_model=ChatWorkspaceResponse,
+        responses=deepcopy(_CHAT_GET_RESPONSES),
+    )
+    async def api_chat_workspace() -> dict[str, Any]:
+        """Read-only snapshot of private chats, assistant readiness, levels, and budget meter."""
+        try:
+            return await run_in_threadpool(chat_workspace_view, library)
+        except PrivateChatStorageError as exc:
+            raise HTTPException(500, str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+
+    @app.get(
+        '/api/chat/{chat_id}',
+        name='api_chat_detail',
+        response_model=PrivateChatDetail,
+        responses=deepcopy(_CHAT_GET_RESPONSES),
+    )
+    async def api_chat_detail(chat_id: str) -> dict[str, Any]:
+        """Read-only fetch of one private chat and its recorded turns."""
+        try:
+            clean_id = validate_chat_id(chat_id)
+            return await run_in_threadpool(get_private_chat, library, clean_id)
+        except PrivateChatNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from None
+        except PrivateChatStorageError as exc:
+            raise HTTPException(500, str(exc)) from None
+        except (PrivateChatError, ValueError) as exc:
+            raise HTTPException(400, str(exc)) from None
+
+    @app.post(
+        '/api/chat',
+        name='api_chat_create',
+        response_model=PrivateChatDetail,
+        openapi_extra=_json_post_openapi(ChatCreateRequest),
+        responses=deepcopy(_CHAT_MUTATION_RESPONSES),
+    )
+    async def api_chat_create(request: Request) -> dict[str, Any]:
+        parsed = await _parse_chat_json_body(request, label='Create private chat request')
+        try:
+            payload = ChatCreateRequest.model_validate(parsed)
+        except ValidationError:
+            raise HTTPException(400, 'Invalid create private chat payload.') from None
+        try:
+            return await run_in_threadpool(
+                create_private_chat,
+                library,
+                title=payload.title,
+                level=payload.level,
+            )
+        except PrivateChatStorageError as exc:
+            raise HTTPException(500, str(exc)) from None
+        except (PrivateChatError, ValueError) as exc:
+            raise HTTPException(400, str(exc)) from None
+
+    @app.post(
+        '/api/chat/{chat_id}/rename',
+        name='api_chat_rename',
+        response_model=PrivateChatDetail,
+        openapi_extra=_json_post_openapi(ChatRenameRequest),
+        responses=deepcopy(_CHAT_MUTATION_RESPONSES),
+    )
+    async def api_chat_rename(request: Request, chat_id: str) -> dict[str, Any]:
+        parsed = await _parse_chat_json_body(request, label='Rename private chat request')
+        try:
+            payload = ChatRenameRequest.model_validate(parsed)
+        except ValidationError:
+            raise HTTPException(400, 'Enter a valid title for this private chat.') from None
+        try:
+            clean_id = validate_chat_id(chat_id)
+            return await run_in_threadpool(rename_private_chat, library, clean_id, payload.title)
+        except PrivateChatNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from None
+        except PrivateChatStorageError as exc:
+            raise HTTPException(500, str(exc)) from None
+        except (PrivateChatError, ValueError) as exc:
+            raise HTTPException(400, str(exc)) from None
+
+    @app.post(
+        '/api/chat/{chat_id}/level',
+        name='api_chat_level',
+        response_model=PrivateChatDetail,
+        openapi_extra=_json_post_openapi(ChatLevelRequest),
+        responses=deepcopy(_CHAT_MUTATION_RESPONSES),
+    )
+    async def api_chat_level(request: Request, chat_id: str) -> dict[str, Any]:
+        parsed = await _parse_chat_json_body(request, label='Update chat level request')
+        try:
+            payload = ChatLevelRequest.model_validate(parsed)
+        except ValidationError:
+            raise HTTPException(400, 'Choose Everyday, Careful, or your configured custom model.') from None
+        try:
+            clean_id = validate_chat_id(chat_id)
+            return await run_in_threadpool(set_private_chat_level, library, clean_id, payload.level)
+        except PrivateChatNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from None
+        except PrivateChatStorageError as exc:
+            raise HTTPException(500, str(exc)) from None
+        except (PrivateChatError, ValueError) as exc:
+            raise HTTPException(400, str(exc)) from None
+
+    @app.post(
+        '/api/chat/{chat_id}/delete',
+        name='api_chat_delete',
+        response_model=ChatDeleteResponse,
+        openapi_extra=_json_post_openapi(ChatDeleteRequest),
+        responses=deepcopy(_CHAT_MUTATION_RESPONSES),
+    )
+    async def api_chat_delete(request: Request, chat_id: str) -> dict[str, Any]:
+        parsed = await _parse_chat_json_body(request, label='Delete private chat request')
+        try:
+            payload = ChatDeleteRequest.model_validate(parsed)
+        except ValidationError:
+            raise HTTPException(400, 'Confirm deletion before removing this private chat.') from None
+        try:
+            clean_id = validate_chat_id(chat_id)
+            return await run_in_threadpool(
+                delete_private_chat,
+                library,
+                clean_id,
+                confirmed=payload.confirmed,
+            )
+        except PrivateChatNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from None
+        except PrivateChatConflictError as exc:
+            raise HTTPException(409, str(exc)) from None
+        except PrivateChatStorageError as exc:
+            raise HTTPException(500, str(exc)) from None
+        except (PrivateChatError, ValueError) as exc:
+            raise HTTPException(400, str(exc)) from None
+
+    @app.post(
+        '/api/chat/{chat_id}/cancel',
+        name='api_chat_cancel',
+        response_model=ChatCancelResponse,
+        openapi_extra=_json_post_openapi(ChatCancelRequest),
+        responses=deepcopy(_CHAT_MUTATION_RESPONSES),
+    )
+    async def api_chat_cancel(request: Request, chat_id: str) -> dict[str, Any]:
+        parsed = await _parse_chat_json_body(request, label='Cancel chat request')
+        try:
+            payload = ChatCancelRequest.model_validate(parsed)
+        except ValidationError:
+            raise HTTPException(400, 'Provide a valid request_id to stop.') from None
+        try:
+            clean_id = validate_chat_id(chat_id)
+            return await run_in_threadpool(cancel_chat_request, clean_id, payload.request_id)
+        except (PrivateChatError, ValueError) as exc:
+            raise HTTPException(400, str(exc)) from None
+
+    @app.post(
+        '/api/chat/{chat_id}/messages',
+        name='api_chat_send_message',
+        response_model=ChatSendResponse,
+        openapi_extra=_json_post_openapi(ChatSendRequest),
+        responses=deepcopy(_CHAT_SEND_RESPONSES),
+    )
+    async def api_chat_send_message(request: Request, chat_id: str) -> Any:
+        """Send one private chat message (all-at-once default reply mode)."""
+        parsed = await _parse_chat_json_body(request, label='Chat message request')
+        _check_raw_chat_bypass_attempt(parsed)
+        try:
+            payload = ChatSendRequest.model_validate(parsed)
+        except ValidationError:
+            raise HTTPException(400, 'Invalid chat message request payload.') from None
+        try:
+            clean_id = validate_chat_id(chat_id)
+        except PrivateChatError as exc:
+            raise HTTPException(400, str(exc)) from None
+        cancel_evt = threading.Event()
+        done_flag = False
+
+        async def _watch_disconnect() -> None:
+            while not done_flag:
+                if await request.is_disconnected():
+                    cancel_evt.set()
+                    return
+                await asyncio.sleep(0.05)
+
+        watcher = asyncio.create_task(_watch_disconnect())
+        try:
+            return await run_in_threadpool(
+                send_private_chat_message,
+                library,
+                clean_id,
+                payload.message,
+                level=payload.level,
+                outgoing_decision=payload.outgoing_decision,
+                match_decisions=payload.match_decisions,
+                request_id=payload.request_id,
+                cancel_event=cancel_evt,
+            )
+        except (
+            AssistantBudgetExceededError,
+            AssistantBudgetRequiredError,
+            AssistantDisabledError,
+            PaidRequestsDisabledError,
+            KeychainError,
+            OutgoingCheckPermissionError,
+            OutgoingCheckBypassProhibitedError,
+            OutgoingCheckError,
+            ProviderError,
+            PrivateChatNotFoundError,
+            PrivateChatConflictError,
+            PrivateChatStorageError,
+            PrivateChatError,
+            ValueError,
+        ) as exc:
+            return _json_error_from_exc(exc, library)
+        finally:
+            done_flag = True
+            watcher.cancel()
+            try:
+                await watcher
+            except asyncio.CancelledError:
+                pass
+
+    @app.post(
+        '/api/chat/{chat_id}/messages/stream',
+        name='api_chat_send_message_stream',
+        openapi_extra=_json_post_openapi(ChatSendRequest),
+        responses={
+            200: {
+                'content': {'application/x-ndjson': {'schema': {'type': 'string'}}},
+                'description': 'Newline-delimited JSON events for streaming private chat replies',
+            },
+            **deepcopy(_CHAT_SEND_RESPONSES),
+        },
+    )
+    async def api_chat_send_message_stream(request: Request, chat_id: str) -> Any:
+        """Send one private chat message with opt-in NDJSON streaming delivery."""
+        parsed = await _parse_chat_json_body(request, label='Streaming chat message request')
+        _check_raw_chat_bypass_attempt(parsed)
+        try:
+            payload = ChatSendRequest.model_validate(parsed)
+        except ValidationError:
+            raise HTTPException(400, 'Invalid chat message request payload.') from None
+        try:
+            clean_id = validate_chat_id(chat_id)
+        except PrivateChatError as exc:
+            raise HTTPException(400, str(exc)) from None
+
+        cancel_evt = threading.Event()
+        loop = asyncio.get_running_loop()
+        event_q: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+
+        def _enqueue(kind: str, item: Any) -> None:
+            try:
+                loop.call_soon_threadsafe(event_q.put_nowait, (kind, item))
+            except RuntimeError:
+                cancel_evt.set()
+
+        def _producer() -> None:
+            try:
+                for ev in stream_private_chat_message(
+                    library,
+                    clean_id,
+                    payload.message,
+                    level=payload.level,
+                    outgoing_decision=payload.outgoing_decision,
+                    match_decisions=payload.match_decisions,
+                    stream=True,
+                    request_id=payload.request_id,
+                    cancel_event=cancel_evt,
+                ):
+                    _enqueue('event', ev)
+            except Exception as exc:
+                err_ev = error_payload_from_exception(exc, lib=library)
+                _enqueue('event', err_ev)
+            finally:
+                _enqueue('end', None)
+
+        producer_ctx = contextvars.copy_context()
+        worker = threading.Thread(target=producer_ctx.run, args=(_producer,), daemon=True)
+        worker.start()
+
+        async def _ndjson_stream():
+            finished_cleanly = False
+            try:
+                while True:
+                    kind, item = await event_q.get()
+                    if kind == 'end':
+                        finished_cleanly = True
+                        break
+                    yield (json.dumps(item, ensure_ascii=False) + '\n').encode('utf-8')
+            finally:
+                if not finished_cleanly:
+                    cancel_evt.set()
+
+        return StreamingResponse(
+            _ndjson_stream(),
+            media_type='application/x-ndjson',
+            headers={'X-Accel-Buffering': 'no'},
+        )
