@@ -11,8 +11,39 @@ type AiCatalogProvider = components['schemas']['AiCatalogProvider'];
 type AiCatalogModel = components['schemas']['AiCatalogModel'];
 type AiConnectionTestResult = components['schemas']['AiConnectionTestResult'];
 
-type BusyAction = null | 'save_key' | 'delete_key' | 'consent' | 'model' | 'test';
+type BusyAction = null | 'provider' | 'save_key' | 'delete_key' | 'consent' | 'model' | 'test';
 type PendingFocus = null | 'api_key_input' | 'consent_button' | 'model_save_button';
+
+const PREFERRED_PROVIDER_ORDER = ['openai', 'claude', 'gemini'] as const;
+
+function indefiniteArticle(label: string): string {
+  const first = label.trim().charAt(0).toLowerCase();
+  return first === 'a' || first === 'e' || first === 'i' || first === 'o' || first === 'u'
+    ? 'an'
+    : 'a';
+}
+
+function customModelPlaceholder(providerId: string): string {
+  if (providerId === 'claude') return 'For example, claude-haiku-5-5';
+  if (providerId === 'gemini') return 'For example, gemini-4-neon';
+  return 'For example, gpt-6-luna';
+}
+
+function orderedProviderIds(providers: Record<string, AiCatalogProvider> | undefined): string[] {
+  if (!providers) return [];
+  const present = new Set(Object.keys(providers));
+  const ordered: string[] = [];
+  for (const id of PREFERRED_PROVIDER_ORDER) {
+    if (present.has(id)) {
+      ordered.push(id);
+      present.delete(id);
+    }
+  }
+  for (const extra of Array.from(present).sort()) {
+    ordered.push(extra);
+  }
+  return ordered;
+}
 
 function isAiSettingsPage(value: unknown): value is AiSettingsPagePayload {
   return (
@@ -73,6 +104,7 @@ function formatMaskedSuffix(lastFour: string | null | undefined): string {
 
 function modelConfigSignature(data: AiSettingsDataPayload): string {
   return JSON.stringify({
+    provider: data.assistant.provider,
     default_level: data.assistant.default_level,
     custom_model: data.assistant.custom_model ?? null,
   });
@@ -284,6 +316,9 @@ export function AiSettingsPage() {
   } = pageData;
   const providerId = assistant.provider || 'openai';
   const providerInfo: AiCatalogProvider | undefined = catalog.providers?.[providerId];
+  const providerName = providerInfo?.display_name || 'OpenAI';
+  const providerArticle = indefiniteArticle(providerName);
+  const providerIds = orderedProviderIds(catalog.providers);
   const everydayModel: AiCatalogModel | undefined = providerInfo?.levels?.everyday;
   const carefulModel: AiCatalogModel | undefined = providerInfo?.levels?.careful;
   const dataTermsUrl = safeHttpsUrl(providerInfo?.data_use_terms_url);
@@ -294,6 +329,35 @@ export function AiSettingsPage() {
   function markModelFormDirty() {
     modelEditSeqRef.current += 1;
     setModelFormDirty(true);
+  }
+
+  function handleSwitchProvider(nextProviderId: string) {
+    if (nextProviderId === providerId) return;
+    const submittedKeySeq = keyEditSeqRef.current;
+    const submittedModelSeq = modelEditSeqRef.current;
+    void submitAction(
+      'provider',
+      '/settings/ai/model',
+      {
+        provider: nextProviderId,
+        default_level: assistant.default_level || 'everyday',
+        use_custom_model: 'false',
+      },
+      {
+        onSuccess: (nextData) => {
+          if (keyEditSeqRef.current === submittedKeySeq) {
+            setApiKeyInput('');
+            setShowKey(false);
+          }
+          setConsentChecked(false);
+          if (modelEditSeqRef.current === submittedModelSeq) {
+            syncModelFormFromData(nextData);
+          } else {
+            lastSyncedModelRef.current = modelConfigSignature(nextData);
+          }
+        },
+      },
+    );
   }
 
   function handleSaveKey(event: FormEvent<HTMLFormElement>) {
@@ -427,8 +491,9 @@ export function AiSettingsPage() {
         <p className="eyebrow">Optional in-app assistant</p>
         <h1>AI assistant settings.</h1>
         <p className="lede">
-          Connect your own OpenAI API key to prepare the optional in-app assistant. Reading, exact
-          search, and manual citation work stay available without any API key.
+          Connect your own OpenAI, Claude, or Gemini API key to prepare the optional in-app
+          assistant. Reading, exact search, and manual citation work stay available without any API
+          key.
         </p>
         <p className="hint">
           In-app chat arrives in a later update. Completing setup here verifies your key and records
@@ -467,18 +532,57 @@ export function AiSettingsPage() {
 
       <section className="status-panel ai-settings-section" aria-labelledby="ai-key-heading">
         <h2 id="ai-key-heading">Provider and API key</h2>
+        {providerIds.length > 1 && (
+          <div className="ai-provider-picker">
+            <p className="ai-field-label" id="ai-provider-group-label">
+              Choose provider
+            </p>
+            <div
+              className="ai-provider-group"
+              role="group"
+              aria-labelledby="ai-provider-group-label"
+            >
+              {providerIds.map((pid) => {
+                const info = catalog.providers?.[pid];
+                if (!info) return null;
+                const isSelected = pid === providerId;
+                const everydayName = info.levels?.everyday?.display_name ?? '';
+                const carefulName = info.levels?.careful?.display_name ?? '';
+                const modelPreview =
+                  everydayName && carefulName ? `${everydayName} · ${carefulName}` : '';
+                return (
+                  <button
+                    key={pid}
+                    type="button"
+                    className={`ai-provider-btn${isSelected ? ' ai-provider-btn-active' : ''}`}
+                    aria-pressed={isSelected}
+                    aria-disabled={isBusy || undefined}
+                    onClick={() => handleSwitchProvider(pid)}
+                  >
+                    <span className="ai-provider-btn-name">{info.display_name}</span>
+                    {modelPreview && <span className="ai-provider-btn-models">{modelPreview}</span>}
+                  </button>
+                );
+              })}
+            </div>
+            <p className="hint">
+              One Keychain entry is stored per provider. Switching providers turns the assistant off
+              until you review the new provider’s terms and turn it back on.
+            </p>
+          </div>
+        )}
         <div className="notice ai-warning-box">
           <p>
             <strong>Billing and data-use notice:</strong>{' '}
             {providerInfo?.billing_note ||
-              'API billing is pay-as-you-go and separate from a consumer ChatGPT subscription.'}
+              'API billing is pay-as-you-go and separate from a consumer chat subscription.'}
           </p>
           <p>
             {providerInfo?.free_tier_training_warning ||
               'Some free API tiers may use requests to train models. Review your provider’s data-use terms before sending notes or drafts.'}{' '}
             {dataTermsUrl && (
               <a href={dataTermsUrl} target="_blank" rel="noopener noreferrer">
-                Read {providerInfo?.display_name || 'OpenAI'}’s data-use terms (opens in a new tab)
+                Read {providerName}’s data-use terms (opens in a new tab)
               </a>
             )}
           </p>
@@ -515,9 +619,16 @@ export function AiSettingsPage() {
           {!credential.keychain_available && (
             <p className="notice">
               macOS Keychain is not available on this system. Use the{' '}
-              <code>{providerInfo?.env_var || 'OPENAI_API_KEY'}</code> environment variable or a
-              private credential file referenced by <code>LIBRARY_OPENAI_ENV</code> /{' '}
-              <code>openai_env_file</code>.
+              <code>{providerInfo?.env_var || 'OPENAI_API_KEY'}</code> environment variable
+              {providerInfo?.env_file_var && providerInfo?.config_env_file_key ? (
+                <>
+                  {' '}
+                  or a private credential file referenced by{' '}
+                  <code>{providerInfo.env_file_var}</code> /{' '}
+                  <code>{providerInfo.config_env_file_key}</code>
+                </>
+              ) : null}
+              .
             </p>
           )}
           {credential.keychain_error && (
@@ -532,8 +643,8 @@ export function AiSettingsPage() {
           <div className="ai-field">
             <label htmlFor="ai-api-key">
               {credential.keychain_present
-                ? 'Replace OpenAI API key in macOS Keychain'
-                : 'OpenAI API key'}
+                ? `Replace ${providerName} API key in macOS Keychain`
+                : `${providerName} API key`}
             </label>
             <input
               ref={apiKeyInputRef}
@@ -553,9 +664,9 @@ export function AiSettingsPage() {
               disabled={!credential.keychain_available}
             />
             <p id="ai-api-key-help" className="hint">
-              Stored in your macOS Keychain (one entry for OpenAI). After saving, Reading Room shows
-              only the last four characters and never writes your key to logs, exports, work
-              records, or configuration files.
+              Stored in your macOS Keychain (one entry for {providerName}). After saving, Reading
+              Room shows only the last four characters and never writes your key to logs, exports,
+              work records, or configuration files.
             </p>
           </div>
 
@@ -643,8 +754,8 @@ export function AiSettingsPage() {
             </p>
             {!credential.present && (
               <p className="hint">
-                Add an OpenAI API key above (or configure an environment fallback) first, then turn
-                the assistant on here.
+                Add {providerArticle} {providerName} API key above (or configure an environment
+                fallback) first, then turn the assistant on here.
               </p>
             )}
             <div className="ai-checkbox-row">
@@ -655,9 +766,9 @@ export function AiSettingsPage() {
                 onChange={(event) => setConsentChecked(event.target.checked)}
               />
               <label htmlFor="ai-consent-ack">
-                I want to turn on the optional in-app AI assistant using my own{' '}
-                {providerInfo?.display_name || 'OpenAI'} API key, and I understand API billing and
-                data-use terms are governed by my provider account.
+                I want to turn on the optional in-app AI assistant using my own {providerName} API
+                key, and I understand API billing and data-use terms are governed by my provider
+                account.
               </label>
             </div>
             <div className="ai-button-row">
@@ -668,7 +779,7 @@ export function AiSettingsPage() {
                 onClick={() => {
                   if (!credential.present) {
                     announceError(
-                      'Add an OpenAI API key (or configure a fallback key) before turning the AI assistant on.',
+                      `Add ${providerArticle} ${providerName} API key (or configure a fallback key) before turning the AI assistant on.`,
                     );
                     return;
                   }
@@ -805,7 +916,7 @@ export function AiSettingsPage() {
                         setCustomModelId(event.target.value);
                         markModelFormDirty();
                       }}
-                      placeholder="For example, gpt-6-luna"
+                      placeholder={customModelPlaceholder(providerId)}
                       autoCapitalize="none"
                       autoCorrect="off"
                       spellCheck={false}

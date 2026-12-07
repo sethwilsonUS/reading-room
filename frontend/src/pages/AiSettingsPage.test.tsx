@@ -68,8 +68,8 @@ function makeAiSettingsPage(overrides?: {
       },
       catalog: {
         schema_version: 1,
-        catalog_version: '2026-12-06.1',
-        price_check_date: '2026-12-06',
+        catalog_version: '2026-12-07.1',
+        price_check_date: '2026-12-07',
         custom_model_default_hold_usd: '0.50',
         providers: {
           openai: {
@@ -123,6 +123,114 @@ function makeAiSettingsPage(overrides?: {
                 tool_support_confirmed: true,
                 structured_output_confirmed: true,
                 price_check_date: '2026-12-06',
+              },
+            },
+          },
+          claude: {
+            id: 'claude',
+            display_name: 'Claude',
+            data_use_terms_url: 'https://www.anthropic.com/legal/commercial-terms',
+            pricing_url: 'https://platform.claude.com/docs/en/about-claude/pricing',
+            free_tier_training_warning:
+              'Anthropic Commercial Terms state Claude API traffic is not used to train models by default.',
+            billing_note:
+              'API billing is pay-as-you-go through Claude Console and separate from a consumer Claude Pro or Max subscription.',
+            env_var: 'ANTHROPIC_API_KEY',
+            env_file_var: 'LIBRARY_ANTHROPIC_ENV',
+            config_env_file_key: 'anthropic_env_file',
+            careful_relative_cost_multiple: '2',
+            levels: {
+              everyday: {
+                level: 'everyday',
+                label: 'Everyday',
+                description: 'Balanced speed and reasoning.',
+                model_id: 'claude-sonnet-5-5',
+                display_name: 'Claude Sonnet 5.5',
+                input_usd_per_million: '2.00',
+                output_usd_per_million: '10.00',
+                cached_input_usd_per_million: '0.10',
+                long_context_threshold_tokens: null,
+                long_context_input_multiplier: '1',
+                long_context_output_multiplier: '1',
+                context_window_tokens: 1000000,
+                default_max_output_tokens: 4096,
+                max_output_tokens: 128000,
+                tool_support_confirmed: true,
+                structured_output_confirmed: true,
+                price_check_date: '2026-12-07',
+              },
+              careful: {
+                level: 'careful',
+                label: 'Careful',
+                description: 'Flagship reasoning model.',
+                model_id: 'claude-opus-5-5',
+                display_name: 'Claude Opus 5.5',
+                input_usd_per_million: '4.00',
+                output_usd_per_million: '20.00',
+                cached_input_usd_per_million: '0.20',
+                long_context_threshold_tokens: null,
+                long_context_input_multiplier: '1',
+                long_context_output_multiplier: '1',
+                context_window_tokens: 1000000,
+                default_max_output_tokens: 8192,
+                max_output_tokens: 128000,
+                tool_support_confirmed: true,
+                structured_output_confirmed: true,
+                price_check_date: '2026-12-07',
+              },
+            },
+          },
+          gemini: {
+            id: 'gemini',
+            display_name: 'Gemini',
+            data_use_terms_url: 'https://ai.google.dev/gemini-api/terms',
+            pricing_url: 'https://ai.google.dev/gemini-api/docs/pricing',
+            free_tier_training_warning:
+              'Free-tier training caveat for Gemini: under Google’s Gemini API Terms of Service, requests on the unpaid free tier may be used to train models.',
+            billing_note:
+              'API billing is pay-as-you-go through Google AI Studio or Google Cloud Billing and separate from a consumer Google AI Pro or Ultra subscription.',
+            env_var: 'GEMINI_API_KEY',
+            env_file_var: 'LIBRARY_GEMINI_ENV',
+            config_env_file_key: 'gemini_env_file',
+            careful_relative_cost_multiple: '2.7',
+            levels: {
+              everyday: {
+                level: 'everyday',
+                label: 'Everyday',
+                description: 'Fast, lower-cost model.',
+                model_id: 'gemini-4-hydrogen',
+                display_name: 'Gemini 4 Hydrogen',
+                input_usd_per_million: '1.50',
+                output_usd_per_million: '7.50',
+                cached_input_usd_per_million: '0.075',
+                long_context_threshold_tokens: null,
+                long_context_input_multiplier: '1',
+                long_context_output_multiplier: '1',
+                context_window_tokens: 1048576,
+                default_max_output_tokens: 4096,
+                max_output_tokens: 65536,
+                tool_support_confirmed: true,
+                structured_output_confirmed: true,
+                price_check_date: '2026-12-07',
+              },
+              careful: {
+                level: 'careful',
+                label: 'Careful',
+                description: 'Strongest reasoning model (paid API tier required).',
+                model_id: 'gemini-4-carbon',
+                display_name: 'Gemini 4 Carbon',
+                input_usd_per_million: '4.00',
+                output_usd_per_million: '20.00',
+                cached_input_usd_per_million: '0.20',
+                long_context_threshold_tokens: null,
+                long_context_input_multiplier: '1',
+                long_context_output_multiplier: '1',
+                context_window_tokens: 1048576,
+                default_max_output_tokens: 8192,
+                max_output_tokens: 65536,
+                tool_support_confirmed: true,
+                structured_output_confirmed: true,
+                price_check_date: '2026-12-07',
               },
             },
           },
@@ -592,5 +700,131 @@ describe('AiSettingsPage', () => {
     await waitFor(() => {
       expect(everydayRadio).toBeChecked();
     });
+  });
+
+  it('switches across OpenAI, Claude, and Gemini, shows Gemini free-tier training caveat and terms link, and clears drafts on switch', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/ui/bootstrap') return jsonResponse({ csrf: 'e'.repeat(64) });
+      if (url === '/api/ui/settings/ai') return jsonResponse(makeAiSettingsPage());
+      if (url === '/api/ui/settings/ai/model' && init?.method === 'POST') {
+        const fields = parseFieldsBody(init.body);
+        if (fields.provider === 'gemini') {
+          return jsonResponse(
+            makeAiSettingsPage({
+              assistant: {
+                provider: 'gemini',
+                default_level: 'everyday',
+                enabled: false,
+                state: 'not_configured',
+                state_label: 'Off · No API key configured',
+              },
+              active_model: {
+                provider: 'gemini',
+                level: 'everyday',
+                level_label: 'Everyday',
+                model_id: 'gemini-4-hydrogen',
+                display_name: 'Gemini 4 Hydrogen',
+                is_custom: false,
+                pricing_mode: 'curated',
+                input_usd_per_million: '1.50',
+                output_usd_per_million: '7.50',
+                conservative_hold_usd: null,
+                price_check_date: '2026-12-07',
+                tool_support_confirmed: true,
+              },
+              credential: {
+                provider: 'gemini',
+                present: false,
+                active_source: 'none',
+                active_source_label: 'Not configured',
+                last_four: null,
+                keychain_available: true,
+                keychain_present: false,
+              },
+              message: 'Switched provider to Gemini (Everyday — Gemini 4 Hydrogen).',
+            }),
+          );
+        }
+        if (fields.provider === 'claude') {
+          return jsonResponse(
+            makeAiSettingsPage({
+              assistant: {
+                provider: 'claude',
+                default_level: 'everyday',
+                enabled: false,
+                state: 'not_configured',
+                state_label: 'Off · No API key configured',
+              },
+              active_model: {
+                provider: 'claude',
+                level: 'everyday',
+                level_label: 'Everyday',
+                model_id: 'claude-sonnet-5-5',
+                display_name: 'Claude Sonnet 5.5',
+                is_custom: false,
+                pricing_mode: 'curated',
+                input_usd_per_million: '2.00',
+                output_usd_per_million: '10.00',
+                conservative_hold_usd: null,
+                price_check_date: '2026-12-07',
+                tool_support_confirmed: true,
+              },
+              credential: {
+                provider: 'claude',
+                present: false,
+                active_source: 'none',
+                active_source_label: 'Not configured',
+                last_four: null,
+                keychain_available: true,
+                keychain_present: false,
+              },
+              message: 'Switched provider to Claude (Everyday — Claude Sonnet 5.5).',
+            }),
+          );
+        }
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    renderPage();
+    await screen.findByRole('heading', { level: 1, name: /AI assistant settings/i });
+
+    const openaiBtn = screen.getByRole('button', { name: /OpenAI/i });
+    const claudeBtn = screen.getByRole('button', { name: /Claude/i });
+    const geminiBtn = screen.getByRole('button', { name: /Gemini/i });
+    expect(openaiBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(claudeBtn).toHaveAttribute('aria-pressed', 'false');
+    expect(geminiBtn).toHaveAttribute('aria-pressed', 'false');
+
+    // Type an unsaved key draft on OpenAI, then switch to Gemini — draft must clear
+    await user.type(screen.getByLabelText('OpenAI API key'), 'draft-not-for-gemini');
+    await user.click(geminiBtn);
+
+    await waitFor(() => {
+      expect(screen.getByRole('status')).toHaveTextContent(/Switched provider to Gemini/i);
+    });
+    expect(geminiBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByLabelText('Gemini API key')).toHaveValue('');
+    expect(screen.getByText(/Free-tier training caveat for Gemini/i)).toBeInTheDocument();
+    const geminiTerms = screen.getByRole('link', { name: /Read Gemini’s data-use terms/i });
+    expect(geminiTerms).toHaveAttribute('href', 'https://ai.google.dev/gemini-api/terms');
+    expect(screen.getByRole('radio', { name: /Everyday.*gemini-4-hydrogen/i })).toBeInTheDocument();
+    expect(screen.getByRole('radio', { name: /Careful.*gemini-4-carbon/i })).toBeInTheDocument();
+
+    // Switch to Claude and confirm curated models & terms URL update
+    await user.click(claudeBtn);
+    await waitFor(() => {
+      expect(screen.getByRole('status')).toHaveTextContent(/Switched provider to Claude/i);
+    });
+    expect(claudeBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByLabelText('Claude API key')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: /Read Claude’s data-use terms/i })).toHaveAttribute(
+      'href',
+      'https://www.anthropic.com/legal/commercial-terms',
+    );
+    expect(screen.getByRole('radio', { name: /Everyday.*claude-sonnet-5-5/i })).toBeInTheDocument();
+    expect(screen.getByRole('radio', { name: /Careful.*claude-opus-5-5/i })).toBeInTheDocument();
   });
 });

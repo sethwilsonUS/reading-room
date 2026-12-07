@@ -552,6 +552,12 @@ def get_provider_adapter(provider_id: str) -> ProviderAdapter:
     if provider_id == 'openai':
         from .openai_adapter import OpenAIAdapter
         return OpenAIAdapter()
+    if provider_id == 'claude':
+        from .claude_adapter import ClaudeAdapter
+        return ClaudeAdapter()
+    if provider_id == 'gemini':
+        from .gemini_adapter import GeminiAdapter
+        return GeminiAdapter()
     raise ValueError(f'No adapter is registered for AI provider {provider_id!r}.')
 
 

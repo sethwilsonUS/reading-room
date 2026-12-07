@@ -1,0 +1,291 @@
+{
+  "_synthetic_fixture": true,
+  "_note": "Recorded synthetic OpenAI Responses API wire fixtures. Zero real keys, zero book text.",
+  "provider": "openai",
+  "everyday_model": "gpt-6.2-sol",
+  "careful_model": "gpt-6.2-astra",
+  "models_list_ok": {
+    "object": "list",
+    "data": [
+      {"id": "gpt-6.2-sol", "object": "model"},
+      {"id": "gpt-6.2-astra", "object": "model"}
+    ]
+  },
+  "models_list_missing_everyday": {
+    "object": "list",
+    "data": [
+      {"id": "gpt-6.2-astra", "object": "model"}
+    ]
+  },
+  "model_retrieve_ok": {
+    "id": "gpt-6.2-sol",
+    "object": "model"
+  },
+  "model_retrieve_not_found": {
+    "error": {
+      "message": "The model 'gpt-6.2-sol' does not exist or you do not have access to it.",
+      "type": "invalid_request_error",
+      "code": "model_not_found"
+    }
+  },
+  "model_retrieve_forbidden": {
+    "error": {
+      "message": "Access denied to this model resource.",
+      "type": "permission_error",
+      "code": "permission_denied"
+    }
+  },
+  "plain_turn": {
+    "id": "resp_synth_plain_001",
+    "object": "response",
+    "model": "gpt-6.2-sol-2026-11-01",
+    "status": "completed",
+    "output": [
+      {
+        "type": "message",
+        "role": "assistant",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "North Pier lights its cedar lantern at dusk."
+          }
+        ]
+      }
+    ],
+    "usage": {
+      "input_tokens": 120,
+      "output_tokens": 45,
+      "total_tokens": 165,
+      "input_tokens_details": {"cached_tokens": 30},
+      "output_tokens_details": {"reasoning_tokens": 15}
+    }
+  },
+  "tool_step_1": {
+    "id": "resp_synth_tool_001",
+    "object": "response",
+    "model": "gpt-6.2-sol",
+    "status": "completed",
+    "output": [
+      {
+        "id": "rs_synth_001",
+        "type": "reasoning",
+        "summary": [{"type": "summary_text", "text": "Checking two harbor records."}],
+        "encrypted_content": "synthetic_openai_encrypted_reasoning_token_v1"
+      },
+      {
+        "type": "function_call",
+        "call_id": "call_harbor_1",
+        "name": "lookup_harbor_note",
+        "arguments": "{\"pier\": \"north\"}",
+        "status": "completed"
+      },
+      {
+        "type": "function_call",
+        "call_id": "call_harbor_2",
+        "name": "lookup_pier_hours",
+        "arguments": "{\"pier\": \"south\"}",
+        "status": "completed"
+      }
+    ],
+    "usage": {
+      "input_tokens": 90,
+      "output_tokens": 35,
+      "total_tokens": 125
+    }
+  },
+  "tool_step_2": {
+    "id": "resp_synth_tool_002",
+    "object": "response",
+    "model": "gpt-6.2-sol",
+    "status": "completed",
+    "output": [
+      {
+        "type": "function_call",
+        "call_id": "call_harbor_3",
+        "name": "lookup_pier_hours",
+        "arguments": "{\"pier\": \"north\"}",
+        "status": "completed"
+      }
+    ],
+    "usage": {
+      "input_tokens": 140,
+      "output_tokens": 22,
+      "total_tokens": 162
+    }
+  },
+  "tool_step_3_final": {
+    "id": "resp_synth_tool_003",
+    "object": "response",
+    "model": "gpt-6.2-sol",
+    "status": "completed",
+    "output": [
+      {
+        "type": "message",
+        "role": "assistant",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "North Pier opens at 06:00 with a brass lantern; South Pier closes at 21:00."
+          }
+        ]
+      }
+    ],
+    "usage": {
+      "input_tokens": 180,
+      "output_tokens": 28,
+      "total_tokens": 208
+    }
+  },
+  "structured_output_ok": {
+    "id": "resp_synth_struct_001",
+    "object": "response",
+    "model": "gpt-6.2-sol",
+    "status": "completed",
+    "output": [
+      {
+        "type": "message",
+        "role": "assistant",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "{\"harbor\": \"Cedar Wharf\", \"lantern_count\": 4, \"verified\": true}"
+          }
+        ]
+      }
+    ],
+    "usage": {
+      "input_tokens": 64,
+      "output_tokens": 19,
+      "total_tokens": 83
+    }
+  },
+  "structured_output_malformed": {
+    "id": "resp_synth_struct_bad",
+    "object": "response",
+    "model": "gpt-6.2-sol",
+    "status": "completed",
+    "output": [
+      {
+        "type": "message",
+        "role": "assistant",
+        "content": [
+          {"type": "output_text", "text": "{not valid json"}
+        ]
+      }
+    ],
+    "usage": {"input_tokens": 40, "output_tokens": 8, "total_tokens": 48}
+  },
+  "structured_output_non_object": {
+    "id": "resp_synth_struct_arr",
+    "object": "response",
+    "model": "gpt-6.2-sol",
+    "status": "completed",
+    "output": [
+      {
+        "type": "message",
+        "role": "assistant",
+        "content": [
+          {"type": "output_text", "text": "[\"not\", \"an\", \"object\"]"}
+        ]
+      }
+    ],
+    "usage": {"input_tokens": 40, "output_tokens": 8, "total_tokens": 48}
+  },
+  "usage_missing": {
+    "id": "resp_synth_no_usage",
+    "object": "response",
+    "model": "gpt-6.2-sol",
+    "status": "completed",
+    "output": [
+      {
+        "type": "message",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": "Usage omitted."}]
+      }
+    ]
+  },
+  "truncated_with_tool_call": {
+    "id": "resp_synth_trunc",
+    "object": "response",
+    "model": "gpt-6.2-sol",
+    "status": "incomplete",
+    "incomplete_details": {"reason": "max_output_tokens"},
+    "output": [
+      {
+        "type": "function_call",
+        "call_id": "call_trunc_1",
+        "name": "lookup_harbor_note",
+        "arguments": "{\"pier\": \"north\"}",
+        "status": "incomplete"
+      }
+    ],
+    "usage": {"input_tokens": 55, "output_tokens": 64, "total_tokens": 119}
+  },
+  "refusal_or_filter": {
+    "id": "resp_synth_refusal",
+    "object": "response",
+    "model": "gpt-6.2-sol",
+    "status": "completed",
+    "output": [
+      {
+        "type": "message",
+        "role": "assistant",
+        "content": [
+          {"type": "refusal", "refusal": "Synthetic policy refusal."}
+        ]
+      }
+    ],
+    "usage": {"input_tokens": 25, "output_tokens": 7, "total_tokens": 32}
+  },
+  "malformed_tool_call": {
+    "id": "resp_synth_bad_tool",
+    "object": "response",
+    "model": "gpt-6.2-sol",
+    "status": "completed",
+    "output": [
+      {
+        "type": "function_call",
+        "call_id": "call_bad_1",
+        "name": "lookup_harbor_note",
+        "arguments": "[\"not\", \"object\"]",
+        "status": "completed"
+      }
+    ],
+    "usage": {"input_tokens": 30, "output_tokens": 10, "total_tokens": 40}
+  },
+  "error_auth": {
+    "error": {
+      "message": "Incorrect API key provided.",
+      "type": "invalid_request_error",
+      "code": "invalid_api_key"
+    }
+  },
+  "error_rate_limit": {
+    "error": {
+      "message": "Rate limit reached for requests per minute.",
+      "type": "rate_limit_error",
+      "code": "rate_limit_exceeded"
+    }
+  },
+  "error_model_unavailable": {
+    "error": {
+      "message": "The model 'gpt-6.2-sol' does not exist or has been retired.",
+      "type": "invalid_request_error",
+      "code": "model_not_found"
+    }
+  },
+  "error_context_too_long": {
+    "error": {
+      "message": "Your input exceeds the maximum context length for this model.",
+      "type": "invalid_request_error",
+      "code": "context_length_exceeded"
+    }
+  },
+  "error_server_500": {
+    "error": {
+      "message": "Synthetic upstream failure.",
+      "type": "server_error",
+      "code": "internal_error"
+    }
+  }
+}

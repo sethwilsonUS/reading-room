@@ -110,9 +110,9 @@ def validate_custom_model_id(raw: Any) -> str:
         cleaned.encode('utf-8')
     except UnicodeEncodeError as exc:
         raise ValueError('Custom model identifier contains invalid Unicode.') from exc
-    if not _MODEL_ID_RE.fullmatch(cleaned):
+    if not _MODEL_ID_RE.fullmatch(cleaned) or '..' in cleaned:
         raise ValueError(
-            'Custom model identifier may contain letters, digits, dots, colons, slashes, underscores, and hyphens.'
+            'Custom model identifier may contain letters, digits, dots, colons, slashes, underscores, and hyphens (without "..").'
         )
     return cleaned
 
@@ -394,3 +394,11 @@ def other_curated_level(provider_id: str, current_level: str) -> CatalogModel:
     info = get_provider_info(provider_id)
     target = 'careful' if current_level == 'everyday' else 'everyday'
     return info.levels[target]
+
+
+def provider_article(display_name: str) -> str:
+    """Return 'an' or 'a' for natural English messages across provider names."""
+    cleaned = display_name.strip()
+    if cleaned and cleaned[0].lower() in {'a', 'e', 'i', 'o', 'u'}:
+        return 'an'
+    return 'a'

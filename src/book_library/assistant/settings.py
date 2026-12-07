@@ -24,6 +24,7 @@ from .catalog import (
     get_curated_model,
     get_provider_info,
     load_catalog,
+    provider_article,
     validate_custom_model_id,
     validate_price_per_million,
 )
@@ -362,8 +363,10 @@ def set_assistant_enabled(
                 raise ValueError(
                     f'{cred.keychain_error} Unlock macOS Keychain before turning the AI assistant on.'
                 )
+            display_name = get_provider_info(checked_provider).display_name
+            article = provider_article(display_name)
             raise ValueError(
-                'Add an OpenAI API key to macOS Keychain (or configure a fallback key) '
+                f'Add {article} {display_name} API key to macOS Keychain (or configure a fallback key) '
                 'before turning the AI assistant on.'
             )
     with writer(lib.state):
@@ -377,8 +380,10 @@ def set_assistant_enabled(
                         raise ValueError(
                             f'{cred.keychain_error} Unlock macOS Keychain before turning the AI assistant on.'
                         )
+                    display_name = get_provider_info(current['provider']).display_name
+                    article = provider_article(display_name)
                     raise ValueError(
-                        'Add an OpenAI API key to macOS Keychain (or configure a fallback key) '
+                        f'Add {article} {display_name} API key to macOS Keychain (or configure a fallback key) '
                         'before turning the AI assistant on.'
                     )
             timestamp = now()
@@ -448,13 +453,21 @@ def configure_assistant_model(
                 candidate['conservative_hold_usd'] = format(catalog.custom_model_default_hold_usd, 'f')
             next_custom = _validate_custom_model_dict(candidate)
 
+        timestamp = now()
+        provider_changed = next_provider != current['provider']
         updated = {
             **current,
             'provider': next_provider,
             'default_level': next_level,
             'custom_model': next_custom,
-            'updated_at': now(),
+            'updated_at': timestamp,
         }
+        # Switching to a different provider turns the assistant off so the user
+        # explicitly reviews and accepts the new provider's billing and data-use
+        # terms (such as Gemini's free-tier training caveat) before requests run.
+        if provider_changed and current['enabled'] is True:
+            updated['enabled'] = False
+            updated['disabled_at'] = timestamp
         initialize_public_config(lib, locked=True)
         config = read_settings(lib.state)
         config['assistant'] = updated
@@ -594,6 +607,10 @@ def complete_assistant_request(
             raise AssistantDisabledError(
                 'The in-app AI assistant is turned off. Turn it on in AI assistant settings '
                 'before sending assistant requests.'
+            )
+        if latest_cfg['provider'] != cfg['provider']:
+            raise AssistantDisabledError(
+                'The configured AI provider changed before this request started. Retry with the active provider.'
             )
         require_paid_requests_allowed('In-app AI assistant request')
         return provider_adapter.complete(request, api_key=secret)

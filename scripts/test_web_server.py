@@ -12,7 +12,14 @@ from zipfile import ZipFile
 
 # Isolate the disposable browser fixture from any developer provider credentials
 # in the host environment before loading library state or starting the server.
-for _provider_env_var in ("OPENAI_API_KEY", "LIBRARY_OPENAI_ENV"):
+for _provider_env_var in (
+    "OPENAI_API_KEY",
+    "LIBRARY_OPENAI_ENV",
+    "ANTHROPIC_API_KEY",
+    "LIBRARY_ANTHROPIC_ENV",
+    "GEMINI_API_KEY",
+    "LIBRARY_GEMINI_ENV",
+):
     os.environ.pop(_provider_env_var, None)
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -164,11 +171,22 @@ library.search = search
 library.sync = lambda *args, **kwargs: original_sync(*args, **{**kwargs, "semantic": False})
 review_ai.suggest = disabled_ai
 assistant_keychain = MemoryKeychainBackend()
-assistant_fake_provider = FakeAssistantProvider(
-    available_models={"gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-luna"},
-)
+_DEFAULT_TEST_MODELS: dict[str, set[str]] = {
+    "openai": {"gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-luna"},
+    "claude": {"claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5"},
+    "gemini": {"gemini-4-hydrogen", "gemini-4-carbon", "gemini-4-neon"},
+}
+_CAREFUL_ONLY_TEST_MODELS: dict[str, set[str]] = {
+    "openai": {"gpt-6.2-astra"},
+    "claude": {"claude-opus-5-5"},
+    "gemini": {"gemini-4-carbon"},
+}
+assistant_fake_providers: dict[str, FakeAssistantProvider] = {
+    pid: FakeAssistantProvider(provider_id=pid, available_models=set(models))
+    for pid, models in _DEFAULT_TEST_MODELS.items()
+}
 library._assistant_keychain = assistant_keychain
-library._assistant_adapters = {"openai": assistant_fake_provider}
+library._assistant_adapters = assistant_fake_providers
 
 test_downloads_dir = root / "_test_downloads"
 test_downloads_dir.mkdir(parents=True, exist_ok=True)
@@ -202,16 +220,25 @@ app = create_app(library, enable_intake_worker=False)
 async def configure_testing_assistant(request_body: dict):
     """Configure deterministic fake provider outcomes for browser tests (zero network)."""
     mode = str(request_body.get("mode", "ok"))
-    assistant_fake_provider.reject_all_keys = mode == "key_rejected"
-    assistant_fake_provider.network_unavailable = mode == "network_unavailable"
-    assistant_fake_provider.timeout_on_connect = mode == "timeout"
-    assistant_fake_provider.rate_limited = mode == "rate_limited"
-    if mode == "model_unavailable":
-        assistant_fake_provider.available_models = {"gpt-6.2-astra"}
-    else:
-        assistant_fake_provider.available_models = {"gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-luna"}
+    target_provider = request_body.get("provider")
+    targets = (
+        [target_provider]
+        if isinstance(target_provider, str) and target_provider in assistant_fake_providers
+        else list(assistant_fake_providers.keys())
+    )
+    for pid in targets:
+        fake = assistant_fake_providers[pid]
+        fake.reject_all_keys = mode == "key_rejected"
+        fake.network_unavailable = mode == "network_unavailable"
+        fake.timeout_on_connect = mode == "timeout"
+        fake.rate_limited = mode == "rate_limited"
+        if mode == "model_unavailable":
+            fake.available_models = set(_CAREFUL_ONLY_TEST_MODELS[pid])
+        else:
+            fake.available_models = set(_DEFAULT_TEST_MODELS[pid])
     if request_body.get("reset_keychain") or request_body.get("reset"):
-        assistant_keychain.delete_key("openai")
+        for pid in assistant_fake_providers:
+            assistant_keychain.delete_key(pid)
     if request_body.get("reset"):
         from book_library.assistant.settings import default_assistant_config
         from book_library.public_config import read_settings

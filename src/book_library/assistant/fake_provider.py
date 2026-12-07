@@ -60,6 +60,12 @@ class FakeAssistantProvider:
             for item in items:
                 self.scripted_responses.append(item)
 
+    def _provider_label(self) -> str:
+        try:
+            return get_provider_info(self.provider_id).display_name
+        except ValueError:
+            return self.provider_id or 'Provider'
+
     def _default_available_models(self) -> set[str]:
         if self.available_models is not None:
             return set(self.available_models)
@@ -84,6 +90,7 @@ class FakeAssistantProvider:
         timeout_seconds: float = 15.0,
     ) -> ConnectionTestResult:
         checked_at = now()
+        provider_label = self._provider_label()
         with self._lock:
             self.calls.append({
                 'kind': 'test_connection',
@@ -101,7 +108,7 @@ class FakeAssistantProvider:
                 model=model,
                 level=level,
                 billable=False,
-                message='Timed out while reaching OpenAI. Check your internet connection and try again.',
+                message=f'Timed out while reaching {provider_label}. Check your internet connection and try again.',
                 checked_at=checked_at,
             )
         if self.network_unavailable:
@@ -112,7 +119,7 @@ class FakeAssistantProvider:
                 model=model,
                 level=level,
                 billable=False,
-                message='Could not reach OpenAI over the network. Check your internet connection and try again.',
+                message=f'Could not reach {provider_label} over the network. Check your internet connection and try again.',
                 checked_at=checked_at,
             )
         if not self._is_key_accepted(api_key):
@@ -123,7 +130,7 @@ class FakeAssistantProvider:
                 model=model,
                 level=level,
                 billable=False,
-                message='OpenAI rejected this API key. Check that the key is active and enabled for API use.',
+                message=f'{provider_label} rejected this API key. Check that the key is active and enabled for API use.',
                 checked_at=checked_at,
             )
         if self.rate_limited:
@@ -134,7 +141,7 @@ class FakeAssistantProvider:
                 model=model,
                 level=level,
                 billable=False,
-                message='OpenAI rate-limited this connection check. Wait a moment and try again.',
+                message=f'{provider_label} rate-limited this connection check. Wait a moment and try again.',
                 checked_at=checked_at,
             )
         available = self._default_available_models()
@@ -157,7 +164,7 @@ class FakeAssistantProvider:
                 level=level,
                 billable=False,
                 message=(
-                    f'Your OpenAI key was accepted, but the selected model ({model}) is not available on this account '
+                    f'Your {provider_label} key was accepted, but the selected model ({model}) is not available on this account '
                     f'(it may be retired or require different model access). '
                     f'Reading Room did not switch models automatically.{suggestion_text}'
                 ),
@@ -175,7 +182,7 @@ class FakeAssistantProvider:
             billable=False,
             message=(
                 f'Connection verified (non-billable model check). '
-                f'Your OpenAI key is valid and {model} is available on this account.'
+                f'Your {provider_label} key is valid and {model} is available on this account.'
             ),
             checked_at=checked_at,
         )
@@ -200,28 +207,29 @@ class FakeAssistantProvider:
             })
             scripted = self.scripted_responses.popleft() if self.scripted_responses else None
 
+        provider_label = self._provider_label()
         if self.timeout_on_connect:
             raise ProviderTimeoutError(
-                'The request to OpenAI timed out before a complete reply arrived.',
+                f'The request to {provider_label} timed out before a complete reply arrived.',
                 provider=self.provider_id,
                 model=request.model,
             )
         if self.network_unavailable:
             raise ProviderNetworkError(
-                'Could not reach OpenAI over the network. Check your internet connection and try again.',
+                f'Could not reach {provider_label} over the network. Check your internet connection and try again.',
                 provider=self.provider_id,
                 model=request.model,
             )
         if not self._is_key_accepted(api_key):
             raise ProviderAuthError(
-                'OpenAI rejected this API key. Check that the key is active and enabled for API use.',
+                f'{provider_label} rejected this API key. Check that the key is active and enabled for API use.',
                 provider=self.provider_id,
                 model=request.model,
                 http_status=401,
             )
         if self.rate_limited:
             raise ProviderRateLimitError(
-                'OpenAI rate-limited this request. Wait a moment and try again.',
+                f'{provider_label} rate-limited this request. Wait a moment and try again.',
                 provider=self.provider_id,
                 model=request.model,
                 http_status=429,
@@ -246,7 +254,7 @@ class FakeAssistantProvider:
                 self.provider_id, inferred_level, request.model
             )
             raise ProviderModelUnavailableError(
-                f'The selected OpenAI model ({request.model}) is unavailable or retired on this account. '
+                f'The selected {provider_label} model ({request.model}) is unavailable or retired on this account. '
                 f'Reading Room did not substitute another model.',
                 provider=self.provider_id,
                 model=request.model,

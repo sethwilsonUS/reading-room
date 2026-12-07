@@ -15,11 +15,14 @@ from typing import Any
 from fastapi import HTTPException, Request
 from starlette.concurrency import run_in_threadpool
 
-from .assistant.keychain import KeychainError
+from .assistant.catalog import get_provider_info
+from .assistant.keychain import KeychainError, key_last_four, resolve_provider_credential
 from .assistant.settings import (
+    _resolve_keychain,
     assistant_settings_view,
     configure_assistant_model,
     delete_provider_key,
+    read_assistant_config,
     save_provider_key,
     set_assistant_enabled,
     test_assistant_connection,
@@ -89,9 +92,16 @@ def register_assistant_routes(app: Any, library: Any, page: Any, form: Any) -> N
     @app.post('/settings/ai/key', name='ai_save_key', responses=_HTML_KEY_POST_RESPONSES)
     async def ai_save_key(request: Request) -> Any:
         data = await form(request)
-        provider = data.get('provider', 'openai').strip() or 'openai'
+        provider = data.get('provider', '').strip()
+        if not provider:
+            try:
+                provider = (await run_in_threadpool(read_assistant_config, library.state))['provider']
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from None
         raw_key = data.get('api_key', '')
+        saved_last_four = key_last_four(raw_key)
         try:
+            provider_name = get_provider_info(provider).display_name
             view = await run_in_threadpool(save_provider_key, library, provider, raw_key)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from None
@@ -102,12 +112,18 @@ def register_assistant_routes(app: Any, library: Any, page: Any, form: Any) -> N
             raw_key = ''
             data.pop('api_key', None)
         cred = view['credential']
-        suffix = f' (ending in {cred["last_four"]})' if cred.get('last_four') else ''
-        if view['assistant']['enabled']:
-            notice = f'Saved your OpenAI API key to macOS Keychain{suffix}.'
+        last_four = cred.get('last_four') if cred.get('provider') == provider else saved_last_four
+        suffix = f' (ending in {last_four})' if last_four else ''
+        if view['assistant']['provider'] != provider:
+            notice = (
+                f'Saved your {provider_name} API key to macOS Keychain{suffix}. '
+                f'Switch to {provider_name} to use it.'
+            )
+        elif view['assistant']['enabled']:
+            notice = f'Saved your {provider_name} API key to macOS Keychain{suffix}.'
         else:
             notice = (
-                f'Saved your OpenAI API key to macOS Keychain{suffix}. '
+                f'Saved your {provider_name} API key to macOS Keychain{suffix}. '
                 'The assistant is ready, and remains off until you turn it on below.'
             )
         return render_page(request, view, message=notice)
@@ -115,23 +131,41 @@ def register_assistant_routes(app: Any, library: Any, page: Any, form: Any) -> N
     @app.post('/settings/ai/key/delete', name='ai_delete_key', responses=_HTML_KEY_POST_RESPONSES)
     async def ai_delete_key(request: Request) -> Any:
         data = await form(request)
-        provider = data.get('provider', 'openai').strip() or 'openai'
+        provider = data.get('provider', '').strip()
+        if not provider:
+            try:
+                provider = (await run_in_threadpool(read_assistant_config, library.state))['provider']
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from None
         try:
+            provider_name = get_provider_info(provider).display_name
             view, removed = await run_in_threadpool(delete_provider_key, library, provider)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from None
         except KeychainError as exc:
             raise HTTPException(503, str(exc)) from None
         cred = view['credential']
+        if cred.get('provider') != provider:
+            target_cred = await run_in_threadpool(
+                resolve_provider_credential,
+                provider,
+                library.state,
+                keychain=_resolve_keychain(library, None),
+            )
+            cred_present = target_cred.present
+            active_source_label = target_cred.active_source_label
+        else:
+            cred_present = bool(cred['present'])
+            active_source_label = cred['active_source_label']
         if not removed:
-            notice = 'No saved OpenAI API key was found in macOS Keychain.'
-        elif cred['present']:
+            notice = f'No saved {provider_name} API key was found in macOS Keychain.'
+        elif cred_present:
             notice = (
-                'Removed the OpenAI API key from macOS Keychain. '
-                f'Fallback credentials from {cred["active_source_label"]} are now active.'
+                f'Removed the {provider_name} API key from macOS Keychain. '
+                f'Fallback credentials from {active_source_label} are now active.'
             )
         else:
-            notice = 'Removed the OpenAI API key from macOS Keychain. No API key is currently active.'
+            notice = f'Removed the {provider_name} API key from macOS Keychain. No API key is currently active.'
         return render_page(request, view, message=notice)
 
     @app.post('/settings/ai/consent', name='ai_update_consent', responses=_HTML_POST_RESPONSES)
@@ -186,6 +220,7 @@ def register_assistant_routes(app: Any, library: Any, page: Any, form: Any) -> N
             field_label='conservative per-request hold confirmation',
         )
         try:
+            prev_cfg = await run_in_threadpool(read_assistant_config, library.state)
             view = await run_in_threadpool(
                 configure_assistant_model,
                 library,
@@ -201,7 +236,23 @@ def register_assistant_routes(app: Any, library: Any, page: Any, form: Any) -> N
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from None
         active = view['active_model']
-        if active['is_custom']:
+        next_provider = view['assistant']['provider']
+        if next_provider != prev_cfg['provider']:
+            provider_name = get_provider_info(next_provider).display_name
+            model_desc = (
+                f'custom model {active["model_id"]}'
+                if active['is_custom']
+                else f'{active["level_label"]} — {active["display_name"]}'
+            )
+            if prev_cfg['enabled'] and not view['assistant']['enabled']:
+                notice = (
+                    f'Switched provider to {provider_name} ({model_desc}). '
+                    f'The assistant was turned off so you can review {provider_name}’s billing and '
+                    'data-use terms before turning it back on.'
+                )
+            else:
+                notice = f'Switched provider to {provider_name} ({model_desc}).'
+        elif active['is_custom']:
             notice = f'Saved custom model {active["model_id"]}.'
         else:
             notice = f'Saved default level: {active["level_label"]} ({active["display_name"]}).'

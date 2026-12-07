@@ -1,0 +1,318 @@
+{
+  "_synthetic_fixture": true,
+  "_note": "Recorded synthetic Google Gemini Developer API wire fixtures. Zero real keys, zero book text.",
+  "provider": "gemini",
+  "everyday_model": "gemini-4-hydrogen",
+  "careful_model": "gemini-4-carbon",
+  "models_list_ok": {
+    "models": [
+      {
+        "name": "models/gemini-4-hydrogen",
+        "baseModelId": "gemini-4-hydrogen",
+        "displayName": "Gemini 4 Hydrogen",
+        "supportedGenerationMethods": ["generateContent", "countTokens"]
+      },
+      {
+        "name": "models/gemini-4-carbon",
+        "baseModelId": "gemini-4-carbon",
+        "displayName": "Gemini 4 Carbon",
+        "supportedGenerationMethods": ["generateContent", "countTokens"]
+      },
+      {
+        "name": "models/text-embedding-004",
+        "baseModelId": "text-embedding-004",
+        "supportedGenerationMethods": ["embedContent"]
+      }
+    ]
+  },
+  "models_list_missing_everyday": {
+    "models": [
+      {
+        "name": "models/gemini-4-carbon",
+        "baseModelId": "gemini-4-carbon",
+        "displayName": "Gemini 4 Carbon",
+        "supportedGenerationMethods": ["generateContent"]
+      }
+    ]
+  },
+  "model_retrieve_ok": {
+    "name": "models/gemini-4-hydrogen",
+    "baseModelId": "gemini-4-hydrogen",
+    "displayName": "Gemini 4 Hydrogen",
+    "supportedGenerationMethods": ["generateContent", "countTokens"]
+  },
+  "model_retrieve_not_found": {
+    "error": {
+      "code": 404,
+      "message": "models/gemini-4-hydrogen is not found for API version v1beta.",
+      "status": "NOT_FOUND"
+    }
+  },
+  "model_retrieve_forbidden": {
+    "error": {
+      "code": 403,
+      "message": "The requested model requires a paid tier billing account.",
+      "status": "PERMISSION_DENIED"
+    }
+  },
+  "plain_turn": {
+    "modelVersion": "gemini-4-hydrogen-001",
+    "candidates": [
+      {
+        "content": {
+          "role": "model",
+          "parts": [
+            {
+              "text": "North Pier lights its cedar lantern at dusk."
+            }
+          ]
+        },
+        "finishReason": "STOP"
+      }
+    ],
+    "usageMetadata": {
+      "promptTokenCount": 120,
+      "cachedContentTokenCount": 30,
+      "candidatesTokenCount": 30,
+      "thoughtsTokenCount": 15,
+      "totalTokenCount": 165
+    }
+  },
+  "tool_step_1": {
+    "modelVersion": "gemini-4-hydrogen",
+    "candidates": [
+      {
+        "content": {
+          "role": "model",
+          "parts": [
+            {
+              "thought": true,
+              "text": "Checking two synthetic harbor records."
+            },
+            {
+              "functionCall": {
+                "id": "gem_call_1",
+                "name": "lookup_harbor_note",
+                "args": {"pier": "north"}
+              },
+              "thoughtSignature": "synthetic_gemini_thought_sig_v1"
+            },
+            {
+              "functionCall": {
+                "id": "gem_call_2",
+                "name": "lookup_pier_hours",
+                "args": {"pier": "south"}
+              }
+            }
+          ]
+        },
+        "finishReason": "STOP"
+      }
+    ],
+    "usageMetadata": {
+      "promptTokenCount": 90,
+      "candidatesTokenCount": 25,
+      "thoughtsTokenCount": 10,
+      "totalTokenCount": 125
+    }
+  },
+  "tool_step_2": {
+    "modelVersion": "gemini-4-hydrogen",
+    "candidates": [
+      {
+        "content": {
+          "role": "model",
+          "parts": [
+            {
+              "functionCall": {
+                "id": "gem_call_3",
+                "name": "lookup_pier_hours",
+                "args": {"pier": "north"}
+              },
+              "thoughtSignature": "synthetic_gemini_thought_sig_v2"
+            }
+          ]
+        },
+        "finishReason": "STOP"
+      }
+    ],
+    "usageMetadata": {
+      "promptTokenCount": 140,
+      "candidatesTokenCount": 18,
+      "thoughtsTokenCount": 4,
+      "totalTokenCount": 162
+    }
+  },
+  "tool_step_3_final": {
+    "modelVersion": "gemini-4-hydrogen",
+    "candidates": [
+      {
+        "content": {
+          "role": "model",
+          "parts": [
+            {
+              "text": "North Pier opens at 06:00 with a brass lantern; South Pier closes at 21:00."
+            }
+          ]
+        },
+        "finishReason": "STOP"
+      }
+    ],
+    "usageMetadata": {
+      "promptTokenCount": 180,
+      "candidatesTokenCount": 28,
+      "totalTokenCount": 208
+    }
+  },
+  "structured_output_ok": {
+    "modelVersion": "gemini-4-hydrogen",
+    "candidates": [
+      {
+        "content": {
+          "role": "model",
+          "parts": [
+            {
+              "text": "{\"harbor\": \"Cedar Wharf\", \"lantern_count\": 4, \"verified\": true}"
+            }
+          ]
+        },
+        "finishReason": "STOP"
+      }
+    ],
+    "usageMetadata": {
+      "promptTokenCount": 64,
+      "candidatesTokenCount": 19,
+      "totalTokenCount": 83
+    }
+  },
+  "structured_output_malformed": {
+    "modelVersion": "gemini-4-hydrogen",
+    "candidates": [
+      {
+        "content": {
+          "role": "model",
+          "parts": [{"text": "{not valid json"}]
+        },
+        "finishReason": "STOP"
+      }
+    ],
+    "usageMetadata": {"promptTokenCount": 40, "candidatesTokenCount": 8, "totalTokenCount": 48}
+  },
+  "structured_output_non_object": {
+    "modelVersion": "gemini-4-hydrogen",
+    "candidates": [
+      {
+        "content": {
+          "role": "model",
+          "parts": [{"text": "[\"not\", \"an\", \"object\"]"}]
+        },
+        "finishReason": "STOP"
+      }
+    ],
+    "usageMetadata": {"promptTokenCount": 40, "candidatesTokenCount": 8, "totalTokenCount": 48}
+  },
+  "usage_missing": {
+    "modelVersion": "gemini-4-hydrogen",
+    "candidates": [
+      {
+        "content": {
+          "role": "model",
+          "parts": [{"text": "Usage omitted."}]
+        },
+        "finishReason": "STOP"
+      }
+    ]
+  },
+  "truncated_with_tool_call": {
+    "modelVersion": "gemini-4-hydrogen",
+    "candidates": [
+      {
+        "content": {
+          "role": "model",
+          "parts": [
+            {
+              "functionCall": {
+                "id": "gem_trunc_1",
+                "name": "lookup_harbor_note",
+                "args": {"pier": "north"}
+              }
+            }
+          ]
+        },
+        "finishReason": "MAX_TOKENS"
+      }
+    ],
+    "usageMetadata": {"promptTokenCount": 55, "candidatesTokenCount": 64, "totalTokenCount": 119}
+  },
+  "refusal_or_filter": {
+    "modelVersion": "gemini-4-hydrogen",
+    "candidates": [],
+    "promptFeedback": {
+      "blockReason": "SAFETY"
+    },
+    "usageMetadata": {"promptTokenCount": 25, "totalTokenCount": 25}
+  },
+  "malformed_tool_call": {
+    "modelVersion": "gemini-4-hydrogen",
+    "candidates": [
+      {
+        "content": {
+          "role": "model",
+          "parts": [
+            {
+              "functionCall": {
+                "id": "gem_bad_1",
+                "name": "lookup_harbor_note",
+                "args": ["not", "object"]
+              }
+            }
+          ]
+        },
+        "finishReason": "STOP"
+      }
+    ],
+    "usageMetadata": {"promptTokenCount": 30, "candidatesTokenCount": 10, "totalTokenCount": 40}
+  },
+  "error_auth": {
+    "error": {
+      "code": 400,
+      "message": "API key not valid. Please pass a valid API key.",
+      "status": "INVALID_ARGUMENT",
+      "details": [
+        {
+          "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+          "reason": "API_KEY_INVALID",
+          "domain": "googleapis.com"
+        }
+      ]
+    }
+  },
+  "error_rate_limit": {
+    "error": {
+      "code": 429,
+      "message": "Resource has been exhausted (e.g. check quota).",
+      "status": "RESOURCE_EXHAUSTED"
+    }
+  },
+  "error_model_unavailable": {
+    "error": {
+      "code": 404,
+      "message": "models/gemini-4-hydrogen is not found for API version v1beta.",
+      "status": "NOT_FOUND"
+    }
+  },
+  "error_context_too_long": {
+    "error": {
+      "code": 400,
+      "message": "The input token count (1200000) exceeds the maximum number of tokens allowed (1048576).",
+      "status": "INVALID_ARGUMENT"
+    }
+  },
+  "error_server_500": {
+    "error": {
+      "code": 500,
+      "message": "Synthetic upstream failure.",
+      "status": "INTERNAL"
+    }
+  }
+}
