@@ -222,17 +222,25 @@ function entryTextFields(entry: JsonObject): { field: string; label: string; val
     }
   }
   const labelCounts = new Map<string, number>();
+  const usedLabels = new Set<string>();
   for (const item of fields) {
     const norm = item.label.toLowerCase();
     labelCounts.set(norm, (labelCounts.get(norm) ?? 0) + 1);
+    usedLabels.add(norm);
   }
-  const seenLabels = new Map<string, number>();
+  const nextIndexByBase = new Map<string, number>();
   return fields.map((item) => {
     const norm = item.label.toLowerCase();
     if ((labelCounts.get(norm) ?? 0) <= 1) return item;
-    const index = (seenLabels.get(norm) ?? 0) + 1;
-    seenLabels.set(norm, index);
-    return { ...item, label: `${item.label} (${index})` };
+    let index = nextIndexByBase.get(norm) ?? 1;
+    let candidate = `${item.label} (${index})`;
+    while (usedLabels.has(candidate.toLowerCase())) {
+      index += 1;
+      candidate = `${item.label} (${index})`;
+    }
+    nextIndexByBase.set(norm, index + 1);
+    usedLabels.add(candidate.toLowerCase());
+    return { ...item, label: candidate };
   });
 }
 

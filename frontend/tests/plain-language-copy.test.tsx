@@ -591,6 +591,8 @@ describe('plain-language everyday UI copy hygiene', () => {
         custom_sha256: '8'.repeat(64),
         custom_hash: '9'.repeat(64),
         custom_fingerprint: 'custom-fp',
+        'custom_verification_code (1)': 'Pre-existing numbered label',
+        'custom_verification_code (2)': 'Pre-existing second numbered label',
       }),
     );
     Object.defineProperty(protoDetails, '__proto__', {
@@ -699,6 +701,19 @@ describe('plain-language everyday UI copy hygiene', () => {
       expect(label).not.toContain('function ');
       expect(label).not.toContain('[object');
     }
+
+    // Pre-existing numbered suffix labels stay intact and disambiguated siblings skip reserved suffixes.
+    expect(labels[values.indexOf('details.custom_verification_code (1)')]).toBe(
+      'Custom verification code (1)',
+    );
+    expect(labels[values.indexOf('details.custom_verification_code (2)')]).toBe(
+      'Custom verification code (2)',
+    );
+    expect(labels[values.indexOf('details.custom_fingerprint')]).toBe(
+      'Custom verification code (3)',
+    );
+    expect(labels[values.indexOf('details.custom_hash')]).toBe('Custom verification code (4)');
+    expect(labels[values.indexOf('details.custom_sha256')]).toBe('Custom verification code (5)');
 
     // Zero duplicate labels and zero forbidden technical words across all options and everyday UI.
     expect(new Set(labels.map((l) => l.toLowerCase())).size).toBe(labels.length);
