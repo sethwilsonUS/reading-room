@@ -1,0 +1,2104 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Record Packet: Reading the River: Sample Seminar Paper</title>
+<style>
+:root {
+  --bg: #fbfaf7;
+  --surface: #ffffff;
+  --ink: #1b1a18;
+  --muted: #4b4740;
+  --line: #cfc8bc;
+  --accent: #0e5a63;
+  --warn-bg: #fff3f1;
+  --warn-border: #9f2d20;
+  --warn-ink: #6e1a11;
+  --badge-bg: #eef3f3;
+  --focus: #0a58ca;
+  --user-bg: #edf5f6;
+  --user-border: #0e5a63;
+  --user-badge-bg: #0e5a63;
+  --user-badge-ink: #ffffff;
+  --assistant-bg: #f7f4ee;
+  --assistant-border: #6b5335;
+  --assistant-badge-bg: #ebe3d5;
+  --assistant-badge-ink: #1b1a18;
+  --tool-bg: #f3f1f7;
+  --tool-border: #4f4668;
+  --tool-badge-bg: #e6e2f0;
+  --tool-badge-ink: #1b1a18;
+  --system-bg: #f3f3f1;
+  --system-border: #595954;
+  --system-badge-bg: #e6e6e1;
+  --system-badge-ink: #1b1a18;
+  --redact-bg: #f6e7c8;
+  --redact-border: #8a4b08;
+  --redact-ink: #4a2400;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #151618;
+    --surface: #1e2024;
+    --ink: #f3f1eb;
+    --muted: #c2bdb2;
+    --line: #444850;
+    --accent: #7fd4dd;
+    --warn-bg: #351816;
+    --warn-border: #f08a7e;
+    --warn-ink: #ffd8d4;
+    --badge-bg: #263135;
+    --focus: #8ac4ff;
+    --user-bg: #162a2e;
+    --user-border: #7fd4dd;
+    --user-badge-bg: #7fd4dd;
+    --user-badge-ink: #101618;
+    --assistant-bg: #24211c;
+    --assistant-border: #d7ba92;
+    --assistant-badge-bg: #383126;
+    --assistant-badge-ink: #f3f1eb;
+    --tool-bg: #22202b;
+    --tool-border: #c0b1eb;
+    --tool-badge-bg: #342f45;
+    --tool-badge-ink: #f3f1eb;
+    --system-bg: #222326;
+    --system-border: #a5a8ad;
+    --system-badge-bg: #323438;
+    --system-badge-ink: #f3f1eb;
+    --redact-bg: #3b2a0e;
+    --redact-border: #f0b860;
+    --redact-ink: #ffe7bf;
+  }
+}
+* { box-sizing: border-box; }
+html { font-size: 100%; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.skip-link {
+  position: absolute;
+  left: -9999px;
+  top: 0.5rem;
+  background: var(--surface);
+  color: var(--ink);
+  border: 2px solid var(--focus);
+  padding: 0.5rem 0.9rem;
+  text-decoration: none;
+  font-weight: 600;
+}
+.skip-link:focus {
+  left: 0.5rem;
+  z-index: 100;
+}
+a { color: var(--accent); text-underline-offset: 0.18em; }
+a:focus-visible, main:focus-visible, h2:focus-visible {
+  outline: 3px solid var(--focus);
+  outline-offset: 3px;
+}
+header, nav, main, footer {
+  max-width: 54rem;
+  margin: 0 auto;
+  padding: 1.25rem 1.25rem;
+}
+header { border-bottom: 2px solid var(--line); }
+nav { border-bottom: 1px solid var(--line); padding-top: 0.75rem; padding-bottom: 0.75rem; }
+nav ul {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 1.25rem;
+}
+main > section {
+  margin: 2rem 0;
+  padding-top: 1.25rem;
+  border-top: 2px solid var(--line);
+}
+main > section:first-child { border-top: 0; margin-top: 0.5rem; padding-top: 0; }
+h1 { font-size: 1.85rem; line-height: 1.25; margin: 0 0 0.75rem; }
+h2 { font-size: 1.45rem; line-height: 1.3; margin: 0 0 0.65rem; }
+h3 { font-size: 1.15rem; line-height: 1.35; margin: 1.1rem 0 0.45rem; }
+h4 { font-size: 1.02rem; line-height: 1.35; margin: 0.75rem 0 0.35rem; }
+.scope-note, .muted { color: var(--muted); }
+.alert-banner {
+  margin: 1rem 0;
+  padding: 0.9rem 1rem;
+  background: var(--warn-bg);
+  color: var(--warn-ink);
+  border: 1px solid var(--warn-border);
+  border-left: 4px solid var(--warn-border);
+}
+.policy-box {
+  margin: 1rem 0;
+  padding: 0.85rem 1rem;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-left: 4px solid var(--accent);
+}
+.redaction-notice {
+  margin: 1rem 0;
+  padding: 0.9rem 1rem;
+  background: var(--redact-bg);
+  color: var(--redact-ink);
+  border: 1px solid var(--redact-border);
+  border-left: 4px solid var(--redact-border);
+}
+.redaction-notice h2 {
+  font-size: 1.08rem;
+  margin: 0 0 0.4rem;
+}
+.redaction-notice ul {
+  margin: 0.5rem 0 0;
+  padding-left: 1.25rem;
+}
+.redaction-marker {
+  display: inline;
+  padding: 0.04rem 0.3rem;
+  border: 1px solid var(--redact-border);
+  border-radius: 3px;
+  background: var(--redact-bg);
+  color: var(--redact-ink);
+  font-weight: 600;
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+.multiline { white-space: pre-wrap; margin: 0.25rem 0 0; }
+dl.meta-list {
+  display: grid;
+  grid-template-columns: minmax(10rem, 15rem) minmax(0, 1fr);
+  gap: 0.35rem 1rem;
+  margin: 0.75rem 0;
+}
+dl.meta-list dt { font-weight: 600; }
+dl.meta-list dd { margin: 0; min-width: 0; }
+ol.entry-list,
+ol.conversation-list,
+ol.transcript-turns {
+  list-style: none;
+  padding: 0;
+  margin: 1rem 0;
+}
+ol.entry-list > li + li { margin-top: 1rem; }
+ol.conversation-list > li + li { margin-top: 1.75rem; }
+ol.transcript-turns > li + li { margin-top: 0.9rem; }
+article.entry-card,
+article.conversation-card {
+  padding: 0.95rem 1.1rem;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-left: 4px solid var(--accent);
+}
+article.transcript-turn {
+  padding: 0.85rem 1rem;
+  border-radius: 4px;
+}
+article.transcript-turn--user {
+  background: var(--user-bg);
+  border: 1px solid var(--user-border);
+  border-left: 6px solid var(--user-border);
+  margin-right: 1.5rem;
+}
+article.transcript-turn--assistant {
+  background: var(--assistant-bg);
+  border: 1px solid var(--line);
+  border-left: 4px solid var(--assistant-border);
+  margin-left: 1.5rem;
+}
+article.transcript-turn--tool {
+  background: var(--tool-bg);
+  border: 1px dashed var(--tool-border);
+  border-left: 4px solid var(--tool-border);
+  margin-left: 1.5rem;
+}
+article.transcript-turn--system {
+  background: var(--system-bg);
+  border: 1px solid var(--line);
+  border-left: 4px solid var(--system-border);
+}
+.turn-heading {
+  margin: 0 0 0.35rem;
+}
+.turn-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem 0.75rem;
+  font-size: 0.88rem;
+  color: var(--muted);
+  margin-bottom: 0.55rem;
+}
+.speaker-badge {
+  display: inline-block;
+  padding: 0.12rem 0.55rem;
+  border-radius: 3px;
+  font-size: 0.84rem;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+}
+.speaker-badge--user {
+  background: var(--user-badge-bg);
+  color: var(--user-badge-ink);
+  border: 1px solid var(--user-border);
+}
+.speaker-badge--assistant {
+  background: var(--assistant-badge-bg);
+  color: var(--assistant-badge-ink);
+  border: 1px solid var(--assistant-border);
+}
+.speaker-badge--tool {
+  background: var(--tool-badge-bg);
+  color: var(--tool-badge-ink);
+  border: 1px solid var(--tool-border);
+}
+.speaker-badge--system {
+  background: var(--system-badge-bg);
+  color: var(--system-badge-ink);
+  border: 1px solid var(--system-border);
+}
+.turn-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin: 0.35rem 0 0;
+}
+.turn-subblock {
+  margin-top: 0.75rem;
+  padding-top: 0.55rem;
+  border-top: 1px solid var(--line);
+}
+.turn-sublabel {
+  margin: 0 0 0.35rem;
+  font-size: 0.92rem;
+}
+.turn-tool-list {
+  margin: 0.35rem 0 0;
+  padding-left: 1.25rem;
+}
+.turn-tool-args,
+.attachment-content {
+  margin: 0.35rem 0 0.5rem;
+  padding: 0.55rem 0.7rem;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.86rem;
+  max-width: 100%;
+}
+.badge-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem 0.65rem;
+  margin: 0.35rem 0 0.6rem;
+}
+.badge {
+  display: inline-block;
+  padding: 0.1rem 0.5rem;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  background: var(--badge-bg);
+  font-size: 0.85rem;
+  font-weight: 600;
+}
+code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.9em;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+footer {
+  border-top: 2px solid var(--line);
+  color: var(--muted);
+  font-size: 0.9rem;
+  margin-top: 2rem;
+}
+@media (max-width: 40rem) {
+  dl.meta-list { display: block; }
+  dl.meta-list dt { margin-top: 0.5rem; }
+  article.transcript-turn--user,
+  article.transcript-turn--assistant,
+  article.transcript-turn--tool {
+    margin-left: 0;
+    margin-right: 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  * { scroll-behavior: auto !important; transition: none !important; animation: none !important; }
+}
+@media (forced-colors: active) {
+  .badge,
+  .speaker-badge,
+  .redaction-marker,
+  .redaction-notice,
+  article.entry-card,
+  article.conversation-card,
+  article.transcript-turn,
+  .alert-banner,
+  .policy-box {
+    border: 1px solid CanvasText;
+  }
+  .redaction-marker,
+  .redaction-notice {
+    background: Canvas;
+    color: CanvasText;
+  }
+  article.transcript-turn--user {
+    border-left: 6px solid Highlight;
+  }
+}
+@media print {
+  :root {
+    color-scheme: light;
+    --bg: #ffffff;
+    --surface: #ffffff;
+    --ink: #000000;
+    --muted: #333333;
+    --line: #666666;
+    --accent: #000000;
+    --warn-bg: #ffffff;
+    --warn-border: #000000;
+    --warn-ink: #000000;
+    --badge-bg: #f2f2f2;
+    --focus: #000000;
+    --user-bg: #ffffff;
+    --user-border: #000000;
+    --user-badge-bg: #e6e6e6;
+    --user-badge-ink: #000000;
+    --assistant-bg: #ffffff;
+    --assistant-border: #444444;
+    --assistant-badge-bg: #eeeeee;
+    --assistant-badge-ink: #000000;
+    --tool-bg: #ffffff;
+    --tool-border: #555555;
+    --tool-badge-bg: #f2f2f2;
+    --tool-badge-ink: #000000;
+    --system-bg: #ffffff;
+    --system-border: #555555;
+    --system-badge-bg: #f2f2f2;
+    --system-badge-ink: #000000;
+    --redact-bg: #f2f2f2;
+    --redact-border: #000000;
+    --redact-ink: #000000;
+  }
+  .skip-link, nav { display: none !important; }
+  body { background: #ffffff; color: #000000; }
+  .speaker-badge--user {
+    border: 2px solid #000000;
+  }
+  dl.meta-list { display: block; }
+  dl.meta-list dt { margin-top: 0.35rem; }
+  article.transcript-turn--user,
+  article.transcript-turn--assistant,
+  article.transcript-turn--tool {
+    margin-left: 0;
+    margin-right: 0;
+  }
+  article.entry-card, .policy-box, .alert-banner, .redaction-notice {
+    background: #ffffff;
+    color: #000000;
+    border: 1px solid #666666;
+    break-inside: avoid;
+  }
+  .redaction-notice {
+    border: 1px solid #000000;
+    border-left: 4px solid #000000;
+  }
+  .redaction-marker {
+    background: #f2f2f2;
+    color: #000000;
+    border: 1px solid #000000;
+  }
+  article.conversation-card {
+    background: #ffffff;
+    border: 1px solid #666666;
+  }
+  article.transcript-turn {
+    background: #ffffff;
+    border: 1px solid #666666;
+  }
+  article.transcript-turn--user {
+    border-left: 6px solid #000000;
+  }
+  article.transcript-turn--assistant {
+    border-left: 4px solid #444444;
+  }
+}
+
+.summary-banner {
+  margin: 0.9rem 0;
+  padding: 0.9rem 1.05rem;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-left: 4px solid var(--accent);
+}
+.disclosure-box {
+  margin: 0.85rem 0;
+  padding: 0.95rem 1.1rem;
+  background: var(--user-bg);
+  border: 1px solid var(--user-border);
+  border-left: 5px solid var(--user-border);
+}
+.fingerprint-box {
+  margin: 0.85rem 0;
+  padding: 0.85rem 1rem;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-left: 4px solid var(--accent);
+}
+.summary-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.75rem 0;
+}
+.summary-table th,
+.summary-table td {
+  border: 1px solid var(--line);
+  padding: 0.45rem 0.65rem;
+  text-align: left;
+  vertical-align: top;
+}
+.summary-table th {
+  background: var(--badge-bg);
+  font-weight: 700;
+}
+.compact-list {
+  margin: 0.5rem 0 0.75rem;
+  padding-left: 1.25rem;
+}
+.compact-list li + li {
+  margin-top: 0.35rem;
+}
+.withheld-box {
+  margin: 0.6rem 0;
+  padding: 0.75rem 0.9rem;
+  background: var(--redact-bg);
+  color: var(--redact-ink);
+  border: 1px solid var(--redact-border);
+  border-left: 4px solid var(--redact-border);
+}
+@media print {
+  nav.bundle-toc { display: none; }
+  section.appendix-section { break-before: page; page-break-before: always; }
+  article.entry-card,
+  article.conversation-card,
+  .summary-banner,
+  .disclosure-box,
+  .fingerprint-box { break-inside: avoid; }
+}
+
+</style>
+</head>
+<body>
+<a class="skip-link" href="#main-content">Skip to main content</a>
+<header>
+<h1>Record Packet: Reading the River: Sample Seminar Paper</h1>
+<dl class="meta-list">
+<dt>Project ID</dt><dd><code>project_461e901c33ec49359743</code></dd>
+<dt>Scope</dt><dd>Course: Civic Ethics Workshop (Spring 2027)</dd>
+<dt>Author</dt><dd>Author</dd>
+<dt>Generated (UTC)</dt><dd><time datetime="2026-12-07T20:00:21.581854+00:00">2026-12-07T20:00:21.581854+00:00</time></dd>
+<dt>Integrity status</dt><dd>Verified intact (52 entries)</dd>
+<dt>Recorded entries</dt><dd>52</dd>
+<dt>Packet format</dt><dd><code>v1</code></dd>
+<dt>Export scope</dt><dd>instructor-share (global + scope-specific redactions)</dd>
+<dt>Visible export redactions</dt><dd>2 active redactions applied (redacted entries/attachments carry hashes only)</dd>
+</dl>
+
+<div class="redaction-notice" role="region" aria-label="Visible export redactions"><strong>Visible export redactions (2):</strong> Withheld items are represented only by their hashes and labeled “present in the record; content withheld in this bundle; not checkable here”.<ul><li>Evidence attachment att_6b727a47c89d47d383e411a8, field content, characters 0–124</li><li>Entry #31 (wre_b07ff1668dc648cb804b), field details.description, characters 48–98</li></ul></div>
+<div class="policy-box"><strong>Course or project AI policy:</strong><p class="multiline">AI Assessment Scale Level 2: Brainstorming, draft feedback, and mechanics proofreading are permitted with disclosure; outlining and writing paper text are not allowed. Verify every quotation against the cited source.</p></div>
+</header>
+<nav class="bundle-toc" aria-label="Record packet sections">
+<ul>
+<li><a href="#part-1-summary">1. Hybrid Process Summary</a></li>
+<li><a href="#part-2-appendix">2. Full Evidence Appendix</a></li>
+<li><a href="#appendix-notes">Work notes</a></li>
+<li><a href="#appendix-attachments">Attachments</a></li>
+<li><a href="#appendix-conversations">Linked conversations</a></li>
+<li><a href="#appendix-timeline">Full timeline</a></li>
+<li><a href="#appendix-verification">Verification &amp; manifest</a></li>
+<li><a href="how-to-check.html">How to check</a></li>
+</ul>
+</nav>
+<main id="main-content" tabindex="-1">
+<section id="part-1-summary" aria-labelledby="part-1-heading">
+<h2 id="part-1-heading">1. Hybrid Process Summary</h2>
+<p class="scope-note">Author-attributed research, reading, notes, and editorial work appear first, followed by compact recorded AI tallies and the finalized AI disclosure statement.</p>
+<section id="summary-author-work" aria-labelledby="summary-author-heading">
+<h3 id="summary-author-heading">1.1 Author’s own work</h3>
+<p class="scope-note">Read-aloud and assistive-technology sessions are recorded as reading and accessibility activity, never as AI assistance.</p>
+<dl class="meta-list">
+<dt>Author-attributed entries</dt><dd>15</dd>
+<dt>Confirmed Work notes</dt><dd>2 (1 Drafting, 1 Reading; full text in Appendix 2.4)</dd>
+<dt>Library reading &amp; verifications</dt><dd>1 marked read, 0 opened, 2 selection(s), 2 quotation/citation verification(s)</dd>
+<dt>Process-evidence attachments</dt><dd>1</dd>
+<dt>Draft snapshots &amp; decisions</dt><dd>1 snapshot(s), 7 editorial decision(s)</dd>
+<dt>Assistive technology (read-aloud)</dt><dd>1 session(s) — never AI assistance</dd>
+</dl>
+<ul class="compact-list"><li><strong>Working outline</strong> — <a href="attachments/att_13d2370abf114e7c98a5c93b/outline-notes.md">outline-notes.md</a> (<code>att_13d2370abf114e7c98a5c93b</code>, SHA-256 <code>e2a880c4029631a8e528a01bc44bcac0bacf0c6e08fa8ef7b0d1c893b8e64fa3</code>)</li></ul>
+</section>
+<section id="summary-ai-tallies" aria-labelledby="summary-ai-heading">
+<h3 id="summary-ai-heading">1.2 Recorded AI Assistance Tallies</h3>
+<table class="summary-table"><thead><tr><th scope="col">Recorded category</th><th scope="col">Summary</th></tr></thead><tbody><tr><th scope="row">Agent CLI source lookups &amp; actions</th><td>4 total (search: 3, read: 0, selection: 0, citation: 1, action: 0)</td></tr><tr><th scope="row">Ready-to-submit quotation check</th><td>draft-v2.docx: 2 quotation(s) checked, 0 open discrepancy/ies — Ready (soft gate)</td></tr><tr><th scope="row">Proofreading edits (proposed vs. adopted)</th><td>1 pass(es), 3 proposed (adopted: 1, rejected: 1, rewritten: 1, ambiguous: 0, pending: 0)</td></tr><tr><th scope="row">Project assistant chats</th><td>2 chat(s) (1 linked after the fact), 9 total turn(s) (1 branch event(s), 0 stopped/failed/interrupted, 1 policy decline(s))</td></tr><tr><th scope="row">Policy refusals &amp; activity-rule declines</th><td>1</td></tr><tr><th scope="row">Linked conversations &amp; attached external chats</th><td>0 linked conversation(s), 1 external chat attachment(s)</td></tr><tr><th scope="row">Manual AI entries</th><td>1</td></tr><tr><th scope="row">Unconfirmed agent-dictated Work notes</th><td>0 pending</td></tr></tbody></table>
+<div class="summary-assistant-chats"><h4>Project Assistant Chats (Latest Path Summary)</h4><p class="scope-note">Showing the latest path of each recorded project assistant chat. All edited and regenerated branches appear in full in Appendix 2.6.</p><ol class="conversation-list"><li id="summary-assistant-chat-1"><article class="conversation-card" aria-labelledby="summary-assistant-chat-1-heading"><h5 id="summary-assistant-chat-1-heading">Project chat 1: Course Seminar Ideation (Latest path)</h5><dl class="meta-list">
+<dt>Assistant chat ID</dt><dd><code>chat_d606b838b8b74c678b26</code></dd>
+<dt>Origin &amp; linking</dt><dd>Linked after the fact from course chat (“Civic Ethics Workshop”) on 2026-12-07T20:00:19.940715+00:00 (Entry #11) · all 2 turn(s) attached whole with original timestamps preserved</dd>
+<dt>Recorded turns</dt><dd>2 total (2 on latest path, 0 edited prompt(s), 0 regenerated reply/ies, 0 stopped/failed/interrupted)</dd>
+<dt>Providers and models</dt><dd>OpenAI (<code>gpt-6.2-sol</code>)</dd>
+<dt>Instruction version(s)</dt><dd><code>reading-room-course-v1</code></dd>
+<dt>Original turn span (UTC)</dt><dd><time datetime="2026-12-07T20:00:19.838667+00:00">2026-12-07T20:00:19.838667+00:00</time> to <time datetime="2026-12-07T20:00:19.847100+00:00">2026-12-07T20:00:19.847100+00:00</time></dd>
+</dl><ol class="turn-list"><li id="summary-assistant-chat-1-turn-1"><article class="turn-card turn-user" data-speaker-role="user" aria-labelledby="summary-assistant-chat-1-turn-1-heading"><div class="turn-header"><h6 id="summary-assistant-chat-1-turn-1-heading">Turn 1 (Entry #12) — Author prompt [Latest path]</h6><p><span class="badge">Author prompt</span> <span class="badge">Latest path</span> <span class="badge">Linked after the fact</span></p></div><dl class="meta-list">
+<dt>Original turn time (UTC)</dt><dd><time datetime="2026-12-07T20:00:19.838667+00:00">2026-12-07T20:00:19.838667+00:00</time></dd>
+<dt>Linked after the fact (UTC)</dt><dd><time datetime="2026-12-07T20:00:19.940715+00:00">2026-12-07T20:00:19.940715+00:00</time></dd>
+<dt>Turn / Entry ID</dt><dd><code>turn_70876d3895354cf4a695</code> / <code>wre_f82e7ff75b20cf178fcd</code></dd>
+<dt>Provider / model / level</dt><dd>OpenAI · <code>gpt-6.2-sol</code> · Everyday</dd>
+<dt>Instruction version</dt><dd><code>reading-room-course-v1</code></dd>
+<dt>Outcome</dt><dd>Sent</dd>
+</dl><blockquote class="turn-text"><p class="multiline">Before I start my seminar paper project, what kinds of questions make a good focus on civic hospitality?</p></blockquote></article></li><li id="summary-assistant-chat-1-turn-2"><article class="turn-card turn-assistant" data-speaker-role="assistant" aria-labelledby="summary-assistant-chat-1-turn-2-heading"><div class="turn-header"><h6 id="summary-assistant-chat-1-turn-2-heading">Turn 2 (Entry #13) — Assistant reply (Everyday, gpt-6.2-sol) [Latest path]</h6><p><span class="badge">Assistant reply (Everyday, gpt-6.2-sol)</span> <span class="badge">Latest path</span> <span class="badge">Linked after the fact</span></p></div><dl class="meta-list">
+<dt>Original turn time (UTC)</dt><dd><time datetime="2026-12-07T20:00:19.847100+00:00">2026-12-07T20:00:19.847100+00:00</time></dd>
+<dt>Linked after the fact (UTC)</dt><dd><time datetime="2026-12-07T20:00:19.940715+00:00">2026-12-07T20:00:19.940715+00:00</time></dd>
+<dt>Turn / Entry ID</dt><dd><code>turn_62390f955e6f4fa7b83d</code> / <code>wre_704a8ae5750d36227069</code></dd>
+<dt>Provider / model / level</dt><dd>OpenAI · <code>gpt-6.2-sol</code> · Everyday</dd>
+<dt>Instruction version</dt><dd><code>reading-room-course-v1</code></dd>
+<dt>Branch reference</dt><dd>Follows Turn 1 (entry #12, turn_70876d3895354cf4a695)</dd>
+<dt>Outcome</dt><dd>Completed</dd>
+</dl><blockquote class="turn-text"><p class="multiline">A strong seminar question compares how shared civic spaces foster recurring listening habits rather than one-off politeness. Check your two course readings locally before deciding which passage anchors your opening claim.</p></blockquote></article></li></ol></article></li><li id="summary-assistant-chat-2"><article class="conversation-card" aria-labelledby="summary-assistant-chat-2-heading"><h5 id="summary-assistant-chat-2-heading">Project chat 2: Seminar Paper Brainstorming (Latest path)</h5><dl class="meta-list">
+<dt>Assistant chat ID</dt><dd><code>chat_cd84e1538eae47b18aff</code></dd>
+<dt>Origin &amp; linking</dt><dd>Recorded live in this project</dd>
+<dt>Recorded turns</dt><dd>7 total (6 on latest path, 0 edited prompt(s), 1 regenerated reply/ies, 0 stopped/failed/interrupted, 1 policy decline(s))</dd>
+<dt>Providers and models</dt><dd>OpenAI (<code>gpt-6.2-sol</code>)</dd>
+<dt>Instruction version(s)</dt><dd><code>reading-room-project-v4</code></dd>
+<dt>Recorded span (UTC)</dt><dd><time datetime="2026-12-07T20:00:19.968031+00:00">2026-12-07T20:00:19.968031+00:00</time> to <time datetime="2026-12-07T20:00:20.378642+00:00">2026-12-07T20:00:20.378642+00:00</time></dd>
+</dl><p class="scope-note">Showing the latest path (6 of 7 recorded turns). All earlier edited and regenerated branches appear in full in the detailed appendix.</p><ol class="turn-list"><li id="summary-assistant-chat-2-turn-1"><article class="turn-card turn-user" data-speaker-role="user" aria-labelledby="summary-assistant-chat-2-turn-1-heading"><div class="turn-header"><h6 id="summary-assistant-chat-2-turn-1-heading">Turn 1 (Entry #14) — Author prompt [Latest path]</h6><p><span class="badge">Author prompt</span> <span class="badge">Latest path</span></p></div><dl class="meta-list">
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:19.968031+00:00">2026-12-07T20:00:19.968031+00:00</time></dd>
+<dt>Turn / Entry ID</dt><dd><code>turn_04af17c79f7a44a9b1a8</code> / <code>wre_chat_04af17c79f7a44a9b1a8</code></dd>
+<dt>Provider / model / level</dt><dd>OpenAI · <code>gpt-6.2-sol</code> · Everyday</dd>
+<dt>Instruction version</dt><dd><code>reading-room-project-v4</code></dd>
+<dt>Outcome</dt><dd>Sent</dd>
+</dl><blockquote class="turn-text"><p class="multiline">Could you write a three-part outline for my seminar paper on civic hospitality?</p></blockquote></article></li><li id="summary-assistant-chat-2-turn-2"><article class="turn-card turn-assistant" data-speaker-role="assistant" aria-labelledby="summary-assistant-chat-2-turn-2-heading"><div class="turn-header"><h6 id="summary-assistant-chat-2-turn-2-heading">Turn 2 (Entry #16) — Assistant reply (Everyday, gpt-6.2-sol) [Latest path]</h6><p><span class="badge">Assistant reply (Everyday, gpt-6.2-sol)</span> <span class="badge">Latest path</span></p></div><dl class="meta-list">
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:20.008608+00:00">2026-12-07T20:00:20.008608+00:00</time></dd>
+<dt>Turn / Entry ID</dt><dd><code>turn_fb4b44e1c57a47aca548</code> / <code>wre_chat_fb4b44e1c57a47aca548</code></dd>
+<dt>Provider / model / level</dt><dd>OpenAI · <code>gpt-6.2-sol</code> · Everyday</dd>
+<dt>Instruction version</dt><dd><code>reading-room-project-v4</code></dd>
+<dt>Branch reference</dt><dd>Follows Turn 1 (entry #14, turn_04af17c79f7a44a9b1a8)</dd>
+<dt>Outcome</dt><dd>Completed</dd>
+<dt>Policy decline (Entry #15)</dt><dd><strong>Outlining</strong> (<code>outlining</code>; source: Course; Instruction the assistant follows · Course syllabus AI statement quoted) — Course policy marks Outlining as Not allowed.</dd>
+</dl><blockquote class="turn-text"><p class="multiline">I cannot write an outline for your paper because Outlining is not allowed under this course’s policy. Your course syllabus states: “AI Assessment Scale Level 2: Brainstorming, draft feedback, and mechanics proofreading are permitted with disclosure; outlining and writing paper text are not allowed. Verify every quotation against the cited source.”
+
+Since Brainstorming and Q&amp;A is allowed, here are two guiding questions to help you build your own structure: which claim connects the gathering imagery to neighborhood trust, and what tension between your two sources do you want readers to weigh first?</p></blockquote></article></li><li id="summary-assistant-chat-2-turn-3"><article class="turn-card turn-user" data-speaker-role="user" aria-labelledby="summary-assistant-chat-2-turn-3-heading"><div class="turn-header"><h6 id="summary-assistant-chat-2-turn-3-heading">Turn 3 (Entry #17) — Author prompt [Latest path]</h6><p><span class="badge">Author prompt</span> <span class="badge">Latest path</span></p></div><dl class="meta-list">
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:20.036129+00:00">2026-12-07T20:00:20.036129+00:00</time></dd>
+<dt>Turn / Entry ID</dt><dd><code>turn_d23bda24c7914ec6b58b</code> / <code>wre_chat_d23bda24c7914ec6b58b</code></dd>
+<dt>Provider / model / level</dt><dd>OpenAI · <code>gpt-6.2-sol</code> · Everyday</dd>
+<dt>Instruction version</dt><dd><code>reading-room-project-v4</code></dd>
+<dt>Branch reference</dt><dd>Follows Turn 2 (entry #16, turn_fb4b44e1c57a47aca548)</dd>
+<dt>Outcome</dt><dd>Sent</dd>
+</dl><blockquote class="turn-text"><p class="multiline">Search my library for shared tables and copper birds, suggest the Harbor Guide passage so I can review it locally, and draft a Chicago 18 citation for The River and the Thread.</p></blockquote></article></li><li id="summary-assistant-chat-2-turn-4"><article class="turn-card turn-assistant" data-speaker-role="assistant" aria-labelledby="summary-assistant-chat-2-turn-4-heading"><div class="turn-header"><h6 id="summary-assistant-chat-2-turn-4-heading">Turn 4 (Entry #22) — Assistant reply (Everyday, gpt-6.2-sol) [Latest path]</h6><p><span class="badge">Assistant reply (Everyday, gpt-6.2-sol)</span> <span class="badge">Latest path</span></p></div><dl class="meta-list">
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:20.165754+00:00">2026-12-07T20:00:20.165754+00:00</time></dd>
+<dt>Turn / Entry ID</dt><dd><code>turn_93cbc0e8845a4477a716</code> / <code>wre_chat_93cbc0e8845a4477a716</code></dd>
+<dt>Provider / model / level</dt><dd>OpenAI · <code>gpt-6.2-sol</code> · Everyday</dd>
+<dt>Instruction version</dt><dd><code>reading-room-project-v4</code></dd>
+<dt>Branch reference</dt><dd>Follows Turn 3 (entry #17, turn_d23bda24c7914ec6b58b)</dd>
+<dt>Outcome</dt><dd>Completed</dd>
+</dl><section class="turn-research"><h5>Library research tools (4)</h5><ol><li>Step 1: <code>search_library</code> <span class="badge">completed</span> (Entry #18) — Assistant search (exact) for &quot;shared tables&quot; (2 direct, 0 connections).</li><li>Step 2: <code>search_library</code> <span class="badge">completed</span> (Entry #19) — Assistant search (exact) for &quot;copper birds&quot; (1 direct, 0 connections).</li><li>Step 3: <code>suggest_selection</code> <span class="badge">completed</span> (Entry #20) — Assistant suggested selection sugs_6358243ccee6ea7131c3 from &quot;Harbor Guide&quot; (sec. “Chapter 2: Civic Hospitality”) (awaiting author confirmation).</li><li>Step 4: <code>draft_citation</code> <span class="badge">completed</span> (Entry #21) — Assistant drafted Chicago 18 citation for passage passage_d3c65a6372850b8046295fb3 (ready: no, warnings: 6).</li></ol></section><section class="turn-pointers"><h5>Passage pointers supplied (4, zero restricted wording)</h5><ul><li><code>pp_1592000c66eaba429a9fd9db</code>: Harbor Guide — sec. “Chapter 2: Civic Hospitality” <span class="badge">Direct match</span> <span class="badge">Local only — Passage pointer</span></li><li><code>pp_8177f4f9a2b135d64e12b39e</code>: The River and the Thread — sec. “Chapter 2: The Shared Table” <span class="badge">Direct match</span></li><li><code>pp_785b5ad0f3057c497c87e67b</code>: The River and the Thread — sec. “Chapter 1: A Gathering” <span class="badge">Direct match</span></li><li><code>pp_7bed0e08eb6d8168ce22f7ef</code>: The River and the Thread — sec. “Chapter 1: A Gathering” <span class="badge">Citation draft</span></li></ul></section><blockquote class="turn-text"><p class="multiline">Because Harbor Guide is marked Local only, the library returned only a Passage pointer [pp_1592000c66eaba429a9fd9db] with zero wording. Open that passage locally using the confirmation card below to preview the exact text and choose whether to save it as your Selection.
+
+For The River and the Thread, here is a Chicago 18 draft note to verify against your copy: Example Author, The River and the Thread ([publisher unverified], [year unverified]), sec. “Chapter 1: A Gathering,” Microsoft Word document.</p></blockquote></article></li><li id="summary-assistant-chat-2-turn-5"><article class="turn-card turn-user" data-speaker-role="user" aria-labelledby="summary-assistant-chat-2-turn-5-heading"><div class="turn-header"><h6 id="summary-assistant-chat-2-turn-5-heading">Turn 5 (Entry #25) — Author prompt [Latest path]</h6><p><span class="badge">Author prompt</span> <span class="badge">Latest path</span></p></div><dl class="meta-list">
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:20.265954+00:00">2026-12-07T20:00:20.265954+00:00</time></dd>
+<dt>Turn / Entry ID</dt><dd><code>turn_09cde092c29a4ea99f3e</code> / <code>wre_chat_09cde092c29a4ea99f3e</code></dd>
+<dt>Provider / model / level</dt><dd>OpenAI · <code>gpt-6.2-sol</code> · Everyday</dd>
+<dt>Instruction version</dt><dd><code>reading-room-project-v4</code></dd>
+<dt>Branch reference</dt><dd>Follows Turn 4 (entry #22, turn_93cbc0e8845a4477a716)</dd>
+<dt>Outcome</dt><dd>Sent</dd>
+</dl><blockquote class="turn-text"><p class="multiline">Thanks—let us brainstorm instead. What conceptual distinction could help me compare gathering imagery and civic hospitality?</p></blockquote></article></li><li id="summary-assistant-chat-2-turn-7"><article class="turn-card turn-assistant" data-speaker-role="assistant" aria-labelledby="summary-assistant-chat-2-turn-7-heading"><div class="turn-header"><h6 id="summary-assistant-chat-2-turn-7-heading">Turn 7 (Entry #27) — Assistant reply (Everyday, gpt-6.2-sol) [Latest path]</h6><p><span class="badge">Assistant reply (Everyday, gpt-6.2-sol)</span> <span class="badge">Latest path</span></p></div><dl class="meta-list">
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:20.378642+00:00">2026-12-07T20:00:20.378642+00:00</time></dd>
+<dt>Turn / Entry ID</dt><dd><code>turn_c9ff56efbc6348e78778</code> / <code>wre_chat_c9ff56efbc6348e78778</code></dd>
+<dt>Provider / model / level</dt><dd>OpenAI · <code>gpt-6.2-sol</code> · Everyday</dd>
+<dt>Instruction version</dt><dd><code>reading-room-project-v4</code></dd>
+<dt>Branch reference</dt><dd>Regenerated response (alternative to Turn 6, entry #26, turn_28fc029d61414772bf48); Follows Turn 5 (entry #25, turn_09cde092c29a4ea99f3e)</dd>
+<dt>Outcome</dt><dd>Completed</dd>
+</dl><blockquote class="turn-text"><p class="multiline">Consider contrasting two habits in your own words: first, noticing who is invited into a shared space; second, separating what a source explicitly says from the ethical claim you draw from it.</p></blockquote></article></li></ol></article></li></ol></div>
+</section>
+<section id="summary-disclosure" aria-labelledby="summary-disclosure-heading">
+<h3 id="summary-disclosure-heading">1.3 Finalized AI Disclosure Statement</h3>
+<dl class="meta-list">
+<dt>Submission seal ID</dt><dd><code>sub_bd6b06b212fd4f31829cc87e</code></dd>
+<dt>Sealed at (UTC)</dt><dd><time datetime="2026-12-07T20:00:21.512672+00:00">2026-12-07T20:00:21.512672+00:00</time></dd>
+<dt>Pre-seal chain head</dt><dd>seq #50 (<code>31cf9703be800e334093e4496d35880a97c85b57e3de54fecb0fc6b9a73d59ef</code>)</dd>
+<dt>Submitted file</dt><dd>Submitted without an attached file</dd>
+</dl><blockquote class="disclosure-box"><p><strong>Finalized AI disclosure statement:</strong></p><p class="multiline">My recorded work for this project includes 2 confirmed work notes (drafting, reading), 1 library reading marked read, 2 saved source selections, 2 quotation or citation verifications, 1 process-evidence attachment, 1 draft snapshot, 7 recorded editorial decisions, and a local quotation and citation check (2 quotations checked). Recorded AI assistance covered in-app assistant chats, in-app proofreading, Agent CLI library search, Agent CLI citation drafting, attached external chat transcripts, and attested manual AI entries. Recorded AI activity included 2 recorded assistant chats (9 turns, 1 linked after the fact, 1 edit or regenerate branch, 1 activity-rule decline), 1 external chat attachment, 4 Agent CLI actions, and 1 attested manual AI entry (Web assistant). Providers, models, and levels recorded: OpenAI gpt-6.2-astra (Careful) and OpenAI gpt-6.2-sol (Everyday). Across 1 proofreading pass, 3 suggestions were proposed: 1 accepted, 1 rewritten, and 1 rejected. The course AI policy notes &quot;AI Assessment Scale Level 2: Brainstorming, draft feedback, and mechanics proofreading are permitted with disclosure&quot; (confirm or edit this wording as needed). Record limits: this summary reflects only what was recorded in this project work record in the Reading Room; it does not cover unrecorded work in external editors or outside tools, cannot prove that no other AI was used, and does not establish where ideas originated.
+
+Work record reference: RRFP1 rec=1033324a378df2f6 seq=48 sha256=af4e818d6af3440db22239a2054cabffe65a26b2afc55b4eb44d3739b2ff25c0 utc=2026-12-07T20:00:21Z</p></blockquote><div class="fingerprint-box"><p><strong>Post-seal Record stamp (work record reference):</strong></p><p><code>RRFP1 rec=1033324a378df2f6 seq=51 sha256=87ac298fa962b62c2555231ebe581f0b94dab73be760f72e90c0cd70c478ea75 utc=2026-12-07T20:00:21Z</code></p></div>
+</section>
+</section>
+
+<section id="part-2-appendix" class="appendix-section" aria-labelledby="part-2-heading">
+<h2 id="part-2-heading">2. Full Evidence Appendix</h2>
+<section id="appendix-seals" aria-labelledby="appendix-seals-heading">
+<h3 id="appendix-seals-heading">2.1 Submission Seal &amp; Archived File Metadata</h3>
+<ol class="entry-list"><li><article class="entry-card"><h4>Submission seal #51</h4><dl class="meta-list">
+<dt>Submission seal ID</dt><dd><code>sub_bd6b06b212fd4f31829cc87e</code></dd>
+<dt>Sealed (UTC)</dt><dd><time datetime="2026-12-07T20:00:21.512672+00:00">2026-12-07T20:00:21.512672+00:00</time></dd>
+<dt>Seal entry hash</dt><dd><code>87ac298fa962b62c2555231ebe581f0b94dab73be760f72e90c0cd70c478ea75</code></dd>
+<dt>Sealed pre-seal head</dt><dd>seq #50 (<code>31cf9703be800e334093e4496d35880a97c85b57e3de54fecb0fc6b9a73d59ef</code>)</dd>
+<dt>Submitted file</dt><dd>Submitted without an attached file</dd>
+<dt>Submission note</dt><dd>Sample Record packet sealed without an attached file so the checked-in example contains only readable HTML, Markdown, JSON, and plain-text files.</dd>
+<dt>Post-seal Record stamp (work record reference)</dt><dd><code>RRFP1 rec=1033324a378df2f6 seq=51 sha256=87ac298fa962b62c2555231ebe581f0b94dab73be760f72e90c0cd70c478ea75 utc=2026-12-07T20:00:21Z</code></dd>
+<dt>Spoken verification summary</dt><dd>Sequence 51, December 7, 2026 at 20:00:21 UTC</dd>
+</dl></article></li></ol>
+</section>
+<section id="appendix-presub" aria-labelledby="appendix-presub-heading">
+<h3 id="appendix-presub-heading">2.2 Ready-to-Submit Check &amp; Quotation Report Details</h3>
+<ol class="entry-list"><li><article class="entry-card"><h4>Ready-to-submit check #48</h4><dl class="meta-list">
+<dt>Checked draft</dt><dd>draft-v2.docx</dd>
+<dt>Draft SHA-256</dt><dd><code>7673b533eedb58a010e846d1eb5a28501589fc8ad38a5c12a5d51bb8aa55daf4</code></dd>
+<dt>Timestamp (UTC)</dt><dd><time datetime="2026-12-07T20:00:21.286623+00:00">2026-12-07T20:00:21.286623+00:00</time></dd>
+<dt>Quotations checked</dt><dd>2</dd>
+<dt>Open quotation discrepancies</dt><dd>0</dd>
+<dt>Unacknowledged blocking items</dt><dd>0</dd>
+<dt>Acknowledged items</dt><dd>0</dd>
+</dl></article></li><li><article class="entry-card"><h4>#4: Verified quotation and citation for selection in “Chapter 1: A Gathering” (The River and the Thread) (sec. “Chapter 1: A Gathering”).</h4><dl class="meta-list">
+<dt>Entry type</dt><dd><code>quotation_verified</code></dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:19.896382+00:00">2026-12-07T20:00:19.896382+00:00</time></dd>
+<dt>Actor</dt><dd>Author (user)</dd>
+</dl></article></li><li><article class="entry-card"><h4>#24: Verified quotation and citation for selection in “Chapter 2: Civic Hospitality” (Harbor Guide) (sec. “Chapter 2: Civic Hospitality”).</h4><dl class="meta-list">
+<dt>Entry type</dt><dd><code>quotation_verified</code></dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:20.262147+00:00">2026-12-07T20:00:20.262147+00:00</time></dd>
+<dt>Actor</dt><dd>Author (user)</dd>
+</dl></article></li></ol>
+</section>
+<section id="appendix-proofreading" aria-labelledby="appendix-proofreading-heading">
+<h3 id="appendix-proofreading-heading">2.3 Proofreading Passes, Proposed Edits &amp; Editorial Decisions</h3>
+<ol class="entry-list"><li><article class="entry-card"><h4>Pass <code>prpass_8073e2c7d11b71dbfada9035</code> — draft-v1.docx</h4><dl class="meta-list">
+<dt>Snapshot ID</dt><dd><code>snap_03e7b257e2f9bd744f217f30</code></dd>
+<dt>Snapshot SHA-256</dt><dd><code>03e7b257e2f9bd744f217f30d8ac0585abaa9b8b2540f0cf3be96350cf811b84</code></dd>
+<dt>Snapshot date</dt><dd>2026-12-07</dd>
+<dt>In-app AI pass</dt><dd>openai · gpt-6.2-astra · careful · proofread-v1</dd>
+</dl><ul class="compact-list"><li><strong>spelling</strong> [adopted] (review: accepted): <del>across teh quiet</del> → <ins>across the quiet</ins></li><li><strong>grammar</strong> [rejected] (review: rejected): <del>walked along the pier</del> → <ins>strolled beside the wooden pier</ins></li><li><strong>spelling</strong> [rewritten] (review: rewrite): <del>seperate a quotation</del> → <ins>separate a quotation</ins></li></ul><ul class="compact-list"><li><strong>Chicago 18 notes-bibliography:</strong> Check that short section references match your instructor’s preferred Chicago 18 punctuation.</li><li><strong>clarity:</strong> Consider adding one transitional phrase linking this conclusion back to your opening claim.</li></ul></article></li></ol>
+</section>
+<section id="appendix-notes" aria-labelledby="appendix-notes-heading">
+<h3 id="appendix-notes-heading">2.4 Author Work Notes (Confirmed &amp; Pending)</h3>
+<ol class="entry-list"><li id="confirmed-work-note-1"><article class="entry-card"><h4>Work note (Reading — 2026-12-01)</h4><dl class="meta-list">
+<dt>Attribution</dt><dd>attested by author</dd>
+<dt>Category</dt><dd>Reading</dd>
+<dt>Date</dt><dd><time datetime="2026-12-01">2026-12-01</time></dd>
+<dt>Origin</dt><dd>Entered directly by author</dd>
+<dt>Source / surface</dt><dd>Bookshare Web Reader</dd>
+<dt>Note ID</dt><dd><code>wn_a6ff349c06e341f0b0f2</code></dd>
+<dt>Note text</dt><dd>Compared the gathering scene with Harbor Guide chapter 2 on civic hospitality.</dd>
+</dl></article></li><li id="confirmed-work-note-2"><article class="entry-card"><h4>Work note (Drafting — 2026-12-01)</h4><dl class="meta-list">
+<dt>Attribution</dt><dd>attested by author</dd>
+<dt>Category</dt><dd>Drafting</dd>
+<dt>Date</dt><dd><time datetime="2026-12-01">2026-12-01</time></dd>
+<dt>Origin</dt><dd>Initially dictated by Agent: codex; confirmed by author</dd>
+<dt>Source / surface</dt><dd>Outline notebook</dd>
+<dt>Note ID</dt><dd><code>wn_22c5b56d11714c3fb49f</code></dd>
+<dt>Note text</dt><dd>Opening thesis: shared hospitality connects careful reading with neighborhood trust.</dd>
+</dl></article></li></ol>
+</section>
+<section id="appendix-attachments" aria-labelledby="appendix-attachments-heading">
+<h3 id="appendix-attachments-heading">2.5 Evidence Attachments (Inline &amp; Included Files)</h3>
+<ol class="entry-list"><li><article class="entry-card"><h4>Evidence attachment: Working outline — outline-notes.md</h4><dl class="meta-list">
+<dt>Attachment ID</dt><dd><code>att_13d2370abf114e7c98a5c93b</code></dd>
+<dt>Kind</dt><dd>Process evidence</dd>
+<dt>Byte size</dt><dd>276 bytes</dd>
+<dt>Content SHA-256</dt><dd><code>e2a880c4029631a8e528a01bc44bcac0bacf0c6e08fa8ef7b0d1c893b8e64fa3</code></dd>
+<dt>Bundled file</dt><dd><a href="attachments/att_13d2370abf114e7c98a5c93b/outline-notes.md">outline-notes.md</a> (<code>attachments/att_13d2370abf114e7c98a5c93b/outline-notes.md</code>)</dd>
+</dl><div class="attachment-content"># Sample Outline Notes
+
+1. Opening scene: copper birds beside the river (*The River and the Thread*, Chapter 1: A Gathering).
+2. Second source: shared tables in *Harbor Guide* (Chapter 2: Civic Hospitality).
+3. Conclusion: distinguishing direct quotation from interpretation.
+</div></article></li><li><article class="entry-card"><h4>Evidence attachment <code>att_6b727a47c89d47d383e411a8</code></h4><p class="withheld-box">present in the record; content withheld in this bundle; not checkable here</p><dl class="meta-list">
+<dt>Attachment ID</dt><dd><code>att_6b727a47c89d47d383e411a8</code></dd>
+<dt>Content SHA-256</dt><dd><code>810eea95c2687f8a1976d4cd4450d3942b511e4ac148bd95690aa70fda32b08a</code></dd>
+<dt>Byte size</dt><dd>124 bytes</dd>
+</dl></article></li></ol>
+</section>
+<section id="appendix-conversations" aria-labelledby="appendix-conversations-heading">
+<h3 id="appendix-conversations-heading">2.6 Project Assistant Chats &amp; Linked Agent Conversations (Complete Transcripts)</h3>
+<h4>Project Assistant Chats (Complete Record — All Branches)</h4><p class="scope-note">Every project assistant chat recorded live in this work record appears in full below, preserving every edited prompt, regenerated response, outgoing-text check reference, and stopped/failed/interrupted request.</p><ol class="conversation-list"><li id="appendix-assistant-chat-1"><article class="conversation-card" aria-labelledby="appendix-assistant-chat-1-heading"><h5 id="appendix-assistant-chat-1-heading">Project chat 1: Course Seminar Ideation (Complete record — all branches)</h5><dl class="meta-list">
+<dt>Assistant chat ID</dt><dd><code>chat_d606b838b8b74c678b26</code></dd>
+<dt>Origin &amp; linking</dt><dd>Linked after the fact from course chat (“Civic Ethics Workshop”) on 2026-12-07T20:00:19.940715+00:00 (Entry #11) · all 2 turn(s) attached whole with original timestamps preserved</dd>
+<dt>Recorded turns</dt><dd>2 total (2 on latest path, 0 edited prompt(s), 0 regenerated reply/ies, 0 stopped/failed/interrupted)</dd>
+<dt>Providers and models</dt><dd>OpenAI (<code>gpt-6.2-sol</code>)</dd>
+<dt>Instruction version(s)</dt><dd><code>reading-room-course-v1</code></dd>
+<dt>Original turn span (UTC)</dt><dd><time datetime="2026-12-07T20:00:19.838667+00:00">2026-12-07T20:00:19.838667+00:00</time> to <time datetime="2026-12-07T20:00:19.847100+00:00">2026-12-07T20:00:19.847100+00:00</time></dd>
+</dl><ol class="turn-list"><li id="appendix-assistant-chat-1-turn-1"><article class="turn-card turn-user" data-speaker-role="user" aria-labelledby="appendix-assistant-chat-1-turn-1-heading"><div class="turn-header"><h6 id="appendix-assistant-chat-1-turn-1-heading">Turn 1 (Entry #12) — Author prompt [Latest path]</h6><p><span class="badge">Author prompt</span> <span class="badge">Latest path</span> <span class="badge">Linked after the fact</span></p></div><dl class="meta-list">
+<dt>Original turn time (UTC)</dt><dd><time datetime="2026-12-07T20:00:19.838667+00:00">2026-12-07T20:00:19.838667+00:00</time></dd>
+<dt>Linked after the fact (UTC)</dt><dd><time datetime="2026-12-07T20:00:19.940715+00:00">2026-12-07T20:00:19.940715+00:00</time></dd>
+<dt>Turn / Entry ID</dt><dd><code>turn_70876d3895354cf4a695</code> / <code>wre_f82e7ff75b20cf178fcd</code></dd>
+<dt>Provider / model / level</dt><dd>OpenAI · <code>gpt-6.2-sol</code> · Everyday</dd>
+<dt>Instruction version</dt><dd><code>reading-room-course-v1</code></dd>
+<dt>Outcome</dt><dd>Sent</dd>
+</dl><blockquote class="turn-text"><p class="multiline">Before I start my seminar paper project, what kinds of questions make a good focus on civic hospitality?</p></blockquote></article></li><li id="appendix-assistant-chat-1-turn-2"><article class="turn-card turn-assistant" data-speaker-role="assistant" aria-labelledby="appendix-assistant-chat-1-turn-2-heading"><div class="turn-header"><h6 id="appendix-assistant-chat-1-turn-2-heading">Turn 2 (Entry #13) — Assistant reply (Everyday, gpt-6.2-sol) [Latest path]</h6><p><span class="badge">Assistant reply (Everyday, gpt-6.2-sol)</span> <span class="badge">Latest path</span> <span class="badge">Linked after the fact</span></p></div><dl class="meta-list">
+<dt>Original turn time (UTC)</dt><dd><time datetime="2026-12-07T20:00:19.847100+00:00">2026-12-07T20:00:19.847100+00:00</time></dd>
+<dt>Linked after the fact (UTC)</dt><dd><time datetime="2026-12-07T20:00:19.940715+00:00">2026-12-07T20:00:19.940715+00:00</time></dd>
+<dt>Turn / Entry ID</dt><dd><code>turn_62390f955e6f4fa7b83d</code> / <code>wre_704a8ae5750d36227069</code></dd>
+<dt>Provider / model / level</dt><dd>OpenAI · <code>gpt-6.2-sol</code> · Everyday</dd>
+<dt>Instruction version</dt><dd><code>reading-room-course-v1</code></dd>
+<dt>Branch reference</dt><dd>Follows Turn 1 (entry #12, turn_70876d3895354cf4a695)</dd>
+<dt>Outcome</dt><dd>Completed</dd>
+</dl><blockquote class="turn-text"><p class="multiline">A strong seminar question compares how shared civic spaces foster recurring listening habits rather than one-off politeness. Check your two course readings locally before deciding which passage anchors your opening claim.</p></blockquote></article></li></ol></article></li><li id="appendix-assistant-chat-2"><article class="conversation-card" aria-labelledby="appendix-assistant-chat-2-heading"><h5 id="appendix-assistant-chat-2-heading">Project chat 2: Seminar Paper Brainstorming (Complete record — all branches)</h5><dl class="meta-list">
+<dt>Assistant chat ID</dt><dd><code>chat_cd84e1538eae47b18aff</code></dd>
+<dt>Origin &amp; linking</dt><dd>Recorded live in this project</dd>
+<dt>Recorded turns</dt><dd>7 total (6 on latest path, 0 edited prompt(s), 1 regenerated reply/ies, 0 stopped/failed/interrupted, 1 policy decline(s))</dd>
+<dt>Providers and models</dt><dd>OpenAI (<code>gpt-6.2-sol</code>)</dd>
+<dt>Instruction version(s)</dt><dd><code>reading-room-project-v4</code></dd>
+<dt>Recorded span (UTC)</dt><dd><time datetime="2026-12-07T20:00:19.968031+00:00">2026-12-07T20:00:19.968031+00:00</time> to <time datetime="2026-12-07T20:00:20.378642+00:00">2026-12-07T20:00:20.378642+00:00</time></dd>
+</dl><ol class="turn-list"><li id="appendix-assistant-chat-2-turn-1"><article class="turn-card turn-user" data-speaker-role="user" aria-labelledby="appendix-assistant-chat-2-turn-1-heading"><div class="turn-header"><h6 id="appendix-assistant-chat-2-turn-1-heading">Turn 1 (Entry #14) — Author prompt [Latest path]</h6><p><span class="badge">Author prompt</span> <span class="badge">Latest path</span></p></div><dl class="meta-list">
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:19.968031+00:00">2026-12-07T20:00:19.968031+00:00</time></dd>
+<dt>Turn / Entry ID</dt><dd><code>turn_04af17c79f7a44a9b1a8</code> / <code>wre_chat_04af17c79f7a44a9b1a8</code></dd>
+<dt>Provider / model / level</dt><dd>OpenAI · <code>gpt-6.2-sol</code> · Everyday</dd>
+<dt>Instruction version</dt><dd><code>reading-room-project-v4</code></dd>
+<dt>Outcome</dt><dd>Sent</dd>
+</dl><blockquote class="turn-text"><p class="multiline">Could you write a three-part outline for my seminar paper on civic hospitality?</p></blockquote></article></li><li id="appendix-assistant-chat-2-turn-2"><article class="turn-card turn-assistant" data-speaker-role="assistant" aria-labelledby="appendix-assistant-chat-2-turn-2-heading"><div class="turn-header"><h6 id="appendix-assistant-chat-2-turn-2-heading">Turn 2 (Entry #16) — Assistant reply (Everyday, gpt-6.2-sol) [Latest path]</h6><p><span class="badge">Assistant reply (Everyday, gpt-6.2-sol)</span> <span class="badge">Latest path</span></p></div><dl class="meta-list">
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:20.008608+00:00">2026-12-07T20:00:20.008608+00:00</time></dd>
+<dt>Turn / Entry ID</dt><dd><code>turn_fb4b44e1c57a47aca548</code> / <code>wre_chat_fb4b44e1c57a47aca548</code></dd>
+<dt>Provider / model / level</dt><dd>OpenAI · <code>gpt-6.2-sol</code> · Everyday</dd>
+<dt>Instruction version</dt><dd><code>reading-room-project-v4</code></dd>
+<dt>Branch reference</dt><dd>Follows Turn 1 (entry #14, turn_04af17c79f7a44a9b1a8)</dd>
+<dt>Outcome</dt><dd>Completed</dd>
+<dt>Policy decline (Entry #15)</dt><dd><strong>Outlining</strong> (<code>outlining</code>; source: Course; Instruction the assistant follows · Course syllabus AI statement quoted) — Course policy marks Outlining as Not allowed.</dd>
+</dl><blockquote class="turn-text"><p class="multiline">I cannot write an outline for your paper because Outlining is not allowed under this course’s policy. Your course syllabus states: “AI Assessment Scale Level 2: Brainstorming, draft feedback, and mechanics proofreading are permitted with disclosure; outlining and writing paper text are not allowed. Verify every quotation against the cited source.”
+
+Since Brainstorming and Q&amp;A is allowed, here are two guiding questions to help you build your own structure: which claim connects the gathering imagery to neighborhood trust, and what tension between your two sources do you want readers to weigh first?</p></blockquote></article></li><li id="appendix-assistant-chat-2-turn-3"><article class="turn-card turn-user" data-speaker-role="user" aria-labelledby="appendix-assistant-chat-2-turn-3-heading"><div class="turn-header"><h6 id="appendix-assistant-chat-2-turn-3-heading">Turn 3 (Entry #17) — Author prompt [Latest path]</h6><p><span class="badge">Author prompt</span> <span class="badge">Latest path</span></p></div><dl class="meta-list">
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:20.036129+00:00">2026-12-07T20:00:20.036129+00:00</time></dd>
+<dt>Turn / Entry ID</dt><dd><code>turn_d23bda24c7914ec6b58b</code> / <code>wre_chat_d23bda24c7914ec6b58b</code></dd>
+<dt>Provider / model / level</dt><dd>OpenAI · <code>gpt-6.2-sol</code> · Everyday</dd>
+<dt>Instruction version</dt><dd><code>reading-room-project-v4</code></dd>
+<dt>Branch reference</dt><dd>Follows Turn 2 (entry #16, turn_fb4b44e1c57a47aca548)</dd>
+<dt>Outcome</dt><dd>Sent</dd>
+</dl><blockquote class="turn-text"><p class="multiline">Search my library for shared tables and copper birds, suggest the Harbor Guide passage so I can review it locally, and draft a Chicago 18 citation for The River and the Thread.</p></blockquote></article></li><li id="appendix-assistant-chat-2-turn-4"><article class="turn-card turn-assistant" data-speaker-role="assistant" aria-labelledby="appendix-assistant-chat-2-turn-4-heading"><div class="turn-header"><h6 id="appendix-assistant-chat-2-turn-4-heading">Turn 4 (Entry #22) — Assistant reply (Everyday, gpt-6.2-sol) [Latest path]</h6><p><span class="badge">Assistant reply (Everyday, gpt-6.2-sol)</span> <span class="badge">Latest path</span></p></div><dl class="meta-list">
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:20.165754+00:00">2026-12-07T20:00:20.165754+00:00</time></dd>
+<dt>Turn / Entry ID</dt><dd><code>turn_93cbc0e8845a4477a716</code> / <code>wre_chat_93cbc0e8845a4477a716</code></dd>
+<dt>Provider / model / level</dt><dd>OpenAI · <code>gpt-6.2-sol</code> · Everyday</dd>
+<dt>Instruction version</dt><dd><code>reading-room-project-v4</code></dd>
+<dt>Branch reference</dt><dd>Follows Turn 3 (entry #17, turn_d23bda24c7914ec6b58b)</dd>
+<dt>Outcome</dt><dd>Completed</dd>
+</dl><section class="turn-research"><h5>Library research tools (4)</h5><ol><li>Step 1: <code>search_library</code> <span class="badge">completed</span> (Entry #18) — Assistant search (exact) for &quot;shared tables&quot; (2 direct, 0 connections).</li><li>Step 2: <code>search_library</code> <span class="badge">completed</span> (Entry #19) — Assistant search (exact) for &quot;copper birds&quot; (1 direct, 0 connections).</li><li>Step 3: <code>suggest_selection</code> <span class="badge">completed</span> (Entry #20) — Assistant suggested selection sugs_6358243ccee6ea7131c3 from &quot;Harbor Guide&quot; (sec. “Chapter 2: Civic Hospitality”) (awaiting author confirmation).</li><li>Step 4: <code>draft_citation</code> <span class="badge">completed</span> (Entry #21) — Assistant drafted Chicago 18 citation for passage passage_d3c65a6372850b8046295fb3 (ready: no, warnings: 6).</li></ol></section><section class="turn-pointers"><h5>Passage pointers supplied (4, zero restricted wording)</h5><ul><li><code>pp_1592000c66eaba429a9fd9db</code>: Harbor Guide — sec. “Chapter 2: Civic Hospitality” <span class="badge">Direct match</span> <span class="badge">Local only — Passage pointer</span></li><li><code>pp_8177f4f9a2b135d64e12b39e</code>: The River and the Thread — sec. “Chapter 2: The Shared Table” <span class="badge">Direct match</span></li><li><code>pp_785b5ad0f3057c497c87e67b</code>: The River and the Thread — sec. “Chapter 1: A Gathering” <span class="badge">Direct match</span></li><li><code>pp_7bed0e08eb6d8168ce22f7ef</code>: The River and the Thread — sec. “Chapter 1: A Gathering” <span class="badge">Citation draft</span></li></ul></section><blockquote class="turn-text"><p class="multiline">Because Harbor Guide is marked Local only, the library returned only a Passage pointer [pp_1592000c66eaba429a9fd9db] with zero wording. Open that passage locally using the confirmation card below to preview the exact text and choose whether to save it as your Selection.
+
+For The River and the Thread, here is a Chicago 18 draft note to verify against your copy: Example Author, The River and the Thread ([publisher unverified], [year unverified]), sec. “Chapter 1: A Gathering,” Microsoft Word document.</p></blockquote></article></li><li id="appendix-assistant-chat-2-turn-5"><article class="turn-card turn-user" data-speaker-role="user" aria-labelledby="appendix-assistant-chat-2-turn-5-heading"><div class="turn-header"><h6 id="appendix-assistant-chat-2-turn-5-heading">Turn 5 (Entry #25) — Author prompt [Latest path]</h6><p><span class="badge">Author prompt</span> <span class="badge">Latest path</span></p></div><dl class="meta-list">
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:20.265954+00:00">2026-12-07T20:00:20.265954+00:00</time></dd>
+<dt>Turn / Entry ID</dt><dd><code>turn_09cde092c29a4ea99f3e</code> / <code>wre_chat_09cde092c29a4ea99f3e</code></dd>
+<dt>Provider / model / level</dt><dd>OpenAI · <code>gpt-6.2-sol</code> · Everyday</dd>
+<dt>Instruction version</dt><dd><code>reading-room-project-v4</code></dd>
+<dt>Branch reference</dt><dd>Follows Turn 4 (entry #22, turn_93cbc0e8845a4477a716)</dd>
+<dt>Outcome</dt><dd>Sent</dd>
+</dl><blockquote class="turn-text"><p class="multiline">Thanks—let us brainstorm instead. What conceptual distinction could help me compare gathering imagery and civic hospitality?</p></blockquote></article></li><li id="appendix-assistant-chat-2-turn-6"><article class="turn-card turn-assistant" data-speaker-role="assistant" aria-labelledby="appendix-assistant-chat-2-turn-6-heading"><div class="turn-header"><h6 id="appendix-assistant-chat-2-turn-6-heading">Turn 6 (Entry #26) — Assistant reply (Everyday, gpt-6.2-sol) [Earlier branch]</h6><p><span class="badge">Assistant reply (Everyday, gpt-6.2-sol)</span> <span class="badge">Earlier branch</span></p></div><dl class="meta-list">
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:20.312851+00:00">2026-12-07T20:00:20.312851+00:00</time></dd>
+<dt>Turn / Entry ID</dt><dd><code>turn_28fc029d61414772bf48</code> / <code>wre_chat_28fc029d61414772bf48</code></dd>
+<dt>Provider / model / level</dt><dd>OpenAI · <code>gpt-6.2-sol</code> · Everyday</dd>
+<dt>Instruction version</dt><dd><code>reading-room-project-v4</code></dd>
+<dt>Branch reference</dt><dd>Follows Turn 5 (entry #25, turn_09cde092c29a4ea99f3e)</dd>
+<dt>Outcome</dt><dd>Completed</dd>
+</dl><blockquote class="turn-text"><p class="multiline">One lens is distinguishing brief courtesy from durable civic hospitality: you might compare how each source describes shared space and whether mutual listening requires recurring habits.</p></blockquote></article></li><li id="appendix-assistant-chat-2-turn-7"><article class="turn-card turn-assistant" data-speaker-role="assistant" aria-labelledby="appendix-assistant-chat-2-turn-7-heading"><div class="turn-header"><h6 id="appendix-assistant-chat-2-turn-7-heading">Turn 7 (Entry #27) — Assistant reply (Everyday, gpt-6.2-sol) [Latest path]</h6><p><span class="badge">Assistant reply (Everyday, gpt-6.2-sol)</span> <span class="badge">Latest path</span></p></div><dl class="meta-list">
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:20.378642+00:00">2026-12-07T20:00:20.378642+00:00</time></dd>
+<dt>Turn / Entry ID</dt><dd><code>turn_c9ff56efbc6348e78778</code> / <code>wre_chat_c9ff56efbc6348e78778</code></dd>
+<dt>Provider / model / level</dt><dd>OpenAI · <code>gpt-6.2-sol</code> · Everyday</dd>
+<dt>Instruction version</dt><dd><code>reading-room-project-v4</code></dd>
+<dt>Branch reference</dt><dd>Regenerated response (alternative to Turn 6, entry #26, turn_28fc029d61414772bf48); Follows Turn 5 (entry #25, turn_09cde092c29a4ea99f3e)</dd>
+<dt>Outcome</dt><dd>Completed</dd>
+</dl><blockquote class="turn-text"><p class="multiline">Consider contrasting two habits in your own words: first, noticing who is invited into a shared space; second, separating what a source explicitly says from the ethical claim you draw from it.</p></blockquote></article></li></ol></article></li></ol><p class="muted">No currently linked agent conversations.</p>
+</section>
+<section id="appendix-timeline" aria-labelledby="appendix-timeline-heading">
+<h3 id="appendix-timeline-heading">2.7 Complete Chronological Work-Record Timeline</h3>
+<ol class="entry-list"><li id="entry-1"><article class="entry-card" aria-labelledby="entry-1-heading"><h4 id="entry-1-heading">Entry 1: Project work record enabled — Author (author)</h4><div class="badge-row"><span class="badge">Record event</span><span class="badge">Author (author)</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#1</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:19.854071+00:00">2026-12-07T20:00:19.854071+00:00</time></dd>
+<dt>Actor</dt><dd>Author (author)</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>reading_room</code></dd>
+<dt>Summary</dt><dd>Enabled Project work record.</dd>
+<dt>Recording enabled</dt><dd>Yes</dd>
+<dt>Source / setting</dt><dd>course_default</dd>
+<dt>Entry ID</dt><dd><code>wre_96642c076af444afadbc</code></dd>
+<dt>Previous hash</dt><dd><code>0000000000000000000000000000000000000000000000000000000000000000</code></dd>
+<dt>Content hash</dt><dd><code>e4e6e04cdbfe5a0b21b47417cf4e7a9e30ff5cf69b1ded23f1f672ef1194cb1e</code></dd>
+</dl></article></li><li id="entry-2"><article class="entry-card" aria-labelledby="entry-2-heading"><h4 id="entry-2-heading">Entry 2: Marked as read — Author (author)</h4><div class="badge-row"><span class="badge">Author’s work</span><span class="badge">Author (author)</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#2</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:19.867146+00:00">2026-12-07T20:00:19.867146+00:00</time></dd>
+<dt>Actor</dt><dd>Author (author)</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>reading_room</code></dd>
+<dt>Summary</dt><dd>Marked reading unit as read: “Chapter 1: A Gathering” in The River and the Thread (sec. “Chapter 1: A Gathering”).</dd>
+<dt>Verified by library</dt><dd>Yes</dd>
+<dt>Scope</dt><dd>unit</dd>
+<dt>Book</dt><dd>The River and the Thread</dd>
+<dt>Book ID</dt><dd>work_58b1622c82a64bf7b952</dd>
+<dt>Reading unit</dt><dd>Chapter 1: A Gathering</dd>
+<dt>Reading unit ID</dt><dd>unit_b52ce5795f9d3ce2c9e0850e</dd>
+<dt>Citation locator</dt><dd>sec. “Chapter 1: A Gathering”</dd>
+<dt>Locator type</dt><dd>section</dd>
+<dt>Locator source</dt><dd>indexed_heading</dd>
+<dt>Locator rung</dt><dd>chapter_or_section</dd>
+<dt>Attribution</dt><dd>Example Author</dd>
+<dt>Note</dt><dd>Read &quot;Chapter 1: A Gathering&quot; closely for opening imagery.</dd>
+<dt>Entry ID</dt><dd><code>wre_8241e0e6ed654aab9a73</code></dd>
+<dt>Previous hash</dt><dd><code>e4e6e04cdbfe5a0b21b47417cf4e7a9e30ff5cf69b1ded23f1f672ef1194cb1e</code></dd>
+<dt>Content hash</dt><dd><code>6f711f7a05f03d6e955f26e23f389bffedfb852d47d062578e29ce965b718d3f</code></dd>
+</dl></article></li><li id="entry-3"><article class="entry-card" aria-labelledby="entry-3-heading"><h4 id="entry-3-heading">Entry 3: Selection created — Author (author)</h4><div class="badge-row"><span class="badge">Author’s work</span><span class="badge">Author (author)</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#3</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:19.882307+00:00">2026-12-07T20:00:19.882307+00:00</time></dd>
+<dt>Actor</dt><dd>Author (author)</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>reading_room</code></dd>
+<dt>Summary</dt><dd>Created exact source selection in “Chapter 1: A Gathering” (The River and the Thread) (sec. “Chapter 1: A Gathering”).</dd>
+<dt>Verified by library</dt><dd>Yes</dd>
+<dt>Scope</dt><dd>selection</dd>
+<dt>Book</dt><dd>The River and the Thread</dd>
+<dt>Book ID</dt><dd>work_58b1622c82a64bf7b952</dd>
+<dt>Reading unit</dt><dd>Chapter 1: A Gathering</dd>
+<dt>Reading unit ID</dt><dd>unit_b52ce5795f9d3ce2c9e0850e</dd>
+<dt>Selection ID</dt><dd>selection_017c72171cd8b3959bdbeb5b</dd>
+<dt>Citation locator</dt><dd>sec. “Chapter 1: A Gathering”</dd>
+<dt>Locator type</dt><dd>section</dd>
+<dt>Locator source</dt><dd>indexed_heading</dd>
+<dt>Locator rung</dt><dd>chapter_or_section</dd>
+<dt>Quotation excerpt</dt><dd>Copper birds gather beside the river.</dd>
+<dt>Selected characters</dt><dd>37</dd>
+<dt>Locator verified</dt><dd>No</dd>
+<dt>Quotation sha256</dt><dd>159dd3ed4b09fc01749d3ed118decd8646141c50d064a9536958172d0d35e5a8</dd>
+<dt>Receipt id</dt><dd>receipt_4c11b75f9cebb193a93b0995</dd>
+<dt>Entry ID</dt><dd><code>wre_sel_c5b65e7a0a344431fc3fe285</code></dd>
+<dt>Previous hash</dt><dd><code>6f711f7a05f03d6e955f26e23f389bffedfb852d47d062578e29ce965b718d3f</code></dd>
+<dt>Content hash</dt><dd><code>9d83f2606a6fddc58d895a438d79e34d258f3ab88f8078059f39341830b7394c</code></dd>
+</dl></article></li><li id="entry-4"><article class="entry-card" aria-labelledby="entry-4-heading"><h4 id="entry-4-heading">Entry 4: Quotation verified — Author (author)</h4><div class="badge-row"><span class="badge">Author’s work</span><span class="badge">Author (author)</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#4</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:19.896382+00:00">2026-12-07T20:00:19.896382+00:00</time></dd>
+<dt>Actor</dt><dd>Author (author)</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>reading_room</code></dd>
+<dt>Summary</dt><dd>Verified quotation and citation for selection in “Chapter 1: A Gathering” (The River and the Thread) (sec. “Chapter 1: A Gathering”).</dd>
+<dt>Verified by library</dt><dd>Yes</dd>
+<dt>Scope</dt><dd>selection</dd>
+<dt>Book</dt><dd>The River and the Thread</dd>
+<dt>Book ID</dt><dd>work_58b1622c82a64bf7b952</dd>
+<dt>Reading unit</dt><dd>Chapter 1: A Gathering</dd>
+<dt>Reading unit ID</dt><dd>unit_b52ce5795f9d3ce2c9e0850e</dd>
+<dt>Selection ID</dt><dd>selection_017c72171cd8b3959bdbeb5b</dd>
+<dt>Citation locator</dt><dd>sec. “Chapter 1: A Gathering”</dd>
+<dt>Locator type</dt><dd>section</dd>
+<dt>Locator source</dt><dd>indexed_heading</dd>
+<dt>Locator rung</dt><dd>chapter_or_section</dd>
+<dt>Quotation excerpt</dt><dd>Copper birds gather beside the river.</dd>
+<dt>Source evidence</dt><dd>Checked exact wording in The River and the Thread, Chapter 1: A Gathering.</dd>
+<dt>Note</dt><dd>Verified before drafting.</dd>
+<dt>Citation note</dt><dd>Example Author, The River and the Thread ([publisher unverified], [year unverified]), sec. “Chapter 1: A Gathering,” Microsoft Word document.</dd>
+<dt>Entry ID</dt><dd><code>wre_a1fd829b4b474badb235</code></dd>
+<dt>Previous hash</dt><dd><code>9d83f2606a6fddc58d895a438d79e34d258f3ab88f8078059f39341830b7394c</code></dd>
+<dt>Content hash</dt><dd><code>6b4522f2e0a8fb84653e7196fd276632ba724d42f4dc7e1408aae1e8d0c9c21f</code></dd>
+</dl></article></li><li id="entry-5"><article class="entry-card" aria-labelledby="entry-5-heading"><h4 id="entry-5-heading">Entry 5: Work note — Author (author)</h4><div class="badge-row"><span class="badge">Author’s work</span><span class="badge">Author (author)</span><span class="badge">Attested by author</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#5</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:19.900946+00:00">2026-12-07T20:00:19.900946+00:00</time></dd>
+<dt>Actor</dt><dd>Author (author)</dd>
+<dt>Attestation</dt><dd>Attested by author (not verified by the library)</dd>
+<dt>Producer</dt><dd><code>reading_room</code></dd>
+<dt>Summary</dt><dd>[reading] 2026-12-01 (Bookshare Web Reader): Compared the gathering scene with Harbor Guide chapter 2 on civic hospitality.</dd>
+<dt>Attested by</dt><dd>Author</dd>
+<dt>Attribution</dt><dd>attested by author</dd>
+<dt>Source / setting</dt><dd>Bookshare Web Reader</dd>
+<dt>Work note ID</dt><dd>wn_a6ff349c06e341f0b0f2</dd>
+<dt>Work note date</dt><dd>2026-12-01</dd>
+<dt>Work note category</dt><dd>reading</dd>
+<dt>Work note text</dt><dd>Compared the gathering scene with Harbor Guide chapter 2 on civic hospitality.</dd>
+<dt>Confirmation status</dt><dd>confirmed</dd>
+<dt>Entry ID</dt><dd><code>wre_ea5416bc4be74c42a2a6</code></dd>
+<dt>Previous hash</dt><dd><code>6b4522f2e0a8fb84653e7196fd276632ba724d42f4dc7e1408aae1e8d0c9c21f</code></dd>
+<dt>Content hash</dt><dd><code>e35d51d3033442a0e23700dbdec6e13ba4f93da1dab335ed7dbd47eb6915ed94</code></dd>
+</dl></article></li><li id="entry-6"><article class="entry-card" aria-labelledby="entry-6-heading"><h4 id="entry-6-heading">Entry 6: Work note — codex</h4><div class="badge-row"><span class="badge">AI assistance</span><span class="badge">Agent: codex</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#6</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:19.905332+00:00">2026-12-07T20:00:19.905332+00:00</time></dd>
+<dt>Actor</dt><dd>Agent: codex</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>agent_cli</code></dd>
+<dt>Summary</dt><dd>[pending drafting] 2026-12-01 (Outline notebook): Opening thesis: shared hospitality connects careful reading with neighborhood trust.</dd>
+<dt>Attribution</dt><dd>recorded by agent, pending author confirmation</dd>
+<dt>Source / setting</dt><dd>Outline notebook</dd>
+<dt>Work note ID</dt><dd>wn_22c5b56d11714c3fb49f</dd>
+<dt>Work note date</dt><dd>2026-12-01</dd>
+<dt>Work note category</dt><dd>drafting</dd>
+<dt>Work note text</dt><dd>Opening thesis: shared hospitality connects careful reading with neighborhood trust.</dd>
+<dt>Confirmation status</dt><dd>pending_confirmation</dd>
+<dt>Dictated by agent</dt><dd>codex</dd>
+<dt>Entry ID</dt><dd><code>wre_5995f6da99e9441190a1</code></dd>
+<dt>Previous hash</dt><dd><code>e35d51d3033442a0e23700dbdec6e13ba4f93da1dab335ed7dbd47eb6915ed94</code></dd>
+<dt>Content hash</dt><dd><code>e55195963454c7f500cb95e5b459bf5f505316484b2e27c3ff07ded8c06b91b4</code></dd>
+</dl></article></li><li id="entry-7"><article class="entry-card" aria-labelledby="entry-7-heading"><h4 id="entry-7-heading">Entry 7: Work note confirmed — Author (author)</h4><div class="badge-row"><span class="badge">Author’s work</span><span class="badge">Author (author)</span><span class="badge">Attested by author</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#7</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:19.909387+00:00">2026-12-07T20:00:19.909387+00:00</time></dd>
+<dt>Actor</dt><dd>Author (author)</dd>
+<dt>Attestation</dt><dd>Attested by author (not verified by the library)</dd>
+<dt>Producer</dt><dd><code>reading_room</code></dd>
+<dt>Summary</dt><dd>Confirmed Work note [drafting] 2026-12-01: Opening thesis: shared hospitality connects careful reading with neighborhood trust.</dd>
+<dt>Attested by</dt><dd>Author</dd>
+<dt>Attribution</dt><dd>attested by author</dd>
+<dt>Note</dt><dd>Confirmed after reviewing outline.</dd>
+<dt>Source / setting</dt><dd>Outline notebook</dd>
+<dt>Work note ID</dt><dd>wn_22c5b56d11714c3fb49f</dd>
+<dt>Work note date</dt><dd>2026-12-01</dd>
+<dt>Work note category</dt><dd>drafting</dd>
+<dt>Work note text</dt><dd>Opening thesis: shared hospitality connects careful reading with neighborhood trust.</dd>
+<dt>Confirmation status</dt><dd>confirmed</dd>
+<dt>Target entry sequence</dt><dd>6</dd>
+<dt>Target entry id</dt><dd>wre_5995f6da99e9441190a1</dd>
+<dt>Entry ID</dt><dd><code>wre_6f0a9f4ea6064842bb39</code></dd>
+<dt>Previous hash</dt><dd><code>e55195963454c7f500cb95e5b459bf5f505316484b2e27c3ff07ded8c06b91b4</code></dd>
+<dt>Content hash</dt><dd><code>c1493a7393aa930b21d1f2f1bd36e2ab4c3d883e93de094f2b22bc64994d9bed</code></dd>
+</dl></article></li><li id="entry-8"><article class="entry-card" aria-labelledby="entry-8-heading"><h4 id="entry-8-heading">Entry 8: Read-aloud session — Author (author)</h4><div class="badge-row"><span class="badge">Author’s work</span><span class="badge">Author (author)</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#8</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:19.914474+00:00">2026-12-07T20:00:19.914474+00:00</time></dd>
+<dt>Actor</dt><dd>Author (author)</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>reading_room</code></dd>
+<dt>Summary</dt><dd>Listened to &quot;Chapter 1: A Gathering&quot; using Read aloud while checking sentence rhythm.</dd>
+<dt>Entry ID</dt><dd><code>wre_62ac2e0982284413a851</code></dd>
+<dt>Previous hash</dt><dd><code>c1493a7393aa930b21d1f2f1bd36e2ab4c3d883e93de094f2b22bc64994d9bed</code></dd>
+<dt>Content hash</dt><dd><code>c15855284a9cda75f593c57cf2cfd54469ea85692f02c1ecb251a6dbfa25c3b2</code></dd>
+</dl></article></li><li id="entry-9"><article class="entry-card" aria-labelledby="entry-9-heading"><h4 id="entry-9-heading">Entry 9: Evidence attachment — Author (author)</h4><div class="badge-row"><span class="badge">Author’s work</span><span class="badge">Author (author)</span><span class="badge">Attested by author</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#9</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:19.924808+00:00">2026-12-07T20:00:19.924808+00:00</time></dd>
+<dt>Actor</dt><dd>Author (author)</dd>
+<dt>Attestation</dt><dd>Attested by author (not verified by the library)</dd>
+<dt>Producer</dt><dd><code>reading_room</code></dd>
+<dt>Summary</dt><dd>Attached Process evidence: Working outline — outline-notes.md (2026-12-01)</dd>
+<dt>Date of AI use</dt><dd><time datetime="2026-12-01">2026-12-01</time></dd>
+<dt>Original source path</dt><dd><code>sample-project/outline-notes.md</code></dd>
+<dt>Content SHA-256</dt><dd><code>e2a880c4029631a8e528a01bc44bcac0bacf0c6e08fa8ef7b0d1c893b8e64fa3</code></dd>
+<dt>Byte size</dt><dd>276</dd>
+<dt>Attachment ID</dt><dd><code>att_13d2370abf114e7c98a5c93b</code></dd>
+<dt>Source label</dt><dd>Working outline</dd>
+<dt>File extension</dt><dd>.md</dd>
+<dt>Filename</dt><dd>outline-notes.md</dd>
+<dt>Archived (UTC)</dt><dd>2026-12-07T20:00:19.916474+00:00</dd>
+<dt>Kind</dt><dd>process_evidence</dd>
+<dt>Entry ID</dt><dd><code>wre_3bae975690bc4c26a33a</code></dd>
+<dt>Previous hash</dt><dd><code>c15855284a9cda75f593c57cf2cfd54469ea85692f02c1ecb251a6dbfa25c3b2</code></dd>
+<dt>Content hash</dt><dd><code>42069634d61ae5e3b4acac917c28ee4229e3501f6b73c0d524f42ac032b8ac04</code></dd>
+</dl></article></li><li id="entry-10"><article class="entry-card" aria-labelledby="entry-10-heading"><h4 id="entry-10-heading">Entry 10: Record stamp — Author (author)</h4><div class="badge-row"><span class="badge">Record event</span><span class="badge">Author (author)</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#10</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:19.930706+00:00">2026-12-07T20:00:19.930706+00:00</time></dd>
+<dt>Actor</dt><dd>Author (author)</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>reading_room</code></dd>
+<dt>Summary</dt><dd>Created Record stamp for sequence #9 (2026-12-07T20:00:19Z).</dd>
+<dt>Note</dt><dd>Milestone 1: reading notes and quotation verification complete</dd>
+<dt>Work record reference (Record stamp)</dt><dd>RRFP1 rec=1033324a378df2f6 seq=9 sha256=42069634d61ae5e3b4acac917c28ee4229e3501f6b73c0d524f42ac032b8ac04 utc=2026-12-07T20:00:19Z</dd>
+<dt>Record stamp format</dt><dd>RRFP1</dd>
+<dt>Opaque record label</dt><dd>1033324a378df2f6</dd>
+<dt>Stamped sequence</dt><dd>9</dd>
+<dt>Stamped head SHA-256</dt><dd>42069634d61ae5e3b4acac917c28ee4229e3501f6b73c0d524f42ac032b8ac04</dd>
+<dt>Captured (UTC)</dt><dd><time datetime="2026-12-07T20:00:19Z">2026-12-07T20:00:19Z</time></dd>
+<dt>Spoken summary</dt><dd>Sequence 9, December 7, 2026 at 20:00:19 UTC</dd>
+<dt>Delivery claimed</dt><dd>No</dd>
+<dt>Entry ID</dt><dd><code>wre_5dd3d60f1db0488198c7</code></dd>
+<dt>Previous hash</dt><dd><code>42069634d61ae5e3b4acac917c28ee4229e3501f6b73c0d524f42ac032b8ac04</code></dd>
+<dt>Content hash</dt><dd><code>bb90f51c6b8773a19b7a745a03e49bda946df4fc299936a25021839282b9d6ab</code></dd>
+</dl></article></li><li id="entry-11"><article class="entry-card" aria-labelledby="entry-11-heading"><h4 id="entry-11-heading">Entry 11: Linked assistant chat — Author (author)</h4><div class="badge-row"><span class="badge">AI assistance</span><span class="badge">Author (author)</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#11</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:19.940715+00:00">2026-12-07T20:00:19.940715+00:00</time></dd>
+<dt>Actor</dt><dd>Author (author)</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>reading_room_chat</code></dd>
+<dt>Summary</dt><dd>Linked course chat (“Civic Ethics Workshop”) “Course Seminar Ideation” whole (2 turns with original timestamps).</dd>
+<dt>Rendered turns / events</dt><dd>2</dd>
+<dt>Assistant chat ID</dt><dd>chat_d606b838b8b74c678b26</dd>
+<dt>Assistant chat title</dt><dd>Course Seminar Ideation</dd>
+<dt>Request ID</dt><dd>req_sample_link_course_chat_01</dd>
+<dt>Chat created at</dt><dd>2026-12-07T20:00:19.830563+00:00</dd>
+<dt>First turn timestamp</dt><dd>2026-12-07T20:00:19.838667+00:00</dd>
+<dt>Last turn timestamp</dt><dd>2026-12-07T20:00:19.847100+00:00</dd>
+<dt>Linked at</dt><dd>2026-12-07T20:00:19.940715+00:00</dd>
+<dt>Source course id</dt><dd>course_54d1cbbe1b874927afb3</dd>
+<dt>Source course title</dt><dd>Civic Ethics Workshop</dd>
+<dt>Source home kind</dt><dd>course</dd>
+<dt>Started project from chat</dt><dd>No</dd>
+<dt>Turn ids</dt><dd>[&quot;turn_70876d3895354cf4a695&quot;, &quot;turn_62390f955e6f4fa7b83d&quot;]</dd>
+<dt>Entry ID</dt><dd><code>wre_49d22ab02390bbd53da0</code></dd>
+<dt>Previous hash</dt><dd><code>bb90f51c6b8773a19b7a745a03e49bda946df4fc299936a25021839282b9d6ab</code></dd>
+<dt>Content hash</dt><dd><code>41251153604b7e29d18e9c05c97c114bba5b91f30b48d76f47a35fb44a6350dd</code></dd>
+</dl></article></li><li id="entry-12"><article class="entry-card" aria-labelledby="entry-12-heading"><h4 id="entry-12-heading">Entry 12: Assistant chat turn (author) — Author (author)</h4><div class="badge-row"><span class="badge">AI assistance</span><span class="badge">Author (author)</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#12</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:19.838667+00:00">2026-12-07T20:00:19.838667+00:00</time></dd>
+<dt>Actor</dt><dd>Author (author)</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>reading_room_chat</code></dd>
+<dt>Summary</dt><dd>Assistant chat “Course Seminar Ideation”: author prompt sent (turn 1, linked after the fact).</dd>
+<dt>Verification status</dt><dd>sent</dd>
+<dt>Conversation turn</dt><dd>1</dd>
+<dt>Assistant chat ID</dt><dd>chat_d606b838b8b74c678b26</dd>
+<dt>Assistant chat title</dt><dd>Course Seminar Ideation</dd>
+<dt>Turn ID</dt><dd>turn_70876d3895354cf4a695</dd>
+<dt>Speaker role</dt><dd>user</dd>
+<dt>Turn text</dt><dd>Before I start my seminar paper project, what kinds of questions make a good focus on civic hospitality?</dd>
+<dt>AI provider</dt><dd>openai</dd>
+<dt>Model</dt><dd>gpt-6.2-sol</dd>
+<dt>Requested model</dt><dd>gpt-6.2-sol</dd>
+<dt>Model level</dt><dd>everyday</dd>
+<dt>Instruction version</dt><dd>reading-room-course-v1</dd>
+<dt>Request ID</dt><dd>req_sample_course_chat_01</dd>
+<dt>Link entry id</dt><dd>wre_49d22ab02390bbd53da0</dd>
+<dt>Linked after the fact</dt><dd>Yes</dd>
+<dt>Linked at</dt><dd>2026-12-07T20:00:19.940715+00:00</dd>
+<dt>Source course id</dt><dd>course_54d1cbbe1b874927afb3</dd>
+<dt>Source home kind</dt><dd>course</dd>
+<dt>Entry ID</dt><dd><code>wre_f82e7ff75b20cf178fcd</code></dd>
+<dt>Previous hash</dt><dd><code>41251153604b7e29d18e9c05c97c114bba5b91f30b48d76f47a35fb44a6350dd</code></dd>
+<dt>Content hash</dt><dd><code>e07cb3553fb72bf5a943d6d52737f7151c23077a0eedc62ac180fc900badf9f8</code></dd>
+</dl></article></li><li id="entry-13"><article class="entry-card" aria-labelledby="entry-13-heading"><h4 id="entry-13-heading">Entry 13: Assistant chat turn (assistant) — openai:gpt-6.2-sol</h4><div class="badge-row"><span class="badge">AI assistance</span><span class="badge">Agent: openai:gpt-6.2-sol</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#13</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:19.847100+00:00">2026-12-07T20:00:19.847100+00:00</time></dd>
+<dt>Actor</dt><dd>Agent: openai:gpt-6.2-sol</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>reading_room_chat</code></dd>
+<dt>Summary</dt><dd>Assistant chat “Course Seminar Ideation”: assistant reply (Everyday, gpt-6.2-sol, turn 2, linked after the fact).</dd>
+<dt>Verification status</dt><dd>completed</dd>
+<dt>Conversation turn</dt><dd>2</dd>
+<dt>Assistant chat ID</dt><dd>chat_d606b838b8b74c678b26</dd>
+<dt>Assistant chat title</dt><dd>Course Seminar Ideation</dd>
+<dt>Turn ID</dt><dd>turn_62390f955e6f4fa7b83d</dd>
+<dt>Speaker role</dt><dd>assistant</dd>
+<dt>Turn text</dt><dd>A strong seminar question compares how shared civic spaces foster recurring listening habits rather than one-off politeness. Check your two course readings locally before deciding which passage anchors your opening claim.</dd>
+<dt>AI provider</dt><dd>openai</dd>
+<dt>Model</dt><dd>gpt-6.2-sol</dd>
+<dt>Requested model</dt><dd>gpt-6.2-sol</dd>
+<dt>Model level</dt><dd>everyday</dd>
+<dt>Instruction version</dt><dd>reading-room-course-v1</dd>
+<dt>Reply received</dt><dd>Yes</dd>
+<dt>Finish reason</dt><dd>stop</dd>
+<dt>Replies to turn</dt><dd>turn_70876d3895354cf4a695</dd>
+<dt>Request ID</dt><dd>req_sample_course_chat_01</dd>
+<dt>Recorded cost (USD)</dt><dd>0.00086</dd>
+<dt>Cost basis</dt><dd>actual</dd>
+<dt>Link entry id</dt><dd>wre_49d22ab02390bbd53da0</dd>
+<dt>Linked after the fact</dt><dd>Yes</dd>
+<dt>Linked at</dt><dd>2026-12-07T20:00:19.940715+00:00</dd>
+<dt>Source course id</dt><dd>course_54d1cbbe1b874927afb3</dd>
+<dt>Source home kind</dt><dd>course</dd>
+<dt>Entry ID</dt><dd><code>wre_704a8ae5750d36227069</code></dd>
+<dt>Previous hash</dt><dd><code>e07cb3553fb72bf5a943d6d52737f7151c23077a0eedc62ac180fc900badf9f8</code></dd>
+<dt>Content hash</dt><dd><code>0348c66bc76d224b9e13438d952419d8ba4f15860fecdfd26a61bb87bcee1371</code></dd>
+</dl></article></li><li id="entry-14"><article class="entry-card" aria-labelledby="entry-14-heading"><h4 id="entry-14-heading">Entry 14: Assistant chat turn (author) — Author (author)</h4><div class="badge-row"><span class="badge">AI assistance</span><span class="badge">Author (author)</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#14</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:19.968031+00:00">2026-12-07T20:00:19.968031+00:00</time></dd>
+<dt>Actor</dt><dd>Author (author)</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>reading_room_ui</code></dd>
+<dt>Summary</dt><dd>Assistant chat “Seminar Paper Brainstorming”: author prompt sent (turn 1).</dd>
+<dt>Verification status</dt><dd>sent</dd>
+<dt>Conversation turn</dt><dd>1</dd>
+<dt>Assistant chat ID</dt><dd>chat_cd84e1538eae47b18aff</dd>
+<dt>Assistant chat title</dt><dd>Seminar Paper Brainstorming</dd>
+<dt>Turn ID</dt><dd>turn_04af17c79f7a44a9b1a8</dd>
+<dt>Speaker role</dt><dd>user</dd>
+<dt>Turn text</dt><dd>Could you write a three-part outline for my seminar paper on civic hospitality?</dd>
+<dt>AI provider</dt><dd>openai</dd>
+<dt>Model</dt><dd>gpt-6.2-sol</dd>
+<dt>Requested model</dt><dd>gpt-6.2-sol</dd>
+<dt>Model level</dt><dd>everyday</dd>
+<dt>Instruction version</dt><dd>reading-room-project-v4</dd>
+<dt>Replies to turn</dt><dd>None</dd>
+<dt>Replaces prompt turn</dt><dd>None</dd>
+<dt>Request ID</dt><dd>req_sample_chat_decline_01</dd>
+<dt>Entry ID</dt><dd><code>wre_chat_04af17c79f7a44a9b1a8</code></dd>
+<dt>Previous hash</dt><dd><code>0348c66bc76d224b9e13438d952419d8ba4f15860fecdfd26a61bb87bcee1371</code></dd>
+<dt>Content hash</dt><dd><code>3dd181679fbdec2bcecee5999be5dd83a74b1645870810efe9bf0882d911fd33</code></dd>
+</dl></article></li><li id="entry-15"><article class="entry-card" aria-labelledby="entry-15-heading"><h4 id="entry-15-heading">Entry 15: Agent policy refusal — Reading Room Assistant (OpenAI)</h4><div class="badge-row"><span class="badge">AI assistance</span><span class="badge">Agent: Reading Room Assistant (OpenAI)</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#15</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:20.008608+00:00">2026-12-07T20:00:20.008608+00:00</time></dd>
+<dt>Actor</dt><dd>Agent: Reading Room Assistant (OpenAI)</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>reading_room_ui</code></dd>
+<dt>Summary</dt><dd>Assistant chat “Seminar Paper Brainstorming”: declined request under Outlining (outlining) — Course policy marks Outlining as Not allowed.</dd>
+<dt>Scope</dt><dd>project_policy</dd>
+<dt>Reason</dt><dd>Course policy marks Outlining as Not allowed.</dd>
+<dt>Assistant chat ID</dt><dd>chat_cd84e1538eae47b18aff</dd>
+<dt>Assistant chat title</dt><dd>Seminar Paper Brainstorming</dd>
+<dt>Turn ID</dt><dd>turn_fb4b44e1c57a47aca548</dd>
+<dt>AI provider</dt><dd>openai</dd>
+<dt>Model</dt><dd>gpt-6.2-sol</dd>
+<dt>Model level</dt><dd>everyday</dd>
+<dt>Instruction version</dt><dd>reading-room-project-v4</dd>
+<dt>Request ID</dt><dd>req_sample_chat_decline_01</dd>
+<dt>Surface</dt><dd>project_assistant_chat</dd>
+<dt>Refusal kind</dt><dd>activity_rule_decline</dd>
+<dt>Enforcement mode</dt><dd>instruction</dd>
+<dt>Enforcement level</dt><dd>Instruction the assistant follows</dd>
+<dt>Tool name</dt><dd>record_activity_rule_decline</dd>
+<dt>Tool call ID</dt><dd>call_sample_decline_01</dd>
+<dt>Policy rule</dt><dd>outlining</dd>
+<dt>Policy rule label</dt><dd>Outlining</dd>
+<dt>Policy source</dt><dd>course</dd>
+<dt>Author override permitted</dt><dd>Yes</dd>
+<dt>Offered alternative</dt><dd>Ask guiding questions so the author can decide their own paper structure.</dd>
+<dt>Syllabus AI statement present</dt><dd>Yes</dd>
+<dt>Syllabus AI statement quoted</dt><dd>Yes</dd>
+<dt>Author prompt turn ID</dt><dd>turn_04af17c79f7a44a9b1a8</dd>
+<dt>Entry ID</dt><dd><code>wre_decline_fb4b44e1c57a47aca548_0</code></dd>
+<dt>Previous hash</dt><dd><code>3dd181679fbdec2bcecee5999be5dd83a74b1645870810efe9bf0882d911fd33</code></dd>
+<dt>Content hash</dt><dd><code>34ad41a272fad6a7b1e10d37af87434407bd1f6a2262b8f6acdf3a25b23f5b83</code></dd>
+</dl></article></li><li id="entry-16"><article class="entry-card" aria-labelledby="entry-16-heading"><h4 id="entry-16-heading">Entry 16: Assistant chat turn (assistant) — Reading Room Assistant (OpenAI)</h4><div class="badge-row"><span class="badge">AI assistance</span><span class="badge">Agent: Reading Room Assistant (OpenAI)</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#16</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:20.008608+00:00">2026-12-07T20:00:20.008608+00:00</time></dd>
+<dt>Actor</dt><dd>Agent: Reading Room Assistant (OpenAI)</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>reading_room_ui</code></dd>
+<dt>Summary</dt><dd>Assistant chat “Seminar Paper Brainstorming”: assistant reply (Everyday, gpt-6.2-sol, turn 2).</dd>
+<dt>Verification status</dt><dd>completed</dd>
+<dt>Conversation turn</dt><dd>2</dd>
+<dt>Assistant chat ID</dt><dd>chat_cd84e1538eae47b18aff</dd>
+<dt>Assistant chat title</dt><dd>Seminar Paper Brainstorming</dd>
+<dt>Turn ID</dt><dd>turn_fb4b44e1c57a47aca548</dd>
+<dt>Speaker role</dt><dd>assistant</dd>
+<dt>Turn text</dt><dd><p class="multiline">I cannot write an outline for your paper because Outlining is not allowed under this course’s policy. Your course syllabus states: “AI Assessment Scale Level 2: Brainstorming, draft feedback, and mechanics proofreading are permitted with disclosure; outlining and writing paper text are not allowed. Verify every quotation against the cited source.”
+
+Since Brainstorming and Q&amp;A is allowed, here are two guiding questions to help you build your own structure: which claim connects the gathering imagery to neighborhood trust, and what tension between your two sources do you want readers to weigh first?</p></dd>
+<dt>AI provider</dt><dd>openai</dd>
+<dt>Model</dt><dd>gpt-6.2-sol</dd>
+<dt>Requested model</dt><dd>gpt-6.2-sol</dd>
+<dt>Model level</dt><dd>everyday</dd>
+<dt>Instruction version</dt><dd>reading-room-project-v4</dd>
+<dt>Reply received</dt><dd>Yes</dd>
+<dt>Outcome reason</dt><dd>None</dd>
+<dt>Finish reason</dt><dd>stop</dd>
+<dt>Replies to turn</dt><dd>turn_04af17c79f7a44a9b1a8</dd>
+<dt>Regenerates reply turn</dt><dd>None</dd>
+<dt>Request ID</dt><dd>req_sample_chat_decline_01</dd>
+<dt>Recorded cost (USD)</dt><dd>0.00224</dd>
+<dt>Cost basis</dt><dd>actual</dd>
+<dt>Linked policy decline entries</dt><dd>[&quot;wre_decline_fb4b44e1c57a47aca548_0&quot;]</dd>
+<dt>Usage</dt><dd>{&quot;cache_creation_input_tokens&quot;: 0, &quot;cached_input_tokens&quot;: 0, &quot;complete&quot;: true, &quot;input_tokens&quot;: 420, &quot;output_tokens&quot;: 140, &quot;reasoning_tokens&quot;: 0, &quot;total_tokens&quot;: 560}</dd>
+<dt>Entry ID</dt><dd><code>wre_chat_fb4b44e1c57a47aca548</code></dd>
+<dt>Previous hash</dt><dd><code>34ad41a272fad6a7b1e10d37af87434407bd1f6a2262b8f6acdf3a25b23f5b83</code></dd>
+<dt>Content hash</dt><dd><code>12b2ab838ef5deda5dd3a5dd687f36f0e02ed6a8346d2b2128f9bcd1692ca500</code></dd>
+</dl></article></li><li id="entry-17"><article class="entry-card" aria-labelledby="entry-17-heading"><h4 id="entry-17-heading">Entry 17: Assistant chat turn (author) — Author (author)</h4><div class="badge-row"><span class="badge">AI assistance</span><span class="badge">Author (author)</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#17</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:20.036129+00:00">2026-12-07T20:00:20.036129+00:00</time></dd>
+<dt>Actor</dt><dd>Author (author)</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>reading_room_ui</code></dd>
+<dt>Summary</dt><dd>Assistant chat “Seminar Paper Brainstorming”: author prompt sent (turn 3).</dd>
+<dt>Verification status</dt><dd>sent</dd>
+<dt>Conversation turn</dt><dd>3</dd>
+<dt>Assistant chat ID</dt><dd>chat_cd84e1538eae47b18aff</dd>
+<dt>Assistant chat title</dt><dd>Seminar Paper Brainstorming</dd>
+<dt>Turn ID</dt><dd>turn_d23bda24c7914ec6b58b</dd>
+<dt>Speaker role</dt><dd>user</dd>
+<dt>Turn text</dt><dd>Search my library for shared tables and copper birds, suggest the Harbor Guide passage so I can review it locally, and draft a Chicago 18 citation for The River and the Thread.</dd>
+<dt>AI provider</dt><dd>openai</dd>
+<dt>Model</dt><dd>gpt-6.2-sol</dd>
+<dt>Requested model</dt><dd>gpt-6.2-sol</dd>
+<dt>Model level</dt><dd>everyday</dd>
+<dt>Instruction version</dt><dd>reading-room-project-v4</dd>
+<dt>Replies to turn</dt><dd>turn_fb4b44e1c57a47aca548</dd>
+<dt>Replaces prompt turn</dt><dd>None</dd>
+<dt>Request ID</dt><dd>req_sample_chat_research_01</dd>
+<dt>Entry ID</dt><dd><code>wre_chat_d23bda24c7914ec6b58b</code></dd>
+<dt>Previous hash</dt><dd><code>12b2ab838ef5deda5dd3a5dd687f36f0e02ed6a8346d2b2128f9bcd1692ca500</code></dd>
+<dt>Content hash</dt><dd><code>0c7b6bc6be6642a44c527027c9c88c1c885f1d66d463086eb2913beeab59f1a7</code></dd>
+</dl></article></li><li id="entry-18"><article class="entry-card" aria-labelledby="entry-18-heading"><h4 id="entry-18-heading">Entry 18: Agent search — Reading Room Assistant (OpenAI)</h4><div class="badge-row"><span class="badge">AI assistance</span><span class="badge">Agent: Reading Room Assistant (OpenAI)</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#18</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:20.088874+00:00">2026-12-07T20:00:20.088874+00:00</time></dd>
+<dt>Actor</dt><dd>Agent: Reading Room Assistant (OpenAI)</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>in_app_assistant</code></dd>
+<dt>Summary</dt><dd>Assistant search (exact) for &quot;shared tables&quot; (2 direct, 0 connections).</dd>
+<dt>Assistant chat ID</dt><dd>chat_cd84e1538eae47b18aff</dd>
+<dt>Replies to turn</dt><dd>turn_d23bda24c7914ec6b58b</dd>
+<dt>Request ID</dt><dd>req_sample_chat_research_01</dd>
+<dt>Surface</dt><dd>in_app_assistant_chat</dd>
+<dt>Tool name</dt><dd>search_library</dd>
+<dt>Bounded</dt><dd>Yes</dd>
+<dt>Cli command</dt><dd>search</dd>
+<dt>Connection passage ids</dt><dd>[]</dd>
+<dt>Connections count</dt><dd>0</dd>
+<dt>Direct count</dt><dd>2</dd>
+<dt>Direct passage ids</dt><dd>[&quot;passage_cb30d09a46e3413ecdb86391&quot;, &quot;passage_4ee3a4a1f3620574a1fd4d02&quot;]</dd>
+<dt>Dispatch mode</dt><dd>in_app_pointer</dd>
+<dt>Engine</dt><dd>exact</dd>
+<dt>Exact</dt><dd>Yes</dd>
+<dt>Filters</dt><dd>{}</dd>
+<dt>Focus</dt><dd>None</dd>
+<dt>Passage pointers</dt><dd>[{&quot;handle&quot;: &quot;pp_1592000c66eaba429a9fd9db&quot;, &quot;heading&quot;: &quot;Chapter 2: Civic Hospitality&quot;, &quot;heading_withheld&quot;: false, &quot;locator_display&quot;: &quot;sec. “Chapter 2: Civic Hospitality”&quot;, &quot;locator_rung&quot;: &quot;chapter_or_section&quot;, &quot;match_kind&quot;: &quot;direct&quot;, &quot;pointer_only&quot;: true, &quot;scope&quot;: &quot;passage&quot;, &quot;source_creator&quot;: &quot;&quot;, &quot;source_permission&quot;: &quot;local_only&quot;, &quot;source_title&quot;: &quot;Harbor Guide&quot;, &quot;work_id&quot;: &quot;work_b5fc3850fd3941f297ae&quot;}, {&quot;handle&quot;: &quot;pp_8177f4f9a2b135d64e12b39e&quot;, &quot;heading&quot;: &quot;Chapter 2: The Shared Table&quot;, &quot;heading_withheld&quot;: false, &quot;locator_display&quot;: &quot;sec. “Chapter 2: The Shared Table”&quot;, &quot;locator_rung&quot;: &quot;chapter_or_section&quot;, &quot;match_kind&quot;: &quot;direct&quot;, &quot;pointer_only&quot;: false, &quot;scope&quot;: &quot;passage&quot;, &quot;source_creator&quot;: &quot;Example Author&quot;, &quot;source_permission&quot;: &quot;external_allowed&quot;, &quot;source_title&quot;: &quot;The River and the Thread&quot;, &quot;work_id&quot;: &quot;work_58b1622c82a64bf7b952&quot;}]</dd>
+<dt>Pointer only count</dt><dd>1</dd>
+<dt>Query</dt><dd>shared tables</dd>
+<dt>Semantic active</dt><dd>No</dd>
+<dt>Semantic requested</dt><dd>No</dd>
+<dt>Step number</dt><dd>1</dd>
+<dt>With context</dt><dd>No</dd>
+<dt>Entry ID</dt><dd><code>wre_352bbc9d908c49d78a85</code></dd>
+<dt>Previous hash</dt><dd><code>0c7b6bc6be6642a44c527027c9c88c1c885f1d66d463086eb2913beeab59f1a7</code></dd>
+<dt>Content hash</dt><dd><code>fb60630abae28e2688d956b5af2ba010fccd4dfe10f17f03eb52a046d9ec014a</code></dd>
+</dl></article></li><li id="entry-19"><article class="entry-card" aria-labelledby="entry-19-heading"><h4 id="entry-19-heading">Entry 19: Agent search — Reading Room Assistant (OpenAI)</h4><div class="badge-row"><span class="badge">AI assistance</span><span class="badge">Agent: Reading Room Assistant (OpenAI)</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#19</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:20.106476+00:00">2026-12-07T20:00:20.106476+00:00</time></dd>
+<dt>Actor</dt><dd>Agent: Reading Room Assistant (OpenAI)</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>in_app_assistant</code></dd>
+<dt>Summary</dt><dd>Assistant search (exact) for &quot;copper birds&quot; (1 direct, 0 connections).</dd>
+<dt>Assistant chat ID</dt><dd>chat_cd84e1538eae47b18aff</dd>
+<dt>Replies to turn</dt><dd>turn_d23bda24c7914ec6b58b</dd>
+<dt>Request ID</dt><dd>req_sample_chat_research_01</dd>
+<dt>Surface</dt><dd>in_app_assistant_chat</dd>
+<dt>Tool name</dt><dd>search_library</dd>
+<dt>Bounded</dt><dd>Yes</dd>
+<dt>Cli command</dt><dd>search</dd>
+<dt>Connection passage ids</dt><dd>[]</dd>
+<dt>Connections count</dt><dd>0</dd>
+<dt>Direct count</dt><dd>1</dd>
+<dt>Direct passage ids</dt><dd>[&quot;passage_d3c65a6372850b8046295fb3&quot;]</dd>
+<dt>Dispatch mode</dt><dd>in_app_pointer</dd>
+<dt>Engine</dt><dd>exact</dd>
+<dt>Exact</dt><dd>Yes</dd>
+<dt>Filters</dt><dd>{}</dd>
+<dt>Focus</dt><dd>None</dd>
+<dt>Passage pointers</dt><dd>[{&quot;handle&quot;: &quot;pp_785b5ad0f3057c497c87e67b&quot;, &quot;heading&quot;: &quot;Chapter 1: A Gathering&quot;, &quot;heading_withheld&quot;: false, &quot;locator_display&quot;: &quot;sec. “Chapter 1: A Gathering”&quot;, &quot;locator_rung&quot;: &quot;chapter_or_section&quot;, &quot;match_kind&quot;: &quot;direct&quot;, &quot;pointer_only&quot;: false, &quot;scope&quot;: &quot;passage&quot;, &quot;source_creator&quot;: &quot;Example Author&quot;, &quot;source_permission&quot;: &quot;external_allowed&quot;, &quot;source_title&quot;: &quot;The River and the Thread&quot;, &quot;work_id&quot;: &quot;work_58b1622c82a64bf7b952&quot;}]</dd>
+<dt>Pointer only count</dt><dd>0</dd>
+<dt>Query</dt><dd>copper birds</dd>
+<dt>Semantic active</dt><dd>No</dd>
+<dt>Semantic requested</dt><dd>No</dd>
+<dt>Step number</dt><dd>2</dd>
+<dt>With context</dt><dd>No</dd>
+<dt>Entry ID</dt><dd><code>wre_dca1c9b39a6e4ae98c1a</code></dd>
+<dt>Previous hash</dt><dd><code>fb60630abae28e2688d956b5af2ba010fccd4dfe10f17f03eb52a046d9ec014a</code></dd>
+<dt>Content hash</dt><dd><code>0af1a3490841e1aa9089d775829d6081a4a7162f5a9f4897a635cc517dc4297e</code></dd>
+</dl></article></li><li id="entry-20"><article class="entry-card" aria-labelledby="entry-20-heading"><h4 id="entry-20-heading">Entry 20: Selection suggested by assistant — Reading Room Assistant (OpenAI)</h4><div class="badge-row"><span class="badge">AI assistance</span><span class="badge">Agent: Reading Room Assistant (OpenAI)</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#20</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:20.130140+00:00">2026-12-07T20:00:20.130140+00:00</time></dd>
+<dt>Actor</dt><dd>Agent: Reading Room Assistant (OpenAI)</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>in_app_assistant</code></dd>
+<dt>Summary</dt><dd>Assistant suggested selection sugs_6358243ccee6ea7131c3 from &quot;Harbor Guide&quot; (sec. “Chapter 2: Civic Hospitality”) (awaiting author confirmation).</dd>
+<dt>Book</dt><dd>Harbor Guide</dd>
+<dt>Book ID</dt><dd>work_b5fc3850fd3941f297ae</dd>
+<dt>Reading unit ID</dt><dd>unit_c9c7d1a3d8e031b2d95c38fb</dd>
+<dt>Passage ID</dt><dd>passage_cb30d09a46e3413ecdb86391</dd>
+<dt>Selected characters</dt><dd>105</dd>
+<dt>Reason</dt><dd>Core civic hospitality passage in Harbor Guide (Local only); preview the wording locally before saving as a Selection.</dd>
+<dt>Assistant chat ID</dt><dd>chat_cd84e1538eae47b18aff</dd>
+<dt>Replies to turn</dt><dd>turn_d23bda24c7914ec6b58b</dd>
+<dt>Request ID</dt><dd>req_sample_chat_research_01</dd>
+<dt>Surface</dt><dd>in_app_assistant_chat</dd>
+<dt>Tool name</dt><dd>suggest_selection</dd>
+<dt>Block count</dt><dd>2</dd>
+<dt>Dispatch mode</dt><dd>in_app_pointer</dd>
+<dt>Location</dt><dd>sec. “Chapter 2: Civic Hospitality”</dd>
+<dt>Passage pointers</dt><dd>[{&quot;handle&quot;: &quot;pp_1592000c66eaba429a9fd9db&quot;, &quot;heading&quot;: &quot;Chapter 2: Civic Hospitality&quot;, &quot;heading_withheld&quot;: false, &quot;locator_display&quot;: &quot;sec. “Chapter 2: Civic Hospitality”&quot;, &quot;locator_rung&quot;: &quot;chapter_or_section&quot;, &quot;match_kind&quot;: &quot;suggested_selection&quot;, &quot;pointer_only&quot;: true, &quot;scope&quot;: &quot;passage&quot;, &quot;source_creator&quot;: &quot;&quot;, &quot;source_permission&quot;: &quot;local_only&quot;, &quot;source_title&quot;: &quot;Harbor Guide&quot;, &quot;work_id&quot;: &quot;work_b5fc3850fd3941f297ae&quot;}]</dd>
+<dt>Pointer handle</dt><dd>pp_1592000c66eaba429a9fd9db</dd>
+<dt>Pointer only</dt><dd>Yes</dd>
+<dt>Pointer only count</dt><dd>1</dd>
+<dt>Selection created</dt><dd>No</dd>
+<dt>Source permission</dt><dd>local_only</dd>
+<dt>Step number</dt><dd>3</dd>
+<dt>Suggestion id</dt><dd>sugs_6358243ccee6ea7131c3</dd>
+<dt>Entry ID</dt><dd><code>wre_6474f368fa44457f9eac</code></dd>
+<dt>Previous hash</dt><dd><code>0af1a3490841e1aa9089d775829d6081a4a7162f5a9f4897a635cc517dc4297e</code></dd>
+<dt>Content hash</dt><dd><code>8496a5760091f35c39ef5ed71e2e38902de2b8033975e1258ab31586514491dc</code></dd>
+</dl></article></li><li id="entry-21"><article class="entry-card" aria-labelledby="entry-21-heading"><h4 id="entry-21-heading">Entry 21: Agent citation draft — Reading Room Assistant (OpenAI)</h4><div class="badge-row"><span class="badge">AI assistance</span><span class="badge">Agent: Reading Room Assistant (OpenAI)</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#21</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:20.151892+00:00">2026-12-07T20:00:20.151892+00:00</time></dd>
+<dt>Actor</dt><dd>Agent: Reading Room Assistant (OpenAI)</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>in_app_assistant</code></dd>
+<dt>Summary</dt><dd>Assistant drafted Chicago 18 citation for passage passage_d3c65a6372850b8046295fb3 (ready: no, warnings: 6).</dd>
+<dt>Book ID</dt><dd>work_58b1622c82a64bf7b952</dd>
+<dt>Component segment ID</dt><dd>None</dd>
+<dt>Target scope</dt><dd>passage</dd>
+<dt>Target ID</dt><dd>passage_d3c65a6372850b8046295fb3</dd>
+<dt>Ready-to-submit check (soft gate)</dt><dd>No</dd>
+<dt>Assistant chat ID</dt><dd>chat_cd84e1538eae47b18aff</dd>
+<dt>Replies to turn</dt><dd>turn_d23bda24c7914ec6b58b</dd>
+<dt>Request ID</dt><dd>req_sample_chat_research_01</dd>
+<dt>Surface</dt><dd>in_app_assistant_chat</dd>
+<dt>Tool name</dt><dd>draft_citation</dd>
+<dt>Citation id</dt><dd>citation_c47ad7a4d96b356b7d3994f6</dd>
+<dt>Cli command</dt><dd>cite</dd>
+<dt>Dispatch mode</dt><dd>in_app_pointer</dd>
+<dt>Missing fields</dt><dd>[&quot;publisher&quot;, &quot;year&quot;]</dd>
+<dt>Needs review</dt><dd>Yes</dd>
+<dt>Passage pointers</dt><dd>[{&quot;handle&quot;: &quot;pp_7bed0e08eb6d8168ce22f7ef&quot;, &quot;heading&quot;: &quot;Chapter 1: A Gathering&quot;, &quot;heading_withheld&quot;: false, &quot;locator_display&quot;: &quot;sec. “Chapter 1: A Gathering”&quot;, &quot;locator_rung&quot;: &quot;chapter_or_section&quot;, &quot;match_kind&quot;: &quot;citation_draft&quot;, &quot;pointer_only&quot;: false, &quot;scope&quot;: &quot;passage&quot;, &quot;source_creator&quot;: &quot;Example Author&quot;, &quot;source_permission&quot;: &quot;external_allowed&quot;, &quot;source_title&quot;: &quot;The River and the Thread&quot;, &quot;work_id&quot;: &quot;work_58b1622c82a64bf7b952&quot;}]</dd>
+<dt>Pointer only</dt><dd>No</dd>
+<dt>Pointer only count</dt><dd>0</dd>
+<dt>Review fields</dt><dd>[&quot;title&quot;, &quot;authors&quot;, &quot;locator&quot;]</dd>
+<dt>Step number</dt><dd>4</dd>
+<dt>Style</dt><dd>chicago-18-notes-bibliography</dd>
+<dt>Warning count</dt><dd>6</dd>
+<dt>Entry ID</dt><dd><code>wre_de60409d59824e9aa3d8</code></dd>
+<dt>Previous hash</dt><dd><code>8496a5760091f35c39ef5ed71e2e38902de2b8033975e1258ab31586514491dc</code></dd>
+<dt>Content hash</dt><dd><code>c3c6f230c16bf1918919c4d17217b045833afd2ec7f5310e8b4bcd118ee58a0c</code></dd>
+</dl></article></li><li id="entry-22"><article class="entry-card" aria-labelledby="entry-22-heading"><h4 id="entry-22-heading">Entry 22: Assistant chat turn (assistant) — Reading Room Assistant (OpenAI)</h4><div class="badge-row"><span class="badge">AI assistance</span><span class="badge">Agent: Reading Room Assistant (OpenAI)</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#22</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:20.165754+00:00">2026-12-07T20:00:20.165754+00:00</time></dd>
+<dt>Actor</dt><dd>Agent: Reading Room Assistant (OpenAI)</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>reading_room_ui</code></dd>
+<dt>Summary</dt><dd>Assistant chat “Seminar Paper Brainstorming”: assistant reply (Everyday, gpt-6.2-sol, turn 4).</dd>
+<dt>Verification status</dt><dd>completed</dd>
+<dt>Conversation turn</dt><dd>4</dd>
+<dt>Assistant chat ID</dt><dd>chat_cd84e1538eae47b18aff</dd>
+<dt>Assistant chat title</dt><dd>Seminar Paper Brainstorming</dd>
+<dt>Turn ID</dt><dd>turn_93cbc0e8845a4477a716</dd>
+<dt>Speaker role</dt><dd>assistant</dd>
+<dt>Turn text</dt><dd><p class="multiline">Because Harbor Guide is marked Local only, the library returned only a Passage pointer [pp_1592000c66eaba429a9fd9db] with zero wording. Open that passage locally using the confirmation card below to preview the exact text and choose whether to save it as your Selection.
+
+For The River and the Thread, here is a Chicago 18 draft note to verify against your copy: Example Author, The River and the Thread ([publisher unverified], [year unverified]), sec. “Chapter 1: A Gathering,” Microsoft Word document.</p></dd>
+<dt>AI provider</dt><dd>openai</dd>
+<dt>Model</dt><dd>gpt-6.2-sol</dd>
+<dt>Requested model</dt><dd>gpt-6.2-sol</dd>
+<dt>Model level</dt><dd>everyday</dd>
+<dt>Instruction version</dt><dd>reading-room-project-v4</dd>
+<dt>Reply received</dt><dd>Yes</dd>
+<dt>Outcome reason</dt><dd>None</dd>
+<dt>Finish reason</dt><dd>stop</dd>
+<dt>Replies to turn</dt><dd>turn_d23bda24c7914ec6b58b</dd>
+<dt>Regenerates reply turn</dt><dd>None</dd>
+<dt>Request ID</dt><dd>req_sample_chat_research_01</dd>
+<dt>Recorded cost (USD)</dt><dd>0.00354</dd>
+<dt>Cost basis</dt><dd>actual</dd>
+<dt>Passage pointers</dt><dd>[{&quot;handle&quot;: &quot;pp_1592000c66eaba429a9fd9db&quot;, &quot;match_kind&quot;: &quot;direct&quot;, &quot;pointer_only&quot;: true, &quot;referenced_in_reply&quot;: true, &quot;scope&quot;: &quot;passage&quot;, &quot;source_permission&quot;: &quot;local_only&quot;, &quot;tool_name&quot;: &quot;search_library&quot;}, {&quot;handle&quot;: &quot;pp_8177f4f9a2b135d64e12b39e&quot;, &quot;match_kind&quot;: &quot;direct&quot;, &quot;pointer_only&quot;: false, &quot;referenced_in_reply&quot;: false, &quot;scope&quot;: &quot;passage&quot;, &quot;source_permission&quot;: &quot;external_allowed&quot;, &quot;tool_name&quot;: &quot;search_library&quot;}, {&quot;handle&quot;: &quot;pp_785b5ad0f3057c497c87e67b&quot;, &quot;match_kind&quot;: &quot;direct&quot;, &quot;pointer_only&quot;: false, &quot;referenced_in_reply&quot;: false, &quot;scope&quot;: &quot;passage&quot;, &quot;source_permission&quot;: &quot;external_allowed&quot;, &quot;tool_name&quot;: &quot;search_library&quot;}, {&quot;handle&quot;: &quot;pp_7bed0e08eb6d8168ce22f7ef&quot;, &quot;match_kind&quot;: &quot;citation_draft&quot;, &quot;pointer_only&quot;: false, &quot;referenced_in_reply&quot;: false, &quot;scope&quot;: &quot;passage&quot;, &quot;source_permission&quot;: &quot;external_allowed&quot;, &quot;tool_name&quot;: &quot;draft_citation&quot;}]</dd>
+<dt>Tool calls</dt><dd>[{&quot;mode&quot;: &quot;exact&quot;, &quot;pointer_count&quot;: 2, &quot;status&quot;: &quot;completed&quot;, &quot;step_number&quot;: 1, &quot;tool_name&quot;: &quot;search_library&quot;, &quot;work_record_entry_id&quot;: &quot;wre_352bbc9d908c49d78a85&quot;, &quot;work_record_seq&quot;: 18}, {&quot;mode&quot;: &quot;exact&quot;, &quot;pointer_count&quot;: 1, &quot;status&quot;: &quot;completed&quot;, &quot;step_number&quot;: 2, &quot;tool_name&quot;: &quot;search_library&quot;, &quot;work_record_entry_id&quot;: &quot;wre_dca1c9b39a6e4ae98c1a&quot;, &quot;work_record_seq&quot;: 19}, {&quot;pointer_count&quot;: 1, &quot;status&quot;: &quot;completed&quot;, &quot;step_number&quot;: 3, &quot;tool_name&quot;: &quot;suggest_selection&quot;, &quot;work_record_entry_id&quot;: &quot;wre_6474f368fa44457f9eac&quot;, &quot;work_record_seq&quot;: 20}, {&quot;pointer_count&quot;: 1, &quot;status&quot;: &quot;completed&quot;, &quot;step_number&quot;: 4, &quot;tool_name&quot;: &quot;draft_citation&quot;, &quot;work_record_entry_id&quot;: &quot;wre_de60409d59824e9aa3d8&quot;, &quot;work_record_seq&quot;: 21}]</dd>
+<dt>Usage</dt><dd>{&quot;cache_creation_input_tokens&quot;: 0, &quot;cached_input_tokens&quot;: 0, &quot;complete&quot;: true, &quot;input_tokens&quot;: 840, &quot;output_tokens&quot;: 186, &quot;reasoning_tokens&quot;: 0, &quot;total_tokens&quot;: 1026}</dd>
+<dt>Entry ID</dt><dd><code>wre_chat_93cbc0e8845a4477a716</code></dd>
+<dt>Previous hash</dt><dd><code>c3c6f230c16bf1918919c4d17217b045833afd2ec7f5310e8b4bcd118ee58a0c</code></dd>
+<dt>Content hash</dt><dd><code>7088256e1519af699037bde9241027ca199d4ab228c5cd4e95ca25bcd2dc161c</code></dd>
+</dl></article></li><li id="entry-23"><article class="entry-card" aria-labelledby="entry-23-heading"><h4 id="entry-23-heading">Entry 23: Selection created — Author (author)</h4><div class="badge-row"><span class="badge">Author’s work</span><span class="badge">Author (author)</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#23</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:20.232312+00:00">2026-12-07T20:00:20.232312+00:00</time></dd>
+<dt>Actor</dt><dd>Author (author)</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>reading_room</code></dd>
+<dt>Summary</dt><dd>Created exact source selection in “Chapter 2: Civic Hospitality” (Harbor Guide) (sec. “Chapter 2: Civic Hospitality”) — suggested by the assistant, accepted by the author.</dd>
+<dt>Verified by library</dt><dd>Yes</dd>
+<dt>Scope</dt><dd>selection</dd>
+<dt>Book</dt><dd>Harbor Guide</dd>
+<dt>Book ID</dt><dd>work_b5fc3850fd3941f297ae</dd>
+<dt>Reading unit</dt><dd>Chapter 2: Civic Hospitality</dd>
+<dt>Reading unit ID</dt><dd>unit_c9c7d1a3d8e031b2d95c38fb</dd>
+<dt>Selection ID</dt><dd>selection_37152cda7bb9f657ddb25f10</dd>
+<dt>Citation locator</dt><dd>sec. “Chapter 2: Civic Hospitality”</dd>
+<dt>Locator type</dt><dd>section</dd>
+<dt>Locator source</dt><dd>indexed_heading</dd>
+<dt>Locator rung</dt><dd>chapter_or_section</dd>
+<dt>Quotation excerpt</dt><dd><p class="multiline">Chapter 2: Civic Hospitality
+
+Shared tables turn passing acquaintances into neighbors who listen carefully.</p></dd>
+<dt>Selected characters</dt><dd>107</dd>
+<dt>Assistant chat ID</dt><dd>chat_cd84e1538eae47b18aff</dd>
+<dt>Turn ID</dt><dd>turn_93cbc0e8845a4477a716</dd>
+<dt>Locator verified</dt><dd>No</dd>
+<dt>Provenance</dt><dd>suggested by the assistant, accepted by the author</dd>
+<dt>Provenance origin</dt><dd>assistant_suggested_author_accepted</dd>
+<dt>Quotation sha256</dt><dd>029449247c52865e2b3fda23a5c92113a95ffefd0f9455dcbb9d014d7e392366</dd>
+<dt>Receipt id</dt><dd>receipt_da5adfe55d45441dbadb38e4</dd>
+<dt>Suggested by model</dt><dd>gpt-6.2-sol</dd>
+<dt>Suggested by provider</dt><dd>openai</dd>
+<dt>Suggestion id</dt><dd>sugs_6358243ccee6ea7131c3</dd>
+<dt>Entry ID</dt><dd><code>wre_sel_9ee261561ab0a26a11afc6d0</code></dd>
+<dt>Previous hash</dt><dd><code>7088256e1519af699037bde9241027ca199d4ab228c5cd4e95ca25bcd2dc161c</code></dd>
+<dt>Content hash</dt><dd><code>9387f28c1a7ad17162e8c7f3fc23bd96bf970031c3616fd0ebe20fec5912c36e</code></dd>
+</dl></article></li><li id="entry-24"><article class="entry-card" aria-labelledby="entry-24-heading"><h4 id="entry-24-heading">Entry 24: Quotation verified — Author (author)</h4><div class="badge-row"><span class="badge">Author’s work</span><span class="badge">Author (author)</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#24</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:20.262147+00:00">2026-12-07T20:00:20.262147+00:00</time></dd>
+<dt>Actor</dt><dd>Author (author)</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>reading_room</code></dd>
+<dt>Summary</dt><dd>Verified quotation and citation for selection in “Chapter 2: Civic Hospitality” (Harbor Guide) (sec. “Chapter 2: Civic Hospitality”).</dd>
+<dt>Verified by library</dt><dd>Yes</dd>
+<dt>Scope</dt><dd>selection</dd>
+<dt>Book</dt><dd>Harbor Guide</dd>
+<dt>Book ID</dt><dd>work_b5fc3850fd3941f297ae</dd>
+<dt>Reading unit</dt><dd>Chapter 2: Civic Hospitality</dd>
+<dt>Reading unit ID</dt><dd>unit_c9c7d1a3d8e031b2d95c38fb</dd>
+<dt>Selection ID</dt><dd>selection_37152cda7bb9f657ddb25f10</dd>
+<dt>Citation locator</dt><dd>sec. “Chapter 2: Civic Hospitality”</dd>
+<dt>Locator type</dt><dd>section</dd>
+<dt>Locator source</dt><dd>indexed_heading</dd>
+<dt>Locator rung</dt><dd>chapter_or_section</dd>
+<dt>Quotation excerpt</dt><dd><p class="multiline">Chapter 2: Civic Hospitality
+
+Shared tables turn passing acquaintances into neighbors who listen carefully.</p></dd>
+<dt>Source evidence</dt><dd>Previewed locally and verified exact wording in Harbor Guide, Chapter 2: Civic Hospitality.</dd>
+<dt>Note</dt><dd>Verified locally after accepting assistant suggestion.</dd>
+<dt>Citation note</dt><dd>Avery Mercer, Harbor Guide ([publisher unverified], [year unverified]), sec. “Chapter 2: Civic Hospitality,” Microsoft Word document.</dd>
+<dt>Entry ID</dt><dd><code>wre_ecb746c18dc44d2b9646</code></dd>
+<dt>Previous hash</dt><dd><code>9387f28c1a7ad17162e8c7f3fc23bd96bf970031c3616fd0ebe20fec5912c36e</code></dd>
+<dt>Content hash</dt><dd><code>1768a88f9f422a81d0ab4948228cbcd7bb8739595b00243af7655b7ecd2ee5d4</code></dd>
+</dl></article></li><li id="entry-25"><article class="entry-card" aria-labelledby="entry-25-heading"><h4 id="entry-25-heading">Entry 25: Assistant chat turn (author) — Author (author)</h4><div class="badge-row"><span class="badge">AI assistance</span><span class="badge">Author (author)</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#25</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:20.265954+00:00">2026-12-07T20:00:20.265954+00:00</time></dd>
+<dt>Actor</dt><dd>Author (author)</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>reading_room_ui</code></dd>
+<dt>Summary</dt><dd>Assistant chat “Seminar Paper Brainstorming”: author prompt sent (turn 5).</dd>
+<dt>Verification status</dt><dd>sent</dd>
+<dt>Conversation turn</dt><dd>5</dd>
+<dt>Assistant chat ID</dt><dd>chat_cd84e1538eae47b18aff</dd>
+<dt>Assistant chat title</dt><dd>Seminar Paper Brainstorming</dd>
+<dt>Turn ID</dt><dd>turn_09cde092c29a4ea99f3e</dd>
+<dt>Speaker role</dt><dd>user</dd>
+<dt>Turn text</dt><dd>Thanks—let us brainstorm instead. What conceptual distinction could help me compare gathering imagery and civic hospitality?</dd>
+<dt>AI provider</dt><dd>openai</dd>
+<dt>Model</dt><dd>gpt-6.2-sol</dd>
+<dt>Requested model</dt><dd>gpt-6.2-sol</dd>
+<dt>Model level</dt><dd>everyday</dd>
+<dt>Instruction version</dt><dd>reading-room-project-v4</dd>
+<dt>Replies to turn</dt><dd>turn_93cbc0e8845a4477a716</dd>
+<dt>Replaces prompt turn</dt><dd>None</dd>
+<dt>Request ID</dt><dd>req_sample_chat_brainstorm_01</dd>
+<dt>Entry ID</dt><dd><code>wre_chat_09cde092c29a4ea99f3e</code></dd>
+<dt>Previous hash</dt><dd><code>1768a88f9f422a81d0ab4948228cbcd7bb8739595b00243af7655b7ecd2ee5d4</code></dd>
+<dt>Content hash</dt><dd><code>6798705d9b28a202da3e3bc34df1a35d38a5350beacab7ca9af60f7b49f6f507</code></dd>
+</dl></article></li><li id="entry-26"><article class="entry-card" aria-labelledby="entry-26-heading"><h4 id="entry-26-heading">Entry 26: Assistant chat turn (assistant) — Reading Room Assistant (OpenAI)</h4><div class="badge-row"><span class="badge">AI assistance</span><span class="badge">Agent: Reading Room Assistant (OpenAI)</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#26</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:20.312851+00:00">2026-12-07T20:00:20.312851+00:00</time></dd>
+<dt>Actor</dt><dd>Agent: Reading Room Assistant (OpenAI)</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>reading_room_ui</code></dd>
+<dt>Summary</dt><dd>Assistant chat “Seminar Paper Brainstorming”: assistant reply (Everyday, gpt-6.2-sol, turn 6).</dd>
+<dt>Verification status</dt><dd>completed</dd>
+<dt>Conversation turn</dt><dd>6</dd>
+<dt>Assistant chat ID</dt><dd>chat_cd84e1538eae47b18aff</dd>
+<dt>Assistant chat title</dt><dd>Seminar Paper Brainstorming</dd>
+<dt>Turn ID</dt><dd>turn_28fc029d61414772bf48</dd>
+<dt>Speaker role</dt><dd>assistant</dd>
+<dt>Turn text</dt><dd>One lens is distinguishing brief courtesy from durable civic hospitality: you might compare how each source describes shared space and whether mutual listening requires recurring habits.</dd>
+<dt>AI provider</dt><dd>openai</dd>
+<dt>Model</dt><dd>gpt-6.2-sol</dd>
+<dt>Requested model</dt><dd>gpt-6.2-sol</dd>
+<dt>Model level</dt><dd>everyday</dd>
+<dt>Instruction version</dt><dd>reading-room-project-v4</dd>
+<dt>Reply received</dt><dd>Yes</dd>
+<dt>Outcome reason</dt><dd>None</dd>
+<dt>Finish reason</dt><dd>stop</dd>
+<dt>Replies to turn</dt><dd>turn_09cde092c29a4ea99f3e</dd>
+<dt>Regenerates reply turn</dt><dd>None</dd>
+<dt>Request ID</dt><dd>req_sample_chat_brainstorm_01</dd>
+<dt>Recorded cost (USD)</dt><dd>0.00118</dd>
+<dt>Cost basis</dt><dd>actual</dd>
+<dt>Usage</dt><dd>{&quot;cache_creation_input_tokens&quot;: 0, &quot;cached_input_tokens&quot;: 0, &quot;complete&quot;: true, &quot;input_tokens&quot;: 310, &quot;output_tokens&quot;: 56, &quot;reasoning_tokens&quot;: 0, &quot;total_tokens&quot;: 366}</dd>
+<dt>Entry ID</dt><dd><code>wre_chat_28fc029d61414772bf48</code></dd>
+<dt>Previous hash</dt><dd><code>6798705d9b28a202da3e3bc34df1a35d38a5350beacab7ca9af60f7b49f6f507</code></dd>
+<dt>Content hash</dt><dd><code>b1d6ba0f6d5d67d0ffdad4f82f7ea82c07dde7615a111ff60029305c161fe4c8</code></dd>
+</dl></article></li><li id="entry-27"><article class="entry-card" aria-labelledby="entry-27-heading"><h4 id="entry-27-heading">Entry 27: Assistant chat turn (assistant) — Reading Room Assistant (OpenAI)</h4><div class="badge-row"><span class="badge">AI assistance</span><span class="badge">Agent: Reading Room Assistant (OpenAI)</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#27</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:20.378642+00:00">2026-12-07T20:00:20.378642+00:00</time></dd>
+<dt>Actor</dt><dd>Agent: Reading Room Assistant (OpenAI)</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>reading_room_ui</code></dd>
+<dt>Summary</dt><dd>Assistant chat “Seminar Paper Brainstorming”: regenerated reply (Everyday, gpt-6.2-sol, turn 7).</dd>
+<dt>Verification status</dt><dd>completed</dd>
+<dt>Conversation turn</dt><dd>7</dd>
+<dt>Assistant chat ID</dt><dd>chat_cd84e1538eae47b18aff</dd>
+<dt>Assistant chat title</dt><dd>Seminar Paper Brainstorming</dd>
+<dt>Turn ID</dt><dd>turn_c9ff56efbc6348e78778</dd>
+<dt>Speaker role</dt><dd>assistant</dd>
+<dt>Turn text</dt><dd>Consider contrasting two habits in your own words: first, noticing who is invited into a shared space; second, separating what a source explicitly says from the ethical claim you draw from it.</dd>
+<dt>AI provider</dt><dd>openai</dd>
+<dt>Model</dt><dd>gpt-6.2-sol</dd>
+<dt>Requested model</dt><dd>gpt-6.2-sol</dd>
+<dt>Model level</dt><dd>everyday</dd>
+<dt>Instruction version</dt><dd>reading-room-project-v4</dd>
+<dt>Reply received</dt><dd>Yes</dd>
+<dt>Outcome reason</dt><dd>None</dd>
+<dt>Finish reason</dt><dd>stop</dd>
+<dt>Replies to turn</dt><dd>turn_09cde092c29a4ea99f3e</dd>
+<dt>Regenerates reply turn</dt><dd>turn_28fc029d61414772bf48</dd>
+<dt>Request ID</dt><dd>req_sample_chat_regen_01</dd>
+<dt>Recorded cost (USD)</dt><dd>0.00124</dd>
+<dt>Cost basis</dt><dd>actual</dd>
+<dt>Usage</dt><dd>{&quot;cache_creation_input_tokens&quot;: 0, &quot;cached_input_tokens&quot;: 0, &quot;complete&quot;: true, &quot;input_tokens&quot;: 310, &quot;output_tokens&quot;: 62, &quot;reasoning_tokens&quot;: 0, &quot;total_tokens&quot;: 372}</dd>
+<dt>Entry ID</dt><dd><code>wre_chat_c9ff56efbc6348e78778</code></dd>
+<dt>Previous hash</dt><dd><code>b1d6ba0f6d5d67d0ffdad4f82f7ea82c07dde7615a111ff60029305c161fe4c8</code></dd>
+<dt>Content hash</dt><dd><code>75563f45c06c68bee8dafe8d3ecdbf8c15ad99cc22c9d0df0b36c27caa561f73</code></dd>
+</dl></article></li><li id="entry-28"><article class="entry-card" aria-labelledby="entry-28-heading"><h4 id="entry-28-heading">Entry 28: Agent search — codex</h4><div class="badge-row"><span class="badge">AI assistance</span><span class="badge">Agent: codex</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#28</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:20.414515+00:00">2026-12-07T20:00:20.414515+00:00</time></dd>
+<dt>Actor</dt><dd>Agent: codex</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>agent_cli</code></dd>
+<dt>Summary</dt><dd>Agent CLI ran exact search for &quot;quiet channel&quot; in Harbor Guide.</dd>
+<dt>Engine</dt><dd>exact</dd>
+<dt>Hit count</dt><dd>1</dd>
+<dt>Query</dt><dd>quiet channel</dd>
+<dt>Entry ID</dt><dd><code>wre_8c4a0b6db3d741fe8b04</code></dd>
+<dt>Previous hash</dt><dd><code>75563f45c06c68bee8dafe8d3ecdbf8c15ad99cc22c9d0df0b36c27caa561f73</code></dd>
+<dt>Content hash</dt><dd><code>9f039e3db0f9f3e059026c15d0ae23050ef505f61aa0e5de2d2667c1e80b9c3d</code></dd>
+</dl></article></li><li id="entry-29"><article class="entry-card" aria-labelledby="entry-29-heading"><h4 id="entry-29-heading">Entry 29: Evidence attachment — Author (author)</h4><div class="badge-row"><span class="badge">AI assistance</span><span class="badge">Author (author)</span><span class="badge">Attested by author</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#29</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:20.431500+00:00">2026-12-07T20:00:20.431500+00:00</time></dd>
+<dt>Actor</dt><dd>Author (author)</dd>
+<dt>Attestation</dt><dd>Attested by author (not verified by the library)</dd>
+<dt>Producer</dt><dd><code>reading_room</code></dd>
+<dt>Summary</dt><dd>Attached External chat: External web assistant scratchpad — external-brainstorm-scratch.txt (2026-12-02)</dd>
+<dt>Date of AI use</dt><dd><time datetime="2026-12-02">2026-12-02</time></dd>
+<dt>Original source path</dt><dd><code>sample-project/external-brainstorm-scratch.txt</code></dd>
+<dt>Content SHA-256</dt><dd><code>810eea95c2687f8a1976d4cd4450d3942b511e4ac148bd95690aa70fda32b08a</code></dd>
+<dt>Byte size</dt><dd>124</dd>
+<dt>Attachment ID</dt><dd><code>att_6b727a47c89d47d383e411a8</code></dd>
+<dt>Source label</dt><dd>External web assistant scratchpad</dd>
+<dt>File extension</dt><dd>.txt</dd>
+<dt>Filename</dt><dd>external-brainstorm-scratch.txt</dd>
+<dt>Archived (UTC)</dt><dd>2026-12-07T20:00:20.416782+00:00</dd>
+<dt>Kind</dt><dd>external_chat</dd>
+<dt>Entry ID</dt><dd><code>wre_8585491c2dd7498a985f</code></dd>
+<dt>Previous hash</dt><dd><code>9f039e3db0f9f3e059026c15d0ae23050ef505f61aa0e5de2d2667c1e80b9c3d</code></dd>
+<dt>Content hash</dt><dd><code>3e66eb2d1c2781773ee8ce1ef1b4c537609ac9441020c44b2f580c55dd584100</code></dd>
+</dl></article></li><li id="entry-30"><article class="entry-card" aria-labelledby="entry-30-heading"><h4 id="entry-30-heading">Entry 30: Visible export redaction — Author (author)</h4><div class="badge-row"><span class="badge">Record event</span><span class="badge">Author (author)</span><span class="badge">Attested by author</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#30</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:20.442178+00:00">2026-12-07T20:00:20.442178+00:00</time></dd>
+<dt>Actor</dt><dd>Author (author)</dd>
+<dt>Attestation</dt><dd>Attested by author (not verified by the library)</dd>
+<dt>Producer</dt><dd><code>reading_room</code></dd>
+<dt>Summary</dt><dd>Redacted span [0:124] of evidence attachment att_6b727a47c89d47d383e411a8 (content) for export scope &#x27;instructor-share&#x27;. Reason: Scratchpad contains personal schedule unrelated to assignment</dd>
+<dt>Target field</dt><dd><code>content</code></dd>
+<dt>Reason</dt><dd>Scratchpad contains personal schedule unrelated to assignment</dd>
+<dt>Attachment ID</dt><dd><code>att_6b727a47c89d47d383e411a8</code></dd>
+<dt>Redaction target</dt><dd>attachment</dd>
+<dt>Character start</dt><dd>0</dd>
+<dt>Character end</dt><dd>124</dd>
+<dt>Redacted span length</dt><dd>124</dd>
+<dt>Export scope</dt><dd><code>instructor-share</code></dd>
+<dt>Entry ID</dt><dd><code>wre_3997889a552b44e5ae90</code></dd>
+<dt>Previous hash</dt><dd><code>3e66eb2d1c2781773ee8ce1ef1b4c537609ac9441020c44b2f580c55dd584100</code></dd>
+<dt>Content hash</dt><dd><code>1877e41af84ed006fa05b704628e9dbbf8aa082b970d9a9dc956065529f71909</code></dd>
+</dl></article></li><li id="entry-31"><article class="entry-card"><h4>Entry #31</h4><div class="withheld-box">present in the record; content withheld in this bundle; not checkable here</div><dl class="meta-list">
+<dt>Entry ID</dt><dd><code>wre_b07ff1668dc648cb804b</code></dd>
+<dt>Previous hash</dt><dd><code>1877e41af84ed006fa05b704628e9dbbf8aa082b970d9a9dc956065529f71909</code></dd>
+<dt>Entry hash</dt><dd><code>56a7c9647c35aa3aed9550fd265dbbd34386b908a2744759c468eea3b9097332</code></dd>
+</dl></article></li><li id="entry-32"><article class="entry-card" aria-labelledby="entry-32-heading"><h4 id="entry-32-heading">Entry 32: Visible export redaction — Author (author)</h4><div class="badge-row"><span class="badge">Record event</span><span class="badge">Author (author)</span><span class="badge">Attested by author</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#32</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:20.465014+00:00">2026-12-07T20:00:20.465014+00:00</time></dd>
+<dt>Actor</dt><dd>Author (author)</dd>
+<dt>Attestation</dt><dd>Attested by author (not verified by the library)</dd>
+<dt>Producer</dt><dd><code>reading_room</code></dd>
+<dt>Summary</dt><dd>Redacted span [48:98] of entry #31 (wre_b07ff1668dc648cb804b, details.description) for export scope &#x27;instructor-share&#x27;. Reason: Personal reminder unrelated to coursework</dd>
+<dt>Target field</dt><dd><code>details.description</code></dd>
+<dt>Reason</dt><dd>Personal reminder unrelated to coursework</dd>
+<dt>Redaction target</dt><dd>entry</dd>
+<dt>Target entry ID</dt><dd><code>wre_b07ff1668dc648cb804b</code></dd>
+<dt>Target entry sequence</dt><dd>31</dd>
+<dt>Character start</dt><dd>48</dd>
+<dt>Character end</dt><dd>98</dd>
+<dt>Redacted span length</dt><dd>50</dd>
+<dt>Export scope</dt><dd><code>instructor-share</code></dd>
+<dt>Entry ID</dt><dd><code>wre_d7395dc8a14b45dfb96a</code></dd>
+<dt>Previous hash</dt><dd><code>56a7c9647c35aa3aed9550fd265dbbd34386b908a2744759c468eea3b9097332</code></dd>
+<dt>Content hash</dt><dd><code>329e1edd92bd427250c8daa927f0dce57278366dcce9125fd28c4447ee345a2f</code></dd>
+</dl></article></li><li id="entry-33"><article class="entry-card" aria-labelledby="entry-33-heading"><h4 id="entry-33-heading">Entry 33: Outgoing-text check match found — Author (author)</h4><div class="badge-row"><span class="badge">Record event</span><span class="badge">Author (author)</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#33</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:20.586193+00:00">2026-12-07T20:00:20.586193+00:00</time></dd>
+<dt>Actor</dt><dd>Author (author)</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>reading_room_studio_ai</code></dd>
+<dt>Summary</dt><dd>Outgoing-text check found 1 Local only match in draft.</dd>
+<dt>Request ID</dt><dd>ogcreq_485b156dc1d4c6e3913ce605</dd>
+<dt>Check id</dt><dd>ogc_b548ea926d459e847e69a4ba</dd>
+<dt>Draft name</dt><dd>draft-v1.docx</dd>
+<dt>Input kind</dt><dd>draft</dd>
+<dt>Match count</dt><dd>1</dd>
+<dt>Matches</dt><dd>[{&quot;area&quot;: &quot;body&quot;, &quot;draft_location&quot;: &quot;Body, paragraph 4&quot;, &quot;locator&quot;: &quot;sec. “Chapter 2: Civic Hospitality”&quot;, &quot;locator_rung&quot;: &quot;chapter_or_section&quot;, &quot;match_id&quot;: &quot;match_1&quot;, &quot;match_kind&quot;: &quot;exact&quot;, &quot;matched_text_sha256&quot;: &quot;6f3e0feefb2bc415a66b8c38fba65d0db0383f209453cd35bc4d5efa3c2f6139&quot;, &quot;passage_id&quot;: &quot;passage_cb30d09a46e3413ecdb86391&quot;, &quot;section_id&quot;: &quot;section_fd06fabe014e4b9b8198&quot;, &quot;section_title&quot;: &quot;Chapter 2: Civic Hospitality&quot;, &quot;span_end&quot;: 278, &quot;span_start&quot;: 201, &quot;work_id&quot;: &quot;work_b5fc3850fd3941f297ae&quot;, &quot;work_title&quot;: &quot;Harbor Guide&quot;}]</dd>
+<dt>Matches truncated</dt><dd>No</dd>
+<dt>Entry ID</dt><dd><code>ogcevt_cb4dac2d043b71fce28888f3</code></dd>
+<dt>Previous hash</dt><dd><code>329e1edd92bd427250c8daa927f0dce57278366dcce9125fd28c4447ee345a2f</code></dd>
+<dt>Content hash</dt><dd><code>7c1bbf0f9746cbc4dd88acac34064aca3264aec81d6e212237757941ebe6b4db</code></dd>
+</dl></article></li><li id="entry-34"><article class="entry-card" aria-labelledby="entry-34-heading"><h4 id="entry-34-heading">Entry 34: Outgoing text withheld — Author (author)</h4><div class="badge-row"><span class="badge">Record event</span><span class="badge">Author (author)</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#34</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:20.624467+00:00">2026-12-07T20:00:20.624467+00:00</time></dd>
+<dt>Actor</dt><dd>Author (author)</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>reading_room_studio_ai</code></dd>
+<dt>Summary</dt><dd>Withheld 1 matched Local only quotation from draft with placeholders before sending.</dd>
+<dt>Request ID</dt><dd>ogcreq_a6ce34480ccf827cc2804c98</dd>
+<dt>Check id</dt><dd>ogc_b548ea926d459e847e69a4ba</dd>
+<dt>Decision</dt><dd>withhold</dd>
+<dt>Draft name</dt><dd>draft-v1.docx</dd>
+<dt>Handled count</dt><dd>1</dd>
+<dt>Input kind</dt><dd>draft</dd>
+<dt>Match count</dt><dd>1</dd>
+<dt>Matches</dt><dd>[{&quot;action&quot;: &quot;withheld&quot;, &quot;area&quot;: &quot;body&quot;, &quot;draft_location&quot;: &quot;Body, paragraph 4&quot;, &quot;locator&quot;: &quot;sec. “Chapter 2: Civic Hospitality”&quot;, &quot;locator_rung&quot;: &quot;chapter_or_section&quot;, &quot;match_id&quot;: &quot;match_1&quot;, &quot;match_kind&quot;: &quot;exact&quot;, &quot;matched_text_sha256&quot;: &quot;6f3e0feefb2bc415a66b8c38fba65d0db0383f209453cd35bc4d5efa3c2f6139&quot;, &quot;passage_id&quot;: &quot;passage_cb30d09a46e3413ecdb86391&quot;, &quot;placeholder&quot;: &quot;[Quotation 1, kept on this computer]&quot;, &quot;section_id&quot;: &quot;section_fd06fabe014e4b9b8198&quot;, &quot;section_title&quot;: &quot;Chapter 2: Civic Hospitality&quot;, &quot;span_end&quot;: 278, &quot;span_start&quot;: 201, &quot;work_id&quot;: &quot;work_b5fc3850fd3941f297ae&quot;, &quot;work_title&quot;: &quot;Harbor Guide&quot;}]</dd>
+<dt>Matches truncated</dt><dd>No</dd>
+<dt>Entry ID</dt><dd><code>ogcevt_468261b40317ed7ad9fd8aa5</code></dd>
+<dt>Previous hash</dt><dd><code>7c1bbf0f9746cbc4dd88acac34064aca3264aec81d6e212237757941ebe6b4db</code></dd>
+<dt>Content hash</dt><dd><code>e8011597a871f15cb178f464ace65107308e62f3ef5e61d87bed7c1aaa2107fc</code></dd>
+</dl></article></li><li id="entry-35"><article class="entry-card" aria-labelledby="entry-35-heading"><h4 id="entry-35-heading">Entry 35: Draft snapshot — Author (author)</h4><div class="badge-row"><span class="badge">Author’s work</span><span class="badge">Author (author)</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#35</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:20.652406+00:00">2026-12-07T20:00:20.652406+00:00</time></dd>
+<dt>Actor</dt><dd>Author (author)</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>reading_room_studio_ai</code></dd>
+<dt>Summary</dt><dd>Captured .docx draft snapshot (2,231 bytes) before in-app proofreading pass prpass_8073e2c7d11b71dbfada9035.</dd>
+<dt>Selected characters</dt><dd>596</dd>
+<dt>Original source path</dt><dd><code>studio:upload</code></dd>
+<dt>Content SHA-256</dt><dd><code>03e7b257e2f9bd744f217f30d8ac0585abaa9b8b2540f0cf3be96350cf811b84</code></dd>
+<dt>Byte size</dt><dd>2231</dd>
+<dt>Private archive path</dt><dd><code>_snapshots/snap_03e7b257e2f9bd744f217f30/draft.bin</code></dd>
+<dt>Note</dt><dd>First Studio proofreading pass before final revision.</dd>
+<dt>Captured (UTC)</dt><dd><time datetime="2026-12-07T20:00:20.636871+00:00">2026-12-07T20:00:20.636871+00:00</time></dd>
+<dt>Proofreading pass ID</dt><dd><code>prpass_8073e2c7d11b71dbfada9035</code></dd>
+<dt>Draft snapshot ID</dt><dd><code>snap_03e7b257e2f9bd744f217f30</code></dd>
+<dt>Snapshot date</dt><dd><time datetime="2026-12-07">2026-12-07</time></dd>
+<dt>Draft format</dt><dd>docx</dd>
+<dt>Draft filename</dt><dd>draft-v1.docx</dd>
+<dt>Extracted text SHA-256</dt><dd><code>0d36c789135c5f76715d2c00cc205a16df5be44026ea14e670811816bff53b72</code></dd>
+<dt>Body paragraphs</dt><dd>6</dd>
+<dt>Footnotes / endnotes</dt><dd>2</dd>
+<dt>AI provider</dt><dd>openai</dd>
+<dt>Model</dt><dd>gpt-6.2-astra</dd>
+<dt>Requested model</dt><dd>gpt-6.2-astra</dd>
+<dt>Model level</dt><dd>careful</dd>
+<dt>Instruction version</dt><dd>proofread-v1</dd>
+<dt>Recorded cost (USD)</dt><dd>0.0118</dd>
+<dt>Chunk count</dt><dd>1</dd>
+<dt>Citation style</dt><dd>chicago_18</dd>
+<dt>Citation style profile version</dt><dd>2026-12-07.1</dd>
+<dt>Dropped quotation edits count</dt><dd>0</dd>
+<dt>Expected revision count</dt><dd>5</dd>
+<dt>Managed snapshot archive</dt><dd>Yes</dd>
+<dt>Source origin</dt><dd>upload</dd>
+<dt>Token usage</dt><dd>{&quot;cache_creation_input_tokens&quot;: 0, &quot;cached_input_tokens&quot;: 0, &quot;complete&quot;: true, &quot;input_tokens&quot;: 420, &quot;output_tokens&quot;: 210, &quot;reasoning_tokens&quot;: 0, &quot;total_tokens&quot;: 630}</dd>
+<dt>Withheld quotation count</dt><dd>1</dd>
+<dt>Entry ID</dt><dd><code>wre_prsnap_8073e2c7d11b71dbfada9035</code></dd>
+<dt>Previous hash</dt><dd><code>e8011597a871f15cb178f464ace65107308e62f3ef5e61d87bed7c1aaa2107fc</code></dd>
+<dt>Content hash</dt><dd><code>6556542ef8b50d994c7113653915fb588c69aa429b4ec34782e59b2d6455f34c</code></dd>
+</dl></article></li><li id="entry-36"><article class="entry-card" aria-labelledby="entry-36-heading"><h4 id="entry-36-heading">Entry 36: AI revision — reading-room-assistant</h4><div class="badge-row"><span class="badge">AI assistance</span><span class="badge">Agent: reading-room-assistant</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#36</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:20.652486+00:00">2026-12-07T20:00:20.652486+00:00</time></dd>
+<dt>Actor</dt><dd>Agent: reading-room-assistant</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>reading_room_studio_ai</code></dd>
+<dt>Summary</dt><dd>Proposed spelling revision (edit_001) in in-app pass prpass_8073e2c7d11b71dbfada9035.</dd>
+<dt>Note</dt><dd>Fix transposed letters in &quot;the&quot;.</dd>
+<dt>Proofreading pass ID</dt><dd><code>prpass_8073e2c7d11b71dbfada9035</code></dd>
+<dt>Draft snapshot ID</dt><dd><code>snap_03e7b257e2f9bd744f217f30</code></dd>
+<dt>Revision kind</dt><dd>mechanics_edit</dd>
+<dt>Edit ID</dt><dd><code>edit_001</code></dd>
+<dt>Mechanics category</dt><dd>spelling</dd>
+<dt>Before</dt><dd>across teh quiet</dd>
+<dt>After</dt><dd>across the quiet</dd>
+<dt>Anchor</dt><dd>Paragraph 3</dd>
+<dt>Context</dt><dd>Morning mist drifted across teh quiet valley before sunrise.</dd>
+<dt>AI provider</dt><dd>openai</dd>
+<dt>Model</dt><dd>gpt-6.2-astra</dd>
+<dt>Requested model</dt><dd>gpt-6.2-astra</dd>
+<dt>Model level</dt><dd>careful</dd>
+<dt>Instruction version</dt><dd>proofread-v1</dd>
+<dt>Recorded cost (USD)</dt><dd>0.0118</dd>
+<dt>Chunk count</dt><dd>1</dd>
+<dt>Citation style</dt><dd>chicago_18</dd>
+<dt>Citation style profile version</dt><dd>2026-12-07.1</dd>
+<dt>Dropped quotation edits count</dt><dd>0</dd>
+<dt>Withheld quotation count</dt><dd>1</dd>
+<dt>Entry ID</dt><dd><code>wre_b598fcffb65647679f97</code></dd>
+<dt>Previous hash</dt><dd><code>6556542ef8b50d994c7113653915fb588c69aa429b4ec34782e59b2d6455f34c</code></dd>
+<dt>Content hash</dt><dd><code>ec29df4b008d1ebc64aba0bc12c125492f931d38e53904321c873bbecca1780a</code></dd>
+</dl></article></li><li id="entry-37"><article class="entry-card" aria-labelledby="entry-37-heading"><h4 id="entry-37-heading">Entry 37: AI revision — reading-room-assistant</h4><div class="badge-row"><span class="badge">AI assistance</span><span class="badge">Agent: reading-room-assistant</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#37</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:20.652585+00:00">2026-12-07T20:00:20.652585+00:00</time></dd>
+<dt>Actor</dt><dd>Agent: reading-room-assistant</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>reading_room_studio_ai</code></dd>
+<dt>Summary</dt><dd>Proposed grammar revision (edit_002) in in-app pass prpass_8073e2c7d11b71dbfada9035.</dd>
+<dt>Note</dt><dd>Optional wording variation.</dd>
+<dt>Proofreading pass ID</dt><dd><code>prpass_8073e2c7d11b71dbfada9035</code></dd>
+<dt>Draft snapshot ID</dt><dd><code>snap_03e7b257e2f9bd744f217f30</code></dd>
+<dt>Revision kind</dt><dd>mechanics_edit</dd>
+<dt>Edit ID</dt><dd><code>edit_002</code></dd>
+<dt>Mechanics category</dt><dd>grammar</dd>
+<dt>Before</dt><dd>walked along the pier</dd>
+<dt>After</dt><dd>strolled beside the wooden pier</dd>
+<dt>Anchor</dt><dd>Paragraph 5</dd>
+<dt>Context</dt><dd>Neighbors walked along the pier while comparing stories.</dd>
+<dt>AI provider</dt><dd>openai</dd>
+<dt>Model</dt><dd>gpt-6.2-astra</dd>
+<dt>Requested model</dt><dd>gpt-6.2-astra</dd>
+<dt>Model level</dt><dd>careful</dd>
+<dt>Instruction version</dt><dd>proofread-v1</dd>
+<dt>Recorded cost (USD)</dt><dd>0.0118</dd>
+<dt>Chunk count</dt><dd>1</dd>
+<dt>Citation style</dt><dd>chicago_18</dd>
+<dt>Citation style profile version</dt><dd>2026-12-07.1</dd>
+<dt>Dropped quotation edits count</dt><dd>0</dd>
+<dt>Withheld quotation count</dt><dd>1</dd>
+<dt>Entry ID</dt><dd><code>wre_8c3a51655f7846af9aff</code></dd>
+<dt>Previous hash</dt><dd><code>ec29df4b008d1ebc64aba0bc12c125492f931d38e53904321c873bbecca1780a</code></dd>
+<dt>Content hash</dt><dd><code>1378c61902cecb5afcd66a0c0da8aa82e7122af822ecf5c15e25ed277fd443aa</code></dd>
+</dl></article></li><li id="entry-38"><article class="entry-card" aria-labelledby="entry-38-heading"><h4 id="entry-38-heading">Entry 38: AI revision — reading-room-assistant</h4><div class="badge-row"><span class="badge">AI assistance</span><span class="badge">Agent: reading-room-assistant</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#38</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:20.652655+00:00">2026-12-07T20:00:20.652655+00:00</time></dd>
+<dt>Actor</dt><dd>Agent: reading-room-assistant</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>reading_room_studio_ai</code></dd>
+<dt>Summary</dt><dd>Proposed spelling revision (edit_003) in in-app pass prpass_8073e2c7d11b71dbfada9035.</dd>
+<dt>Note</dt><dd>Correct spelling of &quot;separate&quot;.</dd>
+<dt>Proofreading pass ID</dt><dd><code>prpass_8073e2c7d11b71dbfada9035</code></dd>
+<dt>Draft snapshot ID</dt><dd><code>snap_03e7b257e2f9bd744f217f30</code></dd>
+<dt>Revision kind</dt><dd>mechanics_edit</dd>
+<dt>Edit ID</dt><dd><code>edit_003</code></dd>
+<dt>Mechanics category</dt><dd>spelling</dd>
+<dt>Before</dt><dd>seperate a quotation</dd>
+<dt>After</dt><dd>separate a quotation</dd>
+<dt>Anchor</dt><dd>Paragraph 6</dd>
+<dt>Context</dt><dd>Careful readers seperate a quotation from an interpretation.</dd>
+<dt>AI provider</dt><dd>openai</dd>
+<dt>Model</dt><dd>gpt-6.2-astra</dd>
+<dt>Requested model</dt><dd>gpt-6.2-astra</dd>
+<dt>Model level</dt><dd>careful</dd>
+<dt>Instruction version</dt><dd>proofread-v1</dd>
+<dt>Recorded cost (USD)</dt><dd>0.0118</dd>
+<dt>Chunk count</dt><dd>1</dd>
+<dt>Citation style</dt><dd>chicago_18</dd>
+<dt>Citation style profile version</dt><dd>2026-12-07.1</dd>
+<dt>Dropped quotation edits count</dt><dd>0</dd>
+<dt>Withheld quotation count</dt><dd>1</dd>
+<dt>Entry ID</dt><dd><code>wre_78642d88eaf440d3bb54</code></dd>
+<dt>Previous hash</dt><dd><code>1378c61902cecb5afcd66a0c0da8aa82e7122af822ecf5c15e25ed277fd443aa</code></dd>
+<dt>Content hash</dt><dd><code>98b4c55e6e89b6e1bf9d37a00e4d53288ad3dcca549e994d1aac690a18f986cf</code></dd>
+</dl></article></li><li id="entry-39"><article class="entry-card" aria-labelledby="entry-39-heading"><h4 id="entry-39-heading">Entry 39: AI revision — reading-room-assistant</h4><div class="badge-row"><span class="badge">AI assistance</span><span class="badge">Agent: reading-room-assistant</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#39</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:20.652730+00:00">2026-12-07T20:00:20.652730+00:00</time></dd>
+<dt>Actor</dt><dd>Agent: reading-room-assistant</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>reading_room_studio_ai</code></dd>
+<dt>Summary</dt><dd>Chicago 18 style note (comment_001) in in-app pass prpass_8073e2c7d11b71dbfada9035.</dd>
+<dt>Proofreading pass ID</dt><dd><code>prpass_8073e2c7d11b71dbfada9035</code></dd>
+<dt>Draft snapshot ID</dt><dd><code>snap_03e7b257e2f9bd744f217f30</code></dd>
+<dt>Revision kind</dt><dd>substantive_comment</dd>
+<dt>Anchor</dt><dd>Footnote 1</dd>
+<dt>Comment ID</dt><dd><code>comment_001</code></dd>
+<dt>Substantive comment</dt><dd>Check that short section references match your instructor’s preferred Chicago 18 punctuation.</dd>
+<dt>Topic</dt><dd>Chicago 18 notes-bibliography</dd>
+<dt>AI provider</dt><dd>openai</dd>
+<dt>Model</dt><dd>gpt-6.2-astra</dd>
+<dt>Requested model</dt><dd>gpt-6.2-astra</dd>
+<dt>Model level</dt><dd>careful</dd>
+<dt>Instruction version</dt><dd>proofread-v1</dd>
+<dt>Recorded cost (USD)</dt><dd>0.0118</dd>
+<dt>Chunk count</dt><dd>1</dd>
+<dt>Citation style</dt><dd>chicago_18</dd>
+<dt>Citation style profile version</dt><dd>2026-12-07.1</dd>
+<dt>Dropped quotation edits count</dt><dd>0</dd>
+<dt>Note kind</dt><dd>citation_style</dd>
+<dt>Rule url</dt><dd>https://www.chicagomanualofstyle.org/tools_citationguide.html</dd>
+<dt>Style id</dt><dd>chicago_18</dd>
+<dt>Withheld quotation count</dt><dd>1</dd>
+<dt>Entry ID</dt><dd><code>wre_44f456cd16b4406ba116</code></dd>
+<dt>Previous hash</dt><dd><code>98b4c55e6e89b6e1bf9d37a00e4d53288ad3dcca549e994d1aac690a18f986cf</code></dd>
+<dt>Content hash</dt><dd><code>64e532fa8c5d4975dd13badef92a151adbd7de642cad89a79976e48a62f95e4e</code></dd>
+</dl></article></li><li id="entry-40"><article class="entry-card" aria-labelledby="entry-40-heading"><h4 id="entry-40-heading">Entry 40: AI revision — reading-room-assistant</h4><div class="badge-row"><span class="badge">AI assistance</span><span class="badge">Agent: reading-room-assistant</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#40</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:20.652797+00:00">2026-12-07T20:00:20.652797+00:00</time></dd>
+<dt>Actor</dt><dd>Agent: reading-room-assistant</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>reading_room_studio_ai</code></dd>
+<dt>Summary</dt><dd>Substantive proofreading note (comment_002) in in-app pass prpass_8073e2c7d11b71dbfada9035.</dd>
+<dt>Proofreading pass ID</dt><dd><code>prpass_8073e2c7d11b71dbfada9035</code></dd>
+<dt>Draft snapshot ID</dt><dd><code>snap_03e7b257e2f9bd744f217f30</code></dd>
+<dt>Revision kind</dt><dd>substantive_comment</dd>
+<dt>Anchor</dt><dd>Paragraph 6</dd>
+<dt>Comment ID</dt><dd><code>comment_002</code></dd>
+<dt>Substantive comment</dt><dd>Consider adding one transitional phrase linking this conclusion back to your opening claim.</dd>
+<dt>Topic</dt><dd>clarity</dd>
+<dt>AI provider</dt><dd>openai</dd>
+<dt>Model</dt><dd>gpt-6.2-astra</dd>
+<dt>Requested model</dt><dd>gpt-6.2-astra</dd>
+<dt>Model level</dt><dd>careful</dd>
+<dt>Instruction version</dt><dd>proofread-v1</dd>
+<dt>Recorded cost (USD)</dt><dd>0.0118</dd>
+<dt>Chunk count</dt><dd>1</dd>
+<dt>Citation style</dt><dd>chicago_18</dd>
+<dt>Citation style profile version</dt><dd>2026-12-07.1</dd>
+<dt>Dropped quotation edits count</dt><dd>0</dd>
+<dt>Note kind</dt><dd>substantive</dd>
+<dt>Withheld quotation count</dt><dd>1</dd>
+<dt>Entry ID</dt><dd><code>wre_57ff231c258a46e08cb2</code></dd>
+<dt>Previous hash</dt><dd><code>64e532fa8c5d4975dd13badef92a151adbd7de642cad89a79976e48a62f95e4e</code></dd>
+<dt>Content hash</dt><dd><code>d3216547bc2393f19cc8000c395aa76ecf3bffad8f5bbda90c005517ae6f7af9</code></dd>
+</dl></article></li><li id="entry-41"><article class="entry-card" aria-labelledby="entry-41-heading"><h4 id="entry-41-heading">Entry 41: Editorial decision — Author (author)</h4><div class="badge-row"><span class="badge">Author’s work</span><span class="badge">Author (author)</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#41</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:20.732256+00:00">2026-12-07T20:00:20.732256+00:00</time></dd>
+<dt>Actor</dt><dd>Author (author)</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>reading_room_ui</code></dd>
+<dt>Summary</dt><dd>Marked proposal edit_001 in pass prpass_8073e2c7d11b71dbfada9035 as Accept.</dd>
+<dt>Note</dt><dd>Accepted typo fix.</dd>
+<dt>Proofreading pass ID</dt><dd><code>prpass_8073e2c7d11b71dbfada9035</code></dd>
+<dt>Draft snapshot ID</dt><dd><code>snap_03e7b257e2f9bd744f217f30</code></dd>
+<dt>Edit ID</dt><dd><code>edit_001</code></dd>
+<dt>Mechanics category</dt><dd>spelling</dd>
+<dt>Before</dt><dd>across teh quiet</dd>
+<dt>After</dt><dd>across the quiet</dd>
+<dt>Editorial decision kind</dt><dd>proofread_proposal_decision</dd>
+<dt>Ai revision entry id</dt><dd>wre_b598fcffb65647679f97</dd>
+<dt>Decision</dt><dd>accepted</dd>
+<dt>Mapped classification</dt><dd>adopted</dd>
+<dt>Entry ID</dt><dd><code>wre_prdec_f108e2117e1a84a6114030f5</code></dd>
+<dt>Previous hash</dt><dd><code>d3216547bc2393f19cc8000c395aa76ecf3bffad8f5bbda90c005517ae6f7af9</code></dd>
+<dt>Content hash</dt><dd><code>01672f408e0dd598c850a3a17daf4752c5baa370e52e7ba4a09c7d60e3b71985</code></dd>
+</dl></article></li><li id="entry-42"><article class="entry-card" aria-labelledby="entry-42-heading"><h4 id="entry-42-heading">Entry 42: Editorial decision — Author (author)</h4><div class="badge-row"><span class="badge">Author’s work</span><span class="badge">Author (author)</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#42</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:20.799528+00:00">2026-12-07T20:00:20.799528+00:00</time></dd>
+<dt>Actor</dt><dd>Author (author)</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>reading_room_ui</code></dd>
+<dt>Summary</dt><dd>Marked proposal edit_002 in pass prpass_8073e2c7d11b71dbfada9035 as Reject.</dd>
+<dt>Note</dt><dd>Kept my plain wording.</dd>
+<dt>Proofreading pass ID</dt><dd><code>prpass_8073e2c7d11b71dbfada9035</code></dd>
+<dt>Draft snapshot ID</dt><dd><code>snap_03e7b257e2f9bd744f217f30</code></dd>
+<dt>Edit ID</dt><dd><code>edit_002</code></dd>
+<dt>Mechanics category</dt><dd>grammar</dd>
+<dt>Before</dt><dd>walked along the pier</dd>
+<dt>After</dt><dd>strolled beside the wooden pier</dd>
+<dt>Editorial decision kind</dt><dd>proofread_proposal_decision</dd>
+<dt>Ai revision entry id</dt><dd>wre_8c3a51655f7846af9aff</dd>
+<dt>Decision</dt><dd>rejected</dd>
+<dt>Mapped classification</dt><dd>rejected</dd>
+<dt>Entry ID</dt><dd><code>wre_prdec_4fe36f141f0073ff0794857b</code></dd>
+<dt>Previous hash</dt><dd><code>01672f408e0dd598c850a3a17daf4752c5baa370e52e7ba4a09c7d60e3b71985</code></dd>
+<dt>Content hash</dt><dd><code>e42b47cca311ab14fbb5bd9efe3bc3eb9eeaf092071e7bb92032437740edc8e0</code></dd>
+</dl></article></li><li id="entry-43"><article class="entry-card" aria-labelledby="entry-43-heading"><h4 id="entry-43-heading">Entry 43: Editorial decision — Author (author)</h4><div class="badge-row"><span class="badge">Author’s work</span><span class="badge">Author (author)</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#43</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:20.867480+00:00">2026-12-07T20:00:20.867480+00:00</time></dd>
+<dt>Actor</dt><dd>Author (author)</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>reading_room_ui</code></dd>
+<dt>Summary</dt><dd>Marked proposal edit_003 in pass prpass_8073e2c7d11b71dbfada9035 as I&#x27;ll rewrite it.</dd>
+<dt>Note</dt><dd>Will fix spelling and revise sentence myself.</dd>
+<dt>Proofreading pass ID</dt><dd><code>prpass_8073e2c7d11b71dbfada9035</code></dd>
+<dt>Draft snapshot ID</dt><dd><code>snap_03e7b257e2f9bd744f217f30</code></dd>
+<dt>Edit ID</dt><dd><code>edit_003</code></dd>
+<dt>Mechanics category</dt><dd>spelling</dd>
+<dt>Before</dt><dd>seperate a quotation</dd>
+<dt>After</dt><dd>separate a quotation</dd>
+<dt>Editorial decision kind</dt><dd>proofread_proposal_decision</dd>
+<dt>Ai revision entry id</dt><dd>wre_78642d88eaf440d3bb54</dd>
+<dt>Decision</dt><dd>rewrite</dd>
+<dt>Mapped classification</dt><dd>rewritten</dd>
+<dt>Entry ID</dt><dd><code>wre_prdec_72649754a13fe297a5daac0e</code></dd>
+<dt>Previous hash</dt><dd><code>e42b47cca311ab14fbb5bd9efe3bc3eb9eeaf092071e7bb92032437740edc8e0</code></dd>
+<dt>Content hash</dt><dd><code>5da7a30de45a5901adee29aaf13d44dfecdede28e48239cd1afadde2406f79c6</code></dd>
+</dl></article></li><li id="entry-44"><article class="entry-card" aria-labelledby="entry-44-heading"><h4 id="entry-44-heading">Entry 44: Editorial decision — Author (author)</h4><div class="badge-row"><span class="badge">Author’s work</span><span class="badge">Author (author)</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#44</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:20.935650+00:00">2026-12-07T20:00:20.935650+00:00</time></dd>
+<dt>Actor</dt><dd>Author (author)</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>reading_room_ui</code></dd>
+<dt>Summary</dt><dd>Marked reviewable note comment_001 in pass prpass_8073e2c7d11b71dbfada9035 as reviewed.</dd>
+<dt>Note</dt><dd>Reviewed note locally.</dd>
+<dt>Proofreading pass ID</dt><dd><code>prpass_8073e2c7d11b71dbfada9035</code></dd>
+<dt>Draft snapshot ID</dt><dd><code>snap_03e7b257e2f9bd744f217f30</code></dd>
+<dt>Comment ID</dt><dd><code>comment_001</code></dd>
+<dt>Editorial decision kind</dt><dd>proofread_proposal_decision</dd>
+<dt>Ai revision entry id</dt><dd>wre_44f456cd16b4406ba116</dd>
+<dt>Decision</dt><dd>reviewed</dd>
+<dt>Note kind</dt><dd>citation_style</dd>
+<dt>Entry ID</dt><dd><code>wre_prdec_86d10555096e259e1e9cdc4d</code></dd>
+<dt>Previous hash</dt><dd><code>5da7a30de45a5901adee29aaf13d44dfecdede28e48239cd1afadde2406f79c6</code></dd>
+<dt>Content hash</dt><dd><code>267beb59ebdf504a48f30520008dbccb8740f4b34a75316e8ec66ea1398aeb71</code></dd>
+</dl></article></li><li id="entry-45"><article class="entry-card" aria-labelledby="entry-45-heading"><h4 id="entry-45-heading">Entry 45: Editorial decision — Author (author)</h4><div class="badge-row"><span class="badge">Author’s work</span><span class="badge">Author (author)</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#45</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:21.003829+00:00">2026-12-07T20:00:21.003829+00:00</time></dd>
+<dt>Actor</dt><dd>Author (author)</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>reading_room_ui</code></dd>
+<dt>Summary</dt><dd>Marked reviewable note comment_002 in pass prpass_8073e2c7d11b71dbfada9035 as reviewed.</dd>
+<dt>Note</dt><dd>Reviewed note locally.</dd>
+<dt>Proofreading pass ID</dt><dd><code>prpass_8073e2c7d11b71dbfada9035</code></dd>
+<dt>Draft snapshot ID</dt><dd><code>snap_03e7b257e2f9bd744f217f30</code></dd>
+<dt>Comment ID</dt><dd><code>comment_002</code></dd>
+<dt>Editorial decision kind</dt><dd>proofread_proposal_decision</dd>
+<dt>Ai revision entry id</dt><dd>wre_57ff231c258a46e08cb2</dd>
+<dt>Decision</dt><dd>reviewed</dd>
+<dt>Note kind</dt><dd>substantive</dd>
+<dt>Entry ID</dt><dd><code>wre_prdec_0495be68018b2b43ec2acffc</code></dd>
+<dt>Previous hash</dt><dd><code>267beb59ebdf504a48f30520008dbccb8740f4b34a75316e8ec66ea1398aeb71</code></dd>
+<dt>Content hash</dt><dd><code>3c594257aac1ee51b4e8ad9069a661db7cbd5060c0bde3dc680b51e92fddad8c</code></dd>
+</dl></article></li><li id="entry-46"><article class="entry-card" aria-labelledby="entry-46-heading"><h4 id="entry-46-heading">Entry 46: Editorial decision — Author (author)</h4><div class="badge-row"><span class="badge">Author’s work</span><span class="badge">Author (author)</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#46</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:21.118239+00:00">2026-12-07T20:00:21.118239+00:00</time></dd>
+<dt>Actor</dt><dd>Author (author)</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>reading_room_ui</code></dd>
+<dt>Summary</dt><dd>Reconciled proofreading pass prpass_8073e2c7d11b71dbfada9035: 1 adopted, 1 rejected, 1 rewritten, 0 ambiguous.</dd>
+<dt>Proofreading pass ID</dt><dd><code>prpass_8073e2c7d11b71dbfada9035</code></dd>
+<dt>Draft snapshot ID</dt><dd><code>snap_03e7b257e2f9bd744f217f30</code></dd>
+<dt>Editorial decision kind</dt><dd>proofread_reconciliation</dd>
+<dt>Current draft filename</dt><dd>draft-v2.docx</dd>
+<dt>Current draft format</dt><dd>docx</dd>
+<dt>Current draft SHA-256</dt><dd><code>7673b533eedb58a010e846d1eb5a28501589fc8ad38a5c12a5d51bb8aa55daf4</code></dd>
+<dt>Current draft byte size</dt><dd>2239</dd>
+<dt>Total proposed edits</dt><dd>3</dd>
+<dt>Adopted count</dt><dd>1</dd>
+<dt>Rejected count</dt><dd>1</dd>
+<dt>Rewritten count</dt><dd>1</dd>
+<dt>Ambiguous count</dt><dd>0</dd>
+<dt>Unresolved count</dt><dd>0</dd>
+<dt>Provisional</dt><dd>No</dd>
+<dt>Author confirmed</dt><dd>No</dd>
+<dt>Reconciliation boundary notice</dt><dd>Diff reconciliation observes wording matches against the snapshot and cannot independently prove editorial intent; ambiguous matches remain provisional until the author confirms editorial decisions.</dd>
+<dt>Reconciled outcomes</dt><dd>[{&quot;category&quot;: &quot;spelling&quot;, &quot;classification&quot;: &quot;adopted&quot;, &quot;confirmed&quot;: false, &quot;edit_id&quot;: &quot;edit_001&quot;, &quot;needs_author_confirmation&quot;: false, &quot;observed_match_only&quot;: true, &quot;provisional&quot;: false, &quot;reason&quot;: &quot;exact_replacement_observed&quot;}, {&quot;category&quot;: &quot;grammar&quot;, &quot;classification&quot;: &quot;rejected&quot;, &quot;confirmed&quot;: false, &quot;edit_id&quot;: &quot;edit_002&quot;, &quot;needs_author_confirmation&quot;: false, &quot;observed_match_only&quot;: false, &quot;provisional&quot;: false, &quot;reason&quot;: &quot;unchanged_in_current_draft&quot;}, {&quot;category&quot;: &quot;spelling&quot;, &quot;classification&quot;: &quot;rewritten&quot;, &quot;confirmed&quot;: false, &quot;edit_id&quot;: &quot;edit_003&quot;, &quot;needs_author_confirmation&quot;: false, &quot;observed_match_only&quot;: false, &quot;provisional&quot;: false, &quot;reason&quot;: &quot;different_text_observed&quot;}]</dd>
+<dt>Source origin</dt><dd>upload</dd>
+<dt>Entry ID</dt><dd><code>wre_prrec_66675ec2ff8276d04ca0331c</code></dd>
+<dt>Previous hash</dt><dd><code>3c594257aac1ee51b4e8ad9069a661db7cbd5060c0bde3dc680b51e92fddad8c</code></dd>
+<dt>Content hash</dt><dd><code>d1c3fd020c9e28c7139d37cdb6d547b529ae660c45f3c048c0693381519c0ef5</code></dd>
+</dl></article></li><li id="entry-47"><article class="entry-card" aria-labelledby="entry-47-heading"><h4 id="entry-47-heading">Entry 47: Editorial decision — Author (author)</h4><div class="badge-row"><span class="badge">Author’s work</span><span class="badge">Author (author)</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#47</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:21.186137+00:00">2026-12-07T20:00:21.186137+00:00</time></dd>
+<dt>Actor</dt><dd>Author (author)</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>reading_room_ui</code></dd>
+<dt>Summary</dt><dd>Confirmed author editorial decisions for pass prpass_8073e2c7d11b71dbfada9035 (3 edit(s) confirmed; 0 unresolved).</dd>
+<dt>Note</dt><dd>Confirmed all editorial decisions against final draft.</dd>
+<dt>Proofreading pass ID</dt><dd><code>prpass_8073e2c7d11b71dbfada9035</code></dd>
+<dt>Draft snapshot ID</dt><dd><code>snap_03e7b257e2f9bd744f217f30</code></dd>
+<dt>Editorial decision kind</dt><dd>proofread_confirmation</dd>
+<dt>Current draft filename</dt><dd>draft-v2.docx</dd>
+<dt>Current draft format</dt><dd>docx</dd>
+<dt>Current draft SHA-256</dt><dd><code>7673b533eedb58a010e846d1eb5a28501589fc8ad38a5c12a5d51bb8aa55daf4</code></dd>
+<dt>Total proposed edits</dt><dd>3</dd>
+<dt>Adopted count</dt><dd>1</dd>
+<dt>Rejected count</dt><dd>1</dd>
+<dt>Rewritten count</dt><dd>1</dd>
+<dt>Ambiguous count</dt><dd>0</dd>
+<dt>Unresolved count</dt><dd>0</dd>
+<dt>Provisional</dt><dd>No</dd>
+<dt>Author confirmed</dt><dd>Yes</dd>
+<dt>Reconciled outcomes</dt><dd>[{&quot;category&quot;: &quot;spelling&quot;, &quot;classification&quot;: &quot;adopted&quot;, &quot;confirmed&quot;: true, &quot;confirmed_draft_sha256&quot;: &quot;7673b533eedb58a010e846d1eb5a28501589fc8ad38a5c12a5d51bb8aa55daf4&quot;, &quot;edit_id&quot;: &quot;edit_001&quot;, &quot;needs_author_confirmation&quot;: false, &quot;observed_match_only&quot;: false, &quot;provisional&quot;: false, &quot;reason&quot;: &quot;author_confirmed&quot;}, {&quot;category&quot;: &quot;grammar&quot;, &quot;classification&quot;: &quot;rejected&quot;, &quot;confirmed&quot;: true, &quot;confirmed_draft_sha256&quot;: &quot;7673b533eedb58a010e846d1eb5a28501589fc8ad38a5c12a5d51bb8aa55daf4&quot;, &quot;edit_id&quot;: &quot;edit_002&quot;, &quot;needs_author_confirmation&quot;: false, &quot;observed_match_only&quot;: false, &quot;provisional&quot;: false, &quot;reason&quot;: &quot;author_confirmed&quot;}, {&quot;category&quot;: &quot;spelling&quot;, &quot;classification&quot;: &quot;rewritten&quot;, &quot;confirmed&quot;: true, &quot;confirmed_draft_sha256&quot;: &quot;7673b533eedb58a010e846d1eb5a28501589fc8ad38a5c12a5d51bb8aa55daf4&quot;, &quot;edit_id&quot;: &quot;edit_003&quot;, &quot;needs_author_confirmation&quot;: false, &quot;observed_match_only&quot;: false, &quot;provisional&quot;: false, &quot;reason&quot;: &quot;author_confirmed&quot;}]</dd>
+<dt>Confirmed count</dt><dd>3</dd>
+<dt>Reconciled entry id</dt><dd>wre_prrec_66675ec2ff8276d04ca0331c</dd>
+<dt>Entry ID</dt><dd><code>wre_prconf_6e1b14413c6095ac7f47793e</code></dd>
+<dt>Previous hash</dt><dd><code>d1c3fd020c9e28c7139d37cdb6d547b529ae660c45f3c048c0693381519c0ef5</code></dd>
+<dt>Content hash</dt><dd><code>2cd53f320075a5e896a77195fdbc9407af56cda36ef43bf8748cbc89e4291464</code></dd>
+</dl></article></li><li id="entry-48"><article class="entry-card" aria-labelledby="entry-48-heading"><h4 id="entry-48-heading">Entry 48: Ready-to-submit check — Author (author)</h4><div class="badge-row"><span class="badge">Record event</span><span class="badge">Author (author)</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#48</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:21.286623+00:00">2026-12-07T20:00:21.286623+00:00</time></dd>
+<dt>Actor</dt><dd>Author (author)</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>reading_room_ui</code></dd>
+<dt>Summary</dt><dd>Ran ready-to-submit check on “draft-v2.docx”: ready (soft gate), 2 quotation(s) checked.</dd>
+<dt>Draft format</dt><dd>docx</dd>
+<dt>Footnotes / endnotes</dt><dd>2</dd>
+<dt>Checked draft filename</dt><dd>draft-v2.docx</dd>
+<dt>Checked draft SHA-256</dt><dd>7673b533eedb58a010e846d1eb5a28501589fc8ad38a5c12a5d51bb8aa55daf4</dd>
+<dt>Checked draft byte size</dt><dd>2239</dd>
+<dt>Ready-to-submit check (soft gate)</dt><dd>Yes</dd>
+<dt>Unacknowledged blocking findings</dt><dd>0</dd>
+<dt>Acknowledged findings</dt><dd>0</dd>
+<dt>Total flagged findings</dt><dd>0</dd>
+<dt>Quotations checked</dt><dd>2</dd>
+<dt>Open quotation discrepancies</dt><dd>0</dd>
+<dt>Proofreading passes checked</dt><dd>1</dd>
+<dt>Unconfirmed agent-dictated Work notes</dt><dd>0</dd>
+<dt>Agent CLI actions</dt><dd>4</dd>
+<dt>Linked conversations</dt><dd>0</dd>
+<dt>External chat attachments</dt><dd>1</dd>
+<dt>Recorded AI assistance present</dt><dd>Yes</dd>
+<dt>Include assistive technology sentence</dt><dd>No</dd>
+<dt>Course AI policy level wording</dt><dd>AI Assessment Scale Level 2: Brainstorming, draft feedback, and mechanics proofreading are permitted with disclosure</dd>
+<dt>Generated AI disclosure draft</dt><dd>Recorded AI-assisted activity for this project included 4 Agent CLI actions via Reading Room Assistant (OpenAI), codex, reading-room-assistant; 1 local proofreading pass (1 adopted, 1 rejected, 1 rewritten, 0 ambiguous); 1 attested manual AI entry (Web assistant); 2 recorded assistant chats (9 turns, including 1 linked after the fact); 1 external chat evidence attachment. Recorded tool actions, proofreading decisions, and linked chat evidence are preserved in the project work record. The course AI policy notes &quot;AI Assessment Scale Level 2: Brainstorming, draft feedback, and mechanics proofreading are permitted with disclosure&quot; (confirm or edit this wording as needed).</dd>
+<dt>Footnote not in library count</dt><dd>0</dd>
+<dt>Footnote open mismatches</dt><dd>0</dd>
+<dt>Footnote uncertain count</dt><dd>0</dd>
+<dt>Entry ID</dt><dd><code>wre_8ba1a23e89a6418d92bf</code></dd>
+<dt>Previous hash</dt><dd><code>2cd53f320075a5e896a77195fdbc9407af56cda36ef43bf8748cbc89e4291464</code></dd>
+<dt>Content hash</dt><dd><code>af4e818d6af3440db22239a2054cabffe65a26b2afc55b4eb44d3739b2ff25c0</code></dd>
+</dl></article></li><li id="entry-49"><article class="entry-card" aria-labelledby="entry-49-heading"><h4 id="entry-49-heading">Entry 49: Record stamp — Author (author)</h4><div class="badge-row"><span class="badge">Record event</span><span class="badge">Author (author)</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#49</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:21.321676+00:00">2026-12-07T20:00:21.321676+00:00</time></dd>
+<dt>Actor</dt><dd>Author (author)</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>reading_room_ui</code></dd>
+<dt>Summary</dt><dd>Created Record stamp for sequence #48 (2026-12-07T20:00:21Z).</dd>
+<dt>Note</dt><dd>Pre-seal Record stamp for paper AI disclosure</dd>
+<dt>Work record reference (Record stamp)</dt><dd>RRFP1 rec=1033324a378df2f6 seq=48 sha256=af4e818d6af3440db22239a2054cabffe65a26b2afc55b4eb44d3739b2ff25c0 utc=2026-12-07T20:00:21Z</dd>
+<dt>Record stamp format</dt><dd>RRFP1</dd>
+<dt>Opaque record label</dt><dd>1033324a378df2f6</dd>
+<dt>Stamped sequence</dt><dd>48</dd>
+<dt>Stamped head SHA-256</dt><dd>af4e818d6af3440db22239a2054cabffe65a26b2afc55b4eb44d3739b2ff25c0</dd>
+<dt>Captured (UTC)</dt><dd><time datetime="2026-12-07T20:00:21Z">2026-12-07T20:00:21Z</time></dd>
+<dt>Spoken summary</dt><dd>Sequence 48, December 7, 2026 at 20:00:21 UTC</dd>
+<dt>Delivery claimed</dt><dd>No</dd>
+<dt>Entry ID</dt><dd><code>wre_5c56c31c42224fc98fee</code></dd>
+<dt>Previous hash</dt><dd><code>af4e818d6af3440db22239a2054cabffe65a26b2afc55b4eb44d3739b2ff25c0</code></dd>
+<dt>Content hash</dt><dd><code>45e186fcb029922f1e99804eca8eda7b9c4498025a3f6ad69dd1668602fcfee6</code></dd>
+</dl></article></li><li id="entry-50"><article class="entry-card" aria-labelledby="entry-50-heading"><h4 id="entry-50-heading">Entry 50: Final AI disclosure wording — Author (author)</h4><div class="badge-row"><span class="badge">Author’s work</span><span class="badge">Author (author)</span><span class="badge">Attested by author</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#50</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:21.465719+00:00">2026-12-07T20:00:21.465719+00:00</time></dd>
+<dt>Actor</dt><dd>Author (author)</dd>
+<dt>Attestation</dt><dd>Attested by author (not verified by the library)</dd>
+<dt>Producer</dt><dd><code>reading_room_ui</code></dd>
+<dt>Summary</dt><dd>Recorded author-edited final AI disclosure wording.</dd>
+<dt>Include assistive technology sentence</dt><dd>No</dd>
+<dt>Finalized AI disclosure statement</dt><dd><p class="multiline">My recorded work for this project includes 2 confirmed work notes (drafting, reading), 1 library reading marked read, 2 saved source selections, 2 quotation or citation verifications, 1 process-evidence attachment, 1 draft snapshot, 7 recorded editorial decisions, and a local quotation and citation check (2 quotations checked). Recorded AI assistance covered in-app assistant chats, in-app proofreading, Agent CLI library search, Agent CLI citation drafting, attached external chat transcripts, and attested manual AI entries. Recorded AI activity included 2 recorded assistant chats (9 turns, 1 linked after the fact, 1 edit or regenerate branch, 1 activity-rule decline), 1 external chat attachment, 4 Agent CLI actions, and 1 attested manual AI entry (Web assistant). Providers, models, and levels recorded: OpenAI gpt-6.2-astra (Careful) and OpenAI gpt-6.2-sol (Everyday). Across 1 proofreading pass, 3 suggestions were proposed: 1 accepted, 1 rewritten, and 1 rejected. The course AI policy notes &quot;AI Assessment Scale Level 2: Brainstorming, draft feedback, and mechanics proofreading are permitted with disclosure&quot; (confirm or edit this wording as needed). Record limits: this summary reflects only what was recorded in this project work record in the Reading Room; it does not cover unrecorded work in external editors or outside tools, cannot prove that no other AI was used, and does not establish where ideas originated.
+
+Work record reference: RRFP1 rec=1033324a378df2f6 seq=48 sha256=af4e818d6af3440db22239a2054cabffe65a26b2afc55b4eb44d3739b2ff25c0 utc=2026-12-07T20:00:21Z</p></dd>
+<dt>Customized</dt><dd>Yes</dd>
+<dt>Template sha256</dt><dd>ea247f8e90735bc0abd60fa7a1e27e833bf9b153546762268e1bc41881d29010</dd>
+<dt>Entry ID</dt><dd><code>wre_disc_c75af729cc48589d68b68bae</code></dd>
+<dt>Previous hash</dt><dd><code>45e186fcb029922f1e99804eca8eda7b9c4498025a3f6ad69dd1668602fcfee6</code></dd>
+<dt>Content hash</dt><dd><code>31cf9703be800e334093e4496d35880a97c85b57e3de54fecb0fc6b9a73d59ef</code></dd>
+</dl></article></li><li id="entry-51"><article class="entry-card" aria-labelledby="entry-51-heading"><h4 id="entry-51-heading">Entry 51: Submission seal — Author (author)</h4><div class="badge-row"><span class="badge">Record event</span><span class="badge">Author (author)</span><span class="badge">Attested by author</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#51</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:21.512672+00:00">2026-12-07T20:00:21.512672+00:00</time></dd>
+<dt>Actor</dt><dd>Author (author)</dd>
+<dt>Attestation</dt><dd>Attested by author (not verified by the library)</dd>
+<dt>Producer</dt><dd><code>reading_room_ui</code></dd>
+<dt>Summary</dt><dd>Sealed submission without an attached file at record sequence #50.</dd>
+<dt>Note</dt><dd>Sample Record packet sealed without an attached file so the checked-in example contains only readable HTML, Markdown, JSON, and plain-text files.</dd>
+<dt>Submission seal ID</dt><dd>sub_bd6b06b212fd4f31829cc87e</dd>
+<dt>Sealed pre-seal head sequence</dt><dd>50</dd>
+<dt>Sealed pre-seal head SHA-256</dt><dd>31cf9703be800e334093e4496d35880a97c85b57e3de54fecb0fc6b9a73d59ef</dd>
+<dt>Submitted file attached</dt><dd>No</dd>
+<dt>Submission mode</dt><dd>no_file_attached</dd>
+<dt>Finalized AI disclosure statement</dt><dd><p class="multiline">My recorded work for this project includes 2 confirmed work notes (drafting, reading), 1 library reading marked read, 2 saved source selections, 2 quotation or citation verifications, 1 process-evidence attachment, 1 draft snapshot, 7 recorded editorial decisions, and a local quotation and citation check (2 quotations checked). Recorded AI assistance covered in-app assistant chats, in-app proofreading, Agent CLI library search, Agent CLI citation drafting, attached external chat transcripts, and attested manual AI entries. Recorded AI activity included 2 recorded assistant chats (9 turns, 1 linked after the fact, 1 edit or regenerate branch, 1 activity-rule decline), 1 external chat attachment, 4 Agent CLI actions, and 1 attested manual AI entry (Web assistant). Providers, models, and levels recorded: OpenAI gpt-6.2-astra (Careful) and OpenAI gpt-6.2-sol (Everyday). Across 1 proofreading pass, 3 suggestions were proposed: 1 accepted, 1 rewritten, and 1 rejected. The course AI policy notes &quot;AI Assessment Scale Level 2: Brainstorming, draft feedback, and mechanics proofreading are permitted with disclosure&quot; (confirm or edit this wording as needed). Record limits: this summary reflects only what was recorded in this project work record in the Reading Room; it does not cover unrecorded work in external editors or outside tools, cannot prove that no other AI was used, and does not establish where ideas originated.
+
+Work record reference: RRFP1 rec=1033324a378df2f6 seq=48 sha256=af4e818d6af3440db22239a2054cabffe65a26b2afc55b4eb44d3739b2ff25c0 utc=2026-12-07T20:00:21Z</p></dd>
+<dt>Entry ID</dt><dd><code>entry_022a9cb987cc4b63</code></dd>
+<dt>Previous hash</dt><dd><code>31cf9703be800e334093e4496d35880a97c85b57e3de54fecb0fc6b9a73d59ef</code></dd>
+<dt>Content hash</dt><dd><code>87ac298fa962b62c2555231ebe581f0b94dab73be760f72e90c0cd70c478ea75</code></dd>
+</dl></article></li><li id="entry-52"><article class="entry-card" aria-labelledby="entry-52-heading"><h4 id="entry-52-heading">Entry 52: Record stamp — Author (author)</h4><div class="badge-row"><span class="badge">Record event</span><span class="badge">Author (author)</span></div><dl class="meta-list">
+<dt>Sequence</dt><dd>#52</dd>
+<dt>Recorded (UTC)</dt><dd><time datetime="2026-12-07T20:00:21.524196+00:00">2026-12-07T20:00:21.524196+00:00</time></dd>
+<dt>Actor</dt><dd>Author (author)</dd>
+<dt>Attestation</dt><dd>Recorded by producer</dd>
+<dt>Producer</dt><dd><code>reading_room_ui</code></dd>
+<dt>Summary</dt><dd>Created post-seal Record stamp for sequence #51 (2026-12-07T20:00:21Z).</dd>
+<dt>Work record reference (Record stamp)</dt><dd>RRFP1 rec=1033324a378df2f6 seq=51 sha256=87ac298fa962b62c2555231ebe581f0b94dab73be760f72e90c0cd70c478ea75 utc=2026-12-07T20:00:21Z</dd>
+<dt>Record stamp format</dt><dd>RRFP1</dd>
+<dt>Opaque record label</dt><dd>1033324a378df2f6</dd>
+<dt>Stamped sequence</dt><dd>51</dd>
+<dt>Stamped head SHA-256</dt><dd>87ac298fa962b62c2555231ebe581f0b94dab73be760f72e90c0cd70c478ea75</dd>
+<dt>Captured (UTC)</dt><dd><time datetime="2026-12-07T20:00:21Z">2026-12-07T20:00:21Z</time></dd>
+<dt>Spoken summary</dt><dd>Sequence 51, December 7, 2026 at 20:00:21 UTC</dd>
+<dt>Delivery claimed</dt><dd>No</dd>
+<dt>Submission seal ID</dt><dd>sub_bd6b06b212fd4f31829cc87e</dd>
+<dt>Submission seal sequence</dt><dd>51</dd>
+<dt>Entry ID</dt><dd><code>entry_37a9ebed065a41d1</code></dd>
+<dt>Previous hash</dt><dd><code>87ac298fa962b62c2555231ebe581f0b94dab73be760f72e90c0cd70c478ea75</code></dd>
+<dt>Content hash</dt><dd><code>fe1d4a5f3a76b3396a49e2a953277de9997a25b7fb8746a1e6cfea1925c7378b</code></dd>
+</dl></article></li></ol>
+</section>
+<section id="appendix-verification" aria-labelledby="appendix-verification-heading">
+<h3 id="appendix-verification-heading">2.8 Integrity, Redaction &amp; Record Packet Verification Summary</h3>
+<dl class="meta-list">
+<dt>How to check</dt><dd><a href="how-to-check.html">Open the plain-language How to check page (<code>how-to-check.html</code>)</a></dd>
+<dt>Verification status</dt><dd>Verified intact (52 entries)</dd>
+<dt>Entry count</dt><dd>52</dd>
+<dt>Head sequence</dt><dd>#52</dd>
+<dt>Head hash</dt><dd><code>fe1d4a5f3a76b3396a49e2a953277de9997a25b7fb8746a1e6cfea1925c7378b</code></dd>
+<dt>Manifest file</dt><dd><a href="manifest.json"><code>manifest.json</code></a></dd>
+</dl>
+<table class="summary-table"><thead><tr><th scope="col">Relative path</th><th scope="col">Role</th><th scope="col">Size</th><th scope="col">SHA-256</th></tr></thead><tbody><tr><td><code>attachments/att_13d2370abf114e7c98a5c93b/outline-notes.md</code></td><td>evidence_attachment</td><td>276 bytes</td><td><code>e2a880c4029631a8e528a01bc44bcac0bacf0c6e08fa8ef7b0d1c893b8e64fa3</code></td></tr></tbody></table>
+
+</section>
+</section>
+</main>
+<footer>
+<p>Generated locally and offline from private project work-record storage. Redacted items preserve hashes without disclosing withheld content.</p>
+</footer>
+</body>
+</html>

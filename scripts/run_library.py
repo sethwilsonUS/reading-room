@@ -20,7 +20,16 @@ def environment(checkout: Path, arguments: list[str], source=None) -> dict[str, 
             raise ValueError('The checkout library binding is invalid. Run bin/setup --root PATH again.') from None
         if not isinstance(root, str) or not Path(root).is_absolute():
             raise ValueError('The checkout library binding needs an absolute library_root. Run bin/setup --root PATH again.')
-        permits_missing = bool(arguments and arguments[0] in {'init', 'doctor', 'demo'}) or any(arg in {'--help', '-h'} for arg in arguments)
+        non_flag = [arg for arg in arguments if not arg.startswith('-')]
+        permits_missing = (
+            bool(non_flag and non_flag[0] in {'init', 'doctor', 'demo'})
+            or (
+                len(non_flag) >= 2
+                and non_flag[0] == 'work-record'
+                and non_flag[1] in {'sample-packet', 'sample-bundle', 'verify-packet', 'verify-bundle'}
+            )
+            or any(arg in {'--help', '-h'} for arg in arguments)
+        )
         if not Path(root).is_dir() and not permits_missing:
             raise ValueError('The configured library directory is missing. Restore it or use --root PATH; no other library was selected.')
         env['LIBRARY_ROOT'] = root

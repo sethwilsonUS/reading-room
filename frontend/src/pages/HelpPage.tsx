@@ -131,8 +131,8 @@ export function HelpWorkspace({ data }: { data: HelpData }) {
             <Link to="/projects">Courses &amp; projects</Link>.
           </li>
           <li>
-            <strong>Chat</strong> — Start a Private chat in <Link to="/chat">Chat</Link> or open a
-            recorded Assistant chat inside a Project.
+            <strong>Chat</strong> — Start a Private chat in <Link to="/chat">Chat</Link>, a Course
+            chat inside a Course, or a recorded Assistant chat inside a Project.
           </li>
           <li>
             <strong>Check &amp; Proofread Studio</strong> — Inside any Project under{' '}
@@ -143,7 +143,7 @@ export function HelpWorkspace({ data }: { data: HelpData }) {
           <li>
             <strong>Finish and submit</strong> — Inside any Project, walk through the
             Ready-to-submit check, AI disclosure draft, Record stamp, Submission seal, and shareable
-            Record packet.
+            Record packet (each packet includes a plain-language How to check page for instructors).
           </li>
         </ul>
       </section>

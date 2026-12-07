@@ -46,6 +46,7 @@ WORK_RECORD_ACTION_ALIASES: dict[str, str] = {
     'unacknowledge-ready-to-submit': 'unacknowledge-pre-submission',
     'export-packet': 'export-bundle',
     'verify-packet': 'verify-bundle',
+    'sample-bundle': 'sample-packet',
 }
 
 
@@ -299,8 +300,10 @@ def add_parsers(subparsers):
             'export-bundle',
             'verify-packet',
             'verify-bundle',
+            'sample-packet',
+            'sample-bundle',
         ],
-        help='Work-record action to run (Ready-to-submit check: ready-to-submit-check; Record stamp: stamp; Record packet: export-packet, verify-packet)',
+        help='Work-record action to run (Ready-to-submit check: ready-to-submit-check; Record stamp: stamp; Record packet: export-packet, verify-packet, sample-packet)',
     )
     wr.add_argument('project_id', nargs='?', default=None, help='Project ID (optional for conversation archive commands or when LIBRARY_PROJECT is set)')
     wr.add_argument('--agent-name', default=None, help='Agent identity name enabling Agent CLI attribution for add-note and enforcing author-only guards (overrides LIBRARY_AGENT_NAME)')
@@ -377,8 +380,9 @@ def add_parsers(subparsers):
     wr.add_argument('--disclosure-file', type=Path, default=None, help='UTF-8 text file containing finalized AI disclosure statement (seal-submission)')
     wr.add_argument('--no-file', action='store_true', help='Explicitly seal submission without attaching a .docx/.pdf file (seal-submission)')
     wr.add_argument('--format', dest='format_arg', default=None, help='Export format (html|markdown|md) or transcript format (auto|antigravity|codex)')
-    wr.add_argument('--output', type=Path, default=None, help='Write exported HTML/Markdown or Record packet .zip to this file path (export / export-packet)')
-    wr.add_argument('--output-dir', dest='output_dir', type=Path, default=None, help='Write unpacked Record packet directory to this path (export-packet)')
+    wr.add_argument('--output', type=Path, default=None, help='Write exported HTML/Markdown or Record packet .zip to this file path (export / export-packet / sample-packet)')
+    wr.add_argument('--output-dir', dest='output_dir', type=Path, default=None, help='Write unpacked Record packet directory to this path (export-packet / sample-packet)')
+    wr.add_argument('--tampered-dir', dest='tampered_dir', type=Path, default=None, help='Write a deliberately tampered copy of the synthetic sample Record packet to this path (sample-packet)')
     wr.add_argument('--confirm-delete', dest='confirm_delete', default=None, help='Explicit project ID confirmation required for non-interactive deletion (delete)')
     wr.add_argument('--acknowledge-retention-risk', dest='acknowledge_retention_risk', action='store_true', help='Explicitly acknowledge Course or retention-window risk when deleting a work record (delete)')
     return wr
@@ -412,6 +416,8 @@ def run(lib, args) -> dict[str, Any]:
 
     if getattr(args, 'against', None) is not None and action not in ('verify', 'verify-bundle'):
         raise ValueError('--against is only supported on work-record verify and verify-packet (verify-bundle).')
+    if getattr(args, 'tampered_dir', None) is not None and action != 'sample-packet':
+        raise ValueError('--tampered-dir is only supported on work-record sample-packet.')
 
     if getattr(args, 'resume', False):
         if action == 'import-conversation':
@@ -751,6 +757,109 @@ def run(lib, args) -> dict[str, Any]:
             actor=Actor.user(),
             producer=args.producer,
         )
+
+    if action == 'sample-packet':
+        if project_id is not None:
+            raise ValueError(
+                'work-record sample-packet does not take a project_id; it builds an isolated synthetic project.'
+            )
+        if args.output is None and args.output_dir is None and args.tampered_dir is None:
+            raise ValueError(
+                'Provide --output-dir <packet_dir>, --output <packet.zip>, and/or --tampered-dir <tampered_dir> for sample-packet.'
+            )
+        targets_to_check: list[tuple[str, Path, Path]] = []
+        for flag_name, raw_target, is_dir in (
+            ('--output', args.output, False),
+            ('--output-dir', args.output_dir, True),
+            ('--tampered-dir', args.tampered_dir, True),
+        ):
+            if raw_target is None:
+                continue
+            raw_str = str(raw_target)
+            if not raw_str.strip() or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_str):
+                raise ValueError(f'Sample Record packet destination for {flag_name} must be a valid path.')
+            expanded = raw_target.expanduser()
+            try:
+                os.lstat(expanded)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                reason = exc.strerror or str(exc)
+                raise ValueError(
+                    f'Could not inspect sample Record packet destination for {flag_name}: {reason}'
+                ) from None
+            else:
+                kind_word = 'directory' if is_dir else 'file'
+                raise ValueError(
+                    f'Sample Record packet destination for {flag_name} already exists or is a symlink ({expanded}). '
+                    f'Choose a new {kind_word} path instead of overwriting an existing path.'
+                )
+            resolved = expanded.resolve(strict=False)
+            cmp_path = (
+                Path(*[part.casefold() for part in resolved.parts])
+                if sys.platform == 'darwin'
+                else resolved
+            )
+            targets_to_check.append((flag_name, resolved, cmp_path))
+        for idx, (flag_a, path_a, cmp_a) in enumerate(targets_to_check):
+            for flag_b, path_b, cmp_b in targets_to_check[idx + 1:]:
+                if path_a == path_b or cmp_a == cmp_b:
+                    raise ValueError(f'{flag_a} and {flag_b} must be distinct destination paths.')
+                if (
+                    path_b.is_relative_to(path_a)
+                    or path_a.is_relative_to(path_b)
+                    or cmp_b.is_relative_to(cmp_a)
+                    or cmp_a.is_relative_to(cmp_b)
+                ):
+                    raise ValueError(f'{flag_a} and {flag_b} cannot be nested inside each other.')
+
+        from .sample_packet import generate_sample_packet_artifacts
+
+        generated = generate_sample_packet_artifacts()
+        out_summary: dict[str, Any] = {
+            'project_id': generated['project_id'],
+            'project_title': generated['project_title'],
+            'export_scope': generated['export_scope'],
+            'early_stamp': generated['early_stamp'],
+            'disclosure_stamp': generated['disclosure_stamp'],
+            'disclosure_reference_line': generated['disclosure_reference_line'],
+            'post_seal_stamp': generated['post_seal_stamp'],
+            'active_redaction_count': generated['active_redaction_count'],
+            'redacted_entry_count': generated['redacted_entry_count'],
+            'redacted_attachment_count': generated['redacted_attachment_count'],
+            'withheld_quotation_count': generated['withheld_quotation_count'],
+            'file_count': len(generated['files']),
+            'verification': {
+                'valid': generated['verification']['valid'],
+                'status': generated['verification']['status'],
+                'headline': generated['verification']['report']['overall']['headline'],
+            },
+            'disclosure_stamp_verification': {
+                'valid': generated['disclosure_stamp_verification']['valid'],
+                'status': generated['disclosure_stamp_verification']['status'],
+                'headline': generated['disclosure_stamp_verification']['report']['overall']['headline'],
+                'fingerprint_summary': generated['disclosure_stamp_verification']['report']['fingerprint']['summary'],
+            },
+            'tampered_verification': {
+                'valid': generated['tampered_verification']['valid'],
+                'status': generated['tampered_verification']['status'],
+                'headline': generated['tampered_verification']['report']['overall']['headline'],
+                'causes': generated['tampered_verification']['report']['overall']['causes'],
+            },
+        }
+        if args.output is not None:
+            zip_bytes_written = _write_export_bytes(args.output, generated['zip_bytes'])
+            out_summary['output_zip'] = str(args.output)
+            out_summary['zip_bytes_written'] = zip_bytes_written
+        if args.output_dir is not None:
+            dir_bytes_written = _write_export_directory(args.output_dir, generated['files'])
+            out_summary['output_dir'] = str(args.output_dir)
+            out_summary['dir_bytes_written'] = dir_bytes_written
+        if args.tampered_dir is not None:
+            tampered_bytes_written = _write_export_directory(args.tampered_dir, generated['tampered_files'])
+            out_summary['tampered_dir'] = str(args.tampered_dir)
+            out_summary['tampered_bytes_written'] = tampered_bytes_written
+        return out_summary
 
     if action == 'verify-bundle':
         checkpoint = resolve_agent_cli_checkpoint(

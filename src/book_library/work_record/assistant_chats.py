@@ -509,9 +509,18 @@ def derive_assistant_chats(entries: Sequence[WorkRecordEntry]) -> dict[str, Any]
     global_pointer_by_handle: dict[str, tuple[str, dict[str, Any]]] = {}
 
     for entry in entries:
-        if entry.entry_type in ('agent_search', 'agent_read', 'agent_policy_refusal'):
+        if entry.entry_type in (
+            'agent_search',
+            'agent_read',
+            'agent_citation',
+            'selection_suggested',
+            'agent_policy_refusal',
+        ):
             tool_entries_by_id[entry.entry_id] = entry
-            if entry.entry_type in ('agent_search', 'agent_read') and isinstance(entry.details, dict):
+            if (
+                entry.entry_type in ('agent_search', 'agent_read', 'agent_citation', 'selection_suggested')
+                and isinstance(entry.details, dict)
+            ):
                 raw_linked_ptrs = entry.details.get('passage_pointers')
                 if isinstance(raw_linked_ptrs, list):
                     for lp in raw_linked_ptrs:
@@ -631,7 +640,10 @@ def derive_assistant_chats(entries: Sequence[WorkRecordEntry]) -> dict[str, Any]
             if linked is not None:
                 if not tc.get('summary') and linked.summary:
                     tc['summary'] = linked.summary
-                if linked.entry_type in ('agent_search', 'agent_read') and isinstance(linked.details, dict):
+                if (
+                    linked.entry_type in ('agent_search', 'agent_read', 'agent_citation', 'selection_suggested')
+                    and isinstance(linked.details, dict)
+                ):
                     raw_linked_ptrs = linked.details.get('passage_pointers')
                     if isinstance(raw_linked_ptrs, list):
                         for lp in raw_linked_ptrs:

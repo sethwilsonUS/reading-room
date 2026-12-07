@@ -3225,6 +3225,12 @@ def _pointer_export_fields(ptr: Mapping[str, Any]) -> tuple[str, str, list[str]]
         tags.append('Direct match')
     elif mk == 'connection':
         tags.append('Possible connection')
+    elif mk == 'citation_draft':
+        tags.append('Citation draft')
+    elif mk == 'suggested_selection':
+        tags.append('Suggested selection')
+    elif mk == 'project_selection':
+        tags.append('Project selection')
     if ptr.get('pointer_only'):
         tags.append('Local only — Passage pointer')
     return title, loc, tags
@@ -3561,9 +3567,13 @@ def _render_markdown_assistant_chat(
                     )
                     continue
                 title, loc, tags = _pointer_export_fields(ptr)
-                tag_str = f' ({", ".join(tags)})' if tags else ''
+                tag_str = f' ({_md_inline(", ".join(tags))})' if tags else ''
                 loc_str = f' — {_md_inline(loc)}' if loc else ''
-                out.append(f'  - {_md_code_span(handle)}: {_md_inline(title)}{loc_str}{_md_inline(tag_str)}')
+                detail_str = f'{_md_inline(title)}{loc_str}{tag_str}'.strip()
+                if detail_str:
+                    out.append(f'  - {_md_code_span(handle)}: {detail_str}')
+                else:
+                    out.append(f'  - {_md_code_span(handle)}')
 
         raw_body = str(turn.get('content') or '')
         if raw_body.strip():
@@ -3951,9 +3961,11 @@ def _render_html_assistant_chat(
                 title, loc, tags = _pointer_export_fields(ptr)
                 badges_html = ''.join(f' <span class="badge">{_esc(t)}</span>' for t in tags)
                 loc_html = f' — {_esc(loc)}' if loc else ''
-                ptr_lis.append(
-                    f'<li>{_html_code(handle).html}: {_esc(title)}{loc_html}{badges_html}</li>'
-                )
+                detail_html = f'{_esc(title)}{loc_html}{badges_html}'.strip()
+                if detail_html:
+                    ptr_lis.append(f'<li>{_html_code(handle).html}: {detail_html}</li>')
+                else:
+                    ptr_lis.append(f'<li>{_html_code(handle).html}</li>')
             research_blocks.append(
                 f'<section class="turn-pointers"><h5>Passage pointers supplied ({len(ptrs)}, zero restricted wording)</h5>'
                 f'<ul>{"".join(ptr_lis)}</ul></section>'
