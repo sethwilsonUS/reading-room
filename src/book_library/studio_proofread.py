@@ -39,7 +39,7 @@ import tempfile
 import threading
 from typing import Any, Literal
 
-from . import outgoing_check, quotation_check
+from . import ai_permissions, exact_index, outgoing_check, quotation_check
 from .agent_checkpoint import PolicyRefusalError, _override_instructions, _policy_source_phrase
 from .ai_policy import RESTRICTION_DESCRIPTIONS
 from .assistant.catalog import get_curated_model, get_provider_info
@@ -1841,6 +1841,122 @@ def _acquire_proofread_execution_lock(
                     _ACTIVE_PROOFREAD_LOCKS.discard(key)
 
 
+def _lstat_token(path: Path) -> tuple[int, int, int, int] | None:
+    try:
+        st = path.lstat()
+    except OSError:
+        return None
+    return (st.st_mode, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def _stat_token(path: Path) -> tuple[int, int, int] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def _is_uncacheable_outgoing_state_token(token: tuple[Any, ...]) -> bool:
+    index_artifact = token[6] if len(token) > 6 else None
+    return isinstance(index_artifact, tuple) and bool(index_artifact) and index_artifact[0] == 'sharded_error'
+
+
+def _outgoing_permission_and_index_state_token(lib: Any) -> tuple[Any, ...]:
+    """Capture a lightweight live fingerprint of AI permissions, active index, and Local only files.
+
+    Always evaluates live Local only permissions fail-closed (via ``ai_permissions.local_only_work_ids``)
+    and inspects active index generation metadata plus on-disk source stats without opening SQLite
+    or repeating full quotation matching. When this token stays unchanged across chunks in the same
+    pass, the prepared draft can be reused safely without re-running ``prepare_outgoing_text``.
+    """
+    state_dir = Path(lib.state)
+    try:
+        catalog = lib._catalog()
+        restricted_work_ids = ai_permissions.local_only_work_ids(lib, catalog=catalog)
+        active = lib._active()
+    except (OSError, ValueError) as exc:
+        raise outgoing_check.OutgoingCheckPermissionError(
+            f'Cannot verify Local only source permissions before sending: {ai_permissions._safe_error_detail(exc)}'
+        ) from None
+
+    sorted_restricted = tuple(sorted(restricted_work_ids))
+    perm_store_stat = _lstat_token(ai_permissions._store_path(state_dir))
+    catalog_stat = _lstat_token(state_dir / 'catalog.json')
+    curation_stat = _lstat_token(state_dir / 'curation.jsonl')
+    current_stat = _lstat_token(state_dir / 'current.json')
+
+    active_json = json.dumps(active, sort_keys=True) if isinstance(active, Mapping) and active else ''
+    index_artifact: Any = None
+    if isinstance(active, Mapping) and active:
+        gen_root = exact_index.generations_root(lib)
+        if exact_index.is_sharded_active(active):
+            manifest_rel = active.get('manifest')
+            manifest_stat = (
+                _lstat_token(gen_root / manifest_rel)
+                if isinstance(manifest_rel, str) and manifest_rel
+                else None
+            )
+            try:
+                manifest = exact_index.load_active_manifest(lib, active)
+                works_map = manifest.get('works') if isinstance(manifest.get('works'), Mapping) else {}
+                shard_entries: list[tuple[str, str, tuple[int, int, int, int] | None]] = []
+                for wid in sorted_restricted:
+                    entry = works_map.get(wid) if isinstance(works_map, Mapping) else None
+                    if isinstance(entry, Mapping):
+                        shard_rel = entry.get('shard_file')
+                        work_sig = str(entry.get('work_signature') or '')
+                        shard_stat = (
+                            _lstat_token(gen_root / shard_rel)
+                            if isinstance(shard_rel, str) and shard_rel
+                            else None
+                        )
+                        shard_entries.append((wid, work_sig, shard_stat))
+                    else:
+                        shard_entries.append((wid, '', None))
+                index_artifact = ('sharded', manifest_stat, tuple(shard_entries))
+            except (OSError, ValueError) as exc:
+                index_artifact = ('sharded_error', manifest_stat, type(exc).__name__)
+        else:
+            db_rel = active.get('database')
+            if isinstance(db_rel, str) and db_rel:
+                db_path = gen_root / db_rel
+                index_artifact = (
+                    'monolithic',
+                    _lstat_token(db_path),
+                    _lstat_token(Path(f'{db_path}-wal')),
+                )
+            else:
+                index_artifact = ('monolithic_missing', None, None)
+
+    restricted_set = frozenset(sorted_restricted)
+    restricted_files: list[tuple[str, str, str, tuple[int, int, int] | None]] = []
+    raw_files = catalog.get('files') if isinstance(catalog, Mapping) else None
+    if isinstance(raw_files, Mapping) and restricted_set:
+        for fid, frec in raw_files.items():
+            if not isinstance(frec, Mapping):
+                continue
+            wid = frec.get('work_id')
+            if not isinstance(wid, str) or wid not in restricted_set:
+                continue
+            fpath = frec.get('path')
+            fpath_str = str(fpath) if isinstance(fpath, str) else ''
+            fstat = _stat_token(Path(fpath_str)) if fpath_str else None
+            restricted_files.append((wid, str(fid), fpath_str, fstat))
+    restricted_files.sort()
+
+    return (
+        sorted_restricted,
+        perm_store_stat,
+        catalog_stat,
+        curation_stat,
+        current_stat,
+        active_json,
+        index_artifact,
+        tuple(restricted_files),
+    )
+
+
 def _recheck_live_outgoing_permissions(
     lib: Any,
     *,
@@ -1853,13 +1969,24 @@ def _recheck_live_outgoing_permissions(
     initial_stale_local_only: int,
     initial_index_available: bool,
     initial_incomplete: bool,
-) -> list[str]:
+    verified_state_token: tuple[Any, ...] | None = None,
+) -> tuple[list[str], tuple[Any, ...] | None]:
     """Re-verify live Local only permissions and outgoing withholding right before sending a chunk.
 
-    Fails closed with ``OutgoingCheckPermissionError`` (HTTP 409) if source AI permissions or
-    local index coverage changed in a way that alters the sanitized draft text or leaves a newly
-    restricted Local only source unchecked, preventing restricted text from leaving on later chunks.
+    Always evaluates live Local only permissions and active index/source metadata first. Reuses
+    the already-prepared draft when permissions and index state are unchanged; repeats full
+    ``prepare_outgoing_text`` and fails closed with ``OutgoingCheckPermissionError`` (HTTP 409)
+    whenever permissions or index coverage changed in a way that alters the sanitized draft text
+    or leaves a newly restricted Local only source unchecked.
     """
+    live_token = _outgoing_permission_and_index_state_token(lib)
+    if (
+        verified_state_token is not None
+        and not _is_uncacheable_outgoing_state_token(live_token)
+        and live_token == verified_state_token
+    ):
+        return [], verified_state_token
+
     live_prepared = outgoing_check.prepare_outgoing_text(
         lib,
         raw_bytes=raw_bytes,
@@ -1900,7 +2027,13 @@ def _recheck_live_outgoing_permissions(
     for raw_w in list(live_cov.get('warnings') or []) + list(live_check.get('warnings') or []):
         if isinstance(raw_w, str) and raw_w.strip() and raw_w not in extra_warnings:
             extra_warnings.append(raw_w)
-    return extra_warnings
+    token_after = _outgoing_permission_and_index_state_token(lib)
+    next_verified = (
+        token_after
+        if token_after == live_token and not _is_uncacheable_outgoing_state_token(token_after)
+        else None
+    )
+    return extra_warnings, next_verified
 
 
 def _sanitize_persisted_pass_warnings(warnings: Sequence[str]) -> list[str]:
@@ -2158,6 +2291,7 @@ def run_studio_proofread_pass(
     # dispatched so pre-send budget/consent refusals never leave spurious "before sending" rows.
     ogc_fmt = 'markdown' if file_fmt == 'md' else file_fmt
     ogc_req_id = stable('stogc', clean_pid, cleaned_req_id) if cleaned_req_id else None
+    initial_state_before = _outgoing_permission_and_index_state_token(lib)
     prepared = outgoing_check.prepare_outgoing_text(
         lib,
         raw_bytes=payload_bytes,
@@ -2169,6 +2303,13 @@ def run_studio_proofread_pass(
         record_events=False,
         request_id=ogc_req_id,
         producer=IN_APP_PROOFREAD_PRODUCER,
+    )
+    initial_state_after = _outgoing_permission_and_index_state_token(lib)
+    verified_outgoing_state_token: tuple[Any, ...] | None = (
+        initial_state_after
+        if initial_state_after == initial_state_before
+        and not _is_uncacheable_outgoing_state_token(initial_state_after)
+        else None
     )
     if not prepared.get('ready_to_send') or prepared.get('allow_send_anyway') is not False:
         raise outgoing_check.OutgoingCheckError(
@@ -2329,7 +2470,7 @@ def run_studio_proofread_pass(
                     wr_store,
                     producer=IN_APP_PROOFREAD_PRODUCER,
                 )
-                live_perm_warnings = _recheck_live_outgoing_permissions(
+                live_perm_warnings, verified_outgoing_state_token = _recheck_live_outgoing_permissions(
                     lib,
                     raw_bytes=payload_bytes,
                     ogc_fmt=ogc_fmt,
@@ -2340,6 +2481,7 @@ def run_studio_proofread_pass(
                     initial_stale_local_only=initial_stale_local_only,
                     initial_index_available=initial_index_available,
                     initial_incomplete=initial_incomplete,
+                    verified_state_token=verified_outgoing_state_token,
                 )
                 for lw in live_perm_warnings:
                     if lw not in warnings:

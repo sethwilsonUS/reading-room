@@ -2799,3 +2799,197 @@ def test_saved_proofread_pass_warnings_persist_across_reload_and_request_replay(
     assert replay_body['dropped_quotation_edits_count'] == 1
     assert replay_body['proofread_pass']['warnings'] == expected_warnings
     assert len(fake.recorded_requests) == 1
+
+
+def test_multi_chunk_pass_reuses_prepared_draft_when_unchanged_and_rechecks_on_live_changes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A. 4-chunk draft with unchanged permissions & index prepares ONCE and reuses across all chunks.
+    lib_a, proj_a, kc_a, _ = _build_proofread_library(tmp_path / 'reuse', monkeypatch)
+    draft_a = (
+        f'Paragraph 1 quotes Doe: "{LOCAL_ONLY_QUOTE}" '
+        + ' '.join(f'alpha{i}' for i in range(65))
+        + '.\n\n'
+        + 'Paragraph 2 prose. '
+        + ' '.join(f'beta{i}' for i in range(75))
+        + '.\n\n'
+        + 'Paragraph 3 prose. '
+        + ' '.join(f'gamma{i}' for i in range(75))
+        + '.\n\n'
+        + 'Paragraph 4 prose. '
+        + ' '.join(f'delta{i}' for i in range(75))
+        + '.\n'
+    ).encode('utf-8')
+
+    real_prepare = outgoing_check.prepare_outgoing_text
+    real_state_token = studio_proofread._outgoing_permission_and_index_state_token
+    prepare_calls = 0
+    state_token_calls = 0
+
+    def _counting_prepare(*args: object, **kwargs: object) -> dict:
+        nonlocal prepare_calls
+        prepare_calls += 1
+        return real_prepare(*args, **kwargs)
+
+    def _counting_state_token(*args: object, **kwargs: object) -> tuple:
+        nonlocal state_token_calls
+        state_token_calls += 1
+        return real_state_token(*args, **kwargs)
+
+    monkeypatch.setattr(outgoing_check, 'prepare_outgoing_text', _counting_prepare)
+    monkeypatch.setattr(studio_proofread, '_outgoing_permission_and_index_state_token', _counting_state_token)
+
+    fake_a = _RecordingFakeProvider(provider_id='openai')
+    for _ in range(6):
+        fake_a.enqueue_response(
+            structured_data={'edits': [], 'substantive_notes': [], 'citation_style_notes': []},
+            model='gpt-6.2-astra',
+            usage=TokenUsage(input_tokens=150, output_tokens=30, total_tokens=180, complete=True),
+        )
+    res_a = studio_proofread.run_studio_proofread_pass(
+        lib_a,
+        proj_a['id'],
+        draft_source='upload',
+        raw_bytes=draft_a,
+        filename='four-chunk.md',
+        keychain=kc_a,
+        adapter=fake_a,
+        max_chunk_tokens=220,
+    )
+    assert res_a['chunk_count'] >= 4
+    assert len(fake_a.recorded_requests) == res_a['chunk_count']
+    assert res_a['withheld_quotation_count'] == 1
+    assert prepare_calls == 1
+    assert state_token_calls >= res_a['chunk_count'] + 2
+    sent_a = '\n'.join(m.content for req in fake_a.recorded_requests for m in req.messages)
+    assert LOCAL_ONLY_QUOTE not in sent_a
+    assert '[Quotation 1, kept on this computer]' in sent_a
+
+    # B. Syncing an unrelated External-allowed source mid-pass re-prepares once, then reuses again.
+    lib_b, proj_b, kc_b, _ = _build_proofread_library(tmp_path / 'sync_unrelated', monkeypatch)
+    prepare_calls = 0
+    synced_unrelated = {'done': False}
+
+    @dataclass
+    class _SyncUnrelatedAfterFirst(_RecordingFakeProvider):
+        def complete(self, request: CompletionRequest, *, api_key: str) -> CompletionResponse:
+            resp = super().complete(request, api_key=api_key)
+            if not synced_unrelated['done']:
+                synced_unrelated['done'] = True
+                harbor_path = Path(lib_b.root) / 'Harbor Notes' / 'HarborNotes.docx'
+                docx(
+                    harbor_path,
+                    [
+                        ('Heading1', 'Publication'),
+                        'Harbor Notes',
+                        'Samuel Reed',
+                        'East Press, 2023',
+                        ('Heading1', 'Chapter 1'),
+                        EXTERNAL_ALLOWED_QUOTE + ' Additional harbor entry synced mid-pass.',
+                    ],
+                )
+                lib_b.sync()
+            return resp
+
+    fake_b = _SyncUnrelatedAfterFirst(provider_id='openai')
+    for _ in range(6):
+        fake_b.enqueue_response(
+            structured_data={'edits': [], 'substantive_notes': [], 'citation_style_notes': []},
+            model='gpt-6.2-astra',
+            usage=TokenUsage(input_tokens=150, output_tokens=30, total_tokens=180, complete=True),
+        )
+    res_b = studio_proofread.run_studio_proofread_pass(
+        lib_b,
+        proj_b['id'],
+        draft_source='upload',
+        raw_bytes=draft_a,
+        filename='four-chunk-sync.md',
+        keychain=kc_b,
+        adapter=fake_b,
+        max_chunk_tokens=220,
+    )
+    assert res_b['chunk_count'] >= 4
+    assert len(fake_b.recorded_requests) == res_b['chunk_count']
+    assert prepare_calls == 2  # Initial prepare + 1 re-check after index update, then reused!
+
+    # C. Modifying a Local-only source on disk mid-pass (stale coverage) triggers re-check & fails closed.
+    lib_c, proj_c, kc_c, _ = _build_proofread_library(tmp_path / 'stale_local', monkeypatch)
+    prepare_calls = 0
+    touched_local = {'done': False}
+
+    @dataclass
+    class _TouchLocalOnlyAfterFirst(_RecordingFakeProvider):
+        def complete(self, request: CompletionRequest, *, api_key: str) -> CompletionResponse:
+            resp = super().complete(request, api_key=api_key)
+            if not touched_local['done']:
+                touched_local['done'] = True
+                winter_path = Path(lib_c.root) / 'Winter River' / 'WinterRiver.docx'
+                docx(
+                    winter_path,
+                    [
+                        ('Heading1', 'Publication'),
+                        'The Winter River',
+                        'Jane Doe',
+                        'North Press, 2024',
+                        ('Heading1', 'Chapter 1'),
+                        LOCAL_ONLY_QUOTE + ' Unsynced local-only edit mid-pass.',
+                    ],
+                )
+            return resp
+
+    fake_c = _TouchLocalOnlyAfterFirst(provider_id='openai')
+    for _ in range(6):
+        fake_c.enqueue_response(
+            structured_data={'edits': [], 'substantive_notes': [], 'citation_style_notes': []},
+            model='gpt-6.2-astra',
+            usage=TokenUsage(input_tokens=150, output_tokens=30, total_tokens=180, complete=True),
+        )
+    with pytest.raises(outgoing_check.OutgoingCheckPermissionError):
+        studio_proofread.run_studio_proofread_pass(
+            lib_c,
+            proj_c['id'],
+            draft_source='upload',
+            raw_bytes=draft_a,
+            filename='four-chunk-stale.md',
+            keychain=kc_c,
+            adapter=fake_c,
+            max_chunk_tokens=220,
+        )
+    assert len(fake_c.recorded_requests) == 1
+    assert prepare_calls == 2
+
+    # D. Corrupting ai-permissions.json mid-pass fails closed immediately before chunk 2 dispatches.
+    lib_d, proj_d, kc_d, _ = _build_proofread_library(tmp_path / 'corrupt_perm', monkeypatch)
+    prepare_calls = 0
+    corrupted = {'done': False}
+
+    @dataclass
+    class _CorruptPermissionsAfterFirst(_RecordingFakeProvider):
+        def complete(self, request: CompletionRequest, *, api_key: str) -> CompletionResponse:
+            resp = super().complete(request, api_key=api_key)
+            if not corrupted['done']:
+                corrupted['done'] = True
+                (Path(lib_d.state) / 'ai-permissions.json').write_text('{corrupt', encoding='utf-8')
+            return resp
+
+    fake_d = _CorruptPermissionsAfterFirst(provider_id='openai')
+    for _ in range(6):
+        fake_d.enqueue_response(
+            structured_data={'edits': [], 'substantive_notes': [], 'citation_style_notes': []},
+            model='gpt-6.2-astra',
+            usage=TokenUsage(input_tokens=150, output_tokens=30, total_tokens=180, complete=True),
+        )
+    with pytest.raises(outgoing_check.OutgoingCheckPermissionError):
+        studio_proofread.run_studio_proofread_pass(
+            lib_d,
+            proj_d['id'],
+            draft_source='upload',
+            raw_bytes=draft_a,
+            filename='four-chunk-corrupt.md',
+            keychain=kc_d,
+            adapter=fake_d,
+            max_chunk_tokens=220,
+        )
+    assert len(fake_d.recorded_requests) == 1
+    assert prepare_calls == 1  # Failed closed directly on live permission read before chunk 2!
