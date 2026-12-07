@@ -132,11 +132,13 @@ from .chat_policy import (
     DECLINE_ACTIVITY_TOOL_NAME,
     assert_chat_scope_allows_ai,
     build_activity_decline_tool,
+    build_fallback_decline_reply,
     build_scoped_chat_instructions,
     finalize_decline_syllabus_quoting,
     policy_instruction_fingerprint,
     policy_source_display_label,
     resolve_chat_policy_for_project,
+    validate_activity_decline_tool_call,
 )
 from .instructions import (
     BASE_INSTRUCTIONS_DOC_PATH,
@@ -749,8 +751,11 @@ def _chat_deletability(
     *,
     work_record_enabled: bool,
     recorded_turn_count: int,
+    origin_home_kind: str = 'project',
+    linked_at: str | None = None,
 ) -> tuple[bool, bool, str]:
     has_recorded = recorded_turn_count > 0
+    is_linked = bool(linked_at) or origin_home_kind in ('private', 'course')
     belongs_to_work_record = bool(work_record_enabled or has_recorded)
     if work_record_enabled:
         return (
@@ -765,6 +770,13 @@ def _chat_deletability(
             False,
             'This chat has turns recorded in the project work record (currently paused). '
             'Recorded chats are removed only through explicit work-record deletion on the project page.',
+        )
+    if is_linked:
+        origin_word = 'course' if origin_home_kind == 'course' else 'private'
+        return (
+            belongs_to_work_record,
+            False,
+            f'This chat was linked to this project from a {origin_word} chat and can no longer be deleted individually.',
         )
     return (False, True, '')
 
@@ -800,6 +812,9 @@ def _select_project_turn_rows_ro(conn: sqlite3.Connection, chat_id: str) -> list
         'work_record_entry_id',
         'work_record_seq',
         'work_record_recorded',
+        'linked_after_the_fact',
+        'linked_at',
+        'link_entry_id',
         'policy_declines_json',
         'tool_calls_json',
         'passage_pointers_json',
@@ -870,6 +885,10 @@ def _serialize_project_turn_row(
     )
     raw_wr_seq = row['work_record_seq']
     wr_seq = int(raw_wr_seq) if isinstance(raw_wr_seq, int) and not isinstance(raw_wr_seq, bool) else None
+    keys = set(row.keys())
+    linked_after = bool(row['linked_after_the_fact']) if 'linked_after_the_fact' in keys else False
+    raw_linked_at = row['linked_at'] if 'linked_at' in keys else None
+    raw_link_eid = row['link_entry_id'] if 'link_entry_id' in keys else None
     return {
         'id': str(row['id']),
         'chat_id': str(row['chat_id']),
@@ -898,6 +917,9 @@ def _serialize_project_turn_row(
         'work_record_entry_id': str(row['work_record_entry_id']) if row['work_record_entry_id'] is not None else None,
         'work_record_seq': wr_seq,
         'work_record_recorded': bool(row['work_record_recorded']),
+        'linked_after_the_fact': linked_after,
+        'linked_at': str(raw_linked_at) if raw_linked_at is not None else None,
+        'link_entry_id': str(raw_link_eid) if raw_link_eid is not None else None,
         'policy_declines': _parse_policy_declines_json(row['policy_declines_json']),
         'tool_calls': raw_tool_calls or [],
         'passage_pointers': resolved_pointers,
@@ -952,6 +974,26 @@ def _annotate_project_turns(
     return latest_path, annotated_all, latest_ids, branch_events, recorded_count
 
 
+def _select_project_chat_cols_expr(chat_cols: set[str]) -> str:
+    wanted = [
+        'id',
+        'home_kind',
+        'origin_home_kind',
+        'project_id',
+        'course_id',
+        'linked_from_course_id',
+        'linked_at',
+        'link_entry_id',
+        'linked_started_project',
+        'title',
+        'title_custom',
+        'level',
+        'created_at',
+        'updated_at',
+    ]
+    return ', '.join(c if c in chat_cols else f'NULL AS {c}' for c in wanted)
+
+
 def _serialize_project_chat_summary(
     row: sqlite3.Row,
     *,
@@ -963,14 +1005,43 @@ def _serialize_project_chat_summary(
 ) -> dict[str, Any]:
     level = str(row['level'])
     work_record_enabled = bool(project.get('work_record_enabled'))
+    keys = set(row.keys())
+    raw_origin = row['origin_home_kind'] if 'origin_home_kind' in keys else None
+    origin_home_kind = (
+        str(raw_origin)
+        if isinstance(raw_origin, str) and raw_origin in ('project', 'course', 'private')
+        else 'project'
+    )
+    raw_linked_at = row['linked_at'] if 'linked_at' in keys else None
+    linked_at = str(raw_linked_at) if raw_linked_at is not None else None
+    raw_linked_course_id = row['linked_from_course_id'] if 'linked_from_course_id' in keys else None
+    linked_from_course_id = str(raw_linked_course_id) if raw_linked_course_id is not None else None
+    raw_link_eid = row['link_entry_id'] if 'link_entry_id' in keys else None
+    link_entry_id = str(raw_link_eid) if raw_link_eid is not None else None
+    linked_started = bool(row['linked_started_project']) if 'linked_started_project' in keys else False
+    linked_from_course_title = (
+        str(project['parent_title'])
+        if linked_from_course_id
+        and linked_from_course_id == project.get('course_id')
+        and project.get('parent_title')
+        else None
+    )
     belongs, deletable, blocked_reason = _chat_deletability(
         work_record_enabled=work_record_enabled,
         recorded_turn_count=recorded_turn_count,
+        origin_home_kind=origin_home_kind,
+        linked_at=linked_at,
     )
     return {
         'id': str(row['id']),
         'home_kind': 'project',
+        'origin_home_kind': origin_home_kind,
         'project_id': str(project['id']),
+        'linked_from_course_id': linked_from_course_id,
+        'linked_from_course_title': linked_from_course_title,
+        'linked_at': linked_at,
+        'link_entry_id': link_entry_id,
+        'started_project_from_chat': linked_started,
         'title': str(row['title']),
         'title_custom': bool(row['title_custom']),
         'level': level,
@@ -1001,8 +1072,9 @@ def list_project_chats(lib: Any, project_id: str) -> list[dict[str, Any]]:
             chat_cols = {str(r['name']) for r in conn.execute('PRAGMA table_info(chats)').fetchall()}
             if 'project_id' not in chat_cols:
                 return []
+            select_expr = _select_project_chat_cols_expr(chat_cols)
             chat_rows = conn.execute(
-                'SELECT id, home_kind, project_id, title, title_custom, level, created_at, updated_at '
+                f'SELECT {select_expr} '
                 "FROM chats WHERE home_kind = 'project' AND project_id = ? "
                 'ORDER BY updated_at DESC, id DESC',
                 (project['id'],),
@@ -1041,8 +1113,9 @@ def get_project_chat(lib: Any, project_id: str, chat_id: str) -> dict[str, Any]:
             chat_cols = {str(r['name']) for r in conn.execute('PRAGMA table_info(chats)').fetchall()}
             if 'project_id' not in chat_cols:
                 raise PrivateChatNotFoundError('That project chat was not found.')
+            select_expr = _select_project_chat_cols_expr(chat_cols)
             chat_row = conn.execute(
-                'SELECT id, home_kind, project_id, title, title_custom, level, created_at, updated_at '
+                f'SELECT {select_expr} '
                 "FROM chats WHERE id = ? AND home_kind = 'project' AND project_id = ?",
                 (clean_chat_id, project['id']),
             ).fetchone()
@@ -1149,9 +1222,9 @@ def create_project_chat(
         with _open_chat_db_rw(state_dir) as conn:
             conn.execute(
                 'INSERT INTO chats('
-                'id, home_kind, project_id, course_id, created_with_work_record, '
+                'id, home_kind, origin_home_kind, project_id, course_id, created_with_work_record, '
                 'title, title_custom, level, created_at, updated_at'
-                ") VALUES(?, 'project', ?, ?, ?, ?, ?, ?, ?, ?)",
+                ") VALUES(?, 'project', 'project', ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     chat_id,
                     project['id'],
@@ -1264,11 +1337,19 @@ def delete_project_chat(
                 raise PrivateChatNotFoundError('That project chat was not found.')
             with _open_chat_db_rw(state_dir) as conn:
                 row = conn.execute(
-                    "SELECT id, title FROM chats WHERE id = ? AND home_kind = 'project' AND project_id = ?",
+                    'SELECT id, title, origin_home_kind, linked_at '
+                    "FROM chats WHERE id = ? AND home_kind = 'project' AND project_id = ?",
                     (clean_chat_id, clean_pid),
                 ).fetchone()
                 if row is None:
                     raise PrivateChatNotFoundError('That project chat was not found.')
+                origin_kind = str(row['origin_home_kind'] or 'project')
+                if row['linked_at'] is not None or origin_kind in ('private', 'course'):
+                    origin_word = 'course' if origin_kind == 'course' else 'private'
+                    raise PrivateChatConflictError(
+                        f'This chat was linked to this project from a {origin_word} chat and can no longer be deleted individually.',
+                        code='chat_linked',
+                    )
                 rec_row = conn.execute(
                     'SELECT COUNT(*) AS cnt FROM chat_turns WHERE chat_id = ? AND work_record_recorded = 1',
                     (clean_chat_id,),
@@ -1282,6 +1363,7 @@ def delete_project_chat(
                 deleted_title = str(row['title'])
                 conn.execute('DELETE FROM chat_continue_receipts WHERE chat_id = ?', (clean_chat_id,))
                 conn.execute('DELETE FROM chat_continuations WHERE chat_id = ?', (clean_chat_id,))
+                conn.execute('DELETE FROM chat_selection_suggestions WHERE chat_id = ?', (clean_chat_id,))
                 conn.execute('DELETE FROM chat_turns WHERE chat_id = ?', (clean_chat_id,))
                 conn.execute(
                     "DELETE FROM chats WHERE id = ? AND home_kind = 'project' AND project_id = ?",
@@ -1311,31 +1393,99 @@ def delete_project_chats_for_deleted_record(
         with _open_chat_db_rw(state_dir) as conn:
             if include_unrecorded:
                 rows = conn.execute(
-                    "SELECT id FROM chats WHERE home_kind = 'project' AND project_id = ?",
+                    'SELECT id, origin_home_kind, linked_from_course_id, created_at '
+                    "FROM chats WHERE home_kind = 'project' AND project_id = ?",
                     (clean_pid,),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    'SELECT DISTINCT c.id FROM chats c '
+                    'SELECT DISTINCT c.id, c.origin_home_kind, c.linked_from_course_id, c.created_at FROM chats c '
                     'LEFT JOIN chat_turns t ON t.chat_id = c.id '
                     "WHERE c.home_kind = 'project' AND c.project_id = ? "
                     'AND (c.created_with_work_record = 1 OR t.work_record_recorded = 1)',
                     (clean_pid,),
                 ).fetchall()
-            target_ids = [str(r['id']) for r in rows]
-            if not target_ids:
+            if not rows:
                 return 0
-            for cid in target_ids:
+            deleted_ids: list[str] = []
+            handled_ids: list[str] = []
+            for r in rows:
+                cid = str(r['id'])
+                handled_ids.append(cid)
+                orig_kind = str(r['origin_home_kind'] or 'project')
+                orig_course_id = str(r['linked_from_course_id'] or '').strip()
                 conn.execute('DELETE FROM chat_continue_receipts WHERE chat_id = ?', (cid,))
                 conn.execute('DELETE FROM chat_continuations WHERE chat_id = ?', (cid,))
-                conn.execute('DELETE FROM chat_turns WHERE chat_id = ?', (cid,))
-                conn.execute('DELETE FROM chats WHERE id = ?', (cid,))
+                if orig_kind == 'course' and orig_course_id:
+                    # Course chats can outlive a deleted project work record: keep ONLY the original
+                    # pre-link course turns (linked_after_the_fact = 1) and remove post-link project turns.
+                    conn.execute(
+                        'DELETE FROM chat_selection_suggestions WHERE chat_id = ? '
+                        'AND turn_id IN (SELECT id FROM chat_turns WHERE chat_id = ? AND COALESCE(linked_after_the_fact, 0) = 0)',
+                        (cid, cid),
+                    )
+                    conn.execute(
+                        'DELETE FROM chat_turns WHERE chat_id = ? AND COALESCE(linked_after_the_fact, 0) = 0',
+                        (cid,),
+                    )
+                    conn.execute(
+                        "UPDATE chat_selection_suggestions SET home_kind = 'course', project_id = NULL, "
+                        'suggestion_work_record_entry_id = NULL, suggestion_work_record_seq = NULL, '
+                        'decision_work_record_entry_id = NULL, decision_work_record_seq = NULL '
+                        'WHERE chat_id = ?',
+                        (cid,),
+                    )
+                    conn.execute(
+                        'UPDATE chat_turns SET work_record_entry_id = NULL, work_record_seq = NULL, '
+                        'work_record_recorded = 0, linked_after_the_fact = 0, linked_at = NULL, '
+                        'link_entry_id = NULL WHERE chat_id = ?',
+                        (cid,),
+                    )
+                    latest_turn_row = conn.execute(
+                        'SELECT created_at FROM chat_turns WHERE chat_id = ? ORDER BY turn_index DESC LIMIT 1',
+                        (cid,),
+                    ).fetchone()
+                    restored_updated_at = (
+                        str(latest_turn_row['created_at'])
+                        if latest_turn_row is not None and latest_turn_row['created_at']
+                        else str(r['created_at'])
+                    )
+                    conn.execute(
+                        "UPDATE chats SET home_kind = 'course', project_id = NULL, course_id = ?, "
+                        'linked_at = NULL, link_entry_id = NULL, linked_started_project = 0, '
+                        'created_with_work_record = 0, updated_at = ? WHERE id = ?',
+                        (orig_course_id, restored_updated_at, cid),
+                    )
+                    decline_rows = conn.execute(
+                        'SELECT id, policy_declines_json FROM chat_turns '
+                        'WHERE chat_id = ? AND policy_declines_json IS NOT NULL',
+                        (cid,),
+                    ).fetchall()
+                    for drow in decline_rows:
+                        cleaned_declines = [
+                            {**d, 'work_record_entry_id': None, 'work_record_seq': None}
+                            for d in _parse_policy_declines_json(drow['policy_declines_json'])
+                        ]
+                        conn.execute(
+                            'UPDATE chat_turns SET policy_declines_json = ? WHERE id = ?',
+                            (json.dumps(cleaned_declines, ensure_ascii=False), str(drow['id'])),
+                        )
+                    conn.execute(
+                        'DELETE FROM chat_project_links WHERE chat_id = ? AND project_id = ?',
+                        (cid, clean_pid),
+                    )
+                else:
+                    deleted_ids.append(cid)
+                    conn.execute('DELETE FROM chat_project_links WHERE chat_id = ?', (cid,))
+                    conn.execute('DELETE FROM chat_selection_suggestions WHERE chat_id = ?', (cid,))
+                    conn.execute('DELETE FROM chat_turns WHERE chat_id = ?', (cid,))
+                    conn.execute('DELETE FROM chats WHERE id = ?', (cid,))
             _purge_journal_files_locked(
                 state_dir,
                 project_id=clean_pid,
-                chat_ids=None if include_unrecorded else set(target_ids),
+                chat_ids=None if include_unrecorded else set(handled_ids),
             )
-            return len(target_ids)
+            return len(deleted_ids)
 
 
 def project_chat_workspace_view(
@@ -2674,12 +2824,18 @@ def _reconcile_project_chat_journal_locked(
     project_id: str | None = None,
     tolerate_sqlite_error: bool = False,
 ) -> int:
-    """Reconcile uncommitted turn-write and crashed pending-attempt journals while holding ``_work_records_writer``."""
+    """Reconcile uncommitted link, turn-write, and crashed pending-attempt journals while holding ``_work_records_writer``."""
     from ..work_records import project_work_record_generation_locked, work_record_store
+    from .course_chat import _reconcile_chat_link_journals_locked
 
+    recovered = _reconcile_chat_link_journals_locked(
+        lib,
+        project_id=project_id,
+        tolerate_sqlite_error=tolerate_sqlite_error,
+    )
     state_dir = Path(lib.state)
     if not _has_any_journal_files(state_dir):
-        return 0
+        return recovered
     jdir = _journal_dir(state_dir)
     _reject_if_symlink(jdir, 'Project chat journal directory')
     wr_store = work_record_store(lib)
@@ -2702,9 +2858,8 @@ def _reconcile_project_chat_journal_locked(
             attempt_items.append((path, rec))
 
     if not turn_items and not attempt_items:
-        return 0
+        return recovered
 
-    recovered = 0
     wr_entries_cache: dict[str, list[Any] | None] = {}
 
     def _entries_for(pid: str) -> list[Any] | None:
@@ -3512,6 +3667,388 @@ def _dispatch_provider_call(
             uncertain_cost=True,
         )
     yield ('__response__', response)
+
+
+def _bounded_step_budget_request_id(budget_request_id: str, step_num: int) -> str:
+    candidate = f'{budget_request_id}:s{step_num}'
+    if len(candidate) <= 160:
+        return candidate
+    digest = hashlib.sha256(f'{budget_request_id}:s{step_num}'.encode('utf-8')).hexdigest()[:32]
+    return f'chat_step_{digest}:s{step_num}'
+
+
+def _run_provider_turn_with_declines(
+    *,
+    lib: Any,
+    clean_pid: str,
+    state_dir: Path,
+    cfg: Mapping[str, Any],
+    active_settings_model: Mapping[str, Any],
+    provider_adapter: ProviderAdapter,
+    completion_request: CompletionRequest,
+    secret: str,
+    stream: bool,
+    active_req: Any,
+    active_budget: AssistantBudget,
+    is_cancelled: Any,
+    streamed_parts: list[str],
+    level_label: str,
+    clean_req_id: str,
+    budget_request_id: str,
+    provider_id: str,
+    requested_model_id: str,
+    policy: Mapping[str, Any],
+    turn_state: dict[str, Any],
+    recheck_scope: Any | None = None,
+) -> Iterator[dict[str, Any] | tuple[str, dict[str, Any]]]:
+    """Execute Call 1 and (when a decline tool call is emitted) one bounded tool-result follow-up."""
+    response: CompletionResponse | None = None
+    for item in _dispatch_provider_call(
+        provider_adapter=provider_adapter,
+        completion_request=completion_request,
+        secret=secret,
+        stream=stream,
+        active_req=active_req,
+        is_cancelled=is_cancelled,
+        streamed_parts=streamed_parts,
+        level_label=level_label,
+        clean_req_id=clean_req_id,
+        provider_id=provider_id,
+        requested_model_id=requested_model_id,
+        turn_state=turn_state,
+    ):
+        if isinstance(item, tuple) and item[0] == '__response__':
+            response = item[1]
+        else:
+            assert isinstance(item, dict)
+            yield item
+
+    assert response is not None
+
+    first_res = turn_state.get('current_reservation')
+    first_pricing = turn_state.get('current_pricing')
+    if first_res is not None and first_pricing is not None:
+        settled_1 = _finalize_reservation_once(
+            active_req,
+            active_budget,
+            first_res,
+            first_pricing,
+            action='settle',
+            usage=response.usage,
+        )
+        if settled_1 is not None:
+            turn_state['settlements'].append(settled_1)
+    turn_state['usages'].append(response.usage)
+    turn_state['current_reservation'] = None
+    turn_state['current_pricing'] = None
+    turn_state['current_reservation_dispatched'] = False
+
+    if not response.tool_calls:
+        provider_reply_text = response.text
+        if not provider_reply_text.strip() and response.refusal:
+            provider_reply_text = response.refusal
+        if not provider_reply_text.strip():
+            raise ProviderResponseError(
+                'The provider returned an empty reply.',
+                provider=response.provider or provider_id,
+                model=response.model or requested_model_id,
+                uncertain_cost=False,
+                usage=response.usage,
+            )
+        if stream and not streamed_parts and provider_reply_text:
+            streamed_parts.append(provider_reply_text)
+            yield {
+                'type': 'status',
+                'stage': 'receiving',
+                'message': f'Receiving reply from Assistant ({level_label})…',
+                'request_id': clean_req_id,
+            }
+            yield {'type': 'delta', 'text': provider_reply_text}
+        yield ('__turn_result__', {'response': response, 'provider_reply_text': provider_reply_text})
+        return
+
+    # Process every tool call structurally against the turn's effective policy.
+    fallback_text = response.text
+    tool_result_messages: list[ChatMessage] = []
+    seen_rules: set[str] = set()
+    all_calls_valid_declines = True
+    for tc in response.tool_calls:
+        decline_rec, tool_result_payload = validate_activity_decline_tool_call(tc, policy)
+        if decline_rec is not None:
+            rule_key = str(decline_rec['rule'])
+            if rule_key not in seen_rules:
+                seen_rules.add(rule_key)
+                turn_state['recorded_declines'].append(decline_rec)
+            else:
+                tool_result_payload = {**tool_result_payload, 'duplicate': True}
+        else:
+            all_calls_valid_declines = False
+        tool_result_messages.append(
+            ChatMessage(
+                role='tool',
+                tool_call_id=tc.id,
+                tool_name=tc.name,
+                content=json.dumps(tool_result_payload, ensure_ascii=False),
+            )
+        )
+
+    # Single-turn completion shortcut: model already emitted valid decline tool call(s) AND its final reply with finish_reason != 'tool_calls'.
+    if (
+        all_calls_valid_declines
+        and turn_state['recorded_declines']
+        and fallback_text.strip()
+        and response.finish_reason != 'tool_calls'
+    ):
+        if stream and not streamed_parts:
+            streamed_parts.append(fallback_text)
+            yield {
+                'type': 'status',
+                'stage': 'receiving',
+                'message': f'Receiving reply from Assistant ({level_label})…',
+                'request_id': clean_req_id,
+            }
+            yield {'type': 'delta', 'text': fallback_text}
+        yield ('__turn_result__', {'response': response, 'provider_reply_text': fallback_text})
+        return
+
+    if is_cancelled():
+        raise ChatRequestCancelledError(
+            'Stopped after recording decline tool call.',
+            dispatched=True,
+            partial_text=fallback_text,
+            usage=None,
+            reported_model=response.model or requested_model_id,
+        )
+
+    yield {
+        'type': 'status',
+        'stage': 'declining',
+        'message': (
+            'Recording activity-rule decline and preparing reply…'
+            if turn_state['recorded_declines']
+            else 'Checking policy rules and preparing reply…'
+        ),
+        'request_id': clean_req_id,
+    }
+
+    followup_messages = (
+        *completion_request.messages,
+        response.to_assistant_message(),
+        *tool_result_messages,
+    )
+    followup_request = CompletionRequest(
+        model=completion_request.model,
+        messages=followup_messages,
+        system_prompt=completion_request.system_prompt,
+        tools=completion_request.tools,
+        structured_output=None,
+        max_output_tokens=completion_request.max_output_tokens,
+    )
+    validate_fn = getattr(provider_adapter, 'validate_request', None)
+    if callable(validate_fn):
+        validate_fn(followup_request)
+    validate_sendable_completion_request(followup_request)
+
+    expected_pricing_2 = resolve_request_pricing(cfg, active_settings_model, followup_request)
+
+    def _recheck_followup_under_lock() -> None:
+        if is_cancelled():
+            raise ChatRequestCancelledError('Stopped before follow-up reply.', dispatched=True, partial_text=fallback_text)
+        require_paid_requests_allowed('In-app AI assistant request')
+        if callable(recheck_scope):
+            recheck_scope()
+        else:
+            latest_project = _resolve_project(lib, clean_pid)
+            if latest_project.get('archived'):
+                raise PrivateChatConflictError(
+                    'This project is archived. Restore the project before sending messages.'
+                )
+            latest_policy = resolve_chat_policy_for_project(latest_project)
+            if latest_policy['forbid_all_ai']:
+                forbid_err = PrivateChatConflictError(
+                    str(latest_policy['forbid_all_ai_reason'] or 'Assistant chat is unavailable under forbid_all_ai.'),
+                    code='ai_policy_forbidden',
+                )
+                setattr(forbid_err, 'recorded_policy', latest_policy)
+                setattr(forbid_err, '_log_forbid_refusal', True)
+                raise forbid_err
+        latest_cfg = read_assistant_config(state_dir)
+        if latest_cfg['enabled'] is not True:
+            raise AssistantDisabledError(
+                'The in-app AI assistant is turned off. Turn it on in AI assistant settings '
+                'before sending assistant requests.'
+            )
+        if latest_cfg['provider'] != cfg['provider']:
+            raise PrivateChatError(
+                'AI assistant provider settings changed while preparing this reply. Please try again.'
+            )
+        latest_pricing_2 = resolve_request_pricing(
+            latest_cfg,
+            active_model_selection(latest_cfg),
+            followup_request,
+        )
+        if latest_pricing_2 != expected_pricing_2:
+            raise PrivateChatError(
+                'AI assistant model pricing changed while preparing this reply. Please try again.'
+            )
+
+    require_paid_requests_allowed('In-app AI assistant request')
+    try:
+        res_2, pricing_2 = active_budget.reserve(
+            cfg,
+            active_settings_model,
+            followup_request,
+            request_id=_bounded_step_budget_request_id(budget_request_id, 2),
+            before_reserve=_recheck_followup_under_lock,
+        )
+    except AssistantBudgetExceededError as exc_step2:
+        raise AssistantBudgetExceededError(
+            (
+                'The initial assistant step was sent and settled, but the follow-up decline reply '
+                'exceeded this month’s assistant budget limit. Raise this month’s limit or try again next month.'
+            ),
+            period=exc_step2.period,
+            limit_usd=exc_step2.limit_usd,
+            spent_or_reserved_usd=exc_step2.spent_or_reserved_usd,
+            remaining_usd=exc_step2.remaining_usd,
+            required_usd=exc_step2.required_usd,
+            suggested_raise_usd=exc_step2.suggested_raise_usd,
+            can_raise=exc_step2.can_raise,
+            raise_endpoint=exc_step2.raise_endpoint,
+        ) from exc_step2
+    turn_state['current_reservation'] = res_2
+    turn_state['current_pricing'] = pricing_2
+    turn_state['current_reservation_dispatched'] = False
+
+    if is_cancelled():
+        rel_2 = _finalize_reservation_once(
+            active_req,
+            active_budget,
+            res_2,
+            pricing_2,
+            action='release',
+            cost_basis='released_pre_dispatch',
+            note='Stopped by user before follow-up reply was sent.',
+        )
+        if rel_2 is not None:
+            turn_state['settlements'].append(rel_2)
+        turn_state['current_reservation'] = None
+        turn_state['current_pricing'] = None
+        turn_state['current_reservation_dispatched'] = False
+        raise ChatRequestCancelledError(
+            'Stopped before sending follow-up reply.',
+            dispatched=True,
+            partial_text=fallback_text,
+            usage=None,
+            reported_model=response.model or requested_model_id,
+        )
+
+    latest_cfg = read_assistant_config(state_dir)
+    if latest_cfg['enabled'] is not True:
+        rel_2 = _finalize_reservation_once(
+            active_req,
+            active_budget,
+            res_2,
+            pricing_2,
+            action='release',
+            cost_basis='released_pre_dispatch',
+            note='Assistant turned off before follow-up reply.',
+        )
+        if rel_2 is not None:
+            turn_state['settlements'].append(rel_2)
+        turn_state['current_reservation'] = None
+        turn_state['current_pricing'] = None
+        turn_state['current_reservation_dispatched'] = False
+        raise AssistantDisabledError(
+            'The in-app AI assistant is turned off. Turn it on in AI assistant settings '
+            'before sending assistant requests.'
+        )
+
+    streamed_parts.clear()
+    response_2: CompletionResponse | None = None
+    for item in _dispatch_provider_call(
+        provider_adapter=provider_adapter,
+        completion_request=followup_request,
+        secret=secret,
+        stream=stream,
+        active_req=active_req,
+        is_cancelled=is_cancelled,
+        streamed_parts=streamed_parts,
+        level_label=level_label,
+        clean_req_id=clean_req_id,
+        provider_id=provider_id,
+        requested_model_id=requested_model_id,
+        turn_state=turn_state,
+    ):
+        if isinstance(item, tuple) and item[0] == '__response__':
+            response_2 = item[1]
+        else:
+            assert isinstance(item, dict)
+            yield item
+
+    assert response_2 is not None
+    settled_2 = _finalize_reservation_once(
+        active_req,
+        active_budget,
+        res_2,
+        pricing_2,
+        action='settle',
+        usage=response_2.usage,
+    )
+    if settled_2 is not None:
+        turn_state['settlements'].append(settled_2)
+    turn_state['usages'].append(response_2.usage)
+    turn_state['current_reservation'] = None
+    turn_state['current_pricing'] = None
+    turn_state['current_reservation_dispatched'] = False
+
+    # Validate and merge any valid decline tool calls emitted on Call 2 (still bounded to 2 provider calls total).
+    if response_2.tool_calls:
+        seen_rules_step2 = {
+            str(d['rule'])
+            for d in turn_state['recorded_declines']
+            if isinstance(d, Mapping) and isinstance(d.get('rule'), str)
+        }
+        for tc2 in response_2.tool_calls:
+            decline_rec_2, _tool_res_2 = validate_activity_decline_tool_call(tc2, policy)
+            if decline_rec_2 is not None:
+                rule_key_2 = str(decline_rec_2['rule'])
+                if rule_key_2 not in seen_rules_step2:
+                    seen_rules_step2.add(rule_key_2)
+                    turn_state['recorded_declines'].append(decline_rec_2)
+
+    final_reply_text = response_2.text
+    if not final_reply_text.strip() and response_2.refusal:
+        final_reply_text = response_2.refusal
+    if not final_reply_text.strip() and fallback_text.strip():
+        final_reply_text = fallback_text
+    if not final_reply_text.strip() and response_2.tool_calls and turn_state['recorded_declines']:
+        final_reply_text = build_fallback_decline_reply(turn_state['recorded_declines'], policy)
+    if not final_reply_text.strip():
+        err_msg = (
+            'The provider returned another tool call without a reply after the decline tool call.'
+            if response_2.tool_calls
+            else 'The provider returned an empty reply after the decline tool call.'
+        )
+        raise ProviderResponseError(
+            err_msg,
+            provider=response_2.provider or provider_id,
+            model=response_2.model or requested_model_id,
+            uncertain_cost=False,
+            usage=_combine_token_usage(turn_state['usages']),
+        )
+
+    if stream and not streamed_parts and final_reply_text.strip():
+        streamed_parts.append(final_reply_text)
+        yield {
+            'type': 'status',
+            'stage': 'receiving',
+            'message': f'Receiving reply from Assistant ({level_label})…',
+            'request_id': clean_req_id,
+        }
+        yield {'type': 'delta', 'text': final_reply_text}
+
+    yield ('__turn_result__', {'response': response_2, 'provider_reply_text': final_reply_text})
 
 
 def _normalize_outgoing_decision_inputs(

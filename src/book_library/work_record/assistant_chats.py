@@ -12,6 +12,7 @@ from typing import Any, Mapping, Sequence
 
 from .models import (
     ASSISTANT_CHAT_ENTRY_TYPES,
+    ASSISTANT_CHAT_LINK_ENTRY_TYPE,
     WorkRecordEntry,
 )
 
@@ -149,12 +150,18 @@ def validate_assistant_chat_chain_references(
     redacted_seq_list = sorted(int(s) for s in redacted_seqs)
     earliest_redacted = redacted_seq_list[0] if redacted_seq_list else None
 
-    # Pre-index all unredacted turn IDs to catch forward references even when earlier gaps exist.
+    # Pre-index all unredacted turn IDs and link entry IDs to catch forward references even when earlier gaps exist.
     all_unredacted_turns: dict[str, tuple[str, int, str, str | None]] = {}
+    all_unredacted_links: dict[str, tuple[str, int]] = {}
     for entry in entries:
+        det = entry.details
+        if entry.entry_type == ASSISTANT_CHAT_LINK_ENTRY_TYPE:
+            cid = str(det.get('chat_id') or '')
+            if entry.entry_id and entry.entry_id not in all_unredacted_links:
+                all_unredacted_links[entry.entry_id] = (cid, entry.seq)
+            continue
         if entry.entry_type not in ASSISTANT_CHAT_ENTRY_TYPES:
             continue
-        det = entry.details
         cid = str(det.get('chat_id') or '')
         tid = str(det.get('turn_id') or '')
         role = str(det.get('role') or '')
@@ -163,12 +170,74 @@ def validate_assistant_chat_chain_references(
         if tid and tid not in all_unredacted_turns:
             all_unredacted_turns[tid] = (cid, entry.seq, role, pid)
 
-    # Track seen turns in chronological chain order.
+    # Track seen turns and links in chronological chain order.
     seen_turns: dict[str, tuple[str, int, str, str | None]] = {}
+    seen_chats_with_turns: set[str] = set()
+    seen_links_by_chat: dict[str, dict[str, Any]] = {}
+    seen_links_by_entry_id: dict[str, dict[str, Any]] = {}
+    seen_live_turn_after_link: set[str] = set()
+
     for entry in entries:
+        det = entry.details
+        has_redacted_before = earliest_redacted is not None and earliest_redacted < entry.seq
+
+        if entry.entry_type == ASSISTANT_CHAT_LINK_ENTRY_TYPE:
+            cid = str(det.get('chat_id') or '')
+            linked_at = str(det.get('linked_at') or '')
+            src_kind = str(det.get('source_home_kind') or '')
+            raw_src_course = det.get('source_course_id')
+            src_course_id = str(raw_src_course) if isinstance(raw_src_course, str) and raw_src_course else None
+            raw_tids = det.get('turn_ids')
+            turn_ids_list = [str(t) for t in raw_tids] if isinstance(raw_tids, list) else []
+
+            if linked_at != entry.timestamp:
+                issues.append({
+                    'code': 'invalid_chat_link_reference',
+                    'seq': entry.seq,
+                    'entry_id': entry.entry_id,
+                    'message': f'Entry #{entry.seq} assistant_chat_linked timestamp does not match details.linked_at.',
+                })
+            if cid in seen_links_by_chat:
+                issues.append({
+                    'code': 'duplicate_chat_link',
+                    'seq': entry.seq,
+                    'entry_id': entry.entry_id,
+                    'message': f'Entry #{entry.seq} links assistant chat {cid!r} more than once in the same record.',
+                })
+                continue
+            if cid in seen_chats_with_turns:
+                issues.append({
+                    'code': 'invalid_chat_link_reference',
+                    'seq': entry.seq,
+                    'entry_id': entry.entry_id,
+                    'message': (
+                        f'Entry #{entry.seq} links assistant chat {cid!r} after turns for that chat already appeared.'
+                    ),
+                })
+            link_state: dict[str, Any] = {
+                'seq': entry.seq,
+                'entry_id': entry.entry_id,
+                'chat_id': cid,
+                'linked_at': linked_at,
+                'source_home_kind': src_kind,
+                'source_course_id': src_course_id,
+                'turn_ids': turn_ids_list,
+                'turn_id_positions': {tid: idx for idx, tid in enumerate(turn_ids_list)},
+                'first_turn_timestamp': det.get('first_turn_timestamp'),
+                'last_turn_timestamp': det.get('last_turn_timestamp'),
+                'observed_turn_ids': [],
+                'observed_positions': [],
+                'observed_seqs': [],
+                'observed_timestamps': [],
+                'first_live_seq': None,
+                'last_observed_pos': -1,
+            }
+            seen_links_by_chat[cid] = link_state
+            seen_links_by_entry_id[entry.entry_id] = link_state
+            continue
+
         if entry.entry_type not in ASSISTANT_CHAT_ENTRY_TYPES:
             continue
-        det = entry.details
         cid = str(det.get('chat_id') or '')
         tid = str(det.get('turn_id') or '')
         role = str(det.get('role') or '')
@@ -178,7 +247,7 @@ def validate_assistant_chat_chain_references(
         replaces_id = str(raw_replaces) if isinstance(raw_replaces, str) and raw_replaces else None
         raw_regen = det.get('regenerates_turn_id')
         regen_id = str(raw_regen) if isinstance(raw_regen, str) and raw_regen else None
-        has_redacted_before = earliest_redacted is not None and earliest_redacted < entry.seq
+        linked_after = det.get('linked_after_the_fact') is True
 
         if tid in seen_turns:
             issues.append({
@@ -188,6 +257,96 @@ def validate_assistant_chat_chain_references(
                 'message': f'Entry #{entry.seq} repeats duplicate assistant chat turn_id {tid!r}.',
             })
             continue
+
+        if linked_after:
+            link_eid = str(det.get('link_entry_id') or '')
+            t_linked_at = str(det.get('linked_at') or '')
+            t_src_kind = str(det.get('source_home_kind') or '')
+            raw_t_course = det.get('source_course_id')
+            t_src_course = str(raw_t_course) if isinstance(raw_t_course, str) and raw_t_course else None
+            link_target = seen_links_by_entry_id.get(link_eid)
+            if link_target is None:
+                if link_eid in all_unredacted_links:
+                    issues.append({
+                        'code': 'invalid_chat_link_reference',
+                        'seq': entry.seq,
+                        'entry_id': entry.entry_id,
+                        'message': (
+                            f'Entry #{entry.seq} references assistant_chat_linked entry {link_eid!r} '
+                            'that appears later in the record.'
+                        ),
+                    })
+                elif not has_redacted_before:
+                    issues.append({
+                        'code': 'invalid_chat_link_reference',
+                        'seq': entry.seq,
+                        'entry_id': entry.entry_id,
+                        'message': (
+                            f'Entry #{entry.seq} references missing assistant_chat_linked entry {link_eid!r}.'
+                        ),
+                    })
+            else:
+                if link_target['chat_id'] != cid:
+                    issues.append({
+                        'code': 'invalid_chat_link_reference',
+                        'seq': entry.seq,
+                        'entry_id': entry.entry_id,
+                        'message': f'Entry #{entry.seq} link_entry_id belongs to a different chat.',
+                    })
+                elif (
+                    link_target['linked_at'] != t_linked_at
+                    or link_target['source_home_kind'] != t_src_kind
+                    or link_target['source_course_id'] != t_src_course
+                ):
+                    issues.append({
+                        'code': 'invalid_chat_link_reference',
+                        'seq': entry.seq,
+                        'entry_id': entry.entry_id,
+                        'message': (
+                            f'Entry #{entry.seq} linked-chat metadata does not match assistant_chat_linked entry {link_eid!r}.'
+                        ),
+                    })
+                elif link_eid in seen_live_turn_after_link:
+                    issues.append({
+                        'code': 'invalid_chat_link_reference',
+                        'seq': entry.seq,
+                        'entry_id': entry.entry_id,
+                        'message': (
+                            f'Entry #{entry.seq} marks a linked-after-the-fact turn after live turns were already recorded for chat {cid!r}.'
+                        ),
+                    })
+                else:
+                    pos = link_target['turn_id_positions'].get(tid)
+                    if pos is None:
+                        issues.append({
+                            'code': 'invalid_chat_link_reference',
+                            'seq': entry.seq,
+                            'entry_id': entry.entry_id,
+                            'message': (
+                                f'Entry #{entry.seq} turn {tid!r} is not listed in assistant_chat_linked entry {link_eid!r}.'
+                            ),
+                        })
+                    elif pos <= link_target['last_observed_pos']:
+                        issues.append({
+                            'code': 'invalid_chat_link_reference',
+                            'seq': entry.seq,
+                            'entry_id': entry.entry_id,
+                            'message': (
+                                f'Entry #{entry.seq} linked turn {tid!r} appears out of order relative to assistant_chat_linked entry {link_eid!r}.'
+                            ),
+                        })
+                    else:
+                        link_target['last_observed_pos'] = pos
+                        link_target['observed_turn_ids'].append(tid)
+                        link_target['observed_positions'].append(pos)
+                        link_target['observed_seqs'].append(entry.seq)
+                        link_target['observed_timestamps'].append(entry.timestamp)
+        else:
+            existing_link = seen_links_by_chat.get(cid)
+            if existing_link is not None:
+                seen_live_turn_after_link.add(existing_link['entry_id'])
+                if existing_link['first_live_seq'] is None:
+                    existing_link['first_live_seq'] = entry.seq
 
         def _check_ref(
             ref_id: str,
@@ -273,15 +432,78 @@ def validate_assistant_chat_chain_references(
                 )
 
         seen_turns[tid] = (cid, entry.seq, role, pid)
+        seen_chats_with_turns.add(cid)
+
+    # Verify whole-chat completeness against exact redacted-gap intervals and always verify visible endpoints.
+    for link_state in seen_links_by_chat.values():
+        declared_ids = link_state['turn_ids']
+        observed_ids = link_state['observed_turn_ids']
+        observed_positions = link_state['observed_positions']
+        observed_seqs = link_state['observed_seqs']
+        obs_ts = link_state['observed_timestamps']
+        first_live_seq = link_state['first_live_seq']
+
+        if observed_ids != declared_ids:
+            gap_can_explain = True
+            prev_pos = -1
+            prev_seq = int(link_state['seq'])
+            for pos, turn_seq in zip(observed_positions, observed_seqs):
+                missing_in_gap = pos - prev_pos - 1
+                if missing_in_gap > 0:
+                    redacted_in_gap = sum(1 for r in redacted_seq_list if prev_seq < r < turn_seq)
+                    if missing_in_gap > redacted_in_gap:
+                        gap_can_explain = False
+                        break
+                prev_pos = pos
+                prev_seq = turn_seq
+            if gap_can_explain:
+                missing_tail = len(declared_ids) - 1 - prev_pos
+                if missing_tail > 0:
+                    if first_live_seq is not None:
+                        redacted_in_tail = sum(1 for r in redacted_seq_list if prev_seq < r < first_live_seq)
+                    else:
+                        redacted_in_tail = sum(1 for r in redacted_seq_list if r > prev_seq)
+                    if missing_tail > redacted_in_tail:
+                        gap_can_explain = False
+            if not gap_can_explain:
+                issues.append({
+                    'code': 'invalid_chat_link_reference',
+                    'seq': link_state['seq'],
+                    'entry_id': link_state['entry_id'],
+                    'message': (
+                        f'Entry #{link_state["seq"]} declares {len(declared_ids)} linked turn(s) for chat '
+                        f'{link_state["chat_id"]!r}, but {len(observed_ids)} matching linked turn(s) were verified.'
+                    ),
+                })
+
+        if declared_ids and observed_positions:
+            first_visible_mismatch = (
+                observed_positions[0] == 0
+                and obs_ts[0] != link_state['first_turn_timestamp']
+            )
+            last_visible_mismatch = (
+                observed_positions[-1] == len(declared_ids) - 1
+                and obs_ts[-1] != link_state['last_turn_timestamp']
+            )
+            if first_visible_mismatch or last_visible_mismatch:
+                issues.append({
+                    'code': 'invalid_chat_link_reference',
+                    'seq': link_state['seq'],
+                    'entry_id': link_state['entry_id'],
+                    'message': (
+                        f'Entry #{link_state["seq"]} first/last turn timestamps do not match the linked turn entries.'
+                    ),
+                })
 
     return issues
 
 
 def derive_assistant_chats(entries: Sequence[WorkRecordEntry]) -> dict[str, Any]:
-    """Derive grouped project assistant chats, latest paths, and complete branch trees from entries."""
+    """Derive grouped project assistant chats, link provenance, latest paths, and complete branch trees from entries."""
     grouped: dict[str, list[dict[str, Any]]] = {}
     chat_order: list[str] = []
     chat_titles: dict[str, str] = {}
+    chat_links: dict[str, dict[str, Any]] = {}
     declines_by_turn: dict[tuple[str, str], list[dict[str, Any]]] = {}
     tool_entries_by_id: dict[str, WorkRecordEntry] = {}
     global_pointer_by_handle: dict[str, tuple[str, dict[str, Any]]] = {}
@@ -297,6 +519,50 @@ def derive_assistant_chats(entries: Sequence[WorkRecordEntry]) -> dict[str, Any]
                             lh = str(lp.get('handle') or '').strip()
                             if lh and lh not in global_pointer_by_handle:
                                 global_pointer_by_handle[lh] = (entry.entry_id, dict(lp))
+        if entry.entry_type == ASSISTANT_CHAT_LINK_ENTRY_TYPE:
+            det = entry.details if isinstance(entry.details, dict) else {}
+            chat_id = str(det.get('chat_id') or '').strip()
+            if not chat_id:
+                continue
+            if chat_id not in grouped:
+                grouped[chat_id] = []
+                chat_order.append(chat_id)
+            title = str(det.get('chat_title') or '').strip()
+            if title:
+                chat_titles[chat_id] = title
+            raw_src_course_id = det.get('source_course_id')
+            raw_src_course_title = det.get('source_course_title')
+            chat_links[chat_id] = {
+                'link_seq': entry.seq,
+                'link_entry_id': entry.entry_id,
+                'chat_title': title,
+                'linked_at': str(det.get('linked_at') or entry.timestamp),
+                'source_home_kind': str(det.get('source_home_kind') or ''),
+                'source_course_id': (
+                    str(raw_src_course_id).strip()
+                    if isinstance(raw_src_course_id, str) and raw_src_course_id.strip()
+                    else None
+                ),
+                'source_course_title': (
+                    str(raw_src_course_title).strip()
+                    if isinstance(raw_src_course_title, str) and raw_src_course_title.strip()
+                    else None
+                ),
+                'chat_created_at': str(det.get('chat_created_at') or entry.timestamp),
+                'started_project_from_chat': bool(det.get('started_project_from_chat')),
+                'declared_turn_count': int(det.get('turn_count') or 0),
+                'first_turn_timestamp': (
+                    str(det['first_turn_timestamp'])
+                    if isinstance(det.get('first_turn_timestamp'), str) and det['first_turn_timestamp']
+                    else None
+                ),
+                'last_turn_timestamp': (
+                    str(det['last_turn_timestamp'])
+                    if isinstance(det.get('last_turn_timestamp'), str) and det['last_turn_timestamp']
+                    else None
+                ),
+            }
+            continue
         if entry.entry_type != 'agent_policy_refusal':
             continue
         det = entry.details if isinstance(entry.details, dict) else {}
@@ -317,6 +583,8 @@ def derive_assistant_chats(entries: Sequence[WorkRecordEntry]) -> dict[str, Any]
             'offered_alternative': str(det.get('offered_alternative') or ''),
             'syllabus_statement_present': bool(det.get('syllabus_statement_present')),
             'syllabus_statement_quoted': bool(det.get('syllabus_statement_quoted')),
+            'linked_after_the_fact': bool(det.get('linked_after_the_fact')),
+            'linked_at': str(det['linked_at']) if isinstance(det.get('linked_at'), str) else None,
         })
 
     for entry in entries:
@@ -400,6 +668,11 @@ def derive_assistant_chats(entries: Sequence[WorkRecordEntry]) -> dict[str, Any]
             ):
                 if (meta_key not in ptr or ptr.get(meta_key) in (None, '')) and meta_key in src_ptr:
                     ptr[meta_key] = src_ptr[meta_key]
+        linked_after = det.get('linked_after_the_fact') is True
+        raw_linked_at = det.get('linked_at') if linked_after else None
+        raw_link_eid = det.get('link_entry_id') if linked_after else None
+        raw_src_kind = det.get('source_home_kind') if linked_after else None
+        raw_src_course = det.get('source_course_id') if linked_after else None
 
         grouped[chat_id].append({
             'seq': entry.seq,
@@ -433,6 +706,11 @@ def derive_assistant_chats(entries: Sequence[WorkRecordEntry]) -> dict[str, Any]
             'policy_declines': list(declines_by_turn.get((chat_id, turn_id), [])),
             'tool_calls': tool_calls,
             'passage_pointers': passage_pointers,
+            'linked_after_the_fact': linked_after,
+            'linked_at': str(raw_linked_at) if isinstance(raw_linked_at, str) and raw_linked_at else None,
+            'link_entry_id': str(raw_link_eid) if isinstance(raw_link_eid, str) and raw_link_eid else None,
+            'source_home_kind': str(raw_src_kind) if isinstance(raw_src_kind, str) and raw_src_kind else None,
+            'source_course_id': str(raw_src_course) if isinstance(raw_src_course, str) and raw_src_course else None,
         })
 
     chats: list[dict[str, Any]] = []
@@ -443,9 +721,11 @@ def derive_assistant_chats(entries: Sequence[WorkRecordEntry]) -> dict[str, Any]
     total_regenerate_branches = 0
     total_interrupted_or_failed = 0
     total_policy_declines = 0
+    linked_chat_count = 0
 
     for chat_id in chat_order:
         turns = grouped[chat_id]
+        link_info = chat_links.get(chat_id)
         latest_ids = resolve_latest_turn_path(turns)
         latest_id_set = set(latest_ids)
         turn_by_id = {t['turn_id']: t for t in turns}
@@ -481,6 +761,37 @@ def derive_assistant_chats(entries: Sequence[WorkRecordEntry]) -> dict[str, Any]
             + len(unanswered_users)
         )
         chat_policy_decline_count = sum(len(t.get('policy_declines') or []) for t in turns)
+        linked_turns = [t for t in turns if t.get('linked_after_the_fact')]
+        is_linked_chat = bool(link_info is not None or linked_turns)
+        if is_linked_chat:
+            linked_chat_count += 1
+
+        first_linked_turn = linked_turns[0] if linked_turns else None
+        resolved_linked_at = (
+            link_info['linked_at']
+            if link_info is not None
+            else (first_linked_turn['linked_at'] if first_linked_turn is not None else None)
+        )
+        resolved_link_entry_id = (
+            link_info['link_entry_id']
+            if link_info is not None
+            else (first_linked_turn['link_entry_id'] if first_linked_turn is not None else None)
+        )
+        resolved_link_seq = link_info['link_seq'] if link_info is not None else None
+        resolved_source_home_kind = (
+            link_info['source_home_kind']
+            if link_info is not None
+            else (first_linked_turn['source_home_kind'] if first_linked_turn is not None else 'project')
+        )
+        resolved_source_course_id = (
+            link_info['source_course_id']
+            if link_info is not None
+            else (first_linked_turn['source_course_id'] if first_linked_turn is not None else None)
+        )
+        resolved_source_course_title = (
+            link_info['source_course_title'] if link_info is not None else None
+        )
+        started_project_from_chat = bool(link_info['started_project_from_chat']) if link_info is not None else False
 
         total_turns += len(turns)
         total_user_turns += len(user_turns)
@@ -490,13 +801,20 @@ def derive_assistant_chats(entries: Sequence[WorkRecordEntry]) -> dict[str, Any]
         total_interrupted_or_failed += interrupted_failed_count
         total_policy_declines += chat_policy_decline_count
 
+        first_seq = link_info['link_seq'] if (link_info is not None and not turns) else (
+            min(link_info['link_seq'], turns[0]['seq']) if link_info is not None else turns[0]['seq']
+        )
+        last_seq = turns[-1]['seq'] if turns else (link_info['link_seq'] if link_info is not None else 0)
+        first_ts = turns[0]['timestamp'] if turns else (link_info['chat_created_at'] if link_info is not None else '')
+        last_ts = turns[-1]['timestamp'] if turns else (link_info['linked_at'] if link_info is not None else '')
+
         chats.append({
             'chat_id': chat_id,
             'title': chat_titles.get(chat_id, chat_id),
-            'first_seq': turns[0]['seq'],
-            'last_seq': turns[-1]['seq'],
-            'first_timestamp': turns[0]['timestamp'],
-            'last_timestamp': turns[-1]['timestamp'],
+            'first_seq': first_seq,
+            'last_seq': last_seq,
+            'first_timestamp': first_ts,
+            'last_timestamp': last_ts,
             'total_turns': len(turns),
             'user_turn_count': len(user_turns),
             'assistant_turn_count': len(assistant_turns),
@@ -511,6 +829,17 @@ def derive_assistant_chats(entries: Sequence[WorkRecordEntry]) -> dict[str, Any]
             'models': sorted({t['model'] for t in turns if t['model']}),
             'levels': sorted({t['level'] for t in turns if t['level']}),
             'instruction_versions': sorted({t['instruction_version'] for t in turns if t['instruction_version']}),
+            'linked_after_the_fact': is_linked_chat,
+            'linked_at': resolved_linked_at,
+            'link_entry_id': resolved_link_entry_id,
+            'link_seq': resolved_link_seq,
+            'source_home_kind': resolved_source_home_kind or 'project',
+            'source_course_id': resolved_source_course_id,
+            'source_course_title': resolved_source_course_title,
+            'started_project_from_chat': started_project_from_chat,
+            'linked_turn_count': len(linked_turns),
+            'live_turn_count': len(turns) - len(linked_turns),
+            'link_info': link_info,
             'latest_path': latest_path,
             'all_turns': turns,
         })
@@ -518,6 +847,7 @@ def derive_assistant_chats(entries: Sequence[WorkRecordEntry]) -> dict[str, Any]
     return {
         'chats': chats,
         'chat_count': len(chats),
+        'linked_chat_count': linked_chat_count,
         'total_turns': total_turns,
         'user_turn_count': total_user_turns,
         'assistant_turn_count': total_assistant_turns,

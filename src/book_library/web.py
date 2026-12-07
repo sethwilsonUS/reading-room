@@ -44,7 +44,10 @@ _OUTGOING_CHECK_EVENT_PATH_RE = re.compile(
     r"^/api/projects/[A-Za-z0-9_.:-]+/outgoing-check/events$"
 )
 _CHAT_API_PATH_RE = re.compile(
-    r"^/api/chat(?:/[A-Za-z0-9_.:-]+(?:/(?:rename|level|delete|cancel|messages(?:/stream)?|continue(?:/stream)?))?)?$"
+    r"^/api/(?:"
+    r"chat(?:/[A-Za-z0-9_.:-]+(?:/(?:rename|level|delete|cancel|link|start-project|(?:messages|continue)(?:/stream)?))?)?"
+    r"|(?:projects|courses)/[A-Za-z0-9_.:-]+/chats(?:/[A-Za-z0-9_.:-]+(?:/(?:rename|level|delete|cancel|link|start-project|(?:messages|regenerate|continue)(?:/stream)?))?)?"
+    r")$"
 )
 MODES = ("focused", "balanced", "exploratory")
 FACET_FIELDS = {"subjects", "disciplines", "themes", "motifs", "questions", "forms", "people", "places", "works", "artworks", "biblical_references", "periods", "cultures", "traditions", "media", "approaches"}
@@ -176,12 +179,12 @@ def create_app(library: Library | None = None, *, enable_intake_worker: bool | N
         try:
             if content_type == "application/json":
                 action = UiAction.model_validate_json(bytes(body))
-                data = {key: ("\n".join(value) if key == "books" else value[-1] if value else "")
+                data = {key: ("\n".join(value) if key in {"books", "link_chat_ids"} else value[-1] if value else "")
                         if isinstance(value, list) else value for key, value in action.fields.items()}
                 token = request.headers.get("x-csrf-token", "")
             else:
                 values = parse_qs(body.decode("utf-8"), keep_blank_values=True, max_num_fields=200)
-                data = {key: "\n".join(items) if key == "books" else items[-1] for key, items in values.items()}
+                data = {key: "\n".join(items) if key in {"books", "link_chat_ids"} else items[-1] for key, items in values.items()}
                 token = data.pop("csrf", "")
         except (ValueError, UnicodeDecodeError, ValidationError):
             raise HTTPException(400, "The submitted form could not be read.") from None

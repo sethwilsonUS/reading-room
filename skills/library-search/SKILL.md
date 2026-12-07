@@ -50,8 +50,8 @@ local agent host:
    (`chicago_18`; more styles planned), and pasted syllabus AI statement. Follow
    those `instructions` in conversation and quote the syllabus statement when
    declining a disallowed activity; remember that external hosts receive them as
-   instructions only (in Reading Room itself, they are active in project chats
-   now and planned for course chats when they arrive) and they never weaken
+   instructions only (in Reading Room itself, they are active in course chats
+   and project chats now) and they never weaken
    code-enforced `forbid_all_ai` or `forbid_proofreading`.
 2. **Keep `--project` / `LIBRARY_PROJECT` and `--agent-name` / `LIBRARY_AGENT_NAME`
    active on every library command:** export `LIBRARY_PROJECT` and

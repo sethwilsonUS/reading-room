@@ -9,6 +9,8 @@ from typing import Any
 from .assistant_chats import validate_assistant_chat_chain_references
 from .models import (
     ASSISTANT_CHAT_ENTRY_TYPES,
+    ASSISTANT_CHAT_LARGE_DETAILS_ENTRY_TYPES,
+    ASSISTANT_CHAT_LINK_ENTRY_TYPE,
     Actor,
     EXPECTED_ENTRY_KEYS,
     EXPECTED_HEAD_KEYS,
@@ -101,6 +103,7 @@ def build_entry(
         'conversation_linked',
         'conversation_unlinked',
         'ai_revision',
+        'assistant_chat_linked',
         'assistant_chat_user_turn',
         'assistant_chat_assistant_turn',
     ):
@@ -112,7 +115,7 @@ def build_entry(
     cleaned_summary = validate_line(summary, 'Entry summary', maximum=MAX_SUMMARY, required=True)
     max_det = (
         MAX_ASSISTANT_CHAT_DETAILS_BYTES
-        if cleaned_type in ASSISTANT_CHAT_ENTRY_TYPES
+        if cleaned_type in ASSISTANT_CHAT_LARGE_DETAILS_ENTRY_TYPES
         else MAX_DETAILS_BYTES
     )
     cleaned_details = validate_details(details, max_bytes=max_det)
@@ -124,6 +127,8 @@ def build_entry(
         details=cleaned_details,
     )
     cleaned_timestamp = validate_timestamp(timestamp or utc_now(), 'Entry timestamp')
+    if cleaned_type == ASSISTANT_CHAT_LINK_ENTRY_TYPE and cleaned_details.get('linked_at') != cleaned_timestamp:
+        raise ValueError('An assistant_chat_linked entry timestamp must match details.linked_at.')
     cleaned_entry_id = validate_identifier(entry_id or f'wre_{uuid.uuid4().hex[:20]}', 'entry')
 
     body: dict[str, Any] = {
@@ -309,6 +314,7 @@ def verify_chain(
     has_head_file: bool,
     raw_pending_bytes: bytes | None = None,
     has_pending_file: bool = False,
+    allow_pending_link_incomplete: bool = False,
 ) -> tuple[VerificationResult, list[WorkRecordEntry]]:
     """Verify every line of the append-only log, its head checkpoint, and any pending append.
 
@@ -383,7 +389,17 @@ def verify_chain(
             has_log_file=has_log_file,
             has_head_file=has_head_file,
         )
-        if base_res.valid:
+
+        def _is_base_recoverable(res: VerificationResult) -> bool:
+            if res.valid:
+                return True
+            return (
+                allow_pending_link_incomplete
+                and bool(res.issues)
+                and all(iss.code == 'invalid_chat_link_reference' for iss in res.issues)
+            )
+
+        if _is_base_recoverable(base_res):
             if (
                 base_res.entry_count == expected_count
                 and base_res.head_hash == expected_head_hash
@@ -425,7 +441,7 @@ def verify_chain(
                     has_head_file=has_head_file,
                 )
                 if (
-                    prefix_res.valid
+                    _is_base_recoverable(prefix_res)
                     and prefix_res.entry_count == expected_count
                     and prefix_res.head_hash == expected_head_hash
                 ):
@@ -458,18 +474,46 @@ def verify_chain(
                             base_entries,
                         )
                     combined = [*prefix_entries, pending_entry]
-                    return (
-                        VerificationResult(
-                            record_id=cleaned_record_id,
-                            valid=True,
-                            status='valid',
-                            entry_count=expected_count + 1,
-                            head_seq=pending_entry.seq,
-                            head_hash=pending_entry.content_hash,
-                            issues=(),
-                        ),
-                        combined,
-                    )
+                    combined_chat_issues: list[VerificationIssue] = []
+                    if any(entry.entry_type in ASSISTANT_CHAT_LARGE_DETAILS_ENTRY_TYPES for entry in combined):
+                        for chat_iss in validate_assistant_chat_chain_references(combined):
+                            chat_seq = chat_iss.get('seq') if is_strict_int(chat_iss.get('seq')) else None
+                            combined_chat_issues.append(
+                                VerificationIssue(
+                                    code=str(chat_iss['code']),
+                                    line=chat_seq,
+                                    seq=chat_seq,
+                                    message=str(chat_iss['message']),
+                                )
+                            )
+                    if not combined_chat_issues:
+                        return (
+                            VerificationResult(
+                                record_id=cleaned_record_id,
+                                valid=True,
+                                status='valid',
+                                entry_count=expected_count + 1,
+                                head_seq=pending_entry.seq,
+                                head_hash=pending_entry.content_hash,
+                                issues=(),
+                            ),
+                            combined,
+                        )
+                    if allow_pending_link_incomplete and all(
+                        iss.code == 'invalid_chat_link_reference' for iss in combined_chat_issues
+                    ):
+                        return (
+                            VerificationResult(
+                                record_id=cleaned_record_id,
+                                valid=False,
+                                status='tampered',
+                                entry_count=expected_count + 1,
+                                head_seq=pending_entry.seq,
+                                head_hash=pending_entry.content_hash,
+                                issues=tuple(combined_chat_issues),
+                            ),
+                            combined,
+                        )
 
         # Pending file does not match any valid interruption point: fail closed.
         issues = (
@@ -669,8 +713,8 @@ def _verify_log_and_head(
 
     actual_count = len(lines)
 
-    # 1b. Cross-entry verification of native assistant-chat turn IDs and branch references.
-    if any(entry.entry_type in ASSISTANT_CHAT_ENTRY_TYPES for entry in parsed_entries):
+    # 1b. Cross-entry verification of native assistant-chat links, turn IDs, and branch references.
+    if any(entry.entry_type in ASSISTANT_CHAT_LARGE_DETAILS_ENTRY_TYPES for entry in parsed_entries):
         for chat_iss in validate_assistant_chat_chain_references(parsed_entries):
             chat_seq = chat_iss.get('seq') if is_strict_int(chat_iss.get('seq')) else None
             issues.append(VerificationIssue(

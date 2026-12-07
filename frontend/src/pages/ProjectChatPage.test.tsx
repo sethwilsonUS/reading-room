@@ -82,6 +82,9 @@ function makeTurn(overrides: Partial<ProjectChatTurn> & { id: string }): Project
     work_record_entry_id: overrides.work_record_entry_id ?? 'wre_11112222333344445555',
     work_record_seq: overrides.work_record_seq ?? 1,
     work_record_recorded: overrides.work_record_recorded ?? true,
+    linked_after_the_fact: overrides.linked_after_the_fact ?? false,
+    linked_at: overrides.linked_at ?? null,
+    link_entry_id: overrides.link_entry_id ?? null,
     usage: null,
     cost_usd: '0.000400',
     cost_basis: 'actual',
@@ -107,7 +110,13 @@ function makeChatDetail(overrides: Partial<ProjectChatDetail> = {}): ProjectChat
   return {
     id: overrides.id ?? 'chat_11112222333344445555',
     home_kind: 'project',
+    origin_home_kind: overrides.origin_home_kind ?? 'project',
     project_id: overrides.project_id ?? 'proj_seminar_01',
+    linked_from_course_id: overrides.linked_from_course_id ?? null,
+    linked_from_course_title: overrides.linked_from_course_title ?? null,
+    linked_at: overrides.linked_at ?? null,
+    link_entry_id: overrides.link_entry_id ?? null,
+    started_project_from_chat: overrides.started_project_from_chat ?? false,
     title: overrides.title ?? 'Seminar outline questions',
     title_custom: overrides.title_custom ?? false,
     level: overrides.level ?? 'everyday',
@@ -2069,5 +2078,81 @@ describe('ProjectChatPage', () => {
     expect(
       screen.getByText('Project follow-up reply that must remain visible.'),
     ).toBeInTheDocument();
+  });
+
+  it('displays linked provenance banner, per-turn Linked after the fact badges, and announces linkAnnouncement state', async () => {
+    const linkedUser = makeTurn({
+      id: 'turn_lnk_1',
+      turn_index: 1,
+      role: 'user',
+      content: 'Earlier course brainstorm prompt.',
+      work_record_seq: 3,
+      linked_after_the_fact: true,
+      linked_at: '2026-12-07T14:00:00Z',
+      link_entry_id: 'wre_link_2',
+    });
+    const linkedAsst = makeTurn({
+      id: 'turn_lnk_2',
+      turn_index: 2,
+      role: 'assistant',
+      parent_turn_id: linkedUser.id,
+      content: 'Earlier course assistant reply.',
+      work_record_seq: 4,
+      linked_after_the_fact: true,
+      linked_at: '2026-12-07T14:00:00Z',
+      link_entry_id: 'wre_link_2',
+    });
+    const liveUser = makeTurn({
+      id: 'turn_live_3',
+      turn_index: 3,
+      role: 'user',
+      parent_turn_id: linkedAsst.id,
+      content: 'Live follow-up inside the project.',
+      work_record_seq: 5,
+      linked_after_the_fact: false,
+      linked_at: null,
+      link_entry_id: null,
+    });
+    const detail = makeChatDetail({
+      origin_home_kind: 'course',
+      linked_from_course_id: 'course_maritime_1',
+      linked_from_course_title: 'Maritime Trade Seminar',
+      linked_at: '2026-12-07T14:00:00Z',
+      link_entry_id: 'wre_link_2',
+      started_project_from_chat: true,
+      turns: [linkedUser, linkedAsst, liveUser],
+      all_turns: [linkedUser, linkedAsst, liveUser],
+    });
+    const ws = makeWorkspace({ active_chat: detail, chats: [detail] });
+    vi.spyOn(chatApi, 'apiGetProjectChatWorkspace').mockResolvedValue(ws);
+    vi.spyOn(chatApi, 'apiGetProjectChat').mockResolvedValue(detail);
+
+    render(
+      <MemoryRouter
+        initialEntries={[
+          {
+            pathname: `/projects/proj_seminar_01/chat/${detail.id}`,
+            state: { linkAnnouncement: 'Linked course chat whole into Seminar Paper.' },
+          },
+        ]}
+      >
+        <Routes>
+          <Route path="/projects/:projectId/chat/:chatId" element={<ProjectChatPage />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText('Earlier course assistant reply.')).toBeInTheDocument();
+    expect(screen.getByText(/Linked from course chat/i)).toBeInTheDocument();
+    expect(screen.getByText(/Maritime Trade Seminar/i)).toBeInTheDocument();
+    expect(screen.getByText(/This project was started from this chat/i)).toBeInTheDocument();
+    // Exactly the 2 linked turns carry the "Linked after the fact" badge; the 3rd live turn does not.
+    expect(screen.getAllByText(/^Linked after the fact$/i)).toHaveLength(2);
+    // Permanently mounted status live region announces the incoming linkAnnouncement.
+    await waitFor(() =>
+      expect(screen.getByRole('status')).toHaveTextContent(
+        'Linked course chat whole into Seminar Paper.',
+      ),
+    );
   });
 });

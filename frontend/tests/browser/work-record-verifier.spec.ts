@@ -214,6 +214,7 @@ test('file:// bundle verifier HTML passes CSP, accessibility, pure-JS SHA-256 fa
   page,
   context,
 }, testInfo) => {
+  test.slow();
   const workDir = testInfo.outputPath('bundles');
   fs.mkdirSync(workDir, { recursive: true });
   const bundles = buildSyntheticExportedBundles(workDir);

@@ -390,6 +390,13 @@ const WorkRecordVerifier = (() => {
     'assistant_chat_user_turn',
     'assistant_chat_assistant_turn',
   ]);
+  const ASSISTANT_CHAT_LINK_ENTRY_TYPE = 'assistant_chat_linked';
+  const ASSISTANT_CHAT_LARGE_DETAILS_ENTRY_TYPES = new Set([
+    'assistant_chat_user_turn',
+    'assistant_chat_assistant_turn',
+    'assistant_chat_linked',
+  ]);
+  const ASSISTANT_CHAT_LINK_SOURCE_KINDS = new Set(['course', 'private']);
   const ASSISTANT_CHAT_LEVELS = new Set(['everyday', 'careful', 'custom']);
   const ASSISTANT_CHAT_ASSISTANT_STATUSES = new Set([
     'completed',
@@ -467,6 +474,8 @@ const WorkRecordVerifier = (() => {
     ['duplicate_entry_id', 'altered'],
     ['duplicate_chat_turn_id', 'altered'],
     ['invalid_chat_turn_reference', 'altered'],
+    ['duplicate_chat_link', 'altered'],
+    ['invalid_chat_link_reference', 'altered'],
     ['entry_hash_mismatch', 'altered'],
     ['head_count_mismatch', 'missing'],
     ['head_hash_mismatch', 'altered'],
@@ -532,6 +541,7 @@ const WorkRecordVerifier = (() => {
     'missing_redaction_notice', 'invalid_redacted_flag', 'invalid_entry_payload',
     'record_id_mismatch', 'entry_metadata_mismatch', 'invalid_entry_id',
     'duplicate_entry_id', 'duplicate_chat_turn_id', 'invalid_chat_turn_reference',
+    'duplicate_chat_link', 'invalid_chat_link_reference',
     'entry_hash_mismatch', 'head_count_mismatch',
     'head_hash_mismatch', 'missing_head', 'checkpoint_hash_mismatch',
     'head_timestamp_mismatch', 'invalid_head', 'invalid_export_scope',
@@ -1406,6 +1416,67 @@ const WorkRecordVerifier = (() => {
       if (Object.prototype.hasOwnProperty.call(payload, 'reason')) {
         validateLine(payload.reason, 'Redaction removal reason', MAX_REDACTION_REASON, false);
       }
+    } else if (entryType === ASSISTANT_CHAT_LINK_ENTRY_TYPE) {
+      if (actor.kind !== 'user') {
+        throw new Error("An 'assistant_chat_linked' entry must be attributed to actor.kind 'user'.");
+      }
+      if (category !== 'ai_assistance') {
+        throw new Error("An 'assistant_chat_linked' entry must belong to category 'ai_assistance'.");
+      }
+      if (attestation !== 'system_recorded') {
+        throw new Error("An 'assistant_chat_linked' entry must use attestation 'system_recorded'.");
+      }
+      const payload = isPlainObject(details) ? details : {};
+      validateChatId(payload.chat_id, 'Linked assistant chat details.chat_id');
+      validateLine(payload.chat_title, 'Assistant chat title', MAX_ASSISTANT_CHAT_TITLE, true);
+      if (typeof payload.source_home_kind !== 'string' || !ASSISTANT_CHAT_LINK_SOURCE_KINDS.has(payload.source_home_kind)) {
+        throw new Error("Linked assistant chat details.source_home_kind must be 'course' or 'private'.");
+      }
+      if (payload.source_home_kind === 'course') {
+        validateIdentifier(payload.source_course_id, 'source course');
+        if (payload.source_course_title !== undefined && payload.source_course_title !== null) {
+          validateLine(payload.source_course_title, 'Source course title', 240, false);
+        }
+      } else {
+        if (payload.source_course_id !== undefined && payload.source_course_id !== null) {
+          throw new Error("A private-chat link entry cannot set details.source_course_id.");
+        }
+        if (payload.source_course_title !== undefined && payload.source_course_title !== null) {
+          throw new Error("A private-chat link entry cannot set details.source_course_title.");
+        }
+      }
+      validateTimestamp(payload.linked_at, 'Linked chat timestamp');
+      validateTimestamp(payload.chat_created_at, 'Linked chat creation timestamp');
+      const turnCountNum = toSafeNumberInt(payload.turn_count);
+      if (turnCountNum === null || turnCountNum < 0) {
+        throw new Error('Linked assistant chat details.turn_count must be a non-negative integer.');
+      }
+      if (!Array.isArray(payload.turn_ids) || payload.turn_ids.length !== turnCountNum) {
+        throw new Error('Linked assistant chat details.turn_ids must list every turn in the chat.');
+      }
+      const seenLinkedTids = new Set();
+      for (const itemTid of payload.turn_ids) {
+        const cleanTid = validateTurnId(itemTid, 'Linked assistant chat turn_id');
+        if (seenLinkedTids.has(cleanTid)) {
+          throw new Error('Linked assistant chat details.turn_ids cannot contain duplicate turn IDs.');
+        }
+        seenLinkedTids.add(cleanTid);
+      }
+      if (turnCountNum > 0) {
+        validateTimestamp(payload.first_turn_timestamp, 'Linked chat first turn timestamp');
+        validateTimestamp(payload.last_turn_timestamp, 'Linked chat last turn timestamp');
+      } else {
+        if (
+          (payload.first_turn_timestamp !== undefined && payload.first_turn_timestamp !== null)
+          || (payload.last_turn_timestamp !== undefined && payload.last_turn_timestamp !== null)
+        ) {
+          throw new Error('Linked assistant chat with zero turns cannot set first/last turn timestamps.');
+        }
+      }
+      if (typeof payload.started_project_from_chat !== 'boolean') {
+        throw new Error('Linked assistant chat details.started_project_from_chat must be a boolean.');
+      }
+      validateIdentifier(payload.request_id, 'chat link request');
     } else if (ASSISTANT_CHAT_ENTRY_TYPES.has(entryType)) {
       if (category !== 'ai_assistance') {
         throw new Error(`Entry type '${entryType}' must belong to category 'ai_assistance'.`);
@@ -1428,6 +1499,27 @@ const WorkRecordVerifier = (() => {
       }
       validateIdentifier(payload.instruction_version, 'instruction version');
       validateIdentifier(payload.request_id, 'chat request');
+      if (payload.linked_after_the_fact !== undefined && payload.linked_after_the_fact !== null && typeof payload.linked_after_the_fact !== 'boolean') {
+        throw new Error('Assistant chat details.linked_after_the_fact must be a boolean when provided.');
+      }
+      if (payload.linked_after_the_fact === true) {
+        validateTimestamp(payload.linked_at, 'Linked turn timestamp');
+        validateIdentifier(payload.link_entry_id, 'chat link entry');
+        if (typeof payload.source_home_kind !== 'string' || !ASSISTANT_CHAT_LINK_SOURCE_KINDS.has(payload.source_home_kind)) {
+          throw new Error("Linked assistant chat turn details.source_home_kind must be 'course' or 'private'.");
+        }
+        if (payload.source_home_kind === 'course') {
+          validateIdentifier(payload.source_course_id, 'source course');
+        } else if (payload.source_course_id !== undefined && payload.source_course_id !== null) {
+          throw new Error('Linked private-chat turn cannot set details.source_course_id.');
+        }
+      } else {
+        for (const linkOnlyKey of ['linked_at', 'link_entry_id', 'source_home_kind', 'source_course_id']) {
+          if (payload[linkOnlyKey] !== undefined && payload[linkOnlyKey] !== null) {
+            throw new Error(`Live assistant chat turn cannot set ${linkOnlyKey} without linked_after_the_fact=true.`);
+          }
+        }
+      }
       if (payload.outgoing_check !== undefined && payload.outgoing_check !== null) {
         if (!isPlainObject(payload.outgoing_check)) {
           throw new Error('Assistant chat details.outgoing_check must be a JSON object when provided.');
@@ -1578,7 +1670,7 @@ const WorkRecordVerifier = (() => {
     const category = validateCategory(raw.category);
     const entryType = validateEntryType(raw.entry_type);
     const attestation = validateAttestation(raw.attestation);
-    const maxDetailsBytes = ASSISTANT_CHAT_ENTRY_TYPES.has(entryType)
+    const maxDetailsBytes = ASSISTANT_CHAT_LARGE_DETAILS_ENTRY_TYPES.has(entryType)
       ? MAX_ASSISTANT_CHAT_DETAILS_BYTES
       : MAX_DETAILS_BYTES;
     const details = validateDetails(raw.details, maxDetailsBytes);
@@ -2284,6 +2376,14 @@ const WorkRecordVerifier = (() => {
         return seqLabel
           ? `Entry ${seqLabel} has an invalid project-chat branch reference.`
           : 'A project-chat entry has an invalid branch reference.';
+      case 'duplicate_chat_link':
+        return seqLabel
+          ? `Entry ${seqLabel} links the same assistant chat more than once in this work record.`
+          : 'The same assistant chat is linked more than once in this work record.';
+      case 'invalid_chat_link_reference':
+        return seqLabel
+          ? `Entry ${seqLabel} has an invalid or incomplete linked assistant-chat reference.`
+          : 'A linked assistant-chat entry has an invalid or incomplete reference.';
       case 'entry_hash_mismatch':
         return seqLabel
           ? `Entry ${seqLabel} failed integrity verification (altered).`
@@ -2785,9 +2885,17 @@ const WorkRecordVerifier = (() => {
       const redactedSeqList = redactedChainItems.map((item) => item[0]).sort((a, b) => a - b);
       const earliestRedacted = redactedSeqList.length > 0 ? redactedSeqList[0] : null;
       const allUnredactedTurns = new Map();
+      const allUnredactedLinks = new Map();
       for (const pe of parsedUnredacted) {
-        if (!ASSISTANT_CHAT_ENTRY_TYPES.has(pe.entry_type)) continue;
         const det = pe.details;
+        if (pe.entry_type === ASSISTANT_CHAT_LINK_ENTRY_TYPE) {
+          const cid = typeof det.chat_id === 'string' ? det.chat_id : '';
+          if (pe.entry_id && !allUnredactedLinks.has(pe.entry_id)) {
+            allUnredactedLinks.set(pe.entry_id, { cid, seq: pe.seq });
+          }
+          continue;
+        }
+        if (!ASSISTANT_CHAT_ENTRY_TYPES.has(pe.entry_type)) continue;
         const cid = typeof det.chat_id === 'string' ? det.chat_id : '';
         const tid = typeof det.turn_id === 'string' ? det.turn_id : '';
         const role = typeof det.role === 'string' ? det.role : '';
@@ -2797,9 +2905,73 @@ const WorkRecordVerifier = (() => {
         }
       }
       const seenChatTurns = new Map();
+      const seenChatsWithTurns = new Set();
+      const seenLinksByChat = new Map();
+      const seenLinksByEntryId = new Map();
+      const seenLiveTurnAfterLink = new Set();
       for (const pe of parsedUnredacted) {
-        if (!ASSISTANT_CHAT_ENTRY_TYPES.has(pe.entry_type)) continue;
         const det = pe.details;
+        const hasRedactedBefore = earliestRedacted !== null && earliestRedacted < pe.seq;
+
+        if (pe.entry_type === ASSISTANT_CHAT_LINK_ENTRY_TYPE) {
+          const cid = typeof det.chat_id === 'string' ? det.chat_id : '';
+          const linkedAt = typeof det.linked_at === 'string' ? det.linked_at : '';
+          const srcKind = typeof det.source_home_kind === 'string' ? det.source_home_kind : '';
+          const srcCourseId = typeof det.source_course_id === 'string' && det.source_course_id ? det.source_course_id : null;
+          const turnIdsList = Array.isArray(det.turn_ids) ? det.turn_ids.map((item) => String(item)) : [];
+          if (linkedAt !== pe.timestamp) {
+            issues.push({
+              code: 'invalid_chat_link_reference',
+              seq: pe.seq,
+              entry_id: pe.entry_id,
+              message: `Entry #${pe.seq} assistant_chat_linked timestamp does not match details.linked_at.`,
+            });
+          }
+          if (seenLinksByChat.has(cid)) {
+            issues.push({
+              code: 'duplicate_chat_link',
+              seq: pe.seq,
+              entry_id: pe.entry_id,
+              message: `Entry #${pe.seq} links assistant chat '${cid}' more than once in the same record.`,
+            });
+            continue;
+          }
+          if (seenChatsWithTurns.has(cid)) {
+            issues.push({
+              code: 'invalid_chat_link_reference',
+              seq: pe.seq,
+              entry_id: pe.entry_id,
+              message: `Entry #${pe.seq} links assistant chat '${cid}' after turns for that chat already appeared.`,
+            });
+          }
+          const turnIdPositions = new Map();
+          for (let idxPos = 0; idxPos < turnIdsList.length; idxPos += 1) {
+            turnIdPositions.set(turnIdsList[idxPos], idxPos);
+          }
+          const linkState = {
+            seq: pe.seq,
+            entry_id: pe.entry_id,
+            chat_id: cid,
+            linked_at: linkedAt,
+            source_home_kind: srcKind,
+            source_course_id: srcCourseId,
+            turn_ids: turnIdsList,
+            turn_id_positions: turnIdPositions,
+            first_turn_timestamp: det.first_turn_timestamp ?? null,
+            last_turn_timestamp: det.last_turn_timestamp ?? null,
+            observed_turn_ids: [],
+            observed_positions: [],
+            observed_seqs: [],
+            observed_timestamps: [],
+            first_live_seq: null,
+            last_observed_pos: -1,
+          };
+          seenLinksByChat.set(cid, linkState);
+          seenLinksByEntryId.set(pe.entry_id, linkState);
+          continue;
+        }
+
+        if (!ASSISTANT_CHAT_ENTRY_TYPES.has(pe.entry_type)) continue;
         const cid = typeof det.chat_id === 'string' ? det.chat_id : '';
         const tid = typeof det.turn_id === 'string' ? det.turn_id : '';
         const role = typeof det.role === 'string' ? det.role : '';
@@ -2808,7 +2980,7 @@ const WorkRecordVerifier = (() => {
           typeof det.replaces_turn_id === 'string' && det.replaces_turn_id ? det.replaces_turn_id : null;
         const regenId =
           typeof det.regenerates_turn_id === 'string' && det.regenerates_turn_id ? det.regenerates_turn_id : null;
-        const hasRedactedBefore = earliestRedacted !== null && earliestRedacted < pe.seq;
+        const linkedAfter = det.linked_after_the_fact === true;
 
         if (seenChatTurns.has(tid)) {
           issues.push({
@@ -2818,6 +2990,87 @@ const WorkRecordVerifier = (() => {
             message: `Entry #${pe.seq} repeats duplicate assistant chat turn_id '${tid}'.`,
           });
           continue;
+        }
+
+        if (linkedAfter) {
+          const linkEid = typeof det.link_entry_id === 'string' ? det.link_entry_id : '';
+          const tLinkedAt = typeof det.linked_at === 'string' ? det.linked_at : '';
+          const tSrcKind = typeof det.source_home_kind === 'string' ? det.source_home_kind : '';
+          const tSrcCourse = typeof det.source_course_id === 'string' && det.source_course_id ? det.source_course_id : null;
+          const linkTarget = seenLinksByEntryId.get(linkEid);
+          if (!linkTarget) {
+            if (allUnredactedLinks.has(linkEid)) {
+              issues.push({
+                code: 'invalid_chat_link_reference',
+                seq: pe.seq,
+                entry_id: pe.entry_id,
+                message: `Entry #${pe.seq} references assistant_chat_linked entry '${linkEid}' that appears later in the record.`,
+              });
+            } else if (!hasRedactedBefore) {
+              issues.push({
+                code: 'invalid_chat_link_reference',
+                seq: pe.seq,
+                entry_id: pe.entry_id,
+                message: `Entry #${pe.seq} references missing assistant_chat_linked entry '${linkEid}'.`,
+              });
+            }
+          } else if (linkTarget.chat_id !== cid) {
+            issues.push({
+              code: 'invalid_chat_link_reference',
+              seq: pe.seq,
+              entry_id: pe.entry_id,
+              message: `Entry #${pe.seq} link_entry_id belongs to a different chat.`,
+            });
+          } else if (
+            linkTarget.linked_at !== tLinkedAt
+            || linkTarget.source_home_kind !== tSrcKind
+            || linkTarget.source_course_id !== tSrcCourse
+          ) {
+            issues.push({
+              code: 'invalid_chat_link_reference',
+              seq: pe.seq,
+              entry_id: pe.entry_id,
+              message: `Entry #${pe.seq} linked-chat metadata does not match assistant_chat_linked entry '${linkEid}'.`,
+            });
+          } else if (seenLiveTurnAfterLink.has(linkEid)) {
+            issues.push({
+              code: 'invalid_chat_link_reference',
+              seq: pe.seq,
+              entry_id: pe.entry_id,
+              message: `Entry #${pe.seq} marks a linked-after-the-fact turn after live turns were already recorded for chat '${cid}'.`,
+            });
+          } else {
+            const pos = linkTarget.turn_id_positions.get(tid);
+            if (pos === undefined) {
+              issues.push({
+                code: 'invalid_chat_link_reference',
+                seq: pe.seq,
+                entry_id: pe.entry_id,
+                message: `Entry #${pe.seq} turn '${tid}' is not listed in assistant_chat_linked entry '${linkEid}'.`,
+              });
+            } else if (pos <= linkTarget.last_observed_pos) {
+              issues.push({
+                code: 'invalid_chat_link_reference',
+                seq: pe.seq,
+                entry_id: pe.entry_id,
+                message: `Entry #${pe.seq} linked turn '${tid}' appears out of order relative to assistant_chat_linked entry '${linkEid}'.`,
+              });
+            } else {
+              linkTarget.last_observed_pos = pos;
+              linkTarget.observed_turn_ids.push(tid);
+              linkTarget.observed_positions.push(pos);
+              linkTarget.observed_seqs.push(pe.seq);
+              linkTarget.observed_timestamps.push(pe.timestamp);
+            }
+          }
+        } else {
+          const existingLink = seenLinksByChat.get(cid);
+          if (existingLink) {
+            seenLiveTurnAfterLink.add(existingLink.entry_id);
+            if (existingLink.first_live_seq === null) {
+              existingLink.first_live_seq = pe.seq;
+            }
+          }
         }
 
         const checkChatRef = (refId, fieldName, expectedRole, requireSameParent) => {
@@ -2876,6 +3129,76 @@ const WorkRecordVerifier = (() => {
           if (regenId !== null) checkChatRef(regenId, 'regenerates_turn_id', 'assistant', true);
         }
         seenChatTurns.set(tid, { cid, seq: pe.seq, role, pid });
+        seenChatsWithTurns.add(cid);
+      }
+
+      for (const linkState of seenLinksByChat.values()) {
+        const sameIds =
+          linkState.observed_turn_ids.length === linkState.turn_ids.length
+          && linkState.observed_turn_ids.every((val, idxVal) => val === linkState.turn_ids[idxVal]);
+        if (!sameIds) {
+          let gapCanExplain = true;
+          let prevPos = -1;
+          let prevSeq = linkState.seq;
+          for (let obsIdx = 0; obsIdx < linkState.observed_positions.length; obsIdx += 1) {
+            const pos = linkState.observed_positions[obsIdx];
+            const turnSeq = linkState.observed_seqs[obsIdx];
+            const missingInGap = pos - prevPos - 1;
+            if (missingInGap > 0) {
+              let redactedInGap = 0;
+              for (const r of redactedSeqList) {
+                if (r > prevSeq && r < turnSeq) redactedInGap += 1;
+              }
+              if (missingInGap > redactedInGap) {
+                gapCanExplain = false;
+                break;
+              }
+            }
+            prevPos = pos;
+            prevSeq = turnSeq;
+          }
+          if (gapCanExplain) {
+            const missingTail = linkState.turn_ids.length - 1 - prevPos;
+            if (missingTail > 0) {
+              let redactedInTail = 0;
+              for (const r of redactedSeqList) {
+                if (linkState.first_live_seq !== null) {
+                  if (r > prevSeq && r < linkState.first_live_seq) redactedInTail += 1;
+                } else if (r > prevSeq) {
+                  redactedInTail += 1;
+                }
+              }
+              if (missingTail > redactedInTail) {
+                gapCanExplain = false;
+              }
+            }
+          }
+          if (!gapCanExplain) {
+            issues.push({
+              code: 'invalid_chat_link_reference',
+              seq: linkState.seq,
+              entry_id: linkState.entry_id,
+              message: `Entry #${linkState.seq} declares ${linkState.turn_ids.length} linked turn(s) for chat '${linkState.chat_id}', but ${linkState.observed_turn_ids.length} matching linked turn(s) were verified.`,
+            });
+          }
+        }
+        if (linkState.turn_ids.length > 0 && linkState.observed_positions.length > 0) {
+          const obsTs = linkState.observed_timestamps;
+          const firstVisibleMismatch =
+            linkState.observed_positions[0] === 0
+            && obsTs[0] !== linkState.first_turn_timestamp;
+          const lastVisibleMismatch =
+            linkState.observed_positions[linkState.observed_positions.length - 1] === linkState.turn_ids.length - 1
+            && obsTs[obsTs.length - 1] !== linkState.last_turn_timestamp;
+          if (firstVisibleMismatch || lastVisibleMismatch) {
+            issues.push({
+              code: 'invalid_chat_link_reference',
+              seq: linkState.seq,
+              entry_id: linkState.entry_id,
+              message: `Entry #${linkState.seq} first/last turn timestamps do not match the linked turn entries.`,
+            });
+          }
+        }
       }
     }
     const expectedCountBig = BigInt(expectedCount);

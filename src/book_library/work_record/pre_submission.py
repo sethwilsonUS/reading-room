@@ -272,6 +272,7 @@ def compute_ai_activity_tallies(entries: Sequence[WorkRecordEntry]) -> dict[str,
     linked_conversation_count = len(linked_conversations)
     external_chat_attachment_count = len(external_chat_attachments)
     assistant_chat_count = int(assistant_chats['chat_count'])
+    assistant_chat_linked_count = int(assistant_chats.get('linked_chat_count') or 0)
     assistant_chat_turn_count = int(assistant_chats['total_turns'])
 
     has_ai_assistance = bool(
@@ -292,6 +293,7 @@ def compute_ai_activity_tallies(entries: Sequence[WorkRecordEntry]) -> dict[str,
         'manual_ai_count': manual_ai_count,
         'manual_tools': manual_tools,
         'assistant_chat_count': assistant_chat_count,
+        'assistant_chat_linked_count': assistant_chat_linked_count,
         'assistant_chat_turn_count': assistant_chat_turn_count,
         'assistant_chat_user_turn_count': int(assistant_chats['user_turn_count']),
         'assistant_chat_assistant_turn_count': int(assistant_chats['assistant_turn_count']),
@@ -350,6 +352,7 @@ def build_ai_disclosure_draft(
     proofread_count = int(tallies.get('proofread_pass_count', 0))
     manual_ai_count = int(tallies.get('manual_ai_count', 0))
     assistant_chat_count = int(tallies.get('assistant_chat_count', 0))
+    assistant_chat_linked_count = int(tallies.get('assistant_chat_linked_count', 0))
     assistant_chat_turn_count = int(tallies.get('assistant_chat_turn_count', 0))
     conv_count = int(tallies.get('linked_conversation_count', 0))
     ext_chat_count = int(tallies.get('external_chat_attachment_count', 0))
@@ -391,10 +394,18 @@ def build_ai_disclosure_draft(
             tool_summary = _summarize_tool_names(manual_tools)
             tool_note = f' ({tool_summary})' if tool_summary else ''
             clauses.append(f'{manual_ai_count} attested manual AI {entry_word}{tool_note}')
-        if assistant_chat_count > 0:
+        if assistant_chat_turn_count > 0:
             chat_word = 'chat' if assistant_chat_count == 1 else 'chats'
             turn_word = 'turn' if assistant_chat_turn_count == 1 else 'turns'
-            clauses.append(f'{assistant_chat_count} recorded project assistant {chat_word} ({assistant_chat_turn_count} {turn_word})')
+            linked_suffix = (
+                f', including {assistant_chat_linked_count} linked after the fact'
+                if assistant_chat_linked_count > 0
+                else ''
+            )
+            clauses.append(
+                f'{assistant_chat_count} recorded assistant {chat_word} '
+                f'({assistant_chat_turn_count} {turn_word}{linked_suffix})'
+            )
         if conv_count > 0:
             conv_word = 'conversation' if conv_count == 1 else 'conversations'
             clauses.append(f'{conv_count} linked agent {conv_word}')
@@ -405,8 +416,8 @@ def build_ai_disclosure_draft(
         sentences.append(
             f"Recorded AI-assisted activity for this project included {'; '.join(clauses)}."
         )
-        if assistant_chat_count > 0 or conv_count > 0 or ext_chat_count > 0:
-            if assistant_chat_count > 0 and conv_count == 0 and ext_chat_count == 0:
+        if assistant_chat_turn_count > 0 or conv_count > 0 or ext_chat_count > 0:
+            if assistant_chat_turn_count > 0 and conv_count == 0 and ext_chat_count == 0:
                 sentences.append(
                     'Complete project assistant chats (including all branches) are preserved in the project work record.'
                 )

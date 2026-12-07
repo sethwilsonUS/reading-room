@@ -56,6 +56,7 @@ ENTRY_TYPES: dict[str, str] = {
     'agent_action': 'Agent action',
     'conversation_linked': 'Linked agent conversation',
     'conversation_unlinked': 'Unlinked agent conversation',
+    'assistant_chat_linked': 'Linked assistant chat',
     'assistant_chat_user_turn': 'Assistant chat turn (author)',
     'assistant_chat_assistant_turn': 'Assistant chat turn (assistant)',
     'ai_revision': 'AI revision',
@@ -103,6 +104,7 @@ AUTHOR_ONLY_ENTRY_TYPES: frozenset[str] = frozenset({
     'outgoing_check_match_found',
     'outgoing_text_removed',
     'outgoing_text_withheld',
+    'assistant_chat_linked',
     'assistant_chat_user_turn',
 })
 
@@ -160,6 +162,13 @@ ASSISTANT_CHAT_ENTRY_TYPES: frozenset[str] = frozenset({
     'assistant_chat_user_turn',
     'assistant_chat_assistant_turn',
 })
+ASSISTANT_CHAT_LINK_ENTRY_TYPE = 'assistant_chat_linked'
+ASSISTANT_CHAT_LARGE_DETAILS_ENTRY_TYPES: frozenset[str] = frozenset({
+    'assistant_chat_user_turn',
+    'assistant_chat_assistant_turn',
+    'assistant_chat_linked',
+})
+ASSISTANT_CHAT_LINK_SOURCE_KINDS: tuple[str, ...] = ('course', 'private')
 ASSISTANT_CHAT_LEVELS: tuple[str, ...] = ('everyday', 'careful', 'custom')
 ASSISTANT_CHAT_ASSISTANT_STATUSES: tuple[str, ...] = ('completed', 'stopped', 'failed', 'interrupted')
 MAX_DETAIL_KEY = 120
@@ -959,6 +968,58 @@ def validate_entry_semantics(
                 ph_val = item.get('placeholder')
                 if expected_action != 'withheld' or not isinstance(ph_val, str) or not _OUTGOING_CHECK_PLACEHOLDER_RE.fullmatch(ph_val):
                     raise ValueError('Outgoing-check pointer placeholder is only valid for withheld matches.')
+    elif entry_type == ASSISTANT_CHAT_LINK_ENTRY_TYPE:
+        payload = details if isinstance(details, dict) else {}
+        if actor.kind != 'user':
+            raise ValueError('An assistant_chat_linked entry must be attributed to a user actor, not an agent.')
+        if category != 'ai_assistance':
+            raise ValueError("An assistant_chat_linked entry must belong to category 'ai_assistance'.")
+        if attestation != 'system_recorded':
+            raise ValueError("An assistant_chat_linked entry must carry attestation 'system_recorded'.")
+        validate_assistant_chat_id(payload.get('chat_id'))
+        validate_line(payload.get('chat_title'), 'Assistant chat title', maximum=MAX_ASSISTANT_CHAT_TITLE, required=True)
+        src_kind = payload.get('source_home_kind')
+        if not isinstance(src_kind, str) or src_kind not in ASSISTANT_CHAT_LINK_SOURCE_KINDS:
+            raise ValueError(
+                f"Linked assistant chat details.source_home_kind must be one of: {', '.join(ASSISTANT_CHAT_LINK_SOURCE_KINDS)}."
+            )
+        if src_kind == 'course':
+            validate_identifier(payload.get('source_course_id'), 'source course')
+            if payload.get('source_course_title') is not None:
+                validate_line(
+                    payload.get('source_course_title'),
+                    'Source course title',
+                    maximum=240,
+                    required=False,
+                )
+        else:
+            if payload.get('source_course_id') is not None:
+                raise ValueError("A private-chat link entry cannot set details.source_course_id.")
+            if payload.get('source_course_title') is not None:
+                raise ValueError("A private-chat link entry cannot set details.source_course_title.")
+        validate_timestamp(payload.get('linked_at'), 'Linked chat timestamp')
+        validate_timestamp(payload.get('chat_created_at'), 'Linked chat creation timestamp')
+        raw_turn_count = payload.get('turn_count')
+        if not is_strict_int(raw_turn_count) or raw_turn_count < 0:
+            raise ValueError('Linked assistant chat details.turn_count must be a non-negative integer.')
+        raw_turn_ids = payload.get('turn_ids')
+        if not isinstance(raw_turn_ids, list) or len(raw_turn_ids) != raw_turn_count:
+            raise ValueError('Linked assistant chat details.turn_ids must list every turn in the chat.')
+        seen_tids: set[str] = set()
+        for item_tid in raw_turn_ids:
+            clean_tid = validate_assistant_turn_id(item_tid, 'linked turn')
+            if clean_tid in seen_tids:
+                raise ValueError('Linked assistant chat details.turn_ids cannot contain duplicate turn IDs.')
+            seen_tids.add(clean_tid)
+        if raw_turn_count > 0:
+            validate_timestamp(payload.get('first_turn_timestamp'), 'Linked chat first turn timestamp')
+            validate_timestamp(payload.get('last_turn_timestamp'), 'Linked chat last turn timestamp')
+        else:
+            if payload.get('first_turn_timestamp') is not None or payload.get('last_turn_timestamp') is not None:
+                raise ValueError('Linked assistant chat with zero turns cannot set first/last turn timestamps.')
+        if not isinstance(payload.get('started_project_from_chat'), bool):
+            raise ValueError('Linked assistant chat details.started_project_from_chat must be a boolean.')
+        validate_identifier(payload.get('request_id'), 'chat link request')
     elif entry_type in ASSISTANT_CHAT_ENTRY_TYPES:
         payload = details if isinstance(details, dict) else {}
         if category != 'ai_assistance':
@@ -981,6 +1042,28 @@ def validate_entry_semantics(
             )
         validate_identifier(payload.get('instruction_version'), 'instruction version')
         validate_identifier(payload.get('request_id'), 'chat request')
+        raw_linked_after = payload.get('linked_after_the_fact')
+        if raw_linked_after is not None and not isinstance(raw_linked_after, bool):
+            raise ValueError('Assistant chat turn details.linked_after_the_fact must be a boolean when provided.')
+        if raw_linked_after is True:
+            validate_timestamp(payload.get('linked_at'), 'Linked turn timestamp')
+            validate_identifier(payload.get('link_entry_id'), 'chat link entry')
+            turn_src_kind = payload.get('source_home_kind')
+            if not isinstance(turn_src_kind, str) or turn_src_kind not in ASSISTANT_CHAT_LINK_SOURCE_KINDS:
+                raise ValueError(
+                    'Linked assistant chat turn details.source_home_kind must be one of: '
+                    f"{', '.join(ASSISTANT_CHAT_LINK_SOURCE_KINDS)}."
+                )
+            if turn_src_kind == 'course':
+                validate_identifier(payload.get('source_course_id'), 'source course')
+            elif payload.get('source_course_id') is not None:
+                raise ValueError('Linked private-chat turn cannot set details.source_course_id.')
+        else:
+            for link_only_key in ('linked_at', 'link_entry_id', 'source_home_kind', 'source_course_id'):
+                if payload.get(link_only_key) is not None:
+                    raise ValueError(
+                        f'Live assistant chat turn cannot set {link_only_key} without linked_after_the_fact=true.'
+                    )
         if 'outgoing_check' in payload and payload['outgoing_check'] is not None:
             if not isinstance(payload['outgoing_check'], dict):
                 raise ValueError('Assistant chat turn details.outgoing_check must be an object when present.')
@@ -1288,7 +1371,7 @@ class WorkRecordEntry:
         attestation = validate_attestation(raw['attestation'])
         max_det = (
             MAX_ASSISTANT_CHAT_DETAILS_BYTES
-            if entry_type in ASSISTANT_CHAT_ENTRY_TYPES
+            if entry_type in ASSISTANT_CHAT_LARGE_DETAILS_ENTRY_TYPES
             else MAX_DETAILS_BYTES
         )
         details = validate_details(raw['details'], max_bytes=max_det)

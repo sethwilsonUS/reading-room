@@ -321,6 +321,9 @@ class ProjectsData(Record):
     courses: list[dict[str, JsonValue]] = Field(default_factory=list)
     projects: list[dict[str, JsonValue]] = Field(default_factory=list)
     active_courses: list[dict[str, JsonValue]] = Field(default_factory=list)
+    course_chats_by_course: dict[str, list[CourseChatLinkCandidate]] = Field(default_factory=dict)
+    course_chats_unavailable: bool = False
+    course_chats_error: str = ""
     show_archived: bool = False
     message: str = ""
     error: str = ""
@@ -329,6 +332,11 @@ class ProjectsData(Record):
 class CourseData(Record):
     course: dict[str, JsonValue]
     projects: list[dict[str, JsonValue]] = Field(default_factory=list)
+    course_chats: list[CourseChatSummary] = Field(default_factory=list)
+    linked_course_chats: list[LinkedChatSummary] = Field(default_factory=list)
+    course_chat_retention: CourseChatRetentionInfo | None = None
+    course_chats_unavailable: bool = False
+    course_chats_error: str = ""
     message: str = ""
     error: str = ""
 
@@ -1175,8 +1183,69 @@ class PrivateChatDetail(PrivateChatSummary):
     pending_continuation: ChatPendingContinuation | None = None
 
 
+class ChatLinkTargetProject(Record):
+    id: str
+    title: str
+    course_id: str | None = None
+    course_title: str | None = None
+    work_record_enabled: bool = False
+
+
+class ChatLinkTargetCourse(Record):
+    id: str
+    title: str
+    term: str = ""
+
+
+class LinkedChatSummary(Record):
+    id: str
+    origin_home_kind: Literal["private", "course"]
+    source_course_id: str | None = None
+    title: str
+    level: ChatLevelOptionKind = "everyday"
+    level_label: str = "Everyday"
+    turn_count: int = 0
+    linked_project_id: str
+    linked_project_title: str
+    linked_at: str
+    link_entry_id: str | None = None
+    started_project_from_chat: bool = False
+    work_record_recorded: bool = False
+    deletable: Literal[False] = False
+    delete_blocked_reason: str = ""
+    created_at: str
+    updated_at: str
+
+
+class CourseChatRetentionInfo(Record):
+    retain_until: str | None = None
+    evaluated_date: str
+    window_state: Literal["active", "elapsed", "unset"]
+    deletion_blocked: bool = True
+    block_code: str | None = None
+    block_reason: str = ""
+    status_summary: str = ""
+    auto_delete: Literal[False] = False
+
+
+class CourseChatLinkCandidate(Record):
+    id: str
+    course_id: str
+    title: str
+    level: ChatLevelOptionKind = "everyday"
+    level_label: str = "Everyday"
+    turn_count: int = 0
+    created_at: str
+    updated_at: str
+
+
 class ChatWorkspaceResponse(Record):
     chats: list[PrivateChatSummary] = Field(default_factory=list)
+    linked_chats: list[LinkedChatSummary] = Field(default_factory=list)
+    linkable_projects: list[ChatLinkTargetProject] = Field(default_factory=list)
+    linkable_courses: list[ChatLinkTargetCourse] = Field(default_factory=list)
+    projects_unavailable: bool = False
+    projects_error: str = ""
     active_chat: PrivateChatDetail | None = None
     chats_unavailable: bool = False
     chats_error: str = ""
@@ -1211,7 +1280,13 @@ class ProjectChatScopeInfo(Record):
 class ProjectChatSummary(Record):
     id: str
     home_kind: Literal["project"] = "project"
+    origin_home_kind: Literal["project", "course", "private"] = "project"
     project_id: str
+    linked_from_course_id: str | None = None
+    linked_from_course_title: str | None = None
+    linked_at: str | None = None
+    link_entry_id: str | None = None
+    started_project_from_chat: bool = False
     title: str
     title_custom: bool = False
     level: ChatLevelOptionKind = "everyday"
@@ -1310,6 +1385,9 @@ class ProjectChatTurn(Record):
     work_record_entry_id: str | None = None
     work_record_seq: int | None = None
     work_record_recorded: bool = False
+    linked_after_the_fact: bool = False
+    linked_at: str | None = None
+    link_entry_id: str | None = None
     usage: dict[str, JsonValue] | None = None
     cost_usd: str | None = None
     cost_basis: str | None = None
@@ -1356,6 +1434,64 @@ class ProjectChatPage(Page):
     data: ProjectChatPageData
 
 
+class CourseChatScopeInfo(Record):
+    id: str
+    title: str
+    term: str = ""
+    archived: bool = False
+    retain_until: str | None = None
+    retention: CourseChatRetentionInfo
+
+
+class CourseChatSummary(Record):
+    id: str
+    home_kind: Literal["course"] = "course"
+    origin_home_kind: Literal["course"] = "course"
+    course_id: str
+    title: str
+    title_custom: bool = False
+    level: ChatLevelOptionKind = "everyday"
+    level_label: str = "Everyday"
+    turn_count: int = 0
+    latest_path_turn_count: int = 0
+    branch_count: int = 0
+    deletable: bool = False
+    delete_blocked_reason: str = ""
+    retention_window_state: Literal["active", "elapsed", "unset"] = "unset"
+    retain_until: str | None = None
+    created_at: str
+    updated_at: str
+
+
+class CourseChatDetail(CourseChatSummary):
+    turns: list[ProjectChatTurn] = Field(default_factory=list)
+    all_turns: list[ProjectChatTurn] = Field(default_factory=list)
+    latest_path_turn_ids: list[str] = Field(default_factory=list)
+
+
+class CourseChatWorkspaceResponse(Record):
+    course: CourseChatScopeInfo
+    policy: ProjectChatPolicyInfo
+    chats: list[CourseChatSummary] = Field(default_factory=list)
+    linked_chats: list[LinkedChatSummary] = Field(default_factory=list)
+    course_projects: list[ChatLinkTargetProject] = Field(default_factory=list)
+    active_chat: CourseChatDetail | None = None
+    chats_unavailable: bool = False
+    chats_error: str = ""
+    assistant: ChatAssistantInfo
+    budget: AssistantBudgetMeter
+
+
+class CourseChatPageData(CourseChatWorkspaceResponse):
+    message: str = ""
+    error: str = ""
+
+
+class CourseChatPage(Page):
+    page: Literal["course_chat"]
+    data: CourseChatPageData
+
+
 class StatusPage(Page):
     page: Literal["status"]
     data: StatusData
@@ -1384,7 +1520,7 @@ UiPage = Annotated[Union[
     TaxonomyTermPage, FocusesPage, FocusPage, FocusBooksPage, MetadataPage,
     HistoryPage, ProjectsPage, CoursePage, ProjectPage,
     QuotationCheckPage, StudioPage, FinishSubmitPage, ScripturePage, AiSettingsPage, ChatPage,
-    ProjectChatPage,
+    ProjectChatPage, CourseChatPage,
     StatusPage, EvaluationPage, IllustrationPage, ErrorPage,
 ], Field(discriminator="page")]
 PAGE_ADAPTER = TypeAdapter(UiPage)
@@ -1934,4 +2070,86 @@ class ProjectChatSuggestionDecisionResponse(Record):
     message: str = ""
 
 
+class CourseChatSendResponse(Record):
+    status: Literal["completed", "stopped", "failed", "outgoing_check_required"]
+    allow_send_anyway: Literal[False] = False
+    outgoing_check: ChatOutgoingPrompt | None = None
+    request_id: str = ""
+    chat: CourseChatDetail | None = None
+    user_turn: ProjectChatTurn | None = None
+    assistant_turn: ProjectChatTurn | None = None
+    budget: AssistantBudgetMeter | None = None
+    policy: ProjectChatPolicyInfo | None = None
+    settlement: dict[str, JsonValue] | None = None
+    message: str = ""
+
+
+class ChatLinkToProjectRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    project_id: str
+    request_id: str | None = None
+
+
+class CourseChatStartProjectRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    title: str
+    description: str = ""
+    ai_policy: str = ""
+    work_record_enabled: bool | None = None
+    retain_until: str | None = None
+    request_id: str | None = None
+
+
+class PrivateChatStartProjectRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    title: str
+    course_id: str | None = None
+    description: str = ""
+    ai_policy: str = ""
+    work_record_enabled: bool | None = None
+    retain_until: str | None = None
+    request_id: str | None = None
+
+
+class ChatProjectLinkInfo(Record):
+    chat_id: str
+    project_id: str
+    source_home_kind: Literal["course", "private"]
+    source_course_id: str | None = None
+    linked_at: str
+    started_project_from_chat: bool = False
+    work_record_recorded: bool = False
+    link_entry_id: str | None = None
+    link_entry_seq: int | None = None
+    linked_turn_count: int = 0
+    replayed: bool = False
+
+
+class ChatLinkResponse(Record):
+    ok: bool = True
+    replayed: bool = False
+    message: str
+    project_id: str
+    project_title: str
+    course_id: str | None = None
+    work_record_enabled: bool = False
+    chat: ProjectChatDetail
+    link: ChatProjectLinkInfo
+
+
+class ChatStartProjectResponse(Record):
+    ok: bool = True
+    replayed: bool = False
+    message: str
+    project: dict[str, JsonValue]
+    project_id: str
+    project_title: str
+    course_id: str | None = None
+    work_record_enabled: bool = False
+    chat: ProjectChatDetail
+    link: ChatProjectLinkInfo
+
+
+ProjectsData.model_rebuild()
+CourseData.model_rebuild()
 UiResponse = Union[UiPage, UiRedirect]
