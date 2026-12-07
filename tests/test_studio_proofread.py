@@ -17,7 +17,11 @@ from fastapi.testclient import TestClient
 import pytest
 
 from book_library import citation_styles, studio_proofread
-from book_library.agent_checkpoint import PolicyRefusalError
+from book_library.agent_checkpoint import (
+    DISPATCH_MODE_IN_APP_POINTER,
+    AgentCheckpoint,
+    PolicyRefusalError,
+)
 from book_library.assistant import (
     AssistantBudget,
     AssistantBudgetExceededError,
@@ -29,15 +33,18 @@ from book_library.assistant import (
     GeminiAdapter,
     MemoryKeychainBackend,
     OpenAIAdapter,
+    ProviderResponseError,
     ProviderTimeoutError,
     TokenUsage,
     accept_assistant_budget,
     configure_assistant_model,
+    raise_assistant_monthly_limit,
     save_provider_key,
     set_assistant_enabled,
 )
 from book_library.service import Library
 from book_library.web import create_app
+from book_library.work_record import REDACTED_BUNDLE_NOTICE, Actor
 from test_service import docx
 from test_studio import _make_docx_draft_bytes
 
@@ -1155,7 +1162,7 @@ def test_review_decisions_resume_reconciliation_ambiguous_provisional_and_confir
     assert e2['classification'] == 'adopted'
     assert reconciled_pass['latest_reconciliation']['provisional'] is True
 
-    # 5. Author explicitly confirms both edits via Studio confirm endpoint
+    # 5. Author explicitly confirms both edits via Studio confirm endpoint (bound to reconciliation SHA-256)
     conf_resp = client.post(
         f'/api/projects/{project["id"]}/studio/proofread/confirm',
         headers=headers,
@@ -1163,6 +1170,8 @@ def test_review_decisions_resume_reconciliation_ambiguous_provisional_and_confir
             'fields': {
                 'pass_id': pass_id,
                 'decisions_json': json.dumps({'edit_001': 'adopted', 'edit_002': 'adopted'}),
+                'checked_draft_sha256': rec_data['reconciliation']['current_sha256'],
+                'request_id': 'conf_1',
                 'note': 'Fixed paragraph 1; left paragraph 3 for second pass.',
             }
         },
@@ -1414,3 +1423,976 @@ def test_prose_edit_adjacent_to_restored_withheld_placeholder_survives_while_int
     assert LOCAL_ONLY_QUOTE in kept['after']
     assert '[Quotation 1, kept on this computer]' not in kept['before']
     assert '[Quotation 1, kept on this computer]' not in kept['after']
+
+
+# ---------------------------------------------------------------------------
+# 9. Hardening regression tests (chunk checkpoints, mid-pass recheck,
+#    filename privacy, quotation boundaries, DOCX callouts, bounds & redactions)
+# ---------------------------------------------------------------------------
+
+
+def test_mid_pass_policy_and_work_record_pause_stop_subsequent_chunks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A. Enabling forbid_proofreading after chunk 1 blocks chunk 2 before dispatch or spend.
+    lib_pol, proj_pol, keychain_pol, _ = _build_proofread_library(tmp_path / 'pol', monkeypatch)
+    long_md = '\n\n'.join(
+        f'Paragraph {i}: ' + ' '.join(f'word{i}_{j}' for j in range(90)) + '.'
+        for i in range(1, 5)
+    ).encode('utf-8')
+
+    @dataclass
+    class _MidPassMutatingProvider(_RecordingFakeProvider):
+        on_after_first: object = None
+
+        def complete(self, request: CompletionRequest, *, api_key: str) -> CompletionResponse:
+            resp = super().complete(request, api_key=api_key)
+            if len(self.recorded_requests) == 1 and callable(self.on_after_first):
+                self.on_after_first()
+            return resp
+
+    fake_pol = _MidPassMutatingProvider(
+        provider_id='openai',
+        on_after_first=lambda: lib_pol.update_project(
+            proj_pol['id'],
+            ai_policy='No proofreading.',
+            ai_policy_restrictions={'forbid_proofreading': True},
+        ),
+    )
+    for _ in range(4):
+        fake_pol.enqueue_response(
+            structured_data={'edits': [], 'substantive_notes': [], 'citation_style_notes': []},
+            model='gpt-6.2-astra',
+            usage=TokenUsage(input_tokens=150, output_tokens=30, total_tokens=180, complete=True),
+        )
+    with pytest.raises(PolicyRefusalError) as exc_pol:
+        studio_proofread.run_studio_proofread_pass(
+            lib_pol,
+            proj_pol['id'],
+            draft_source='upload',
+            raw_bytes=long_md,
+            filename='multi-pol.md',
+            keychain=keychain_pol,
+            adapter=fake_pol,
+            max_chunk_tokens=220,
+        )
+    assert exc_pol.value.refusal['rule'] == 'forbid_proofreading'
+    assert len(fake_pol.recorded_requests) == 1
+    wr_pol = lib_pol.project_work_record(proj_pol['id'])
+    assert any(e['entry_type'] == 'agent_policy_refusal' for e in wr_pol['entries'])
+
+    # B. Pausing the project work record after chunk 1 blocks chunk 2 before dispatch or spend.
+    lib_pause, proj_pause, keychain_pause, _ = _build_proofread_library(tmp_path / 'pause', monkeypatch)
+    fake_pause = _MidPassMutatingProvider(
+        provider_id='openai',
+        on_after_first=lambda: lib_pause.set_project_work_record(proj_pause['id'], enabled=False),
+    )
+    for _ in range(4):
+        fake_pause.enqueue_response(
+            structured_data={'edits': [], 'substantive_notes': [], 'citation_style_notes': []},
+            model='gpt-6.2-astra',
+            usage=TokenUsage(input_tokens=150, output_tokens=30, total_tokens=180, complete=True),
+        )
+    with pytest.raises(ValueError, match='work record'):
+        studio_proofread.run_studio_proofread_pass(
+            lib_pause,
+            proj_pause['id'],
+            draft_source='upload',
+            raw_bytes=long_md,
+            filename='multi-pause.md',
+            keychain=keychain_pause,
+            adapter=fake_pause,
+            max_chunk_tokens=220,
+        )
+    assert len(fake_pause.recorded_requests) == 1
+
+
+def test_draft_filename_never_sent_to_provider_prompt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lib, project, keychain, _ = _build_proofread_library(tmp_path, monkeypatch)
+    fake = _RecordingFakeProvider(provider_id='openai')
+    fake.enqueue_response(
+        structured_data={'edits': [], 'substantive_notes': [], 'citation_style_notes': []},
+        model='gpt-6.2-astra',
+        usage=TokenUsage(input_tokens=80, output_tokens=20, total_tokens=100, complete=True),
+    )
+    sensitive_filename = 'Copper birds gather beside the winter river.md'
+    res = lib.studio_proofread_draft(
+        project['id'],
+        draft_source='upload',
+        raw_bytes=b'Plain essay prose without restricted words.\n',
+        filename=sensitive_filename,
+        keychain=keychain,
+        adapter=fake,
+    )
+    sent_req = fake.recorded_requests[0]
+    sent_blob = (sent_req.system_prompt or '') + '\n' + '\n'.join(m.content for m in sent_req.messages)
+    assert 'Copper birds gather' not in sent_blob
+    assert sensitive_filename not in sent_blob
+    assert 'Draft excerpt (chunk 1 of 1, .md format).' in sent_blob
+    # Local work record retains the original filename.
+    assert res['proofread_pass']['filename'] == sensitive_filename
+
+
+def test_partial_multi_chunk_failure_resumes_from_0600_checkpoint_without_collision_or_double_charge(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A. Timeout on chunk 2 with near-max-length request_id -> retry with SAME request_id resumes chunk 2!
+    lib, project, keychain, _ = _build_proofread_library(tmp_path / 'timeout', monkeypatch)
+    draft_md = (
+        'Paragraph 1 has teh first typo. ' + ' '.join(f'alpha{i}' for i in range(60)) + '.\n\n'
+        'Paragraph 2 has recieve second typo. ' + ' '.join(f'beta{i}' for i in range(60)) + '.\n'
+    ).encode('utf-8')
+    long_req_id = 'r' + ('x' * 150)  # Near 160-char _SAFE_ID_RE boundary!
+
+    fake = _RecordingFakeProvider(provider_id='openai')
+    fake.enqueue_response(
+        structured_data={
+            'edits': [
+                {
+                    'category': 'spelling',
+                    'before': 'has teh first typo',
+                    'after': 'has the first typo',
+                    'anchor': 'Body, paragraph 1',
+                    'context': 'Paragraph 1 has teh first typo.',
+                    'note': 'Fix first typo.',
+                }
+            ],
+            'substantive_notes': [],
+            'citation_style_notes': [],
+        },
+        model='gpt-6.2-astra',
+        usage=TokenUsage(input_tokens=300, output_tokens=80, total_tokens=380, complete=True),
+    )
+    fake.enqueue_error(ProviderTimeoutError('Chunk 2 timed out.', provider='openai', model='gpt-6.2-astra'))
+
+    with pytest.raises(ProviderTimeoutError):
+        studio_proofread.run_studio_proofread_pass(
+            lib,
+            project['id'],
+            draft_source='upload',
+            raw_bytes=draft_md,
+            filename='two-chunk.md',
+            request_id=long_req_id,
+            keychain=keychain,
+            adapter=fake,
+            max_chunk_tokens=220,
+        )
+    assert len(fake.recorded_requests) == 2
+
+    # Verify private 0o600 checkpoint exists and reservation IDs in ledger are bounded and namespaced.
+    cp_dir = Path(lib.state) / studio_proofread.PROOFREAD_CHECKPOINTS_DIRNAME
+    cp_files = list(cp_dir.glob('*.json'))
+    assert len(cp_files) == 1
+    assert stat.S_IMODE(cp_dir.stat().st_mode) == 0o700
+    assert stat.S_IMODE(cp_files[0].stat().st_mode) == 0o600
+    ledger_events = [
+        json.loads(line)
+        for line in (Path(lib.state) / 'assistant-costs.jsonl').read_text(encoding='utf-8').splitlines()
+        if line.strip()
+    ]
+    res_ids = [ev['request_id'] for ev in ledger_events if ev.get('kind') == 'reserve']
+    assert len(res_ids) == 2
+    assert all(rid.startswith('prchk_') and len(rid) <= 40 for rid in res_ids)
+
+    # Retry with the EXACT SAME long_req_id: chunk 1 is NOT resent; chunk 2 succeeds with a new attempt ID.
+    fake.enqueue_response(
+        structured_data={
+            'edits': [
+                {
+                    'category': 'spelling',
+                    'before': 'has recieve second typo',
+                    'after': 'has receive second typo',
+                    'anchor': 'Body, paragraph 2',
+                    'context': 'Paragraph 2 has recieve second typo.',
+                    'note': 'Fix second typo.',
+                }
+            ],
+            'substantive_notes': [],
+            'citation_style_notes': [],
+        },
+        model='gpt-6.2-astra',
+        usage=TokenUsage(input_tokens=300, output_tokens=80, total_tokens=380, complete=True),
+    )
+    resumed = studio_proofread.run_studio_proofread_pass(
+        lib,
+        project['id'],
+        draft_source='upload',
+        raw_bytes=draft_md,
+        filename='two-chunk.md',
+        request_id=long_req_id,
+        keychain=keychain,
+        adapter=fake,
+        max_chunk_tokens=220,
+    )
+    # Provider called only 1 more time (chunk 2), total 3 calls across both attempts!
+    assert resumed['chunk_count'] == 2
+    assert len(fake.recorded_requests) == 3
+    assert sum('chunk 1 of 2' in req.messages[0].content for req in fake.recorded_requests) == 1
+    assert sum('chunk 2 of 2' in req.messages[0].content for req in fake.recorded_requests) == 2
+    assert [e['before'] for e in resumed['proofread_pass']['edits']] == [
+        'has teh first typo',
+        'has recieve second typo',
+    ]
+    assert any('Resumed 1 previously completed chunk' in w for w in resumed['warnings'])
+    # Checkpoint file is removed cleanly once committed to the work record.
+    assert list(cp_dir.glob('*.json')) == []
+
+    # B. Budget-exceeded on chunk 2 -> raise limit -> retry with NEW request_id STILL resumes chunk 1!
+    lib_b, proj_b, keychain_b, _ = _build_proofread_library(
+        tmp_path / 'budget_resume',
+        monkeypatch,
+        monthly_usd='0.50',
+    )
+    fake_b = _RecordingFakeProvider(provider_id='openai')
+    fake_b.enqueue_response(
+        structured_data={
+            'edits': [
+                {
+                    'category': 'spelling',
+                    'before': 'has teh first typo',
+                    'after': 'has the first typo',
+                    'anchor': 'Body, paragraph 1',
+                    'context': 'Paragraph 1 has teh first typo.',
+                    'note': 'Fix first typo.',
+                }
+            ],
+            'substantive_notes': [],
+            'citation_style_notes': [],
+        },
+        model='gpt-6.2-astra',
+        usage=TokenUsage(input_tokens=5000, output_tokens=6000, total_tokens=11000, complete=True),
+    )
+    with pytest.raises(AssistantBudgetExceededError):
+        studio_proofread.run_studio_proofread_pass(
+            lib_b,
+            proj_b['id'],
+            draft_source='upload',
+            raw_bytes=draft_md,
+            filename='two-chunk.md',
+            request_id='budget_attempt_1',
+            keychain=keychain_b,
+            adapter=fake_b,
+            max_chunk_tokens=220,
+        )
+    assert len(fake_b.recorded_requests) == 1
+    raise_assistant_monthly_limit(lib_b, amount_usd='10.00')
+    fake_b.enqueue_response(
+        structured_data={
+            'edits': [
+                {
+                    'category': 'spelling',
+                    'before': 'has recieve second typo',
+                    'after': 'has receive second typo',
+                    'anchor': 'Body, paragraph 2',
+                    'context': 'Paragraph 2 has recieve second typo.',
+                    'note': 'Fix second typo.',
+                }
+            ],
+            'substantive_notes': [],
+            'citation_style_notes': [],
+        },
+        model='gpt-6.2-astra',
+        usage=TokenUsage(input_tokens=200, output_tokens=50, total_tokens=250, complete=True),
+    )
+    resumed_b = studio_proofread.run_studio_proofread_pass(
+        lib_b,
+        proj_b['id'],
+        draft_source='upload',
+        raw_bytes=draft_md,
+        filename='two-chunk.md',
+        request_id='budget_attempt_2_new_id',
+        keychain=keychain_b,
+        adapter=fake_b,
+        max_chunk_tokens=220,
+    )
+    # Chunk 1 was NOT re-sent even with a new request_id!
+    assert len(fake_b.recorded_requests) == 2
+    assert len(resumed_b['proofread_pass']['edits']) == 2
+
+
+def test_agent_checkpoint_bounds_derived_review_note_and_bundle_honors_decision_redaction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lib, project, keychain, _ = _build_proofread_library(tmp_path, monkeypatch)
+    fake = _RecordingFakeProvider(provider_id='openai')
+    fake.enqueue_response(
+        structured_data={
+            'edits': [
+                {
+                    'category': 'spelling',
+                    'before': 'teh archive',
+                    'after': 'the archive',
+                    'anchor': 'Body, paragraph 1',
+                    'context': 'Inspect teh archive carefully.',
+                    'note': 'Fix spelling.',
+                }
+            ],
+            'substantive_notes': [],
+            'citation_style_notes': [],
+        },
+        model='gpt-6.2-astra',
+        usage=TokenUsage(input_tokens=100, output_tokens=40, total_tokens=140, complete=True),
+    )
+    pr = lib.studio_proofread_draft(
+        project['id'],
+        draft_source='upload',
+        raw_bytes=b'Inspect teh archive carefully.\n',
+        filename='notes-bounds.md',
+        keychain=keychain,
+        adapter=fake,
+    )
+    pass_id = pr['pass_id']
+    secret_note = (
+        'Author detailed reflection on why this edit fits the chapter structure and argument flow '
+        'across multiple paragraphs before the final canary PRIVATE_REVIEW_NOTE_CANARY_88421.'
+    )
+    dec = lib.studio_record_proofread_decision(
+        project['id'],
+        pass_id=pass_id,
+        edit_id='edit_001',
+        decision='accepted',
+        note=secret_note,
+        request_id='dec_note_1',
+    )
+    dec_entry_id = dec['entry']['entry_id']
+
+    # 1. AgentCheckpoint pointer-only (in-app pointer mode + require_local_only) clears derived review_note completely.
+    lib.update_project(
+        project['id'],
+        ai_policy='Local only pointer policy.',
+        ai_policy_restrictions={'require_local_only': True},
+    )
+    wr_raw = lib.project_work_record(project['id'])
+    assert wr_raw['proofreading_passes'][0]['edits'][0]['review_note'] == secret_note
+    cp_ptr = AgentCheckpoint(
+        lib,
+        actor=Actor.agent('Codex'),
+        project=lib.project(project['id']),
+        dispatch_mode=DISPATCH_MODE_IN_APP_POINTER,
+    )
+    bounded_ptr = cp_ptr.apply_work_record_bounds(wr_raw)
+    assert bounded_ptr['proofreading_passes'][0]['edits'][0]['review_note'] == ''
+    assert secret_note not in json.dumps(bounded_ptr)
+
+    # 2. AgentCheckpoint max_excerpt_chars caps/clears derived review_note when budget is tight.
+    lib.update_project(
+        project['id'],
+        ai_policy='Tight excerpt cap.',
+        ai_policy_restrictions={'max_excerpt_chars': 100},
+    )
+    cp_cap = AgentCheckpoint(lib, actor=Actor.agent('Codex'), project=lib.project(project['id']))
+    bounded_cap = cp_cap.apply_work_record_bounds(lib.project_work_record(project['id']))
+    assert 'PRIVATE_REVIEW_NOTE_CANARY_88421' not in bounded_cap['proofreading_passes'][0]['edits'][0]['review_note']
+
+    # Also verify pre-submission check bounds clear review_note on proofreading.passes[].edits[].
+    lib.update_project(
+        project['id'],
+        ai_policy='Local only pointer policy.',
+        ai_policy_restrictions={'require_local_only': True},
+    )
+    cp_psc = AgentCheckpoint(
+        lib,
+        actor=Actor.agent('Codex'),
+        project=lib.project(project['id']),
+        dispatch_mode=DISPATCH_MODE_IN_APP_POINTER,
+    )
+    synthetic_psc = {
+        'sections': {
+            'proofreading': {
+                'passes': [
+                    {
+                        'pass_id': pass_id,
+                        'edits': [{'edit_id': 'edit_001', 'review_note': secret_note}],
+                    }
+                ]
+            }
+        }
+    }
+    bounded_psc = cp_psc.apply_pre_submission_bounds(synthetic_psc)
+    assert bounded_psc['sections']['proofreading']['passes'][0]['edits'][0]['review_note'] == ''
+
+    # 3. Redacting the editorial_decision entry hides review_decision in BOTH Markdown and HTML bundles!
+    lib.redact_work_record_entry(
+        project['id'],
+        entry_id=dec_entry_id,
+        field='details.decision',
+        start=0,
+        end=len('accepted'),
+        reason='Hide private review decision in instructor export',
+        export_scope='instructor-share',
+    )
+    bundle = lib.export_submission_bundle(project['id'], fmt='dir', export_scope='instructor-share')
+    assert '(review: accepted)' not in bundle['markdown']
+    assert '(review: accepted)' not in bundle['html']
+    assert f'(review: {REDACTED_BUNDLE_NOTICE})' in bundle['markdown']
+    assert f'(review: {REDACTED_BUNDLE_NOTICE})' in bundle['html']
+
+
+def test_reconcile_and_confirm_idempotent_replay_and_stale_sha256_409_http(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lib, project, _, _ = _build_proofread_library(tmp_path, monkeypatch)
+    fake = _RecordingFakeProvider(provider_id='openai')
+    lib._assistant_adapters = {'openai': fake}  # type: ignore[attr-defined]
+    fake.enqueue_response(
+        structured_data={
+            'edits': [
+                {
+                    'category': 'spelling',
+                    'before': 'teh archive',
+                    'after': 'the archive',
+                    'anchor': 'Body, paragraph 1',
+                    'context': 'Draft mentions teh archive.',
+                    'note': 'Fix spelling.',
+                }
+            ],
+            'substantive_notes': [],
+            'citation_style_notes': [],
+        },
+        model='gpt-6.2-astra',
+        usage=TokenUsage(input_tokens=100, output_tokens=40, total_tokens=140, complete=True),
+    )
+    client, headers = _http_client(lib)
+    pr = client.post(
+        f'/api/projects/{project["id"]}/studio/proofread',
+        headers=headers,
+        json={
+            'fields': {
+                'draft_source': 'upload',
+                'draft_filename': 'draft-v1.md',
+                'draft_format': 'md',
+                'draft_base64': _b64(b'Draft mentions teh archive.\n'),
+            }
+        },
+    )
+    assert pr.status_code == 200
+    pass_id = pr.json()['pass_id']
+
+    draft_a = b'Draft mentions the archive.\n'
+    draft_b = b'Draft mentions the archive with extra line.\n'
+
+    # 1. Reconcile draft A with request_id; replaying same request_id appends ZERO duplicates.
+    r1 = client.post(
+        f'/api/projects/{project["id"]}/studio/proofread/reconcile',
+        headers=headers,
+        json={
+            'fields': {
+                'pass_id': pass_id,
+                'draft_source': 'upload',
+                'draft_filename': 'draft-a.md',
+                'draft_format': 'md',
+                'draft_base64': _b64(draft_a),
+                'request_id': 'rec_idemp_1',
+            }
+        },
+    )
+    assert r1.status_code == 200
+    assert r1.json()['replayed'] is False
+    sha_a = r1.json()['reconciliation']['current_sha256']
+    rec_entry_id = r1.json()['entry']['entry_id']
+
+    r1_replay = client.post(
+        f'/api/projects/{project["id"]}/studio/proofread/reconcile',
+        headers=headers,
+        json={
+            'fields': {
+                'pass_id': pass_id,
+                'draft_source': 'upload',
+                'draft_filename': 'draft-a.md',
+                'draft_format': 'md',
+                'draft_base64': _b64(draft_a),
+                'request_id': 'rec_idemp_1',
+            }
+        },
+    )
+    assert r1_replay.status_code == 200
+    assert r1_replay.json()['replayed'] is True
+    assert r1_replay.json()['entry']['entry_id'] == rec_entry_id
+    # Reusing rec_idemp_1 with different draft fails with 400.
+    r1_conflict = client.post(
+        f'/api/projects/{project["id"]}/studio/proofread/reconcile',
+        headers=headers,
+        json={
+            'fields': {
+                'pass_id': pass_id,
+                'draft_source': 'upload',
+                'draft_filename': 'draft-b.md',
+                'draft_format': 'md',
+                'draft_base64': _b64(draft_b),
+                'request_id': 'rec_idemp_1',
+            }
+        },
+    )
+    assert r1_conflict.status_code == 400
+
+    # 2. Another tab reconciles draft B; confirming with stale sha_a OR missing SHA returns 409!
+    r2 = client.post(
+        f'/api/projects/{project["id"]}/studio/proofread/reconcile',
+        headers=headers,
+        json={
+            'fields': {
+                'pass_id': pass_id,
+                'draft_source': 'upload',
+                'draft_filename': 'draft-b.md',
+                'draft_format': 'md',
+                'draft_base64': _b64(draft_b),
+                'request_id': 'rec_idemp_2',
+            }
+        },
+    )
+    assert r2.status_code == 200
+    sha_b = r2.json()['reconciliation']['current_sha256']
+    assert sha_b != sha_a
+
+    stale_conf = client.post(
+        f'/api/projects/{project["id"]}/studio/proofread/confirm',
+        headers=headers,
+        json={
+            'fields': {
+                'pass_id': pass_id,
+                'decisions_json': json.dumps({'edit_001': 'adopted'}),
+                'checked_draft_sha256': sha_a,
+                'request_id': 'conf_stale_1',
+            }
+        },
+    )
+    assert stale_conf.status_code == 409
+
+    missing_sha_conf = client.post(
+        f'/api/projects/{project["id"]}/studio/proofread/confirm',
+        headers=headers,
+        json={
+            'fields': {
+                'pass_id': pass_id,
+                'decisions_json': json.dumps({'edit_001': 'adopted'}),
+                'request_id': 'conf_missing_sha',
+            }
+        },
+    )
+    assert missing_sha_conf.status_code == 409
+
+    # 3. Confirming with matching sha_b succeeds; replaying same request_id returns replayed=True!
+    ok_conf = client.post(
+        f'/api/projects/{project["id"]}/studio/proofread/confirm',
+        headers=headers,
+        json={
+            'fields': {
+                'pass_id': pass_id,
+                'decisions_json': json.dumps({'edit_001': 'adopted'}),
+                'checked_draft_sha256': sha_b,
+                'request_id': 'conf_idemp_1',
+            }
+        },
+    )
+    assert ok_conf.status_code == 200
+    assert ok_conf.json()['replayed'] is False
+    conf_entry_id = ok_conf.json()['entry']['entry_id']
+
+    replay_conf = client.post(
+        f'/api/projects/{project["id"]}/studio/proofread/confirm',
+        headers=headers,
+        json={
+            'fields': {
+                'pass_id': pass_id,
+                'decisions_json': json.dumps({'edit_001': 'adopted'}),
+                'checked_draft_sha256': sha_b,
+                'request_id': 'conf_idemp_1',
+            }
+        },
+    )
+    assert replay_conf.status_code == 200
+    assert replay_conf.json()['replayed'] is True
+    assert replay_conf.json()['entry']['entry_id'] == conf_entry_id
+
+    # Reusing conf_idemp_1 with different decision fails with 400.
+    bad_replay = client.post(
+        f'/api/projects/{project["id"]}/studio/proofread/confirm',
+        headers=headers,
+        json={
+            'fields': {
+                'pass_id': pass_id,
+                'decisions_json': json.dumps({'edit_001': 'rejected'}),
+                'checked_draft_sha256': sha_b,
+                'request_id': 'conf_idemp_1',
+            }
+        },
+    )
+    assert bad_replay.status_code == 400
+
+    # Verify work record contains exactly 2 reconciliations and 1 confirmation (zero duplicates).
+    wr_entries = lib.project_work_record(project['id'])['entries']
+    rec_entries = [e for e in wr_entries if e['details'].get('decision_kind') == 'proofread_reconciliation']
+    conf_entries = [e for e in wr_entries if e['details'].get('decision_kind') == 'proofread_confirmation']
+    assert len(rec_entries) == 2
+    assert len(conf_entries) == 1
+
+
+def test_quotation_boundary_insertions_single_quotes_and_verbatim_matching() -> None:
+    doc_text = (
+        'She wrote "grace alone" in her essay.\n\n'
+        'She wrote \u2018teh original wording\u2019 and \'anoter single quote\' here.\n\n'
+        "Augustine\u2019s essay and teachers' notes have teh prose typo.\n\n"
+        "> The traveler\u2019s lantern\n> shines brightly.\n"
+    )
+    bq_start = doc_text.index('> The')
+    segments = [
+        {'area': 'blockquote', 'start': bq_start, 'end': len(doc_text)},
+    ]
+
+    edits, _comments, dropped_quotes, warnings = studio_proofread._restore_and_filter_proposals(
+        raw_edits=[
+            # 1. Zero-width insertion at opening boundary of inline double quote -> DROPPED
+            {
+                'category': 'grammar',
+                'before': '"grace alone"',
+                'after': '"only grace alone"',
+                'anchor': 'Body, paragraph 1',
+                'context': '',
+                'note': 'Insert inside opening quote.',
+            },
+            # 2. Zero-width insertion at closing boundary of inline double quote -> DROPPED
+            {
+                'category': 'punctuation',
+                'before': '"grace alone"',
+                'after': '"grace alone!"',
+                'anchor': 'Body, paragraph 1',
+                'context': '',
+                'note': 'Insert inside closing quote.',
+            },
+            # 3. Insertion strictly OUTSIDE closing quote -> ALLOWED
+            {
+                'category': 'punctuation',
+                'before': '"grace alone" in',
+                'after': '"grace alone", in',
+                'anchor': 'Body, paragraph 1',
+                'context': '',
+                'note': 'Comma outside quote.',
+            },
+            # 4. Edit inside curly single-quoted direct quotation -> DROPPED
+            {
+                'category': 'spelling',
+                'before': '\u2018teh original wording\u2019',
+                'after': '\u2018the original wording\u2019',
+                'anchor': 'Body, paragraph 2',
+                'context': '',
+                'note': 'Should drop.',
+            },
+            # 5. Edit inside straight single-quoted direct quotation -> DROPPED
+            {
+                'category': 'spelling',
+                'before': "'anoter single quote'",
+                'after': "'another single quote'",
+                'anchor': 'Body, paragraph 2',
+                'context': '',
+                'note': 'Should drop.',
+            },
+            # 6. Prose near apostrophes/possessives -> ALLOWED (not misclassified as single quote!)
+            {
+                'category': 'spelling',
+                'before': "Augustine\u2019s essay and teachers' notes have teh prose typo.",
+                'after': "Augustine\u2019s essay and teachers' notes have the prose typo.",
+                'anchor': 'Body, paragraph 3',
+                'context': '',
+                'note': 'Fix prose typo near apostrophes.',
+            },
+            # 7. Normalized apostrophe + collapsed newline inside blockquote -> DROPPED as quotation edit
+            {
+                'category': 'spelling',
+                'before': "The traveler's lantern shines brightly.",
+                'after': "The traveler's lamp shines brightly.",
+                'anchor': 'Body, blockquote',
+                'context': '',
+                'note': 'Should drop normalized blockquote edit.',
+            },
+            # 8. Hallucinated/paraphrased before not in draft -> DROPPED as non-verbatim
+            {
+                'category': 'spelling',
+                'before': 'Completely invented sentence not in the draft',
+                'after': 'Completely invented sentence corrected',
+                'anchor': 'Body, paragraph 1',
+                'context': '',
+                'note': 'Should drop ungrounded edit.',
+            },
+        ],
+        raw_substantive_notes=[],
+        raw_citation_style_notes=[],
+        restore_map=None,
+        original_extracted=doc_text,
+        segments=segments,
+        style_profile=None,
+    )
+    assert dropped_quotes == 5
+    assert [e['before'] for e in edits] == [
+        '"grace alone" in',
+        "Augustine\u2019s essay and teachers' notes have teh prose typo.",
+    ]
+    assert any('did not appear verbatim' in w for w in warnings)
+
+
+def test_malformed_provider_json_rejected_instead_of_committing_clean_pass(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lib, project, keychain, _ = _build_proofread_library(tmp_path, monkeypatch)
+
+    # 1. Missing required top-level keys (e.g. {}) -> ProviderResponseError, zero entries committed
+    fake_empty = _RecordingFakeProvider(provider_id='openai')
+    fake_empty.enqueue_response(
+        structured_data={},
+        model='gpt-6.2-astra',
+        usage=TokenUsage(input_tokens=50, output_tokens=10, total_tokens=60, complete=True),
+    )
+    with pytest.raises(ProviderResponseError, match='omitted required proofreading sections'):
+        lib.studio_proofread_draft(
+            project['id'],
+            draft_source='upload',
+            raw_bytes=b'Short prose draft.\n',
+            filename='bad-json-1.md',
+            keychain=keychain,
+            adapter=fake_empty,
+        )
+
+    # 2. Missing 'after' field on an edit -> ProviderResponseError (never coerced to "" deletion!)
+    fake_missing_after = _RecordingFakeProvider(provider_id='openai')
+    fake_missing_after.enqueue_response(
+        structured_data={
+            'edits': [{'category': 'spelling', 'before': 'Short prose', 'anchor': 'Body', 'context': '', 'note': ''}],
+            'substantive_notes': [],
+            'citation_style_notes': [],
+        },
+        model='gpt-6.2-astra',
+        usage=TokenUsage(input_tokens=50, output_tokens=10, total_tokens=60, complete=True),
+    )
+    with pytest.raises(ProviderResponseError, match='malformed mechanics edit'):
+        lib.studio_proofread_draft(
+            project['id'],
+            draft_source='upload',
+            raw_bytes=b'Short prose draft.\n',
+            filename='bad-json-2.md',
+            keychain=keychain,
+            adapter=fake_missing_after,
+        )
+
+    # Verify zero clean_pass or draft_snapshot entries were committed!
+    assert lib.project_work_record(project['id'])['proofreading_passes'] == []
+
+
+def test_outgoing_check_coverage_warnings_surfaced_and_careful_multiple_exposed_in_studio(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lib, project, keychain, _ = _build_proofread_library(tmp_path, monkeypatch)
+
+    # Verify real studio_page_data returns the formatted string multiplier for OpenAI ('4').
+    studio_data = lib.studio_page_data(project['id'])
+    assert studio_data['assistant_status']['careful_relative_cost_multiple'] == '4'
+
+    # Modify the Local only source file on disk without re-syncing so outgoing_check emits a coverage warning.
+    winter_file = Path(lib.root) / 'Winter River' / 'WinterRiver.docx'
+    docx(
+        winter_file,
+        [
+            ('Heading1', 'Publication'),
+            'The Winter River',
+            'Jane Doe',
+            'North Press, 2024',
+            ('Heading1', 'Chapter 1'),
+            LOCAL_ONLY_QUOTE + ' Updated line after sync.',
+        ],
+    )
+    fake = _RecordingFakeProvider(provider_id='openai')
+    fake.enqueue_response(
+        structured_data={'edits': [], 'substantive_notes': [], 'citation_style_notes': []},
+        model='gpt-6.2-astra',
+        usage=TokenUsage(input_tokens=80, output_tokens=20, total_tokens=100, complete=True),
+    )
+    res = lib.studio_proofread_draft(
+        project['id'],
+        draft_source='upload',
+        raw_bytes=b'Clean essay prose.\n',
+        filename='coverage-warn.md',
+        keychain=keychain,
+        adapter=fake,
+    )
+    assert any('changed on disk since the last sync' in w for w in res['warnings'])
+
+
+def _make_docx_with_mid_callout(before_callout: str, after_callout: str, footnote_text: str) -> bytes:
+    from io import BytesIO
+    from zipfile import ZipFile
+
+    def _esc(s: str) -> str:
+        return s.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
+
+    doc_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        '<w:body><w:p>'
+        f'<w:r><w:t xml:space="preserve">{_esc(before_callout)}</w:t></w:r>'
+        '<w:r><w:footnoteReference w:id="1"/></w:r>'
+        f'<w:r><w:t xml:space="preserve">{_esc(after_callout)}</w:t></w:r>'
+        '</w:p></w:body></w:document>'
+    )
+    fn_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        f'<w:footnote w:id="1"><w:p><w:r><w:t xml:space="preserve">{_esc(footnote_text)}</w:t></w:r></w:p></w:footnote>'
+        '</w:footnotes>'
+    )
+    buf = BytesIO()
+    with ZipFile(buf, 'w') as zf:
+        zf.writestr(
+            '[Content_Types].xml',
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '<Override PartName="/word/document.xml" '
+            'ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+            '</Types>',
+        )
+        zf.writestr('word/document.xml', doc_xml)
+        zf.writestr('word/footnotes.xml', fn_xml)
+    return buf.getvalue()
+
+
+def test_docx_callout_positions_preserved_in_chunks_and_reconcile_cleanly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lib, project, keychain, _ = _build_proofread_library(tmp_path, monkeypatch)
+    # Build a .docx with a footnote callout right beside a withheld quotation and a prose typo.
+    docx_bytes = _make_docx_with_mid_callout(
+        'In teh essay, Doe observes "' + LOCAL_ONLY_QUOTE + '"',
+        ' before concluding.',
+        'Jane Doe, The Winter River (North Press, 2024), 12.',
+    )
+    fake = _RecordingFakeProvider(provider_id='openai')
+    fake.enqueue_response(
+        structured_data={
+            'edits': [
+                # Valid prose edit spanning near/without synthetic marker -> survives & reconciles!
+                {
+                    'category': 'spelling',
+                    'before': 'In teh essay',
+                    'after': 'In the essay',
+                    'anchor': 'Body, paragraph 1',
+                    'context': 'In teh essay, Doe observes "[Quotation 1, kept on this computer]"[^1] before concluding.',
+                    'note': 'Fix transposed letters.',
+                },
+                # Spurious edit trying only to move synthetic [^1] callout -> cleanly dropped!
+                {
+                    'category': 'punctuation',
+                    'before': 'before concluding.[^1]',
+                    'after': 'before[^1] concluding.',
+                    'anchor': 'Body, paragraph 1',
+                    'context': '',
+                    'note': 'Should not leak as mechanics edit.',
+                },
+            ],
+            'substantive_notes': [],
+            'citation_style_notes': [
+                {
+                    'rule_id': 'cmos18_note_callouts_and_quotations',
+                    'anchor': 'Body, paragraph 1',
+                    'comment': 'Check footnote 1 callout placement after closing punctuation.',
+                }
+            ],
+        },
+        model='gpt-6.2-astra',
+        usage=TokenUsage(input_tokens=200, output_tokens=60, total_tokens=260, complete=True),
+    )
+    res = lib.studio_proofread_draft(
+        project['id'],
+        draft_source='upload',
+        raw_bytes=docx_bytes,
+        filename='callout-pos.docx',
+        keychain=keychain,
+        adapter=fake,
+    )
+    sent_user = fake.recorded_requests[0].messages[0].content
+    # Exact inline callout marker appears immediately after the withheld quotation!
+    assert '"[Quotation 1, kept on this computer]"[^1] before concluding.' in sent_user
+    assert '[Footnote 1] Jane Doe, The Winter River' in sent_user
+    # Synthetic marker never leaks into mechanics edits or breaks reconciliation!
+    assert [e['before'] for e in res['proofread_pass']['edits']] == ['In teh essay']
+    assert '[^1]' not in res['proofread_pass']['edits'][0]['context']
+
+    # Reconcile updated .docx where 'teh' -> 'the' was adopted
+    updated_docx = _make_docx_with_mid_callout(
+        'In the essay, Doe observes "' + LOCAL_ONLY_QUOTE + '"',
+        ' before concluding.',
+        'Jane Doe, The Winter River (North Press, 2024), 12.',
+    )
+    rec = lib.studio_reconcile_proofread(
+        project['id'],
+        pass_id=res['pass_id'],
+        draft_source='upload',
+        raw_bytes=updated_docx,
+        filename='callout-pos-final.docx',
+    )
+    assert rec['reconciliation']['adopted_count'] == 1
+    assert rec['reconciliation']['ambiguous_count'] == 0
+
+
+def test_oversized_sentence_falls_back_to_whitespace_and_duplicate_note_labels_do_not_crash() -> None:
+    # 1. Paragraph with one oversized sentence followed by a short sentence splits cleanly at whitespace.
+    oversized_para = ' '.join(f'longword{i}' for i in range(250)) + '. Short closing sentence.'
+    pieces = studio_proofread._split_oversized_body_text(oversized_para, max_tokens=200)
+    assert len(pieces) >= 2
+    assert all(studio_proofread.estimate_text_tokens(p) <= 200 for p in pieces)
+    assert ' '.join(pieces) == oversized_para
+
+    # 2. Multi-chunk draft with repeated footnote label '1' preserves both notes without RuntimeError.
+    p1 = 'First body paragraph. ' + ' '.join(f'alpha{i}' for i in range(110)) + '.'
+    p2 = 'Second body paragraph. ' + ' '.join(f'beta{i}' for i in range(110)) + '.'
+    fn1a = 'First footnote with label one.'
+    fn1b = 'Second footnote also labeled one.'
+    prepared = f'{p1}\n\n{p2}\n\n{fn1a}\n\n{fn1b}'
+    segments = [
+        {'area': 'body', 'index': 1, 'start': 0, 'end': len(p1), 'draft_location': 'Body, paragraph 1'},
+        {
+            'area': 'body',
+            'index': 2,
+            'start': prepared.index(p2),
+            'end': prepared.index(p2) + len(p2),
+            'draft_location': 'Body, paragraph 2',
+        },
+        {
+            'area': 'footnote',
+            'index': 1,
+            'note_id': '1',
+            'start': prepared.index(fn1a),
+            'end': prepared.index(fn1a) + len(fn1a),
+            'draft_location': 'Footnote 1',
+        },
+        {
+            'area': 'footnote',
+            'index': 2,
+            'note_id': '1',
+            'start': prepared.index(fn1b),
+            'end': prepared.index(fn1b) + len(fn1b),
+            'draft_location': 'Footnote 1 (duplicate)',
+        },
+    ]
+    chunks = studio_proofread.plan_proofread_chunks(
+        prepared_text=prepared,
+        segments=segments,
+        restore_map=None,
+        draft_format='md',
+        max_chunk_tokens=220,
+    )
+    assert len(chunks) >= 2
+    all_keys = [nk for c in chunks for nk in c.note_keys]
+    assert ('footnote', '1') in all_keys
+    assert ('footnote', '1_2') in all_keys
+    joined = '\n'.join(c.text for c in chunks)
+    assert fn1a in joined
+    assert fn1b in joined

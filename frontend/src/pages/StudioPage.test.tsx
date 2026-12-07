@@ -109,7 +109,7 @@ function makeBaseStudioPage(overrides?: Record<string, unknown>): UiPage {
         default_proofread_level: 'careful',
         careful_model_id: 'gpt-6.2-astra',
         careful_model_label: 'Careful (GPT-6.2 Astra)',
-        careful_relative_cost_multiple: 4,
+        careful_relative_cost_multiple: '4',
         everyday_model_id: 'gpt-6.2-sol',
         everyday_model_label: 'Everyday (GPT-6.2 Sol)',
         custom_model_active: false,
@@ -1168,6 +1168,7 @@ describe('StudioPage', () => {
           timestamp: '2026-12-07T08:15:00Z',
           decision_kind: 'proofread_reconciliation',
           current_filename: 'essay-final.md',
+          current_sha256: 'a'.repeat(64),
           adopted_count: 0,
           rejected_count: 0,
           rewritten_count: 0,
@@ -1182,6 +1183,7 @@ describe('StudioPage', () => {
         timestamp: '2026-12-07T08:15:00Z',
         decision_kind: 'proofread_reconciliation',
         current_filename: 'essay-final.md',
+        current_sha256: 'a'.repeat(64),
         adopted_count: 0,
         rejected_count: 0,
         rewritten_count: 0,
@@ -1221,7 +1223,7 @@ describe('StudioPage', () => {
         default_proofread_level: 'careful',
         careful_model_id: 'gpt-6.2-astra',
         careful_model_label: 'Careful (GPT-6.2 Astra)',
-        careful_relative_cost_multiple: 4,
+        careful_relative_cost_multiple: '4',
         everyday_model_id: 'gpt-6.2-sol',
         everyday_model_label: 'Everyday (GPT-6.2 Sol)',
         custom_model_active: false,
@@ -1279,6 +1281,7 @@ describe('StudioPage', () => {
           if (url.endsWith('/studio/proofread/reconcile')) {
             return Response.json({
               ok: true,
+              replayed: false,
               refresh_failed: false,
               message:
                 'Reconciled essay-final.md: 1 ambiguous match remains provisional until confirmed.',
@@ -1292,6 +1295,7 @@ describe('StudioPage', () => {
           if (url.endsWith('/studio/proofread/confirm')) {
             return Response.json({
               ok: true,
+              replayed: false,
               refresh_failed: false,
               message: 'Confirmed editorial decisions for pass prpass_ai_1.',
               pass_id: 'prpass_ai_1',
@@ -1319,9 +1323,17 @@ describe('StudioPage', () => {
     });
     await screen.findByRole('heading', { name: /Selected draft: essay-v1\.md/i });
 
-    // Careful is selected by default; Chicago 18 profile and verified rule link are visible
+    // Careful is selected by default; string multiplier ('4') renders cost comparison; Chicago 18 profile visible
     expect(screen.getByLabelText(/Model level for this pass/i)).toHaveValue('careful');
+    expect(
+      screen.getByText(
+        /Careful costs roughly 4× Everyday per token and is the default for proofreading\./,
+      ),
+    ).toBeInTheDocument();
     expect(screen.getByText(/Chicago 18 notes-bibliography/)).toBeInTheDocument();
+    expect(
+      screen.getByPlaceholderText(/Ready-to-submit mechanics and Chicago 18 check/i),
+    ).toBeInTheDocument();
 
     // Run in-app proofreading pass -> opens one-at-a-time review panel automatically
     fireEvent.click(screen.getByRole('button', { name: 'Proofread with AI' }));
@@ -1369,6 +1381,164 @@ describe('StudioPage', () => {
 
     const prReq = requests.find((r) => r.path.endsWith('/studio/proofread'));
     expect(prReq?.fields?.level).toBe('careful');
+    const confirmReq = requests.find((r) => r.path.endsWith('/studio/proofread/confirm'));
+    expect(confirmReq?.fields?.checked_draft_sha256).toBe('a'.repeat(64));
+    unmount();
+  });
+
+  it('displays proofread pass warnings, renders fractional string cost multiplier, and applies decision locally on refresh_failed', async () => {
+    const initialPass = {
+      pass_id: 'prpass_warn_1',
+      snapshot_id: 'snap_warn_1',
+      snapshot_date: '2026-12-07',
+      captured_at: '2026-12-07T08:00:00Z',
+      draft_format: 'md',
+      filename: 'warn-essay.md',
+      producer: 'reading_room_studio_ai',
+      provider: 'gemini',
+      model: 'gemini-3.5-pro',
+      level: 'careful',
+      instruction_version: 'proofread-v1',
+      withheld_quotation_count: 0,
+      edits: [
+        {
+          edit_id: 'edit_001',
+          category: 'spelling',
+          before: 'teh archive',
+          after: 'the archive',
+          anchor: 'Body, paragraph 1',
+          context: 'Inspect teh archive.',
+          note: 'Fix spelling.',
+          review_decision: '',
+          classification: 'pending',
+          confirmed: false,
+          needs_author_confirmation: false,
+        },
+        {
+          edit_id: 'edit_002',
+          category: 'grammar',
+          before: 'we recieve',
+          after: 'we receive',
+          anchor: 'Body, paragraph 2',
+          context: 'Today we recieve notes.',
+          note: 'Fix spelling.',
+          review_decision: '',
+          classification: 'pending',
+          confirmed: false,
+          needs_author_confirmation: false,
+        },
+      ],
+      comments: [],
+      reconciliations: [],
+      latest_reconciliation: null,
+      review_progress: {
+        total_items: 2,
+        decided_items: 0,
+        remaining_items: 2,
+        next_undecided_index: 0,
+        completed: false,
+      },
+    };
+
+    const page = makeBaseStudioPage({
+      assistant_status: {
+        enabled: true,
+        unavailable: false,
+        error: '',
+        provider: 'gemini',
+        provider_display_name: 'Google Gemini',
+        default_proofread_level: 'careful',
+        careful_model_id: 'gemini-3.5-pro',
+        careful_model_label: 'Careful (Gemini 3.5 Pro)',
+        careful_relative_cost_multiple: '2.7',
+        everyday_model_id: 'gemini-3.5-flash',
+        everyday_model_label: 'Everyday (Gemini 3.5 Flash)',
+        custom_model_active: false,
+        custom_model_id: null,
+        instruction_version: 'proofread-v1',
+        budget_accepted: true,
+        budget_at_limit: false,
+        budget_summary_text: '$0.00 of $10 this month',
+      },
+    });
+
+    const { unmount } = renderStudioPage(<StudioPage />, page, '/projects/proj_1/studio', {
+      post: (url) => {
+        if (url.endsWith('/studio/proofread')) {
+          return Response.json({
+            ok: true,
+            replayed: false,
+            refresh_failed: false,
+            message: 'Completed in-app proofreading pass prpass_warn_1.',
+            pass_id: 'prpass_warn_1',
+            proofread_pass: initialPass,
+            withheld_quotation_count: 0,
+            dropped_quotation_edits_count: 1,
+            chunk_count: 1,
+            warnings: [
+              '1 Local only source changed on disk since the last sync.',
+              'Filtered 1 AI proposal that attempted to edit inside a quotation or withheld-quotation placeholder.',
+            ],
+            token_usage: {
+              input_tokens: 100,
+              output_tokens: 50,
+              total_tokens: 150,
+              complete: true,
+            },
+            cost_usd: '0.0020',
+            draft_snapshots: [],
+            proofreading_passes: [initialPass],
+          });
+        }
+        if (url.endsWith('/studio/proofread/decision')) {
+          return Response.json({
+            ok: true,
+            replayed: false,
+            refresh_failed: true,
+            message: 'Recorded Accept for edit_001 in pass prpass_warn_1.',
+            pass_id: 'prpass_warn_1',
+            entry: { entry_id: 'wre_dec_rf_1', timestamp: '2026-12-07T08:05:00Z' },
+            proofread_pass: {},
+            proofreading_passes: [],
+          });
+        }
+        return Response.json({ ok: true });
+      },
+    });
+
+    const mdFile = new File(['Inspect teh archive.'], 'warn-essay.md', { type: 'text/markdown' });
+    Object.defineProperty(mdFile, 'arrayBuffer', {
+      value: () => Promise.resolve(new TextEncoder().encode('Inspect teh archive.').buffer),
+    });
+    fireEvent.change(screen.getByLabelText(/Choose a draft file/i), {
+      target: { files: [mdFile] },
+    });
+    await screen.findByRole('heading', { name: /Selected draft: warn-essay\.md/i });
+
+    expect(
+      screen.getByText(
+        /Careful costs roughly 2\.7× Everyday per token and is the default for proofreading\./,
+      ),
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Proofread with AI' }));
+    await screen.findByRole('heading', { name: /Proofreading pass notices/i });
+    expect(
+      screen.getByText('1 Local only source changed on disk since the last sync.'),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/Filtered 1 AI proposal that attempted to edit inside a quotation/i),
+    ).toBeInTheDocument();
+
+    // Accept item 1 when server returns refresh_failed=true and empty proofread_pass={}:
+    // UI must advance to item 2 (never appearing undecided!) and show reload notice.
+    fireEvent.click(screen.getByRole('button', { name: 'Accept' }));
+    await waitFor(() => {
+      expect(screen.getByText(/Item 2 of 2/)).toBeInTheDocument();
+    });
+    expect(
+      screen.getByText(/Reload the page if the passes list did not refresh/i),
+    ).toBeInTheDocument();
     unmount();
   });
 

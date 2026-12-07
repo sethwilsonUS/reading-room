@@ -7158,7 +7158,9 @@ class AgentCheckpoint:
                 for edit_item in p_item.get('edits') or []:
                     if isinstance(edit_item, dict):
                         _, u = _clip_text_fields_in_budget(
-                            edit_item, ('before', 'after', 'anchor', 'context', 'note', 'observed_text'), remaining_proj
+                            edit_item,
+                            ('before', 'after', 'anchor', 'context', 'note', 'observed_text', 'review_note'),
+                            remaining_proj,
                         )
                         remaining_proj = max(0, remaining_proj - u)
                 for comment_item in p_item.get('comments') or []:
@@ -7360,7 +7362,7 @@ class AgentCheckpoint:
                             continue
                         if any(
                             isinstance(edit_item.get(f), str) and edit_item[f]
-                            for f in ('before', 'after', 'anchor', 'context', 'note', 'observed_text')
+                            for f in ('before', 'after', 'anchor', 'context', 'note', 'observed_text', 'review_note')
                         ):
                             any_bounded = True
                             if cap_reason not in bound_reasons:
@@ -7368,7 +7370,7 @@ class AgentCheckpoint:
                         rem = max(0, proj_cap - budget.get(bucket_key, 0))
                         _, used = _clip_text_fields_in_budget(
                             edit_item,
-                            ('before', 'after', 'anchor', 'context', 'note', 'observed_text'),
+                            ('before', 'after', 'anchor', 'context', 'note', 'observed_text', 'review_note'),
                             rem,
                         )
                         budget[bucket_key] = budget.get(bucket_key, 0) + used
@@ -10619,7 +10621,16 @@ class AgentCheckpoint:
                                 if isinstance(edit_item, dict):
                                     _, ed_used = _clip_text_fields_in_budget(
                                         edit_item,
-                                        ('before', 'after', 'anchor', 'context', 'note', 'observed_text', 'reason'),
+                                        (
+                                            'before',
+                                            'after',
+                                            'anchor',
+                                            'context',
+                                            'note',
+                                            'observed_text',
+                                            'reason',
+                                            'review_note',
+                                        ),
                                         remaining,
                                     )
                                     remaining = max(0, remaining - ed_used)

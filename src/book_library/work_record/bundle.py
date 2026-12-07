@@ -1220,7 +1220,17 @@ def _render_bundle_markdown(
                     before_txt = _apply_entry_field_text(eid, 'details.before', str(ed.get('before') or ''), entry_redactions)
                     after_txt = _apply_entry_field_text(eid, 'details.after', str(ed.get('after') or ''), entry_redactions)
                     rev_dec = str(ed.get('review_decision') or '').strip()
-                    rev_suffix = f' (review: {_md_inline(rev_dec)})' if rev_dec else ''
+                    dec_eid = str(ed.get('review_decision_entry_id') or '')
+                    if rev_dec:
+                        if withhold_content or (dec_eid and dec_eid in redacted_entry_ids):
+                            rev_dec_rendered = REDACTED_BUNDLE_NOTICE
+                        else:
+                            rev_dec_rendered = _apply_entry_field_text(
+                                dec_eid, 'details.decision', rev_dec, entry_redactions
+                            )
+                        rev_suffix = f' (review: {_md_inline(rev_dec_rendered)})'
+                    else:
+                        rev_suffix = ''
                     lines.append(
                         f'  - `{_md_inline(cat_txt)}` [{_md_inline(str(ed.get("classification") or "pending"))}]{rev_suffix}: '
                         f'"{_md_inline(before_txt)}" -> "{_md_inline(after_txt)}"'
@@ -1873,7 +1883,17 @@ def _render_bundle_html(
                     before_txt = _apply_entry_field_text(eid, 'details.before', str(ed.get('before') or ''), entry_redactions)
                     after_txt = _apply_entry_field_text(eid, 'details.after', str(ed.get('after') or ''), entry_redactions)
                     rev_dec = str(ed.get('review_decision') or '').strip()
-                    rev_html = f' (review: {_esc(rev_dec)})' if rev_dec else ''
+                    dec_eid = str(ed.get('review_decision_entry_id') or '')
+                    if rev_dec:
+                        if withhold_content or (dec_eid and dec_eid in redacted_entry_ids):
+                            rev_dec_rendered = REDACTED_BUNDLE_NOTICE
+                        else:
+                            rev_dec_rendered = _apply_entry_field_text(
+                                dec_eid, 'details.decision', rev_dec, entry_redactions
+                            )
+                        rev_html = f' (review: {_esc(rev_dec_rendered)})'
+                    else:
+                        rev_html = ''
                     edits_html_list.append(
                         f'<li><strong>{_esc(cat_txt)}</strong> '
                         f'[{_esc(str(ed.get("classification") or "pending"))}]{rev_html}: '

@@ -311,4 +311,34 @@ describe('StudioProofreadReview', () => {
     expect(screen.getByText(/Item 4 of 4/)).toBeInTheDocument();
     expect(screen.queryByRole('link')).not.toBeInTheDocument();
   });
+
+  it('ignores repeated keydown events (event.repeat) on decision shortcuts so holding a key never decides the next proposal', async () => {
+    const onRecordDecision = vi.fn(async () => makeSamplePass());
+    render(
+      <StudioProofreadReview
+        pass={makeSamplePass()}
+        disabled={false}
+        busy={false}
+        onRecordDecision={onRecordDecision}
+      />,
+    );
+
+    const reviewSection = screen
+      .getByRole('heading', { name: /Review proofreading proposals/i })
+      .closest('section');
+    expect(reviewSection).not.toBeNull();
+
+    // Repeated decision keys on edit item must be ignored
+    fireEvent.keyDown(reviewSection!, { key: 'a', repeat: true });
+    fireEvent.keyDown(reviewSection!, { key: 'r', repeat: true });
+    fireEvent.keyDown(reviewSection!, { key: 'w', repeat: true });
+    expect(onRecordDecision).not.toHaveBeenCalled();
+
+    // Navigate to note item (item 3) and verify repeated 'm' is also ignored
+    fireEvent.click(screen.getByRole('button', { name: 'Next item' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Next item' }));
+    expect(screen.getByText(/Item 3 of 3/)).toBeInTheDocument();
+    fireEvent.keyDown(reviewSection!, { key: 'm', repeat: true });
+    expect(onRecordDecision).not.toHaveBeenCalled();
+  });
 });

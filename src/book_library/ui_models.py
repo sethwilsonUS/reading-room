@@ -1095,6 +1095,7 @@ class StudioProofreadReconcileResponse(BaseModel):
     reconciliation: dict[str, JsonValue]
     proofread_pass: dict[str, JsonValue]
     entry: dict[str, JsonValue]
+    replayed: bool = False
     refresh_failed: bool = False
     proofreading_passes: list[dict[str, JsonValue]] = Field(default_factory=list)
 
@@ -1107,6 +1108,7 @@ class StudioProofreadConfirmResponse(BaseModel):
     unresolved_count: int
     proofread_pass: dict[str, JsonValue]
     entry: dict[str, JsonValue]
+    replayed: bool = False
     refresh_failed: bool = False
     proofreading_passes: list[dict[str, JsonValue]] = Field(default_factory=list)
 

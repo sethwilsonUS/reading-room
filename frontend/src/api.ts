@@ -1281,6 +1281,7 @@ export interface StudioProofreadReconcileResult {
   reconciliation: JsonObject;
   proofread_pass: JsonObject;
   entry: JsonObject;
+  replayed: boolean;
   refresh_failed: boolean;
   proofreading_passes: JsonObject[];
 }
@@ -1293,6 +1294,7 @@ export interface StudioProofreadConfirmResult {
   unresolved_count: number;
   proofread_pass: JsonObject;
   entry: JsonObject;
+  replayed: boolean;
   refresh_failed: boolean;
   proofreading_passes: JsonObject[];
 }
@@ -1421,6 +1423,7 @@ export function parseStudioProofreadReconcileResponse(
     !isPlainRecord(raw.reconciliation) ||
     !isPlainRecord(raw.proofread_pass) ||
     !isPlainRecord(raw.entry) ||
+    (raw.replayed !== undefined && typeof raw.replayed !== 'boolean') ||
     typeof raw.refresh_failed !== 'boolean' ||
     !passes
   ) {
@@ -1433,6 +1436,7 @@ export function parseStudioProofreadReconcileResponse(
     reconciliation: raw.reconciliation,
     proofread_pass: raw.proofread_pass,
     entry: raw.entry,
+    replayed: raw.replayed === true,
     refresh_failed: raw.refresh_failed,
     proofreading_passes: passes,
   };
@@ -1471,6 +1475,7 @@ export function parseStudioProofreadConfirmResponse(
     !isFiniteNumber(raw.unresolved_count) ||
     !isPlainRecord(raw.proofread_pass) ||
     !isPlainRecord(raw.entry) ||
+    (raw.replayed !== undefined && typeof raw.replayed !== 'boolean') ||
     typeof raw.refresh_failed !== 'boolean' ||
     !passes
   ) {
@@ -1484,6 +1489,7 @@ export function parseStudioProofreadConfirmResponse(
     unresolved_count: raw.unresolved_count,
     proofread_pass: raw.proofread_pass,
     entry: raw.entry,
+    replayed: raw.replayed === true,
     refresh_failed: raw.refresh_failed,
     proofreading_passes: passes,
   };

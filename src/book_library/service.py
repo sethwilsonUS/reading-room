@@ -3150,6 +3150,7 @@ class Library:
         download_filename=None,
         expected_mtime_ns=None,
         expected_size=None,
+        request_id=None,
         producer='reading_room_ui',
     ):
         from .studio_proofread import reconcile_studio_proofread
@@ -3164,6 +3165,7 @@ class Library:
             download_filename=download_filename,
             expected_mtime_ns=expected_mtime_ns,
             expected_size=expected_size,
+            request_id=request_id,
             producer=producer,
         )
 
@@ -3174,6 +3176,8 @@ class Library:
         pass_id,
         decisions,
         note='',
+        checked_draft_sha256=None,
+        request_id=None,
         producer='reading_room_ui',
     ):
         from .studio_proofread import confirm_studio_proofread
@@ -3183,6 +3187,8 @@ class Library:
             pass_id=pass_id,
             decisions=decisions,
             note=note,
+            checked_draft_sha256=checked_draft_sha256,
+            request_id=request_id,
             producer=producer,
         )
 

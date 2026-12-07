@@ -536,16 +536,18 @@ export function StudioProofreadReview({
       return;
     }
     if (lower === 's') {
+      if (event.repeat) return;
       event.preventDefault();
       handleSelectText();
       return;
     }
     if (lower === 'l') {
+      if (event.repeat) return;
       event.preventDefault();
       handleToggleReadAloud();
       return;
     }
-    if (disabled || busy) return;
+    if (event.repeat || disabled || busy) return;
     if (currentItem.kind === 'edit') {
       if (lower === 'a') {
         event.preventDefault();

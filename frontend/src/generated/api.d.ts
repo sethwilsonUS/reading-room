@@ -7950,6 +7950,11 @@ export interface components {
                 [key: string]: components["schemas"]["JsonValue"];
             };
             /**
+             * Replayed
+             * @default false
+             */
+            replayed: boolean;
+            /**
              * Refresh Failed
              * @default false
              */
@@ -8010,6 +8015,11 @@ export interface components {
             entry: {
                 [key: string]: components["schemas"]["JsonValue"];
             };
+            /**
+             * Replayed
+             * @default false
+             */
+            replayed: boolean;
             /**
              * Refresh Failed
              * @default false

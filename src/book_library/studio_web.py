@@ -374,12 +374,16 @@ def register_studio_routes(app: Any, library: Any, page: Any, form: Any, call: A
         if not pass_id:
             raise HTTPException(400, 'Choose a proofreading pass to reconcile against.')
         identifier(pass_id)
+        request_id = data.get('request_id', '').strip() or None
+        if request_id:
+            identifier(request_id)
         try:
             return await call(
                 'studio_reconcile_proofread',
                 clean_pid,
                 pass_id=pass_id,
                 **draft_fields,
+                request_id=request_id,
                 producer='reading_room_ui',
             )
         except (ProjectNotFoundError, DownloadsNotFoundError) as exc:
@@ -419,6 +423,10 @@ def register_studio_routes(app: Any, library: Any, page: Any, form: Any, call: A
         if not isinstance(parsed_decisions, dict):
             raise HTTPException(400, 'Editorial decisions JSON must be an object mapping edit IDs to classifications.')
         note = data.get('note', '')
+        checked_draft_sha256 = data.get('checked_draft_sha256', '').strip() or None
+        request_id = data.get('request_id', '').strip() or None
+        if request_id:
+            identifier(request_id)
         try:
             return await call(
                 'studio_confirm_proofread',
@@ -426,11 +434,13 @@ def register_studio_routes(app: Any, library: Any, page: Any, form: Any, call: A
                 pass_id=pass_id,
                 decisions=parsed_decisions,
                 note=note,
+                checked_draft_sha256=checked_draft_sha256,
+                request_id=request_id,
                 producer='reading_room_ui',
             )
         except ProjectNotFoundError as exc:
             raise HTTPException(404, str(exc)) from None
-        except WorkRecordIntegrityError as exc:
+        except (WorkRecordIntegrityError, DraftChangedError) as exc:
             raise HTTPException(409, str(exc)) from None
         except (PolicyConfigurationError, ValueError) as exc:
             raise HTTPException(400, str(exc)) from None

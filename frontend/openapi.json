@@ -69487,6 +69487,11 @@
             "type": "object",
             "title": "Entry"
           },
+          "replayed": {
+            "type": "boolean",
+            "title": "Replayed",
+            "default": false
+          },
           "refresh_failed": {
             "type": "boolean",
             "title": "Refresh Failed",
@@ -69608,6 +69613,11 @@
             },
             "type": "object",
             "title": "Entry"
+          },
+          "replayed": {
+            "type": "boolean",
+            "title": "Replayed",
+            "default": false
           },
           "refresh_failed": {
             "type": "boolean",

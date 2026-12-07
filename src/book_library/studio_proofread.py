@@ -26,9 +26,14 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
+import errno
 import hashlib
 import json
+import os
+from pathlib import Path
 import re
+import stat
+import tempfile
 from typing import Any, Literal
 
 from . import outgoing_check, quotation_check
@@ -52,7 +57,7 @@ from .assistant.settings import (
 )
 from .citation_styles import CitationStyleProfile, get_citation_style_profile
 from .projects import _decorate_project, _require_project, load_store
-from .storage import stable, uid
+from .storage import fsync_dir, now, stable, uid
 from .studio import (
     DOWNLOADS_DRAFT_EXTENSIONS,
     DownloadsNotFoundError,
@@ -117,6 +122,7 @@ MIN_CHUNK_TOKENS = 200
 _SYSTEM_OVERHEAD_RESERVE_TOKENS = 2_500
 _FALLBACK_CUSTOM_CONTEXT_TOKENS = 32_000
 _DEFAULT_PROOFREAD_MAX_OUTPUT_TOKENS = 4_096
+PROOFREAD_CHECKPOINTS_DIRNAME = 'studio_proofread_checkpoints'
 
 _MD_FOOTNOTE_REF_RE = re.compile(r'\[\^([^\s\]]+)\]')
 _PLACEHOLDER_ANY_RE = re.compile(r'\[Quotation\s+[1-9][0-9]*,\s*kept on this computer\]')
@@ -187,6 +193,8 @@ class _DraftUnit:
     formatted_text: str
     token_estimate: int
     referenced_note_keys: tuple[tuple[str, str], ...] = ()
+    note_key: tuple[str, str] | None = None
+    injected_callout_markers: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -197,6 +205,7 @@ class ProofreadChunk:
     note_keys: tuple[tuple[str, str], ...]
     text: str
     token_estimate: int
+    injected_callout_markers: tuple[str, ...] = ()
 
 
 def estimate_text_tokens(text: str) -> int:
@@ -284,9 +293,63 @@ def _map_original_span_to_withheld(
     return mapped_start, max(mapped_start, mapped_end)
 
 
-def _extract_docx_body_note_refs(raw_bytes: bytes) -> dict[int, tuple[tuple[str, str], ...]]:
-    """Map 1-based body-part ordinals (matching _extract_docx_outgoing order) to referenced notes."""
-    refs_by_part: dict[int, tuple[tuple[str, str], ...]] = {}
+def _map_original_point_for_callout(
+    orig_pos: int,
+    restore_map: Mapping[str, Any] | None,
+) -> int:
+    """Map an original DOCX note-callout character offset into ``prepared_text``.
+
+    Callouts sitting at the start of a withheld quotation map to ``ws``; callouts
+    at the end (or inside) a withheld quotation map to ``we`` so placeholders are
+    never split.
+    """
+    if not isinstance(restore_map, Mapping):
+        return orig_pos
+    entries = restore_map.get('entries')
+    if not isinstance(entries, list) or not entries:
+        return orig_pos
+    delta = 0
+    for entry in entries:
+        os_ = int(entry['original_span']['start'])
+        oe = int(entry['original_span']['end'])
+        ws = int(entry['withheld_span']['start'])
+        we = int(entry['withheld_span']['end'])
+        if orig_pos < os_:
+            return orig_pos + delta
+        if os_ <= orig_pos <= oe:
+            return ws if orig_pos == os_ else we
+        delta += (we - ws) - (oe - os_)
+    return orig_pos + delta
+
+
+def _choose_docx_callout_marker(ntype: str, nid: str, collision_haystack: str) -> str:
+    """Choose a lossless synthetic DOCX callout marker that does not collide with draft prose."""
+    if ntype == 'footnote':
+        candidates = (
+            f'[^{nid}]',
+            f'[Footnote callout {nid}]',
+            f'[DOCX footnote callout {nid}]',
+        )
+    else:
+        candidates = (
+            f'[^endnote-{nid}]',
+            f'[Endnote callout {nid}]',
+            f'[DOCX endnote callout {nid}]',
+        )
+    for cand in candidates:
+        if cand not in collision_haystack:
+            return cand
+    return f'[DOCX {ntype} callout {nid}:{stable("mk", ntype, nid)[-6:]}]'
+
+
+def _extract_docx_body_note_refs(
+    raw_bytes: bytes,
+) -> dict[int, tuple[tuple[int, str, str], ...]]:
+    """Map 1-based body-part ordinals (matching _extract_docx_outgoing order) to positioned note refs.
+
+    Each entry is ``(rel_pos_in_stripped_paragraph, note_type, note_id)`` in document order.
+    """
+    refs_by_part: dict[int, tuple[tuple[int, str, str], ...]] = {}
     try:
         with quotation_check._SafeDocxPackage(raw_bytes) as pkg:
             if 'word/document.xml' not in pkg.names:
@@ -305,19 +368,19 @@ def _extract_docx_body_note_refs(raw_bytes: bytes) -> dict[int, tuple[tuple[str,
                     if child.tag == quotation_check._W + 'p':
                         _lvl, _lbl, _is_q = quotation_check._docx_paragraph_style(child, styles)
                         raw_text, nrefs, _zot = quotation_check._extract_docx_paragraph_runs(child, doc_rels)
-                        if not raw_text.strip():
+                        stripped = raw_text.strip()
+                        if not stripped:
                             continue
                         part_ordinal += 1
-                        keys: list[tuple[str, str]] = []
-                        seen: set[tuple[str, str]] = set()
-                        for _pos, ntype, nid in nrefs:
+                        lead_ws = len(raw_text) - len(raw_text.lstrip())
+                        stripped_len = len(stripped)
+                        positioned: list[tuple[int, str, str]] = []
+                        for pos, ntype, nid in nrefs:
                             if ntype in ('footnote', 'endnote') and nid:
-                                key = (ntype, str(nid))
-                                if key not in seen:
-                                    seen.add(key)
-                                    keys.append(key)
-                        if keys:
-                            refs_by_part[part_ordinal] = tuple(keys)
+                                rel_pos = max(0, min(stripped_len, int(pos) - lead_ws))
+                                positioned.append((rel_pos, ntype, str(nid)))
+                        if positioned:
+                            refs_by_part[part_ordinal] = tuple(positioned)
                     elif child.tag not in (
                         quotation_check._W + 'sectPr',
                         quotation_check._W + 'del',
@@ -336,7 +399,7 @@ def _extract_docx_body_note_refs(raw_bytes: bytes) -> dict[int, tuple[tuple[str,
 
 
 def _find_inline_quotation_spans(text: str) -> list[tuple[int, int]]:
-    """Find balanced double/smart quotation spans ``(start_incl, end_excl)`` in text."""
+    """Find balanced double, guillemet, and single quotation spans ``(start_incl, end_excl)`` in text."""
     spans: list[tuple[int, int]] = []
     # 1. Curly double quotes “...”
     open_curly: int | None = None
@@ -373,33 +436,82 @@ def _find_inline_quotation_spans(text: str) -> list[tuple[int, int]]:
                 if idx > open_guil + 1:
                     spans.append((open_guil, idx + 1))
                 open_guil = None
+    # 4. Curly single quotes ‘...’ (within the same paragraph; ignore intra-word apostrophes)
+    open_curly_single: int | None = None
+    for idx, ch in enumerate(text):
+        if ch == '\n' and idx + 1 < len(text) and text[idx + 1] == '\n':
+            open_curly_single = None
+            continue
+        if ch == '\u2018':
+            prev_ch = text[idx - 1] if idx > 0 else ''
+            next_ch = text[idx + 1] if idx + 1 < len(text) else ''
+            if open_curly_single is None and not prev_ch.isalnum() and next_ch and not next_ch.isspace():
+                open_curly_single = idx
+        elif ch == '\u2019':
+            if open_curly_single is not None:
+                prev_ch = text[idx - 1] if idx > 0 else ''
+                next_ch = text[idx + 1] if idx + 1 < len(text) else ''
+                # Skip interior apostrophes such as don’t or traveler’s.
+                if prev_ch.isalnum() and next_ch.isalnum():
+                    continue
+                if idx > open_curly_single + 1 and not prev_ch.isspace():
+                    spans.append((open_curly_single, idx + 1))
+                open_curly_single = None
+    # 5. Straight ASCII single quotes '...' (within the same paragraph; distinguish contractions/apostrophes)
+    open_ascii_single: int | None = None
+    for idx, ch in enumerate(text):
+        if ch == '\n' and idx + 1 < len(text) and text[idx + 1] == '\n':
+            open_ascii_single = None
+            continue
+        if ch == "'":
+            prev_ch = text[idx - 1] if idx > 0 else ''
+            next_ch = text[idx + 1] if idx + 1 < len(text) else ''
+            if open_ascii_single is None:
+                if not prev_ch.isalnum() and next_ch and not next_ch.isspace():
+                    open_ascii_single = idx
+            else:
+                if prev_ch.isalnum() and next_ch.isalnum():
+                    continue
+                if not prev_ch.isspace() and not next_ch.isalnum():
+                    if idx > open_ascii_single + 1:
+                        spans.append((open_ascii_single, idx + 1))
+                    open_ascii_single = None
     spans.sort()
     return spans
 
 
-def _split_oversized_body_text(text: str, *, max_tokens: int) -> list[str]:
-    """Split an oversized body paragraph safely without cutting placeholders or inline quotations."""
+def _split_oversized_body_text(
+    text: str,
+    *,
+    max_tokens: int,
+    extra_protected_tokens: Sequence[str] = (),
+) -> list[str]:
+    """Split an oversized body paragraph safely without cutting placeholders, quotations, or callout markers."""
     if estimate_text_tokens(text) <= max_tokens:
         return [text]
 
-    # Collect protected intervals (withheld placeholders + inline quotations) that cannot be split.
+    # Collect protected intervals (withheld placeholders, inline quotations, footnote callout markers).
     protected: list[tuple[int, int]] = [
         (m.start(), m.end()) for m in _PLACEHOLDER_ANY_RE.finditer(text)
     ]
     protected.extend(_find_inline_quotation_spans(text))
+    protected.extend((m.start(), m.end()) for m in _MD_FOOTNOTE_REF_RE.finditer(text))
+    for tok in extra_protected_tokens:
+        if tok:
+            protected.extend(_find_all_occurrences(text, tok))
 
     def _inside_protected(pos: int) -> bool:
         return any(s < pos < e for s, e in protected)
 
-    # Candidate split points: sentence boundaries first, then whitespace outside protected spans.
-    split_points: list[int] = []
-    for m in _SENTENCE_SPLIT_RE.finditer(text):
-        if not _inside_protected(m.end()):
-            split_points.append(m.end())
-    if not split_points:
-        for m in re.finditer(r'\s+', text):
-            if not _inside_protected(m.end()):
-                split_points.append(m.end())
+    # Collect both sentence boundaries and whitespace boundaries outside protected spans.
+    # At each cursor, prefer fitting sentence boundaries first, then fall back to fitting
+    # whitespace boundaries so an oversized sentence followed by a short sentence still splits cleanly.
+    sentence_points: list[int] = [
+        m.end() for m in _SENTENCE_SPLIT_RE.finditer(text) if not _inside_protected(m.end())
+    ]
+    whitespace_points: list[int] = [
+        m.end() for m in re.finditer(r'\s+', text) if not _inside_protected(m.end())
+    ]
 
     pieces: list[str] = []
     cursor = 0
@@ -412,7 +524,7 @@ def _split_oversized_body_text(text: str, *, max_tokens: int) -> list[str]:
                 pieces.append(tail)
             break
         best_cut: int | None = None
-        for pt in split_points:
+        for pt in sentence_points:
             if pt <= cursor:
                 continue
             cand = text[cursor:pt]
@@ -421,13 +533,16 @@ def _split_oversized_body_text(text: str, *, max_tokens: int) -> list[str]:
             else:
                 break
         if best_cut is None:
-            # Find next safe whitespace cut outside protected spans even if single token/quote exceeds cap.
-            for pt in split_points:
-                if pt > cursor:
+            for pt in whitespace_points:
+                if pt <= cursor:
+                    continue
+                cand = text[cursor:pt]
+                if estimate_text_tokens(cand) <= max_tokens:
                     best_cut = pt
+                else:
                     break
         if best_cut is None:
-            # Unbreakable span (for example, one single giant quoted block).
+            # Unbreakable span (for example, one single giant quoted block or token).
             raise ValueError(
                 'A single unbreakable paragraph or quotation exceeds the selected model’s chunk limit.'
             )
@@ -446,6 +561,7 @@ def plan_proofread_chunks(
     draft_format: Literal['docx', 'md', 'txt'],
     raw_bytes: bytes | None = None,
     max_chunk_tokens: int = DEFAULT_MAX_CHUNK_TOKENS,
+    original_extracted: str | None = None,
 ) -> list[ProofreadChunk]:
     """Chunk a prepared draft within token limits without splitting or losing footnotes."""
     if not prepared_text or not prepared_text.strip():
@@ -454,6 +570,7 @@ def plan_proofread_chunks(
         raise ValueError(f'max_chunk_tokens must be at least {MIN_CHUNK_TOKENS}.')
 
     docx_refs = _extract_docx_body_note_refs(raw_bytes) if (draft_format == 'docx' and raw_bytes) else {}
+    collision_haystack = (original_extracted or '') + '\n' + prepared_text
 
     body_units: list[_DraftUnit] = []
     note_units: list[_DraftUnit] = []
@@ -466,7 +583,11 @@ def plan_proofread_chunks(
         orig_start = int(seg.get('start', 0))
         orig_end = int(seg.get('end', 0))
         w_start, w_end = _map_original_span_to_withheld(orig_start, orig_end, restore_map)
-        seg_text = prepared_text[w_start:w_end].strip()
+        raw_slice = prepared_text[w_start:w_end]
+        w_lead = len(raw_slice) - len(raw_slice.lstrip())
+        seg_text = raw_slice.strip()
+        if area not in ('footnote', 'endnote'):
+            body_part_ordinal += 1
         if not seg_text:
             continue
         loc = str(seg.get('draft_location') or f'Section {seg_pos}')
@@ -503,24 +624,53 @@ def plan_proofread_chunks(
                 draft_location=loc,
                 formatted_text=formatted,
                 token_estimate=tok,
+                note_key=note_key,
             )
             note_units.append(unit)
             note_lookup[note_key] = unit
             note_id_only_lookup.setdefault(effective_nid, []).append(note_key)
         else:
-            body_part_ordinal += 1
             refs: list[tuple[str, str]] = []
+            seg_injected_markers: tuple[str, ...] = ()
+            marker_to_key: dict[str, tuple[str, str]] = {}
+            marked_seg_text = seg_text
+
             if draft_format == 'docx' and body_part_ordinal in docx_refs:
-                refs.extend(docx_refs[body_part_ordinal])
+                positioned_refs = docx_refs[body_part_ordinal]
+                insertions: list[tuple[int, int, str, tuple[str, str]]] = []
+                for order_idx, (rel_pos, ntype, nid) in enumerate(positioned_refs):
+                    mapped_abs = _map_original_point_for_callout(orig_start + rel_pos, restore_map)
+                    local_pos = max(0, min(len(seg_text), mapped_abs - (w_start + w_lead)))
+                    marker = _choose_docx_callout_marker(ntype, nid, collision_haystack)
+                    key = (ntype, nid)
+                    insertions.append((local_pos, order_idx, marker, key))
+                    if key not in refs:
+                        refs.append(key)
+                    marker_to_key[marker] = key
+                insertions.sort(key=lambda item: (item[0], item[1]))
+                out_parts: list[str] = []
+                prev_pos = 0
+                for ins_pos, _ord, marker, _key in insertions:
+                    out_parts.append(seg_text[prev_pos:ins_pos])
+                    out_parts.append(marker)
+                    prev_pos = ins_pos
+                out_parts.append(seg_text[prev_pos:])
+                marked_seg_text = ''.join(out_parts)
+                seg_injected_markers = tuple(dict.fromkeys(m for _, _, m, _ in insertions))
             elif draft_format == 'md':
                 for m in _MD_FOOTNOTE_REF_RE.finditer(seg_text):
                     rid = m.group(1)
-                    refs.append(('footnote', rid))
+                    key = ('footnote', rid)
+                    if key not in refs:
+                        refs.append(key)
+                    marker_to_key[m.group(0)] = key
 
             pieces = _split_oversized_body_text(
-                seg_text,
+                marked_seg_text,
                 max_tokens=max(MIN_CHUNK_TOKENS, max_chunk_tokens - 30),
+                extra_protected_tokens=seg_injected_markers,
             )
+            assigned_refs: set[tuple[str, str]] = set()
             for p_idx, piece in enumerate(pieces, start=1):
                 piece_loc = loc if len(pieces) == 1 else f'{loc} (part {p_idx}/{len(pieces)})'
                 formatted = f'--- {piece_loc} ---\n{piece}'
@@ -529,7 +679,17 @@ def plan_proofread_chunks(
                     raise ValueError(
                         f'{piece_loc} exceeds the per-chunk token limit ({max_chunk_tokens:,}).'
                     )
-                piece_refs = tuple(refs) if p_idx == len(pieces) else ()
+                piece_refs_list: list[tuple[str, str]] = []
+                if marker_to_key:
+                    for marker, key in marker_to_key.items():
+                        if marker in piece and key not in piece_refs_list:
+                            piece_refs_list.append(key)
+                            assigned_refs.add(key)
+                if p_idx == len(pieces):
+                    for key in refs:
+                        if key not in assigned_refs and key not in piece_refs_list:
+                            piece_refs_list.append(key)
+                piece_markers = tuple(m for m in seg_injected_markers if m in piece)
                 body_units.append(
                     _DraftUnit(
                         unit_id=f'body_{len(body_units) + 1}',
@@ -540,7 +700,8 @@ def plan_proofread_chunks(
                         draft_location=piece_loc,
                         formatted_text=formatted,
                         token_estimate=tok,
-                        referenced_note_keys=piece_refs,
+                        referenced_note_keys=tuple(piece_refs_list),
+                        injected_callout_markers=piece_markers,
                     )
                 )
 
@@ -569,7 +730,8 @@ def plan_proofread_chunks(
     total_tokens = sum(u.token_estimate for u in body_units) + sum(u.token_estimate for u in note_units)
     if total_tokens <= max_chunk_tokens:
         all_texts = [u.formatted_text for u in body_units] + [u.formatted_text for u in note_units]
-        all_note_keys = tuple((u.area, u.note_id or str(u.index)) for u in note_units)
+        all_note_keys = tuple(u.note_key for u in note_units if u.note_key is not None)
+        all_markers = tuple(dict.fromkeys(m for u in body_units for m in u.injected_callout_markers))
         return [
             ProofreadChunk(
                 chunk_index=1,
@@ -578,6 +740,7 @@ def plan_proofread_chunks(
                 note_keys=all_note_keys,
                 text='\n\n'.join(all_texts),
                 token_estimate=total_tokens,
+                injected_callout_markers=all_markers,
             )
         ]
 
@@ -606,8 +769,10 @@ def plan_proofread_chunks(
             cand_keys: list[tuple[str, str]] = []
             if (ntype, nid) in note_lookup:
                 cand_keys.append((ntype, nid))
-            elif nid in note_id_only_lookup:
-                cand_keys.extend(note_id_only_lookup[nid])
+            if nid in note_id_only_lookup:
+                for alt_key in note_id_only_lookup[nid]:
+                    if alt_key not in cand_keys and (alt_key[0] == ntype or (ntype, nid) not in note_lookup):
+                        cand_keys.append(alt_key)
             for ck in cand_keys:
                 if ck not in placed_note_keys and ck not in seen_local:
                     seen_local.add(ck)
@@ -645,13 +810,11 @@ def plan_proofread_chunks(
 
     # Place any remaining unplaced footnotes intact in trailing footnote chunk(s).
     remaining_notes = [
-        (nk, note_lookup[nk])
+        (u.note_key, note_lookup[u.note_key])
         for u in note_units
-        for nk in [(u.area, u.note_id or str(u.index))]
-        if nk in note_lookup and nk not in placed_note_keys
+        if u.note_key is not None and u.note_key in note_lookup and u.note_key not in placed_note_keys
     ]
     if remaining_notes:
-        # Try appending into the last chunk if it has room, else open new footnote-only chunk(s).
         for nk, n_unit in remaining_notes:
             if cur_notes and (cur_tokens + n_unit.token_estimate > max_chunk_tokens):
                 _flush_chunk()
@@ -671,6 +834,7 @@ def plan_proofread_chunks(
     for idx, (b_list, n_list) in enumerate(raw_chunks, start=1):
         parts = [u.formatted_text for u in b_list] + [n_unit.formatted_text for _, n_unit in n_list]
         tok_est = sum(u.token_estimate for u in b_list) + sum(n_unit.token_estimate for _, n_unit in n_list)
+        chunk_markers = tuple(dict.fromkeys(m for u in b_list for m in u.injected_callout_markers))
         chunks.append(
             ProofreadChunk(
                 chunk_index=idx,
@@ -679,6 +843,7 @@ def plan_proofread_chunks(
                 note_keys=tuple(nk for nk, _ in n_list),
                 text='\n\n'.join(parts),
                 token_estimate=tok_est,
+                injected_callout_markers=chunk_markers,
             )
         )
     return chunks
@@ -693,18 +858,19 @@ def _build_proofread_system_prompt(style_profile: CitationStyleProfile | None) -
         '1. Mechanics edits (in "edits") cover ONLY spelling, grammar, punctuation, and Turabian/mechanical formatting in the author’s own prose. Never rewrite the author’s argument or voice.',
         '2. NEVER propose any mechanics edit that changes words or punctuation inside direct quotations, blockquotes, or withheld-quotation placeholders such as [Quotation 1, kept on this computer]. Preserve any [Quotation N, kept on this computer] placeholder verbatim if it appears in context or anchor.',
         '3. In every edit, copy "before" verbatim from the draft text (never include the "--- ... ---" section header lines), provide the minimal corrected "after", give a clear "anchor" (for example "Body, paragraph 2" or "Footnote 1"), short surrounding "context", and a brief "note" explaining the mechanical correction.',
-        '4. Put substantive observations (clarity, structure, argument flow, transitions) strictly in "substantive_notes" as non-rewriting notes, never in "edits".',
+        '4. Inline footnote/endnote callout markers such as [^1] or [^endnote-1] in .docx excerpts mark exact Word callout positions so you can check callout placement (in "citation_style_notes") and match notes to quotations; omit synthetic .docx callout markers from mechanics edit "before" and "after" strings.',
+        '5. Put substantive observations (clarity, structure, argument flow, transitions) strictly in "substantive_notes" as non-rewriting notes, never in "edits".',
     ]
     if style_profile is not None:
         lines.extend([
             '',
-            '5. Citation style review (non-rewriting notes ONLY):',
+            '6. Citation style review (non-rewriting notes ONLY):',
             style_profile.format_prompt_block(),
             'Place every citation-style observation in "citation_style_notes" with the matching rule_id, anchor, and clear reviewable guidance. Never silently rewrite citations inside "edits".',
         ])
     else:
         lines.append(
-            '5. No citation style profile is active for this pass; return an empty list for "citation_style_notes".'
+            '6. No citation style profile is active for this pass; return an empty list for "citation_style_notes".'
         )
     return '\n'.join(lines)
 
@@ -757,6 +923,56 @@ def _minimal_changed_slice(before: str, after: str) -> tuple[int, int]:
     return pre, len(before) - suf
 
 
+def _normalize_text_with_map(text: str) -> tuple[str, list[tuple[int, int]]]:
+    """Fold smart quotes/apostrophes, Markdown blockquote ``>`` markers, and whitespace runs."""
+    out_chars: list[str] = []
+    span_map: list[tuple[int, int]] = []
+    idx = 0
+    total = len(text)
+    at_line_start = True
+    while idx < total:
+        ch = text[idx]
+        if ch in ('\n', '\r'):
+            ws_start = idx
+            while idx < total and (text[idx].isspace() or text[idx] == '\u00a0'):
+                idx += 1
+            if out_chars and out_chars[-1] != ' ':
+                out_chars.append(' ')
+                span_map.append((ws_start, idx))
+            at_line_start = True
+            continue
+        if at_line_start and ch == '>':
+            idx += 1
+            while idx < total and text[idx] in (' ', '\t', '>'):
+                idx += 1
+            at_line_start = False
+            continue
+        if ch.isspace() or ch == '\u00a0':
+            ws_start = idx
+            while idx < total and (text[idx].isspace() or text[idx] == '\u00a0'):
+                if text[idx] in ('\n', '\r'):
+                    at_line_start = True
+                idx += 1
+            if out_chars and out_chars[-1] != ' ':
+                out_chars.append(' ')
+                span_map.append((ws_start, idx))
+            continue
+        at_line_start = False
+        if ch in ('\u2018', '\u2019', '\u2032'):
+            mapped = "'"
+        elif ch in ('\u201c', '\u201d', '\u2033'):
+            mapped = '"'
+        else:
+            mapped = ch
+        out_chars.append(mapped)
+        span_map.append((idx, idx + 1))
+        idx += 1
+    if out_chars and out_chars[-1] == ' ':
+        out_chars.pop()
+        span_map.pop()
+    return ''.join(out_chars), span_map
+
+
 def _edit_targets_inside_quotation(
     *,
     before: str,
@@ -776,29 +992,51 @@ def _edit_targets_inside_quotation(
         inner_e = qe - 1
         if inner_s < inner_e:
             if chg_rel_start == chg_rel_end:
-                if inner_s < chg_rel_start < inner_e:
+                if inner_s <= chg_rel_start <= inner_e:
                     return True
             elif max(chg_rel_start, inner_s) < min(chg_rel_end, inner_e):
                 return True
 
     occurrences = _find_all_occurrences(original_extracted, before)
-    if not occurrences:
+    if occurrences:
+        for occ_start, _occ_end in occurrences:
+            abs_chg_start = occ_start + chg_rel_start
+            abs_chg_end = occ_start + chg_rel_end
+            for ps, pe, _kind in protected_spans:
+                if abs_chg_start == abs_chg_end:
+                    # Pure insertion inside a protected quotation (inclusive of interior endpoints).
+                    if ps <= abs_chg_start <= pe:
+                        return True
+                else:
+                    if max(abs_chg_start, ps) < min(abs_chg_end, pe):
+                        return True
         return False
 
-    for occ_start, _occ_end in occurrences:
-        abs_chg_start = occ_start + chg_rel_start
-        abs_chg_end = occ_start + chg_rel_end
-        for ps, pe, kind in protected_spans:
-            if abs_chg_start == abs_chg_end:
-                # Pure insertion inside a protected quotation
-                if kind == 'inline':
-                    if ps < abs_chg_start < pe:
-                        return True
-                elif ps <= abs_chg_start <= pe:
+    # Fallback check with normalized smart quotes/whitespace so providers normalizing apostrophes
+    # or collapsing newlines inside a blockquote or quotation are still classified as quotation edits.
+    norm_before, _ = _normalize_text_with_map(before)
+    if not norm_before:
+        return False
+    norm_after, _ = _normalize_text_with_map(after)
+    norm_chg_s, norm_chg_e = _minimal_changed_slice(norm_before, norm_after)
+    norm_doc, doc_map = _normalize_text_with_map(original_extracted)
+    norm_occurrences = _find_all_occurrences(norm_doc, norm_before)
+    for n_occ_start, n_occ_end in norm_occurrences:
+        if norm_chg_s == norm_chg_e:
+            map_idx = min(len(doc_map) - 1, max(0, n_occ_start + norm_chg_s))
+            abs_start = doc_map[map_idx][0]
+            abs_end = abs_start
+        else:
+            s_idx = min(len(doc_map) - 1, max(0, n_occ_start + norm_chg_s))
+            e_idx = min(len(doc_map) - 1, max(s_idx, n_occ_start + norm_chg_e - 1))
+            abs_start = doc_map[s_idx][0]
+            abs_end = doc_map[e_idx][1]
+        for ps, pe, _kind in protected_spans:
+            if abs_start == abs_end:
+                if ps <= abs_start <= pe:
                     return True
-            else:
-                if max(abs_chg_start, ps) < min(abs_chg_end, pe):
-                    return True
+            elif max(abs_start, ps) < min(abs_end, pe):
+                return True
     return False
 
 
@@ -898,6 +1136,93 @@ def _enforce_studio_proofread_policy(
     )
 
 
+def _recheck_live_proofread_chunk_eligibility(
+    lib: Any,
+    project_id: str,
+    wr_store: Any,
+    *,
+    producer: str = IN_APP_PROOFREAD_PRODUCER,
+) -> dict[str, Any]:
+    """Re-verify live project policy, archive status, and enabled/verified work record before a chunk."""
+    actor = Actor.agent(IN_APP_PROOFREAD_ACTOR_NAME)
+    blocked_rule: str | None = None
+    source = 'project'
+    explanation = ''
+    recorded_entry: dict[str, Any] | None = None
+    with _work_records_writer(lib):
+        from .usage_migration import recover_pending_migrations_if_needed_locked
+
+        recover_pending_migrations_if_needed_locked(lib)
+        store = load_store(lib)
+        raw_proj = _require_project(store, project_id)
+        if raw_proj.get('work_record_pending_delete'):
+            _flush_pending_delete_locked(lib, store, raw_proj, wr_store)
+        elif not raw_proj.get('archived') and raw_proj.get('work_record_pending_event'):
+            _flush_pending_governance_locked(lib, store, raw_proj, wr_store)
+        if not raw_proj.get('archived'):
+            _flush_pending_activities_locked(lib, wr_store, project_id=project_id)
+        decorated = _decorate_project(store, raw_proj)
+        live_eff = decorated.get('effective_ai_policy_restrictions') or {}
+        live_sources = decorated.get('ai_policy_restriction_sources') or {}
+        if live_eff.get('forbid_all_ai'):
+            blocked_rule = 'forbid_all_ai'
+        elif live_eff.get('forbid_proofreading'):
+            blocked_rule = 'forbid_proofreading'
+        if blocked_rule is not None:
+            source = str(live_sources.get(blocked_rule) or 'project')
+            if source not in ('course', 'project', 'course_and_project'):
+                source = 'project'
+            rule_desc = RESTRICTION_DESCRIPTIONS.get(
+                blocked_rule, f'Rule {blocked_rule} forbids this action.'
+            )
+            explanation = (
+                f"Blocked in-app AI proofreading because the {_policy_source_phrase(source)} "
+                f"enforces '{blocked_rule}': {rule_desc}"
+            )
+            if decorated.get('work_record_enabled') and not decorated.get('archived'):
+                recorded_entry = record_project_activity(
+                    lib,
+                    decorated['id'],
+                    actor=actor,
+                    entry_type='agent_policy_refusal',
+                    category='ai_assistance',
+                    producer=producer,
+                    attestation='system_recorded',
+                    summary=_clip_line(f'Refused studio-proofread under {blocked_rule}: {explanation}', 900),
+                    details={
+                        'cli_command': 'studio-proofread',
+                        'surface': 'check_and_proofread_studio',
+                        'rule': blocked_rule,
+                        'scope': 'project_policy',
+                        'policy_source': source,
+                        'override_allowed': True,
+                    },
+                    require_enabled=False,
+                    _writer_held=True,
+                )
+        else:
+            live_project = _preflight_project_activity_locked(
+                lib,
+                project_id,
+                wr_store,
+                require_enabled=True,
+            )
+            assert live_project is not None
+            return live_project
+
+    raise PolicyRefusalError(
+        command='studio-proofread',
+        rule=blocked_rule,
+        scope='project_policy',
+        policy_source=source,
+        explanation=explanation,
+        override_allowed=True,
+        override_instructions=_override_instructions(project_id, blocked_rule, override_allowed=True),
+        work_record_recorded=recorded_entry is not None,
+        work_record_entry_id=str(recorded_entry['entry_id']) if recorded_entry is not None else None,
+    )
+
+
 def _clean_text_field(raw: Any, *, maximum: int, preserve_whitespace: bool = False) -> str:
     if not isinstance(raw, str):
         return ''
@@ -941,9 +1266,17 @@ def _extract_structured_chunk_output(response: CompletionResponse) -> dict[str, 
             model=response.model,
             usage=response.usage,
         )
-    raw_edits = parsed.get('edits', [])
-    raw_substantive = parsed.get('substantive_notes', [])
-    raw_style = parsed.get('citation_style_notes', [])
+    required_top_keys = ('edits', 'substantive_notes', 'citation_style_notes')
+    if not all(k in parsed for k in required_top_keys):
+        raise ProviderResponseError(
+            'The AI provider omitted required proofreading sections (edits, substantive_notes, citation_style_notes).',
+            provider=response.provider,
+            model=response.model,
+            usage=response.usage,
+        )
+    raw_edits = parsed['edits']
+    raw_substantive = parsed['substantive_notes']
+    raw_style = parsed['citation_style_notes']
     if not isinstance(raw_edits, list) or not isinstance(raw_substantive, list) or not isinstance(raw_style, list):
         raise ProviderResponseError(
             'The AI provider returned an unexpected proofreading proposal layout.',
@@ -951,11 +1284,59 @@ def _extract_structured_chunk_output(response: CompletionResponse) -> dict[str, 
             model=response.model,
             usage=response.usage,
         )
+    for item in raw_edits:
+        if (
+            not isinstance(item, dict)
+            or not isinstance(item.get('category'), str)
+            or not isinstance(item.get('before'), str)
+            or not isinstance(item.get('after'), str)
+            or any(k in item and not isinstance(item[k], str) for k in ('anchor', 'context', 'note'))
+        ):
+            raise ProviderResponseError(
+                'The AI provider returned a malformed mechanics edit item.',
+                provider=response.provider,
+                model=response.model,
+                usage=response.usage,
+            )
+    for item in raw_substantive:
+        if (
+            not isinstance(item, dict)
+            or not isinstance(item.get('comment'), str)
+            or any(k in item and not isinstance(item[k], str) for k in ('topic', 'anchor'))
+        ):
+            raise ProviderResponseError(
+                'The AI provider returned a malformed substantive note item.',
+                provider=response.provider,
+                model=response.model,
+                usage=response.usage,
+            )
+    for item in raw_style:
+        if (
+            not isinstance(item, dict)
+            or not isinstance(item.get('comment'), str)
+            or any(k in item and not isinstance(item[k], str) for k in ('rule_id', 'anchor'))
+        ):
+            raise ProviderResponseError(
+                'The AI provider returned a malformed citation-style note item.',
+                provider=response.provider,
+                model=response.model,
+                usage=response.usage,
+            )
     return {
         'edits': raw_edits,
         'substantive_notes': raw_substantive,
         'citation_style_notes': raw_style,
     }
+
+
+def _strip_synthetic_markers(text: str, markers: Sequence[str]) -> str:
+    if not markers or not text:
+        return text
+    result = text
+    for marker in sorted(markers, key=len, reverse=True):
+        if marker and marker in result:
+            result = result.replace(marker, '')
+    return result
 
 
 def _restore_and_filter_proposals(
@@ -967,11 +1348,13 @@ def _restore_and_filter_proposals(
     original_extracted: str,
     segments: Sequence[Mapping[str, Any]],
     style_profile: CitationStyleProfile | None,
+    injected_docx_markers: Sequence[str] = (),
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int, list[str]]:
-    """Restore withheld quotations cleanly and drop any edit touching a quotation."""
+    """Restore withheld quotations cleanly and drop any edit touching a quotation or ungrounded prose."""
     protected_spans = _collect_protected_quotation_spans(original_extracted, segments, restore_map)
     warnings: list[str] = []
     dropped_quotation_edits = 0
+    dropped_unmatched_edits = 0
 
     def _restore_single_proposal(proposal_obj: dict[str, Any]) -> dict[str, Any]:
         if isinstance(restore_map, Mapping):
@@ -993,6 +1376,8 @@ def _restore_and_filter_proposals(
             continue
         raw_cat = item.get('category')
         if not isinstance(raw_cat, str) or raw_cat.strip().lower() not in PROOFREAD_CATEGORIES:
+            continue
+        if not isinstance(item.get('before'), str) or not isinstance(item.get('after'), str):
             continue
         category = raw_cat.strip().lower()
         raw_before = _clean_text_field(item.get('before'), maximum=MAX_EDIT_TEXT, preserve_whitespace=True)
@@ -1021,6 +1406,9 @@ def _restore_and_filter_proposals(
         restored_item = restored['restored_proposals'][0]
         before = _clean_text_field(restored_item.get('before'), maximum=MAX_EDIT_TEXT, preserve_whitespace=True)
         after = _clean_text_field(restored_item.get('after'), maximum=MAX_EDIT_TEXT, preserve_whitespace=True)
+        if injected_docx_markers:
+            before = _strip_synthetic_markers(before, injected_docx_markers)
+            after = _strip_synthetic_markers(after, injected_docx_markers)
         if not before or before == after:
             continue
         if _edit_targets_inside_quotation(
@@ -1031,9 +1419,14 @@ def _restore_and_filter_proposals(
         ):
             dropped_quotation_edits += 1
             continue
+        if not _find_all_occurrences(original_extracted, before):
+            dropped_unmatched_edits += 1
+            continue
 
         anchor = _clean_text_field(restored_item.get('anchor'), maximum=MAX_EDIT_ANCHOR)
         context = _clean_text_field(restored_item.get('context'), maximum=MAX_EDIT_CONTEXT)
+        if injected_docx_markers:
+            context = _strip_synthetic_markers(context, injected_docx_markers)
         note = _clean_text_field(restored_item.get('note'), maximum=MAX_EDIT_NOTE)
 
         dedup_key = (category, before, after, anchor)
@@ -1059,6 +1452,11 @@ def _restore_and_filter_proposals(
         word = 'proposal' if dropped_quotation_edits == 1 else 'proposals'
         warnings.append(
             f'Filtered {dropped_quotation_edits} AI {word} that attempted to edit inside a quotation or withheld-quotation placeholder.'
+        )
+    if dropped_unmatched_edits > 0:
+        word = 'proposal' if dropped_unmatched_edits == 1 else 'proposals'
+        warnings.append(
+            f'Filtered {dropped_unmatched_edits} AI {word} whose original wording did not appear verbatim in the draft.'
         )
 
     final_comments: list[dict[str, Any]] = []
@@ -1195,6 +1593,140 @@ def _proofread_pass_fingerprint(
         separators=(',', ':'),
     )
     return hashlib.sha256(payload.encode('utf-8')).hexdigest()
+
+
+def _proofread_checkpoint_key(
+    *,
+    project_id: str,
+    content_sha256: str,
+    draft_format: str,
+    provider_id: str,
+    requested_model: str,
+    level: str,
+    instruction_version: str,
+    citation_style: str,
+    prepared_text: str,
+    chunks: Sequence[ProofreadChunk],
+) -> str:
+    payload = json.dumps(
+        {
+            'v': 1,
+            'project_id': project_id,
+            'content_sha256': content_sha256,
+            'draft_format': draft_format,
+            'provider': provider_id,
+            'requested_model': requested_model,
+            'level': level,
+            'instruction_version': instruction_version,
+            'citation_style': citation_style,
+            'withheld_text_sha256': hashlib.sha256(prepared_text.encode('utf-8')).hexdigest(),
+            'chunk_hashes': [
+                hashlib.sha256(c.text.encode('utf-8')).hexdigest() for c in chunks
+            ],
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(',', ':'),
+    )
+    return hashlib.sha256(payload.encode('utf-8')).hexdigest()
+
+
+def _checkpoint_paths(lib: Any, checkpoint_key: str) -> tuple[Path, Path]:
+    state_dir = Path(lib.state)
+    if state_dir.is_symlink():
+        raise ValueError('Library state directory must not be a symlink.')
+    cp_dir = state_dir / PROOFREAD_CHECKPOINTS_DIRNAME
+    if cp_dir.is_symlink():
+        raise ValueError('Proofreading checkpoint directory must not be a symlink.')
+    cp_path = cp_dir / f'{checkpoint_key}.json'
+    if cp_path.is_symlink():
+        raise ValueError('Proofreading checkpoint file must not be a symlink.')
+    return cp_dir, cp_path
+
+
+def _empty_proofread_checkpoint(checkpoint_key: str, project_id: str) -> dict[str, Any]:
+    return {
+        'schema_version': 1,
+        'checkpoint_key': checkpoint_key,
+        'project_id': project_id,
+        'updated_at': now(),
+        'outgoing_events_recorded': False,
+        'attempts': {},
+        'completed_chunks': {},
+    }
+
+
+def _load_proofread_checkpoint(lib: Any, checkpoint_key: str, project_id: str) -> dict[str, Any]:
+    """Load private 0o600 partial-chunk checkpoint state if present and valid."""
+    _, cp_path = _checkpoint_paths(lib, checkpoint_key)
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+    try:
+        fd = os.open(cp_path, flags)
+    except OSError as exc:
+        if isinstance(exc, FileNotFoundError) or exc.errno == errno.ENOENT:
+            return _empty_proofread_checkpoint(checkpoint_key, project_id)
+        if exc.errno in (errno.ELOOP, errno.EMLINK):
+            raise ValueError('Proofreading checkpoint file must not be a symlink.') from None
+        return _empty_proofread_checkpoint(checkpoint_key, project_id)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return _empty_proofread_checkpoint(checkpoint_key, project_id)
+        with os.fdopen(fd, 'r', encoding='utf-8') as f:
+            fd = -1
+            raw = json.load(f)
+    except (OSError, ValueError):
+        return _empty_proofread_checkpoint(checkpoint_key, project_id)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if (
+        not isinstance(raw, dict)
+        or raw.get('schema_version') != 1
+        or raw.get('checkpoint_key') != checkpoint_key
+        or raw.get('project_id') != project_id
+        or not isinstance(raw.get('attempts'), dict)
+        or not isinstance(raw.get('completed_chunks'), dict)
+    ):
+        return _empty_proofread_checkpoint(checkpoint_key, project_id)
+    return raw
+
+
+def _save_proofread_checkpoint(lib: Any, checkpoint_key: str, state: dict[str, Any]) -> None:
+    """Atomically write private 0o600 partial-chunk checkpoint state inside .library."""
+    cp_dir, cp_path = _checkpoint_paths(lib, checkpoint_key)
+    cp_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if cp_dir.is_symlink():
+        raise ValueError('Proofreading checkpoint directory must not be a symlink.')
+    os.chmod(cp_dir, 0o700)
+    state['updated_at'] = now()
+    fd, tmp_name = tempfile.mkstemp(prefix=f'.{checkpoint_key}.', suffix='.tmp', dir=cp_dir)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            fd = -1
+            json.dump(state, f, ensure_ascii=False, separators=(',', ':'))
+            f.write('\n')
+            f.flush()
+            os.fsync(f.fileno())
+        if cp_path.is_symlink():
+            raise ValueError('Proofreading checkpoint file must not be a symlink.')
+        os.replace(tmp_name, cp_path)
+        fsync_dir(cp_dir)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+
+
+def _clear_proofread_checkpoint(lib: Any, checkpoint_key: str) -> None:
+    """Remove private partial-chunk checkpoint once the pass commits to the work record."""
+    try:
+        _, cp_path = _checkpoint_paths(lib, checkpoint_key)
+        cp_path.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def _resolve_optional_gate_override(
@@ -1449,7 +1981,11 @@ def run_studio_proofread_pass(
     outgoing_segments = list(check_info.get('segments') or [])
     outgoing_matches = list(check_info.get('matches') or [])
     outgoing_events = list(prepared.get('events') or [])
-    warnings: list[str] = list(check_info.get('warnings') or [])
+    coverage_info = check_info.get('coverage') if isinstance(check_info.get('coverage'), Mapping) else {}
+    warnings: list[str] = []
+    for raw_w in list(coverage_info.get('warnings') or []) + list(check_info.get('warnings') or []):
+        if isinstance(raw_w, str) and raw_w.strip() and raw_w not in warnings:
+            warnings.append(raw_w)
 
     # 6. Plan chunks preserving every footnote intact (zero split/dropped footnotes).
     chunks = plan_proofread_chunks(
@@ -1459,15 +1995,35 @@ def run_studio_proofread_pass(
         draft_format=file_fmt,
         raw_bytes=payload_bytes,
         max_chunk_tokens=chunk_token_limit,
+        original_extracted=original_extracted,
+    )
+    all_injected_docx_markers = tuple(
+        dict.fromkeys(m for c in chunks for m in c.injected_callout_markers)
     )
 
-    # 7. Dispatch each chunk through the shared assistant provider + budget reservation gate.
+    # 7. Dispatch each chunk through the shared assistant provider + budget reservation gate,
+    # persisting completed chunk results privately (0o600) so partial multi-chunk failures
+    # resume at the first unfinished chunk without double-charging or reservation collisions.
     system_prompt = _build_proofread_system_prompt(style_profile)
     schema = StructuredOutputSchema(
         name='reading_room_proofread_pass',
         schema=PROOFREAD_RESPONSE_SCHEMA,
         description='Structured mechanics edits, substantive notes, and citation-style notes.',
     )
+
+    checkpoint_key = _proofread_checkpoint_key(
+        project_id=clean_pid,
+        content_sha256=sha256_hex,
+        draft_format=file_fmt,
+        provider_id=provider_id,
+        requested_model=requested_model,
+        level=resolved_level,
+        instruction_version=PROOFREAD_INSTRUCTION_VERSION,
+        citation_style=active_style_id,
+        prepared_text=prepared_text,
+        chunks=chunks,
+    )
+    checkpoint_state = _load_proofread_checkpoint(lib, checkpoint_key, clean_pid)
 
     all_raw_edits: list[Any] = []
     all_raw_substantive: list[Any] = []
@@ -1481,25 +2037,14 @@ def run_studio_proofread_pass(
     reported_model = requested_model
     base_req_key = cleaned_req_id or uid('prreq')
     dispatched_any_chunk = False
+    resumed_chunk_count = 0
     settled_cost_total = Decimal('0')
     saw_settled_cost = False
     gate_override = _resolve_optional_gate_override(lib, budget_gate)
 
-    def _on_budget_event(ev: dict[str, Any]) -> None:
-        nonlocal dispatched_any_chunk, settled_cost_total, saw_settled_cost
-        kind = ev.get('event')
-        if kind in ('settled', 'uncertain'):
-            dispatched_any_chunk = True
-        if kind == 'settled':
-            sett = ev.get('settlement')
-            if isinstance(sett, dict) and isinstance(sett.get('dollars'), str):
-                try:
-                    settled_cost_total += Decimal(sett['dollars'])
-                    saw_settled_cost = True
-                except (InvalidOperation, ValueError):
-                    pass
-
     def _record_outgoing_events_if_needed() -> None:
+        if checkpoint_state.get('outgoing_events_recorded'):
+            return
         if not outgoing_events or not outgoing_matches:
             return
         for ev in outgoing_events:
@@ -1525,12 +2070,83 @@ def run_studio_proofread_pass(
                 producer=IN_APP_PROOFREAD_PRODUCER,
                 _fingerprint_extra={'resolution_mode': 'withhold'},
             )
+        checkpoint_state['outgoing_events_recorded'] = True
 
     try:
         for chunk in chunks:
-            chunk_req_id = f'{base_req_key}_c{chunk.chunk_index}'
+            c_key = str(chunk.chunk_index)
+            cached = checkpoint_state['completed_chunks'].get(c_key)
+            if isinstance(cached, dict) and isinstance(cached.get('edits'), list):
+                all_raw_edits.extend(cached.get('edits') or [])
+                all_raw_substantive.extend(cached.get('substantive_notes') or [])
+                all_raw_style_notes.extend(cached.get('citation_style_notes') or [])
+                c_model = str(cached.get('reported_model') or '').strip()
+                if c_model:
+                    reported_model = c_model
+                c_usage = cached.get('usage') if isinstance(cached.get('usage'), dict) else {}
+                total_in += int(c_usage.get('input_tokens') or 0)
+                total_out += int(c_usage.get('output_tokens') or 0)
+                total_tok += int(c_usage.get('total_tokens') or 0)
+                total_cached += int(c_usage.get('cached_input_tokens') or 0)
+                total_reasoning += int(c_usage.get('reasoning_tokens') or 0)
+                if c_usage.get('complete') is False:
+                    usage_complete = False
+                c_cost = str(cached.get('cost_usd') or '').strip()
+                if c_cost:
+                    try:
+                        settled_cost_total += Decimal(c_cost)
+                        saw_settled_cost = True
+                    except (InvalidOperation, ValueError):
+                        pass
+                dispatched_any_chunk = True
+                resumed_chunk_count += 1
+                continue
+
+            # Re-verify live project policy, archive status, and enabled/verified work record
+            # at every chunk boundary before reserving budget or sending draft text.
+            _recheck_live_proofread_chunk_eligibility(
+                lib,
+                clean_pid,
+                wr_store,
+                producer=IN_APP_PROOFREAD_PRODUCER,
+            )
+
+            attempt_num = int(checkpoint_state['attempts'].get(c_key, 0)) + 1
+            checkpoint_state['attempts'][c_key] = attempt_num
+            _save_proofread_checkpoint(lib, checkpoint_key, checkpoint_state)
+
+            chunk_req_id = stable(
+                'prchk',
+                clean_pid,
+                checkpoint_key[:24],
+                base_req_key,
+                c_key,
+                str(attempt_num),
+            )
+            chunk_settled_cost = Decimal('0')
+            chunk_saw_settled = False
+
+            def _on_chunk_budget_event(ev: dict[str, Any]) -> None:
+                nonlocal dispatched_any_chunk, settled_cost_total, saw_settled_cost
+                nonlocal chunk_settled_cost, chunk_saw_settled
+                kind = ev.get('event')
+                if kind in ('settled', 'uncertain'):
+                    dispatched_any_chunk = True
+                if kind == 'settled':
+                    sett = ev.get('settlement')
+                    if isinstance(sett, dict) and isinstance(sett.get('dollars'), str):
+                        try:
+                            amt = Decimal(sett['dollars'])
+                            settled_cost_total += amt
+                            chunk_settled_cost += amt
+                            saw_settled_cost = True
+                            chunk_saw_settled = True
+                        except (InvalidOperation, ValueError):
+                            pass
+
+            # Never send unchecked local filenames to the external provider; keep clean_name local only.
             user_header = (
-                f'Draft file: {clean_name} (chunk {chunk.chunk_index} of {chunk.total_chunks}).\n'
+                f'Draft excerpt (chunk {chunk.chunk_index} of {chunk.total_chunks}, .{file_fmt} format).\n'
                 f'Withheld Local only quotations in draft: {withheld_count}.\n'
                 'Review the following draft text carefully and return structured JSON proposals.\n\n'
             )
@@ -1549,12 +2165,14 @@ def run_studio_proofread_pass(
                 adapter=adapter,
                 budget_gate=gate_override,
                 request_id=chunk_req_id,
-                on_budget_event=_on_budget_event,
+                on_budget_event=_on_chunk_budget_event,
                 level=resolved_level,
             )
             dispatched_any_chunk = True
+            chunk_reported_model = reported_model
             if response.model and response.model.strip():
                 reported_model = response.model.strip()
+                chunk_reported_model = reported_model
             if response.refusal:
                 raise ProviderResponseError(
                     f'The AI provider declined to proofread this draft: {response.refusal}',
@@ -1575,16 +2193,33 @@ def run_studio_proofread_pass(
             total_reasoning += u.reasoning_tokens
             if not u.complete:
                 usage_complete = False
+
+            _record_outgoing_events_if_needed()
+            checkpoint_state['completed_chunks'][c_key] = {
+                'edits': chunk_data['edits'],
+                'substantive_notes': chunk_data['substantive_notes'],
+                'citation_style_notes': chunk_data['citation_style_notes'],
+                'usage': u.to_dict(),
+                'reported_model': chunk_reported_model,
+                'cost_usd': format(chunk_settled_cost, 'f') if chunk_saw_settled else '',
+            }
+            _save_proofread_checkpoint(lib, checkpoint_key, checkpoint_state)
     except Exception:
-        if dispatched_any_chunk:
+        if dispatched_any_chunk and not checkpoint_state.get('outgoing_events_recorded'):
             try:
                 _record_outgoing_events_if_needed()
+                _save_proofread_checkpoint(lib, checkpoint_key, checkpoint_state)
             except Exception:
                 pass
         raise
 
     if dispatched_any_chunk:
         _record_outgoing_events_if_needed()
+    if resumed_chunk_count > 0:
+        word = 'chunk' if resumed_chunk_count == 1 else 'chunks'
+        warnings.append(
+            f'Resumed {resumed_chunk_count} previously completed {word} from saved local progress without re-charging.'
+        )
 
     aggregate_usage = TokenUsage(
         input_tokens=total_in,
@@ -1609,6 +2244,7 @@ def run_studio_proofread_pass(
         original_extracted=original_extracted,
         segments=outgoing_segments,
         style_profile=style_profile,
+        injected_docx_markers=all_injected_docx_markers,
     )
     warnings.extend(filter_warnings)
     warnings = list(dict.fromkeys(warnings))
@@ -1797,6 +2433,8 @@ def run_studio_proofread_pass(
             })
 
         wr_store.append_batch(live_project['id'], specs)
+
+    _clear_proofread_checkpoint(lib, checkpoint_key)
 
     refresh_failed = False
     draft_snapshots: list[dict[str, Any]] = []
@@ -2081,6 +2719,33 @@ def record_studio_proofread_decision(
     }
 
 
+def _reconcile_request_fingerprint(
+    *,
+    pass_id: str,
+    filename: str,
+    draft_format: str,
+    current_sha256: str,
+    byte_size: int,
+    source_origin: str,
+    source_mtime_ns: str,
+) -> str:
+    payload = json.dumps(
+        {
+            'pass_id': pass_id,
+            'filename': filename,
+            'draft_format': draft_format,
+            'current_sha256': current_sha256,
+            'byte_size': byte_size,
+            'source_origin': source_origin,
+            'source_mtime_ns': source_mtime_ns,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(',', ':'),
+    )
+    return hashlib.sha256(payload.encode('utf-8')).hexdigest()
+
+
 def reconcile_studio_proofread(
     lib: Any,
     project_id: str,
@@ -2093,44 +2758,163 @@ def reconcile_studio_proofread(
     download_filename: str | None = None,
     expected_mtime_ns: int | str | None = None,
     expected_size: int | str | None = None,
+    request_id: str | None = None,
     producer: str = 'reading_room_ui',
 ) -> dict[str, Any]:
     """Reconcile a final exported draft brought into Studio against a recorded proofreading pass."""
     clean_pid = validate_identifier(project_id, 'project')
     clean_pass_id = validate_identifier(pass_id, 'proofread pass')
+    cleaned_req_id: str | None = None
+    if request_id is not None and str(request_id).strip():
+        cleaned_req_id = validate_identifier(str(request_id).strip(), 'request')
     if draft_source not in ('upload', 'downloads'):
         raise ValueError('Choose a valid draft source (upload or downloads).')
+
+    entry_id = (
+        stable('wre_prrec', clean_pid, cleaned_req_id)
+        if cleaned_req_id is not None
+        else None
+    )
+    payload_bytes: bytes | None = None
+    sha256_hex: str | None = None
+    resolved_mtime_ns_str = ''
+    file_fmt: Literal['docx', 'md', 'txt']
+    clean_name: str
+    deferred_downloads_error: Exception | None = None
+    parsed_expected_mtime_ns = _parse_optional_nonneg_int(expected_mtime_ns, 'expected_mtime_ns')
+    parsed_expected_size = _parse_optional_nonneg_int(expected_size, 'expected_size')
 
     if draft_source == 'downloads':
         if not isinstance(download_filename, str) or not download_filename.strip():
             raise ValueError('Select a draft from Downloads before reconciling.')
-        payload_bytes, _, file_fmt, clean_name, _, _ = read_downloads_draft(
-            lib,
+        clean_name, file_fmt = validate_studio_filename(
             download_filename,
-            expected_mtime_ns=expected_mtime_ns,
-            expected_size=expected_size,
+            allowed_extensions=DOWNLOADS_DRAFT_EXTENSIONS,
+            preserve_whitespace=True,
         )
+        try:
+            payload_bytes, sha256_hex, dl_fmt, clean_name, _, resolved_mtime_ns_str = read_downloads_draft(
+                lib,
+                clean_name,
+                expected_mtime_ns=expected_mtime_ns,
+                expected_size=expected_size,
+            )
+            file_fmt = dl_fmt
+        except (DownloadsNotFoundError, DraftChangedError, DownloadsPermissionError) as exc:
+            if entry_id is None:
+                raise
+            deferred_downloads_error = exc
     else:
-        payload_bytes, _, file_fmt, clean_name = _resolve_uploaded_draft(
+        payload_bytes, sha256_hex, file_fmt, clean_name = _resolve_uploaded_draft(
             raw_bytes=raw_bytes,
             filename=filename,
             draft_format=draft_format,
         )
 
-    cur_extracted = extract_draft_text(payload_bytes, file_fmt)
-    reconciled = reconcile_proofread_pass_bytes(
-        lib,
-        clean_pid,
-        raw_bytes=payload_bytes,
-        draft_format=file_fmt,
-        filename=clean_name,
-        pass_id=clean_pass_id,
-        agent_name=None,
-        producer=producer,
-        extracted=cur_extracted,
-        source_origin=draft_source,
-    )
+    request_fingerprint: str | None = None
+    if cleaned_req_id is not None and payload_bytes is not None and sha256_hex is not None:
+        request_fingerprint = _reconcile_request_fingerprint(
+            pass_id=clean_pass_id,
+            filename=clean_name,
+            draft_format=file_fmt,
+            current_sha256=sha256_hex,
+            byte_size=len(payload_bytes),
+            source_origin=draft_source,
+            source_mtime_ns=resolved_mtime_ns_str if draft_source == 'downloads' else '',
+        )
 
+    replayed = False
+    reconciled: dict[str, Any] | None = None
+    wr_store = work_record_store(lib)
+    if entry_id is not None:
+        with _work_records_writer(lib):
+            from .usage_migration import recover_pending_migrations_if_needed_locked
+
+            recover_pending_migrations_if_needed_locked(lib)
+            store = load_store(lib)
+            raw_project = _require_project(store, clean_pid)
+            if raw_project.get('work_record_pending_delete'):
+                _flush_pending_delete_locked(lib, store, raw_project, wr_store)
+            elif not raw_project.get('archived') and raw_project.get('work_record_pending_event'):
+                _flush_pending_governance_locked(lib, store, raw_project, wr_store)
+            if not raw_project.get('archived'):
+                _flush_pending_activities_locked(lib, wr_store, project_id=clean_pid)
+            existing = _find_committed_entry_locked(wr_store, clean_pid, entry_id)
+            if existing is not None:
+                ex_details = existing.get('details')
+                if (
+                    existing.get('entry_type') != 'editorial_decision'
+                    or not isinstance(ex_details, dict)
+                    or ex_details.get('decision_kind') != 'proofread_reconciliation'
+                    or ex_details.get('pass_id') != clean_pass_id
+                ):
+                    raise ValueError('That request_id was already used for a different draft reconciliation.')
+                if (
+                    draft_source == 'downloads'
+                    and parsed_expected_mtime_ns is not None
+                    and ex_details.get('source_mtime_ns') != str(parsed_expected_mtime_ns)
+                ):
+                    raise ValueError('That request_id was already used for a different draft reconciliation.')
+                saved_fp = ex_details.get('request_fingerprint')
+                if request_fingerprint is not None and isinstance(saved_fp, str) and saved_fp:
+                    if saved_fp != request_fingerprint:
+                        raise ValueError('That request_id was already used for a different draft reconciliation.')
+                elif (
+                    ex_details.get('current_filename') != clean_name
+                    or ex_details.get('current_format') != file_fmt
+                    or ex_details.get('source_origin', '') != draft_source
+                    or (parsed_expected_size is not None and ex_details.get('current_byte_size') != parsed_expected_size)
+                    or (sha256_hex is not None and ex_details.get('current_sha256') != sha256_hex)
+                ):
+                    raise ValueError('That request_id was already used for a different draft reconciliation.')
+                replayed = True
+                decorated = _decorate_project(store, raw_project)
+                reconciled = {
+                    'project_id': decorated['id'],
+                    'project_title': decorated['title'],
+                    'pass_id': clean_pass_id,
+                    'snapshot_id': str(ex_details.get('snapshot_id') or ''),
+                    'current_filename': str(ex_details.get('current_filename') or clean_name),
+                    'current_format': str(ex_details.get('current_format') or file_fmt),
+                    'current_sha256': str(ex_details.get('current_sha256') or ''),
+                    'current_byte_size': int(ex_details.get('current_byte_size') or 0),
+                    'total_edits': int(ex_details.get('total_edits') or 0),
+                    'adopted_count': int(ex_details.get('adopted_count') or 0),
+                    'rejected_count': int(ex_details.get('rejected_count') or 0),
+                    'rewritten_count': int(ex_details.get('rewritten_count') or 0),
+                    'ambiguous_count': int(ex_details.get('ambiguous_count') or 0),
+                    'unresolved_count': int(ex_details.get('unresolved_count') or 0),
+                    'provisional': bool(ex_details.get('provisional', False)),
+                    'confirmed': bool(ex_details.get('confirmed', False)),
+                    'ambiguity_notice': str(ex_details.get('ambiguity_notice') or ''),
+                    'outcomes': list(ex_details.get('outcomes') or []),
+                    'replayed': True,
+                    'entry': existing,
+                }
+
+    if not replayed:
+        if deferred_downloads_error is not None:
+            raise deferred_downloads_error
+        assert payload_bytes is not None
+        cur_extracted = extract_draft_text(payload_bytes, file_fmt)
+        reconciled = reconcile_proofread_pass_bytes(
+            lib,
+            clean_pid,
+            raw_bytes=payload_bytes,
+            draft_format=file_fmt,
+            filename=clean_name,
+            pass_id=clean_pass_id,
+            agent_name=None,
+            producer=producer,
+            extracted=cur_extracted,
+            source_origin=draft_source,
+            entry_id=entry_id,
+            request_fingerprint=request_fingerprint,
+            source_mtime_ns=resolved_mtime_ns_str if draft_source == 'downloads' else '',
+        )
+        replayed = bool(reconciled.get('replayed', False))
+
+    assert reconciled is not None
     refresh_failed = False
     proofreading_passes: list[dict[str, Any]] = []
     updated_pass: dict[str, Any] | None = None
@@ -2152,12 +2936,17 @@ def reconcile_studio_proofread(
         else ''
     )
     msg = (
-        f'Reconciled “{clean_name}” against pass {clean_pass_id}: '
+        f'Reconciliation for “{clean_name}” against pass {clean_pass_id} was already recorded: '
+        f"{reconciled['adopted_count']} adopted, {reconciled['rejected_count']} rejected, "
+        f"{reconciled['rewritten_count']} rewritten, {ambiguous_count} ambiguous.{ambig_note}"
+        if replayed
+        else f'Reconciled “{clean_name}” against pass {clean_pass_id}: '
         f"{reconciled['adopted_count']} adopted, {reconciled['rejected_count']} rejected, "
         f"{reconciled['rewritten_count']} rewritten, {ambiguous_count} ambiguous.{ambig_note}"
     )
     return {
         'ok': True,
+        'replayed': replayed,
         'refresh_failed': refresh_failed,
         'message': msg,
         'pass_id': clean_pass_id,
@@ -2175,6 +2964,8 @@ def confirm_studio_proofread(
     pass_id: str,
     decisions: dict[str, str],
     note: str = '',
+    checked_draft_sha256: str | None = None,
+    request_id: str | None = None,
     producer: str = 'reading_room_ui',
 ) -> dict[str, Any]:
     """Confirm ambiguous or provisional reconciliation outcomes directly in Studio."""
@@ -2187,7 +2978,11 @@ def confirm_studio_proofread(
         decisions=decisions,
         note=note,
         producer=producer,
+        checked_draft_sha256=checked_draft_sha256,
+        request_id=request_id,
+        require_matching_reconciliation_sha256=True,
     )
+    replayed = bool(result.get('replayed', False))
     refresh_failed = False
     proofreading_passes: list[dict[str, Any]] = []
     updated_pass: dict[str, Any] | None = None
@@ -2204,12 +2999,17 @@ def confirm_studio_proofread(
     confirmed_count = int(result['confirmed_count'])
     unresolved_count = int(result['unresolved_count'])
     msg = (
-        f'Confirmed {confirmed_count} editorial '
+        f'Editorial confirmation for pass {clean_pass_id} was already recorded '
+        f'({confirmed_count} {"decision" if confirmed_count == 1 else "decisions"} confirmed; '
+        f'{unresolved_count} unresolved remaining).'
+        if replayed
+        else f'Confirmed {confirmed_count} editorial '
         f'{"decision" if confirmed_count == 1 else "decisions"} for pass {clean_pass_id} '
         f'({unresolved_count} unresolved remaining).'
     )
     return {
         'ok': True,
+        'replayed': replayed,
         'refresh_failed': refresh_failed,
         'message': msg,
         'pass_id': clean_pass_id,
