@@ -12,6 +12,7 @@ import {
   type ProjectChatWorkspaceData,
 } from '../chatApi';
 import { updateChatPreferences } from '../chatPreferences';
+import { ReturnToChatBanner } from '../components/ChatResearchView';
 import { ProjectChatPage } from './ProjectChatPage';
 
 const FORBIDDEN_EVERYDAY_RE = /\b(fingerprint\w*|bundle\w*|sha-?256|sha|hash\w*|pre-submission)\b/i;
@@ -69,7 +70,7 @@ function makeTurn(overrides: Partial<ProjectChatTurn> & { id: string }): Project
     requested_model: 'gpt-6.2-sol',
     level: 'everyday',
     level_label: 'Everyday',
-    instruction_version: 'reading-room-project-v2',
+    instruction_version: 'reading-room-project-v3',
     status: overrides.status ?? 'completed',
     reply_received: overrides.reply_received ?? true,
     status_reason: overrides.status_reason ?? null,
@@ -93,6 +94,8 @@ function makeTurn(overrides: Partial<ProjectChatTurn> & { id: string }): Project
     sibling_turn_ids: overrides.sibling_turn_ids ?? [overrides.id],
     on_latest_path: overrides.on_latest_path ?? true,
     has_assistant_reply: overrides.has_assistant_reply ?? true,
+    tool_calls: overrides.tool_calls ?? [],
+    passage_pointers: overrides.passage_pointers ?? [],
   };
 }
 
@@ -123,6 +126,7 @@ function makeChatDetail(overrides: Partial<ProjectChatDetail> = {}): ProjectChat
     turns,
     all_turns: allTurns,
     latest_path_turn_ids: overrides.latest_path_turn_ids ?? turns.map((t) => t.id),
+    pending_continuation: overrides.pending_continuation ?? null,
   };
 }
 
@@ -291,7 +295,7 @@ function makeWorkspace(
           cost_note: 'about 4× the cost per message',
         },
       ],
-      instruction_version: 'reading-room-project-v2',
+      instruction_version: 'reading-room-project-v3',
       instruction_doc_path: 'docs/assistant-instructions.md',
       catalog_version: '2026-12-07',
       ...overrides.assistant,
@@ -308,6 +312,15 @@ function renderProjectChat(route = '/projects/proj_seminar_01/chat/chat_11112222
         <Route path="/projects/:projectId/chat/:chatId" element={<ProjectChatPage />} />
         <Route path="/projects/:projectId" element={<h1>Project Detail Stub</h1>} />
         <Route path="/chat" element={<h1>Private Chat Stub</h1>} />
+        <Route
+          path="/read/:passageId"
+          element={
+            <div>
+              <ReturnToChatBanner />
+              <h1>Passage Reader Stub</h1>
+            </div>
+          }
+        />
       </Routes>
     </MemoryRouter>,
   );
@@ -411,19 +424,18 @@ describe('ProjectChatPage', () => {
       branch_count: 1,
     });
 
-    const regenSpy = vi.spyOn(chatApi, 'apiRegenerateProjectChatReply').mockResolvedValue({
-      status: 'completed',
-      allow_send_anyway: false,
-      outgoing_check: null,
-      request_id: 'chat_req_regen',
-      chat: afterRegen,
-      user_turn: t1,
-      assistant_turn: t3,
-      budget: makeMeter(),
-      policy: null,
-      settlement: null,
-      message: 'Assistant replied.',
-    });
+    const regenSpy = vi
+      .spyOn(chatApi, 'apiStreamProjectChatRegenerate')
+      .mockImplementation(async (_projectId, _chatId, _options, onEvent) => {
+        onEvent({
+          type: 'done',
+          request_id: 'chat_req_regen',
+          chat: afterRegen,
+          user_turn: t1,
+          assistant_turn: t3,
+          budget: makeMeter(),
+        });
+      });
 
     // Edit and resend creates Version 2 of 2
     const t1Old: ProjectChatTurn = {
@@ -459,19 +471,18 @@ describe('ProjectChatPage', () => {
       latest_path_turn_ids: [t4.id, t5.id],
       branch_count: 2,
     });
-    const sendSpy = vi.spyOn(chatApi, 'apiSendProjectChatMessage').mockResolvedValue({
-      status: 'completed',
-      allow_send_anyway: false,
-      outgoing_check: null,
-      request_id: 'chat_req_edit',
-      chat: afterEdit,
-      user_turn: t4,
-      assistant_turn: t5,
-      budget: makeMeter(),
-      policy: null,
-      settlement: null,
-      message: 'Assistant replied.',
-    });
+    const sendSpy = vi
+      .spyOn(chatApi, 'apiStreamProjectChatMessage')
+      .mockImplementation(async (_projectId, _chatId, _options, onEvent) => {
+        onEvent({
+          type: 'done',
+          request_id: 'chat_req_edit',
+          chat: afterEdit,
+          user_turn: t4,
+          assistant_turn: t5,
+          budget: makeMeter(),
+        });
+      });
 
     renderProjectChat();
     await screen.findByText('Original reply A1');
@@ -483,6 +494,7 @@ describe('ProjectChatPage', () => {
       'proj_seminar_01',
       initial.id,
       expect.objectContaining({ turn_id: t2.id }),
+      expect.any(Function),
       expect.any(AbortSignal),
     );
     expect(screen.getByText('Response 2 of 2')).toBeInTheDocument();
@@ -506,6 +518,7 @@ describe('ProjectChatPage', () => {
       'proj_seminar_01',
       initial.id,
       expect.objectContaining({ message: 'Edited prompt B', replaces_turn_id: t1.id }),
+      expect.any(Function),
       expect.any(AbortSignal),
     );
     expect(screen.getByText('Version 2 of 2')).toBeInTheDocument();
@@ -538,7 +551,7 @@ describe('ProjectChatPage', () => {
     });
     const failedChat = makeChatDetail({ turns: [tUser, tFail], all_turns: [tUser, tFail] });
 
-    vi.spyOn(chatApi, 'apiSendProjectChatMessage').mockRejectedValue(
+    vi.spyOn(chatApi, 'apiStreamProjectChatMessage').mockRejectedValue(
       new ChatApiError(
         'The OpenAI request timed out before a reply arrived.',
         504,
@@ -705,84 +718,81 @@ describe('ProjectChatPage', () => {
     const ws = makeWorkspace({ active_chat: chat, chats: [chat] });
     vi.spyOn(chatApi, 'apiGetProjectChatWorkspace').mockResolvedValue(ws);
     vi.spyOn(chatApi, 'apiGetProjectChat').mockResolvedValue(chat);
-    vi.spyOn(chatApi, 'apiSendProjectChatMessage').mockResolvedValue({
-      status: 'outgoing_check_required',
-      allow_send_anyway: false,
-      request_id: 'chat_req_edit_og_1',
-      chat: null,
-      user_turn: null,
-      assistant_turn: null,
-      budget: null,
-      policy: null,
-      settlement: null,
-      message: '',
-      outgoing_check: {
-        check_id: 'og_chk_1',
-        match_count: 1,
-        allowed_decisions: ['withhold', 'remove'],
-        allow_send_anyway: false,
-        scope_note: 'Checks indexed Local only sources only.',
-        coverage: {
-          scope: 'indexed_local_only_quotations',
-          local_only_work_count: 1,
-          indexed_local_only_work_count: 1,
-          unindexed_local_only_work_count: 0,
-          stale_local_only_work_count: 0,
-          index_available: true,
-          incomplete: false,
-          matches_paraphrase: false,
-          scope_note: 'Checks indexed Local only sources only.',
-          warnings: [],
-        },
-        matches: [
-          {
-            match_id: 'm1',
-            number: 1,
-            placeholder: '[Quotation 1, kept on this computer]',
-            match_kind: 'exact',
-            matched_word_count: 12,
-            similarity: 1,
-            alterations_tolerated: [],
-            source: {
-              work_id: 'work_1',
-              work_title: 'Quiet Canal Notes',
-              author: 'A. Author',
-              editors: '',
-              contributor_role: 'author',
-              section_id: 's1',
-              section_title: 'Ch. 1',
-              passage_id: 'p1',
-              ai_permission: 'local_only',
-              permission_origin: 'institutional_license',
-              permission_reason: 'Licensed copy',
+    vi.spyOn(chatApi, 'apiStreamProjectChatMessage').mockImplementation(
+      async (_projectId, _chatId, _options, onEvent) => {
+        onEvent({
+          type: 'outgoing_check_required',
+          allow_send_anyway: false,
+          request_id: 'chat_req_edit_og_1',
+          outgoing_check: {
+            check_id: 'og_chk_1',
+            match_count: 1,
+            allowed_decisions: ['withhold', 'remove'],
+            allow_send_anyway: false,
+            scope_note: 'Checks indexed Local only sources only.',
+            coverage: {
+              scope: 'indexed_local_only_quotations',
+              local_only_work_count: 1,
+              indexed_local_only_work_count: 1,
+              unindexed_local_only_work_count: 0,
+              stale_local_only_work_count: 0,
+              index_available: true,
+              incomplete: false,
+              matches_paraphrase: false,
+              scope_note: 'Checks indexed Local only sources only.',
+              warnings: [],
             },
-            locator: {
-              rung: 'section',
-              display: 'Ch. 1',
-              value: 'Ch. 1',
-              origin: 'section_heading',
-              origin_label: 'Section heading',
-              uses_page_witness: false,
-              verified: null,
-            },
-            additional_sources: [],
-            span: {
-              start: 0,
-              end: 35,
-              length: 35,
-              area: 'text',
-              paragraph_index: 0,
-              note_id: null,
-              draft_location: 'Edited message',
-              segment_start: 0,
-              segment_end: 35,
-              matched_text: 'Edited prompt with restricted quote',
-              matched_text_sha256: 'abc',
-            },
+            matches: [
+              {
+                match_id: 'm1',
+                number: 1,
+                placeholder: '[Quotation 1, kept on this computer]',
+                match_kind: 'exact',
+                matched_word_count: 12,
+                similarity: 1,
+                alterations_tolerated: [],
+                source: {
+                  work_id: 'work_1',
+                  work_title: 'Quiet Canal Notes',
+                  author: 'A. Author',
+                  editors: '',
+                  contributor_role: 'author',
+                  section_id: 's1',
+                  section_title: 'Ch. 1',
+                  passage_id: 'p1',
+                  ai_permission: 'local_only',
+                  permission_origin: 'institutional_license',
+                  permission_reason: 'Licensed copy',
+                },
+                locator: {
+                  rung: 'section',
+                  display: 'Ch. 1',
+                  value: 'Ch. 1',
+                  origin: 'section_heading',
+                  origin_label: 'Section heading',
+                  uses_page_witness: false,
+                  verified: null,
+                },
+                additional_sources: [],
+                span: {
+                  start: 0,
+                  end: 35,
+                  length: 35,
+                  area: 'text',
+                  paragraph_index: 0,
+                  note_id: null,
+                  draft_location: 'Edited message',
+                  segment_start: 0,
+                  segment_end: 35,
+                  matched_text: 'Edited prompt with restricted quote',
+                  matched_text_sha256: 'abc',
+                },
+              },
+            ],
           },
-        ],
+        });
       },
-    });
+    );
 
     renderProjectChat(`/projects/proj_seminar_01/chat/${chat.id}`);
     await screen.findByText('First assistant answer.');
@@ -1010,7 +1020,7 @@ describe('ProjectChatPage', () => {
     vi.spyOn(chatApi, 'apiGetProjectChat').mockResolvedValue(detail);
 
     const tightenedPolicy = makePolicy({ forbid_all_ai: true });
-    vi.spyOn(chatApi, 'apiSendProjectChatMessage').mockRejectedValue(
+    vi.spyOn(chatApi, 'apiStreamProjectChatMessage').mockRejectedValue(
       new ChatApiError(
         tightenedPolicy.forbid_all_ai_reason ?? 'Blocked under forbid_all_ai.',
         409,
@@ -1119,7 +1129,7 @@ describe('ProjectChatPage', () => {
     vi.spyOn(chatApi, 'apiGetProjectChat').mockResolvedValue(detail);
 
     const tightenedPolicy = makePolicy({ forbid_all_ai: true });
-    vi.spyOn(chatApi, 'apiSendProjectChatMessage').mockRejectedValue(
+    vi.spyOn(chatApi, 'apiStreamProjectChatMessage').mockRejectedValue(
       new ChatApiError(
         tightenedPolicy.forbid_all_ai_reason ?? 'Blocked under forbid_all_ai.',
         409,
@@ -1157,5 +1167,274 @@ describe('ProjectChatPage', () => {
   it('rejects malformed or missing policy payloads at the chatApi boundary', () => {
     expect(() => chatApi.parseProjectChatPolicyInfo(null)).toThrow(ChatApiError);
     expect(() => chatApi.parseProjectChatPolicyInfo({ scope_id: 'p1' })).toThrow(ChatApiError);
+  });
+
+  it('handles tool-step cap prompt, Continue resume, research badges, and clean everyday copy', async () => {
+    const user = userEvent.setup();
+    const emptyChat = makeChatDetail({ turns: [], all_turns: [] });
+    const ws = makeWorkspace({ active_chat: emptyChat, chats: [emptyChat] });
+    vi.spyOn(chatApi, 'apiGetProjectChatWorkspace').mockResolvedValue(ws);
+    vi.spyOn(chatApi, 'apiGetProjectChat').mockResolvedValue(emptyChat);
+
+    const ptrLocal: chatApi.ChatPassagePointer = {
+      handle: 'pp_aaaaaaaaaaaaaaaaaaaaaaaa',
+      target_kind: 'passage',
+      work_id: 'work_harbor',
+      passage_id: 'pass_harbor_22',
+      unit_id: 'unit_harbor_1',
+      title: 'Harbor Ethics',
+      authors: ['Mira Vance'],
+      heading: 'Watchkeeping',
+      locator: { kind: 'page', display: 'p. 22', value: '22' },
+      ai_permission: 'local_only',
+      pointer_only: true,
+      match_kind: 'direct',
+      match_label: 'Direct match',
+      scripture_provenance: 'inferred',
+      scripture_label: 'Inferred Scripture reference (from context)',
+      tool_name: 'search_library',
+      referenced_in_reply: true,
+      available_locally: true,
+      read_url: '/read/pass_harbor_22',
+      bookshare_reader_url: null,
+      bookshare_id: null,
+    };
+    const step1: chatApi.ChatToolCallRecord = {
+      step_number: 1,
+      call_id: 'call_1',
+      tool_name: 'search_library',
+      status: 'completed',
+      status_line: 'Step 1 of 2: Searching your library (exact) for “watchkeeping”',
+      summary: 'Exact search for “watchkeeping”: 1 direct match.',
+      mode: 'exact',
+      semantic_active: false,
+      direct_count: 1,
+      connections_count: 0,
+      explicit_matches: null,
+      inferred_matches: null,
+      pointer_count: 1,
+      rule: null,
+      policy_source: null,
+      work_record_entry_id: 'wre_4',
+      work_record_seq: 4,
+    };
+    const decision: chatApi.ChatStepCapDecision = {
+      allowed: false,
+      ask_to_continue: true,
+      can_continue: true,
+      hard_limit_reached: false,
+      next_step_number: 3,
+      steps_taken: 2,
+      step_limit: 2,
+      active_ceiling: 2,
+      continuations_granted: 0,
+      max_total_steps: 6,
+      remaining_in_window: 0,
+      remaining_total: 4,
+      prompt_message: 'Paused after 2 library research steps. Continue with 2 more steps?',
+    };
+    const pending: chatApi.ChatPendingContinuation = {
+      id: 'cont_proj_1',
+      chat_id: emptyChat.id,
+      home_kind: 'project',
+      project_id: 'proj_seminar_01',
+      request_id: 'req_proj_1',
+      user_turn_id: 'turn_res_1',
+      provider: 'openai',
+      requested_model: 'gpt-6.2-sol',
+      reported_model: 'gpt-6.2-sol',
+      level: 'everyday',
+      level_label: 'Everyday',
+      steps_taken: 2,
+      created_at: '2026-12-07T09:05:00Z',
+      updated_at: '2026-12-07T09:05:10Z',
+      decision,
+      tool_calls: [step1],
+      passage_pointers: [ptrLocal],
+    };
+    const tUser = makeTurn({
+      id: 'turn_res_1',
+      turn_index: 1,
+      role: 'user',
+      content: 'Find watchkeeping passages.',
+      work_record_seq: 3,
+    });
+    const pausedChat = makeChatDetail({
+      turns: [tUser],
+      all_turns: [tUser],
+      pending_continuation: pending,
+    });
+    const tAssistant = makeTurn({
+      id: 'turn_res_2',
+      turn_index: 2,
+      role: 'assistant',
+      parent_turn_id: tUser.id,
+      content: 'See [pp_aaaaaaaaaaaaaaaaaaaaaaaa] for the watchkeeping discussion.',
+      work_record_seq: 5,
+      tool_calls: [step1],
+      passage_pointers: [ptrLocal],
+    });
+    const doneChat = makeChatDetail({
+      turns: [tUser, tAssistant],
+      all_turns: [tUser, tAssistant],
+      pending_continuation: null,
+    });
+
+    vi.spyOn(chatApi, 'apiStreamProjectChatMessage').mockImplementation(
+      async (_projectId, _chatId, _options, onEvent) => {
+        onEvent({
+          type: 'tool_step',
+          stage: 'tool_step',
+          step_number: 1,
+          step_limit: 2,
+          active_ceiling: 2,
+          tool_name: 'search_library',
+          message: step1.status_line,
+        });
+        onEvent({
+          type: 'ask_to_continue',
+          request_id: 'req_proj_1',
+          continuation_id: 'cont_proj_1',
+          decision,
+          chat: pausedChat,
+          user_turn: tUser,
+          pending_continuation: pending,
+          budget: makeMeter(),
+          message: 'Tool-step limit reached.',
+        });
+      },
+    );
+    const continueSpy = vi
+      .spyOn(chatApi, 'apiStreamContinueProjectChat')
+      .mockImplementation(async (_projectId, _chatId, _options, onEvent) => {
+        onEvent({
+          type: 'done',
+          request_id: 'req_proj_1',
+          chat: doneChat,
+          user_turn: tUser,
+          assistant_turn: tAssistant,
+          budget: makeMeter(),
+        });
+      });
+
+    const { container } = renderProjectChat();
+    const composer = await screen.findByLabelText('Message', { exact: true });
+    await user.type(composer, 'Find watchkeeping passages.');
+    await user.click(screen.getByRole('button', { name: 'Send' }));
+
+    await screen.findByRole('heading', { name: /Tool-step limit reached/i });
+    expect(composer).toBeDisabled();
+    expect(container.textContent ?? '').not.toMatch(FORBIDDEN_EVERYDAY_RE);
+
+    await user.click(screen.getByRole('button', { name: 'Continue (up to 2 more steps)' }));
+    await screen.findByRole('link', { name: 'Open passage: Harbor Ethics, p. 22' });
+    expect(
+      screen.getByRole('link', {
+        name: 'Open passage: Harbor Ethics, p. 22 (Local only — Passage pointer)',
+      }),
+    ).toBeInTheDocument();
+    expect(continueSpy).toHaveBeenCalledWith(
+      'proj_seminar_01',
+      emptyChat.id,
+      expect.objectContaining({ continuation_id: 'cont_proj_1', action: 'continue' }),
+      expect.any(Function),
+      expect.any(AbortSignal),
+    );
+    expect(screen.getByText('Direct match')).toBeInTheDocument();
+    expect(screen.getByText('Inferred Scripture reference (from context)')).toBeInTheDocument();
+    expect(screen.getByText('Local only — Passage pointer')).toBeInTheDocument();
+    expect(container.textContent ?? '').not.toMatch(FORBIDDEN_EVERYDAY_RE);
+  });
+
+  it('restores earlier branch selection, scroll position, and passage link focus when returning from reader', async () => {
+    const user = userEvent.setup();
+    const scrollSpy = vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
+    Object.defineProperty(window, 'scrollY', { value: 360, configurable: true });
+
+    const ptrA: chatApi.ChatPassagePointer = {
+      handle: 'pp_bbbbbbbbbbbbbbbbbbbbbbbb',
+      target_kind: 'passage',
+      work_id: 'work_a',
+      passage_id: 'pass_canal_7',
+      unit_id: null,
+      title: 'Canal Manual',
+      authors: ['Nora Vance'],
+      heading: 'Locks',
+      locator: { kind: 'page', display: 'p. 7', value: '7' },
+      ai_permission: 'local_only',
+      pointer_only: true,
+      match_kind: 'direct',
+      match_label: 'Direct match',
+      scripture_provenance: null,
+      scripture_label: null,
+      tool_name: 'search_library',
+      referenced_in_reply: true,
+      available_locally: true,
+      read_url: '/read/pass_canal_7',
+      bookshare_reader_url: null,
+      bookshare_id: null,
+    };
+
+    const t1 = makeTurn({
+      id: 'turn_rt_1',
+      turn_index: 1,
+      role: 'user',
+      content: 'Check locks.',
+    });
+    const t2a = makeTurn({
+      id: 'turn_rt_2a',
+      turn_index: 2,
+      role: 'assistant',
+      parent_turn_id: t1.id,
+      content: 'Earlier branch points to [pp_bbbbbbbbbbbbbbbbbbbbbbbb].',
+      branch_index: 1,
+      branch_count: 2,
+      sibling_turn_ids: ['turn_rt_2a', 'turn_rt_2b'],
+      on_latest_path: false,
+      passage_pointers: [ptrA],
+    });
+    const t2b = makeTurn({
+      id: 'turn_rt_2b',
+      turn_index: 3,
+      role: 'assistant',
+      parent_turn_id: t1.id,
+      regenerates_turn_id: t2a.id,
+      content: 'Latest branch reply without links.',
+      branch_index: 2,
+      branch_count: 2,
+      sibling_turn_ids: ['turn_rt_2a', 'turn_rt_2b'],
+      on_latest_path: true,
+    });
+    const detail = makeChatDetail({
+      turns: [t1, t2b],
+      all_turns: [t1, t2a, t2b],
+      latest_path_turn_ids: [t1.id, t2b.id],
+      branch_count: 1,
+    });
+    const ws = makeWorkspace({ active_chat: detail, chats: [detail] });
+    vi.spyOn(chatApi, 'apiGetProjectChatWorkspace').mockResolvedValue(ws);
+    vi.spyOn(chatApi, 'apiGetProjectChat').mockResolvedValue(detail);
+
+    renderProjectChat(`/projects/proj_seminar_01/chat/${detail.id}`);
+    await screen.findByText('Latest branch reply without links.');
+
+    // Switch to earlier branch 1 of 2 and click Open passage.
+    await user.click(screen.getByRole('button', { name: 'Previous assistant response' }));
+    const openPassage = await screen.findByRole('link', {
+      name: /Open passage: Canal Manual, p\. 7$/i,
+    });
+    await user.click(openPassage);
+
+    // Reader stub shows Return to chat banner.
+    await screen.findByRole('heading', { name: 'Passage Reader Stub' });
+    const returnLink = screen.getByRole('link', { name: /Return to chat:/i });
+    await user.click(returnLink);
+
+    // Earlier branch, scroll position, and passage link focus are restored!
+    await screen.findByText(/Viewing an earlier branch/i);
+    await waitFor(() => {
+      expect(scrollSpy).toHaveBeenCalledWith(0, 360);
+      expect(document.activeElement?.id).toBe(`chat-ptr-${t2a.id}-${ptrA.handle}`);
+    });
   });
 });

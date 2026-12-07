@@ -791,6 +791,8 @@ class GeminiAdapter:
                     ]
                 }
             ]
+            if request.tool_choice == 'none':
+                payload['toolConfig'] = {'functionCallingConfig': {'mode': 'NONE'}}
         return payload
 
     def validate_request(self, request: CompletionRequest) -> None:
@@ -1232,7 +1234,7 @@ class GeminiAdapter:
                             for part in raw_parts:
                                 if not isinstance(part, dict):
                                     continue
-                                collected_parts.append(part)
+                                collected_parts.append(copy.deepcopy(part))
                                 if part.get('thought') is True:
                                     continue
                                 chunk = part.get('text')

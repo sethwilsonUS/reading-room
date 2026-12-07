@@ -389,6 +389,86 @@ def lookup_pointer_target(
     }
 
 
+def lookup_pointer_targets_batch(
+    lib: Any,
+    handles: Iterable[str],
+    *,
+    registry: Mapping[str, Mapping[str, Any]] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Batch-look up validated opaque handles with a single read-only SQLite open."""
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw_h in handles:
+        if not isinstance(raw_h, str):
+            continue
+        try:
+            ch = validate_pointer_handle(raw_h)
+        except ValueError:
+            continue
+        if ch not in seen:
+            seen.add(ch)
+            cleaned.append(ch)
+    if not cleaned:
+        return {}
+
+    found: dict[str, dict[str, Any]] = {}
+    remaining: list[str] = []
+    for ch in cleaned:
+        if registry is not None and ch in registry and isinstance(registry[ch], Mapping):
+            entry = registry[ch]
+            found[ch] = {
+                'handle': ch,
+                'scope': entry.get('scope'),
+                'target_id': entry.get('target_id'),
+                'work_id': entry.get('work_id'),
+                'passage_id': entry.get('passage_id'),
+                'unit_id': entry.get('unit_id'),
+                'section_id': entry.get('section_id'),
+                'selection_id': entry.get('selection_id'),
+                'block_id': entry.get('block_id'),
+            }
+        else:
+            remaining.append(ch)
+    if not remaining:
+        return found
+
+    state_dir = Path(lib.state)
+    db_path = _assert_pointer_store_paths(state_dir)
+    if not assert_ordinary_path(db_path, 'Passage pointer store', expect_dir=False):
+        return found
+    try:
+        uri = db_path.resolve().as_uri() + '?mode=ro'
+        with open_sqlite(uri, uri=True) as conn:
+            conn.row_factory = sqlite3.Row
+            # Query in safe SQLite bind-parameter chunks (<= 500 per statement).
+            for start in range(0, len(remaining), 500):
+                chunk = remaining[start : start + 500]
+                placeholders = ','.join('?' for _ in chunk)
+                rows = conn.execute(
+                    'SELECT handle, scope, target_id, work_id, passage_id, unit_id, section_id, selection_id, block_id '
+                    f'FROM passage_pointers WHERE handle IN ({placeholders})',
+                    tuple(chunk),
+                ).fetchall()
+                for row in rows:
+                    h_str = str(row['handle'])
+                    found[h_str] = {
+                        'handle': h_str,
+                        'scope': str(row['scope']),
+                        'target_id': str(row['target_id']),
+                        'work_id': str(row['work_id']),
+                        'passage_id': str(row['passage_id']) if row['passage_id'] is not None else None,
+                        'unit_id': str(row['unit_id']) if row['unit_id'] is not None else None,
+                        'section_id': str(row['section_id']) if row['section_id'] is not None else None,
+                        'selection_id': str(row['selection_id']) if row['selection_id'] is not None else None,
+                        'block_id': str(row['block_id']) if row['block_id'] is not None else None,
+                    }
+    except (sqlite3.Error, OSError) as exc:
+        raise PolicyConfigurationError(
+            f'Passage pointer store could not be safely read: {_safe_os_error(exc) if isinstance(exc, OSError) else exc}'
+        ) from None
+    return found
+
+
 def _tokenize_words(text: str) -> list[str]:
     norm = unicodedata.normalize('NFKC', text).casefold()
     return _WORD_TOKEN_RE.findall(norm)
@@ -1013,6 +1093,9 @@ def resolve_passage_pointer(
     handle: str,
     *,
     registry: Mapping[str, Mapping[str, Any]] | None = None,
+    db: sqlite3.Connection | None = None,
+    work_cache: dict[str, dict[str, Any]] | None = None,
+    prefetched_target: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Resolve an opaque Passage pointer handle locally back to reader or Bookshare handoff targets.
 
@@ -1020,7 +1103,11 @@ def resolve_passage_pointer(
     local bibliographic/locator display metadata without returning source body wording.
     """
     clean_handle = validate_pointer_handle(handle)
-    target = lookup_pointer_target(lib, clean_handle, registry=registry)
+    target = (
+        dict(prefetched_target)
+        if prefetched_target is not None
+        else lookup_pointer_target(lib, clean_handle, registry=registry)
+    )
     if target is None:
         return {
             'handle': clean_handle,
@@ -1058,7 +1145,12 @@ def resolve_passage_pointer(
     selection_id: str | None = target.get('selection_id')
     block_id: str | None = target.get('block_id')
 
-    source_permission = _safe_local_source_permission(lib, work_id)
+    cached_work = work_cache.get(work_id) if work_cache is not None else None
+    source_permission = (
+        str(cached_work['source_permission'])
+        if cached_work is not None
+        else _safe_local_source_permission(lib, work_id)
+    )
     read_url: str | None = None
     bookshare_url: str | None = None
     available = False
@@ -1069,19 +1161,40 @@ def resolve_passage_pointer(
     work_body_index: WorkBodyIndex | None = None
 
     try:
-        with lib._db() as db:
-            target_db = resolve_work_db(db, work_id)
-            work = _load_work_dict(lib, db, work_id)
-            work_body_index = build_work_body_index(lib, work_id, db=db) if target_db is not None else None
-            has_units = bool(
-                target_db is not None
-                and target_db.execute("SELECT 1 FROM sqlite_master WHERE name='reading_units'").fetchone()
-            )
-            epub_spine_hrefs = (
-                bookshare_links.load_work_epub_spine_hrefs(target_db, getattr(lib, 'state', None), work)
-                if target_db is not None and work is not None and bookshare_links.work_bookshare_id(work) is not None
-                else {}
-            )
+        db_ctx = contextlib.nullcontext(db) if db is not None else lib._db()
+        with db_ctx as active_db:
+            target_db = resolve_work_db(active_db, work_id)
+            if cached_work is not None:
+                work = cached_work['work']
+                work_body_index = cached_work['work_body_index']
+                has_units = bool(cached_work['has_units'])
+                epub_spine_hrefs = cached_work['epub_spine_hrefs']
+                cached_default_hashes = cached_work['default_source_hashes']
+            else:
+                work = _load_work_dict(lib, active_db, work_id)
+                work_body_index = (
+                    build_work_body_index(lib, work_id, db=active_db) if target_db is not None else None
+                )
+                has_units = bool(
+                    target_db is not None
+                    and target_db.execute("SELECT 1 FROM sqlite_master WHERE name='reading_units'").fetchone()
+                )
+                epub_spine_hrefs = (
+                    bookshare_links.load_work_epub_spine_hrefs(target_db, getattr(lib, 'state', None), work)
+                    if target_db is not None and work is not None and bookshare_links.work_bookshare_id(work) is not None
+                    else {}
+                )
+                cached_default_hashes = None
+                if work_cache is not None:
+                    cached_work = {
+                        'source_permission': source_permission,
+                        'work': work,
+                        'work_body_index': work_body_index,
+                        'has_units': has_units,
+                        'epub_spine_hrefs': epub_spine_hrefs,
+                        'default_source_hashes': None,
+                    }
+                    work_cache[work_id] = cached_work
 
             def _resolve_block_handoff(blk: Mapping[str, Any] | None) -> str | None:
                 if work is None or bookshare_links.work_bookshare_id(work) is None:
@@ -1121,6 +1234,7 @@ def resolve_passage_pointer(
                 *,
                 witness_targets: list[tuple[str, str]] = (),
             ) -> dict[str, Any]:
+                nonlocal cached_default_hashes
                 if not blk_rows and not sec_dict:
                     return unavailable_pointer_locator()
                 try:
@@ -1129,13 +1243,17 @@ def resolve_passage_pointer(
                         for b in blk_rows
                         if isinstance(b, Mapping) and isinstance(b.get('file_id'), str) and b['file_id'].strip()
                     ]
-                    src_hashes = work_source_hashes(
-                        lib,
-                        work_id,
-                        file_ids=blk_file_ids or None,
+                    src_hashes = (
+                        work_source_hashes(lib, work_id, file_ids=blk_file_ids)
+                        if blk_file_ids
+                        else None
                     )
                     if not src_hashes:
-                        src_hashes = work_source_hashes(lib, work_id)
+                        if cached_default_hashes is None:
+                            cached_default_hashes = work_source_hashes(lib, work_id)
+                            if cached_work is not None:
+                                cached_work['default_source_hashes'] = cached_default_hashes
+                        src_hashes = cached_default_hashes
                     raw_loc = citations.resolve_locator_ladder(
                         lib,
                         blk_rows[:2000],
@@ -1442,3 +1560,109 @@ def resolve_passage_pointer(
         'locator': locator,
         'source_permission': source_permission,
     }
+
+
+def resolve_passage_pointers_batch(
+    lib: Any,
+    handles: Iterable[str],
+    *,
+    registry: Mapping[str, Mapping[str, Any]] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Batch-resolve Passage pointer handles reusing one DB connection and per-work ``WorkBodyIndex``."""
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for raw_h in handles:
+        if not isinstance(raw_h, str):
+            continue
+        try:
+            ch = validate_pointer_handle(raw_h)
+        except ValueError:
+            continue
+        if ch not in seen:
+            seen.add(ch)
+            ordered.append(ch)
+    if not ordered:
+        return {}
+
+    try:
+        targets = lookup_pointer_targets_batch(lib, ordered, registry=registry)
+    except (ValueError, sqlite3.Error, OSError, PolicyConfigurationError):
+        targets = {}
+
+    results: dict[str, dict[str, Any]] = {}
+    work_cache: dict[str, dict[str, Any]] = {}
+    try:
+        with lib._db() as shared_db:
+            for ch in ordered:
+                target = targets.get(ch)
+                if target is None:
+                    results[ch] = {
+                        'handle': ch,
+                        'resolved': False,
+                        'available': False,
+                        'unavailable_reason': 'Unknown passage pointer handle.',
+                        'scope': None,
+                        'target_id': None,
+                        'work_id': None,
+                        'passage_id': None,
+                        'unit_id': None,
+                        'section_id': None,
+                        'selection_id': None,
+                        'block_id': None,
+                        'read_url': None,
+                        'bookshare_reader_url': None,
+                        'handoff': None,
+                        'source_title': '',
+                        'source_creator': '',
+                        'heading': '',
+                        'heading_withheld': False,
+                        'locator': unavailable_pointer_locator(),
+                        'source_permission': 'local_only',
+                    }
+                    continue
+                results[ch] = resolve_passage_pointer(
+                    lib,
+                    ch,
+                    registry=registry,
+                    db=shared_db,
+                    work_cache=work_cache,
+                    prefetched_target=target,
+                )
+    except (ValueError, sqlite3.Error, OSError, PolicyConfigurationError):
+        for ch in ordered:
+            if ch not in results:
+                target = targets.get(ch)
+                if target is None:
+                    results[ch] = {
+                        'handle': ch,
+                        'resolved': False,
+                        'available': False,
+                        'unavailable_reason': 'Unknown passage pointer handle.',
+                        'scope': None,
+                        'target_id': None,
+                        'work_id': None,
+                        'passage_id': None,
+                        'unit_id': None,
+                        'section_id': None,
+                        'selection_id': None,
+                        'block_id': None,
+                        'read_url': None,
+                        'bookshare_reader_url': None,
+                        'handoff': None,
+                        'source_title': '',
+                        'source_creator': '',
+                        'heading': '',
+                        'heading_withheld': False,
+                        'locator': unavailable_pointer_locator(),
+                        'source_permission': 'local_only',
+                    }
+                else:
+                    results[ch] = resolve_passage_pointer(
+                        lib,
+                        ch,
+                        registry=registry,
+                        db=None,
+                        work_cache=work_cache,
+                        prefetched_target=target,
+                    )
+    return results

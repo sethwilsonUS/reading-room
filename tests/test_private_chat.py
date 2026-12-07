@@ -306,10 +306,15 @@ def test_durable_storage_permissions_rebuild_compaction_and_zero_work_records(tm
     assert Decimal(asst_turn['cost_usd']) > 0
     assert outcome['chat']['title'] == 'Help me brainstorm outline questions.'
 
-    # Verify provider received plain conversation only (zero tools) + exact base instructions.
+    # Verify provider received the four read-only library research tool definitions + exact base instructions.
     assert len(provider.received_requests) == 1
     sent_req = provider.received_requests[0]
-    assert sent_req.tools == ()
+    assert [t.name for t in sent_req.tools] == [
+        'search_library',
+        'read_passage',
+        'get_book_contents',
+        'lookup_scripture_passage',
+    ]
     assert sent_req.system_prompt == BASE_INSTRUCTIONS_TEXT
 
     # Private chat must survive full exact rebuild AND storage compaction.

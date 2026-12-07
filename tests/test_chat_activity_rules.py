@@ -46,10 +46,13 @@ from book_library.assistant.claude_adapter import ClaudeAdapter
 from book_library.assistant.fake_provider import FakeAssistantProvider
 from book_library.assistant.gemini_adapter import GeminiAdapter
 from book_library.assistant.instructions import (
+    BASE_INSTRUCTIONS_V1_VERSION,
     BASE_INSTRUCTIONS_VERSION,
     PROJECT_BASE_INSTRUCTIONS_TEXT,
     PROJECT_BASE_INSTRUCTIONS_V1_TEXT,
     PROJECT_BASE_INSTRUCTIONS_V1_VERSION,
+    PROJECT_BASE_INSTRUCTIONS_V2_TEXT,
+    PROJECT_BASE_INSTRUCTIONS_V2_VERSION,
     PROJECT_BASE_INSTRUCTIONS_VERSION,
     get_base_instructions,
 )
@@ -226,23 +229,35 @@ def test_instruction_versions_preserved_and_v2_matches_doc_verbatim():
     doc_path = Path(__file__).resolve().parents[1] / 'docs' / 'assistant-instructions.md'
     doc_text = doc_path.read_text(encoding='utf-8')
 
-    assert PROJECT_BASE_INSTRUCTIONS_VERSION == 'reading-room-project-v2'
+    assert PROJECT_BASE_INSTRUCTIONS_VERSION == 'reading-room-project-v3'
     assert get_base_instructions(PROJECT_BASE_INSTRUCTIONS_VERSION) == (
-        'reading-room-project-v2',
+        'reading-room-project-v3',
         PROJECT_BASE_INSTRUCTIONS_TEXT,
+    )
+    assert get_base_instructions(PROJECT_BASE_INSTRUCTIONS_V2_VERSION) == (
+        'reading-room-project-v2',
+        PROJECT_BASE_INSTRUCTIONS_V2_TEXT,
     )
     assert get_base_instructions(PROJECT_BASE_INSTRUCTIONS_V1_VERSION) == (
         'reading-room-project-v1',
         PROJECT_BASE_INSTRUCTIONS_V1_TEXT,
     )
-    assert get_base_instructions(BASE_INSTRUCTIONS_VERSION)[0] == 'reading-room-base-v1'
+    assert get_base_instructions(BASE_INSTRUCTIONS_VERSION)[0] == 'reading-room-base-v2'
+    assert get_base_instructions(BASE_INSTRUCTIONS_V1_VERSION)[0] == 'reading-room-base-v1'
 
-    marker_v2 = f'## Current project-chat version: `{PROJECT_BASE_INSTRUCTIONS_VERSION}`'
+    marker_current = f'## Current project-chat version: `{PROJECT_BASE_INSTRUCTIONS_VERSION}`'
+    assert marker_current in doc_text
+    after_current = doc_text.split(marker_current, 1)[1]
+    start = after_current.index('```text\n') + len('```text\n')
+    end = after_current.index('\n```', start)
+    assert after_current[start:end] == PROJECT_BASE_INSTRUCTIONS_TEXT
+
+    marker_v2 = f'### `{PROJECT_BASE_INSTRUCTIONS_V2_VERSION}`'
     assert marker_v2 in doc_text
     after_v2 = doc_text.split(marker_v2, 1)[1]
-    start = after_v2.index('```text\n') + len('```text\n')
-    end = after_v2.index('\n```', start)
-    assert after_v2[start:end] == PROJECT_BASE_INSTRUCTIONS_TEXT
+    v2_start = after_v2.index('```text\n') + len('```text\n')
+    v2_end = after_v2.index('\n```', v2_start)
+    assert after_v2[v2_start:v2_end] == PROJECT_BASE_INSTRUCTIONS_V2_TEXT
 
     marker_v1 = f'### `{PROJECT_BASE_INSTRUCTIONS_V1_VERSION}`'
     assert marker_v1 in doc_text
@@ -391,9 +406,9 @@ def test_structured_decline_recorded_for_each_of_the_four_activity_rules(tmp_pat
     assert 'THEO 502' in req1.system_prompt
     assert 'Standalone project' not in req1.system_prompt
     assert f'> {syllabus_text}' in req1.system_prompt
-    assert len(req1.tools) == 1
-    assert req1.tools[0].name == DECLINE_ACTIVITY_TOOL_NAME
-    assert req1.tools[0].parameters['properties']['rule']['enum'] == [rule_key]
+    decline_tools = [t for t in req1.tools if t.name == DECLINE_ACTIVITY_TOOL_NAME]
+    assert len(decline_tools) == 1
+    assert decline_tools[0].parameters['properties']['rule']['enum'] == [rule_key]
 
     # Call 2 preserves tools definition (required by Claude Messages API for tool_use/tool_result) and carries tool result.
     req2 = provider.recorded_requests[1]
@@ -764,7 +779,8 @@ def test_mid_chat_rule_changes_overrides_toctou_and_step2_budget_exhaustion(tmp_
     assert r2['status'] == 'completed'
     assert r2['policy']['effective_activity_rules']['outlining'] is True
     assert r2['policy']['activity_rule_sources']['outlining'] == 'overridden'
-    assert p2.recorded_requests[0].tools[0].parameters['properties']['rule']['enum'] == ['writing_paper_text']
+    p2_decline = next(t for t in p2.recorded_requests[0].tools if t.name == DECLINE_ACTIVITY_TOOL_NAME)
+    assert p2_decline.parameters['properties']['rule']['enum'] == ['writing_paper_text']
 
     # Mid-chat: revoke override -> outlining becomes disallowed again on Turn 3!
     revoke_project_ai_override(lib, proj['id'], override_id, reason='Outline phase finished.')
@@ -821,7 +837,7 @@ def test_mid_chat_rule_changes_overrides_toctou_and_step2_budget_exhaustion(tmp_
     assert len(mut_provider.calls) == 0
 
     # Step-2 budget exhaustion: enough budget for Call 1 decline, insufficient for Call 2 follow-up.
-    lib2, kc2 = _setup_library(tmp_path / 'tight', budget_usd='0.06')
+    lib2, kc2 = _setup_library(tmp_path / 'tight', budget_usd='0.10')
     c2 = create_course(lib2, title='Tight Budget Course', term='Fall 2026')
     p_tight = create_project(lib2, title='Tight Budget Project', course_id=c2['id'], work_record_enabled=True)
     ch_tight = create_project_chat(lib2, p_tight['id'], title='Tight budget chat')
@@ -837,8 +853,8 @@ def test_mid_chat_rule_changes_overrides_toctou_and_step2_budget_exhaustion(tmp_
                 raise AssistantBudgetExceededError(
                     'Monthly limit reached before follow-up reply.',
                     period=self.meter()['period'],
-                    limit_usd='0.06',
-                    spent_or_reserved_usd='0.06',
+                    limit_usd='0.10',
+                    spent_or_reserved_usd='0.10',
                     remaining_usd='0',
                     required_usd='0.05',
                     suggested_raise_usd='10',
@@ -1181,7 +1197,7 @@ def test_decline_followup_adapter_payload_conformance_and_step2_tool_guard(tmp_p
             max_output_tokens=req.max_output_tokens,
         )
         oa_payload = openai_adapter._build_responses_payload(oa_req)
-        assert oa_payload['tools'] and oa_payload['tools'][0]['name'] == DECLINE_ACTIVITY_TOOL_NAME
+        assert any(t.get('name') == DECLINE_ACTIVITY_TOOL_NAME for t in oa_payload.get('tools') or [])
         if step_idx == 2:
             item_types = [it.get('type') for it in oa_payload['input'] if isinstance(it, dict)]
             assert 'function_call' in item_types
@@ -1196,7 +1212,7 @@ def test_decline_followup_adapter_payload_conformance_and_step2_tool_guard(tmp_p
         )
         cl_payload = claude_adapter._build_messages_payload(cl_req)
         # Crucial for Claude Messages API: tools MUST stay defined whenever tool_use/tool_result appear.
-        assert cl_payload.get('tools') and cl_payload['tools'][0]['name'] == DECLINE_ACTIVITY_TOOL_NAME
+        assert any(t.get('name') == DECLINE_ACTIVITY_TOOL_NAME for t in cl_payload.get('tools') or [])
         if step_idx == 2:
             block_types = [
                 b.get('type')
@@ -1216,7 +1232,10 @@ def test_decline_followup_adapter_payload_conformance_and_step2_tool_guard(tmp_p
             max_output_tokens=req.max_output_tokens,
         )
         gm_payload = gemini_adapter._build_generate_content_payload(gm_req)
-        assert gm_payload.get('tools') and gm_payload['tools'][0]['functionDeclarations'][0]['name'] == DECLINE_ACTIVITY_TOOL_NAME
+        assert any(
+            fd.get('name') == DECLINE_ACTIVITY_TOOL_NAME
+            for fd in (gm_payload.get('tools') or [{}])[0].get('functionDeclarations', [])
+        )
         if step_idx == 2:
             part_keys = {
                 k

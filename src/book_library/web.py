@@ -44,7 +44,7 @@ _OUTGOING_CHECK_EVENT_PATH_RE = re.compile(
     r"^/api/projects/[A-Za-z0-9_.:-]+/outgoing-check/events$"
 )
 _CHAT_API_PATH_RE = re.compile(
-    r"^/api/chat(?:/[A-Za-z0-9_.:-]+(?:/(?:rename|level|delete|cancel|messages(?:/stream)?))?)?$"
+    r"^/api/chat(?:/[A-Za-z0-9_.:-]+(?:/(?:rename|level|delete|cancel|messages(?:/stream)?|continue(?:/stream)?))?)?$"
 )
 MODES = ("focused", "balanced", "exploratory")
 FACET_FIELDS = {"subjects", "disciplines", "themes", "motifs", "questions", "forms", "people", "places", "works", "artworks", "biblical_references", "periods", "cultures", "traditions", "media", "approaches"}

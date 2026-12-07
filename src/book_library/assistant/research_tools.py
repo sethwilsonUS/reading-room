@@ -1,0 +1,3096 @@
+"""Library research tool definitions, pointer-mode execution, work-record logging, and step-cap loop.
+
+Exposes the four read-only library research tools to the in-app AI assistant across
+OpenAI, Anthropic Claude, and Google Gemini behind one shared provider interface:
+- ``search_library`` (wholly local exact search by default; semantic only when ADR 0007
+  authorized and not forbidden by Project or Course AI policy)
+- ``read_passage`` (passage or reading-unit read by ``passage_id``, ``unit_id``, or
+  opaque Passage pointer ``handle``)
+- ``get_book_contents`` (book outline lookup by ``work_id`` or opaque ``handle``)
+- ``lookup_scripture_passage`` (Scripture passage index preserving explicit vs. inferred
+  reference provenance)
+
+Invariants (ADRs 0007, 0017, 0018, 0019):
+- Every tool executes exclusively through ``AgentCheckpoint`` in explicit
+  ``dispatch_mode='in_app_pointer'`` so **Local only** sources emit zero wording (only
+  Passage pointers) and **External AI allowed** sources stay within in-app size limits.
+- Code-enforced tool rules (``forbid_all_ai``, ``forbid_search``, ``forbid_semantic_search``,
+  ``forbid_reading``, ``forbid_contents``, ``require_local_only``) are hard-enforced and
+  recorded as ``agent_policy_refusal`` entries in project work records (when enabled).
+- Successful tool calls in recorded project chats append attributed ``agent_search`` /
+  ``agent_read`` work-record entries (including wording-free Passage pointers supplied).
+- Every question enforces ``ToolStepCap`` and returns a resumable ``ask_to_continue``
+  pause when the step limit is reached; each provider round reserves conservatively and
+  settles honestly against ``AssistantBudget``.
+"""
+from __future__ import annotations
+
+from collections.abc import Callable, Iterator, Mapping, Sequence
+import copy
+from decimal import Decimal
+import hashlib
+import json
+from pathlib import Path
+import re
+import threading
+from typing import Any, Literal
+
+from ..agent_checkpoint import (
+    AgentCheckpoint,
+    PolicyRefusalError,
+    PolicyStateError,
+    _policy_source_phrase,
+    resolve_in_app_checkpoint,
+)
+from ..ai_policy import (
+    PolicyConfigurationError,
+    RESTRICTION_DESCRIPTIONS,
+)
+from ..budget import PaidRequestsDisabledError, require_paid_requests_allowed
+from ..passage_pointers import (
+    POINTER_HANDLE_RE,
+    lookup_pointer_target,
+    resolve_passage_pointer,
+    resolve_passage_pointers_batch,
+    validate_pointer_handle,
+)
+from ..storage import now
+from ..work_record.models import (
+    MAX_DETAILS_BYTES,
+    MAX_SUMMARY,
+    Actor,
+    is_strict_int,
+    validate_details,
+)
+from .budget import (
+    AssistantBudget,
+    AssistantBudgetExceededError,
+    AssistantBudgetReservation,
+    AssistantBudgetSettlement,
+    ResolvedRequestPricing,
+    _is_confirmed_non_billed_provider_error,
+    resolve_request_pricing,
+    validate_sendable_completion_request,
+)
+from .catalog import get_provider_info
+from .provider import (
+    AssistantDisabledError,
+    ChatMessage,
+    ChatRequestCancelledError,
+    CompletionRequest,
+    CompletionResponse,
+    ProviderAdapter,
+    ProviderContinuationItem,
+    ProviderError,
+    ProviderResponseError,
+    TokenUsage,
+    ToolCall,
+    ToolDefinition,
+)
+from .settings import active_model_selection, read_assistant_config
+from .step_cap import MAX_TOTAL_STEPS_PER_QUESTION, StepCapDecision, ToolStepCap
+
+RESEARCH_TOOL_PRODUCER = 'in_app_assistant'
+RESEARCH_TOOL_SURFACE = 'in_app_assistant_chat'
+MAX_RECORDED_POINTERS_PER_ENTRY = 40
+MAX_RECORDED_POINTERS_PER_TURN = 60
+MAX_COLLECTED_POINTERS_IN_LOOP = 600
+MAX_RECORDED_TOOL_CALLS_PER_TURN = 100
+MAX_LOGGED_PASSAGE_IDS = 100
+
+_HANDLE_IN_TEXT_RE = re.compile(r'\bpp_[0-9a-f]{24}\b')
+
+TOOL_SEARCH_LIBRARY = 'search_library'
+TOOL_READ_PASSAGE = 'read_passage'
+TOOL_GET_BOOK_CONTENTS = 'get_book_contents'
+TOOL_LOOKUP_SCRIPTURE_PASSAGE = 'lookup_scripture_passage'
+
+RESEARCH_TOOL_NAMES: frozenset[str] = frozenset({
+    TOOL_SEARCH_LIBRARY,
+    TOOL_READ_PASSAGE,
+    TOOL_GET_BOOK_CONTENTS,
+    TOOL_LOOKUP_SCRIPTURE_PASSAGE,
+})
+
+LIBRARY_RESEARCH_TOOL_DEFINITIONS: tuple[ToolDefinition, ...] = (
+    ToolDefinition(
+        name=TOOL_SEARCH_LIBRARY,
+        description=(
+            'Search the author’s local research library. Defaults to wholly local exact-text search '
+            '(mode="exact"). Use mode="semantic" only when conceptual search is helpful and enabled '
+            'and allowed by policy. Returns direct matches ("Direct match") separately from possible '
+            'connections ("Possible connection"). Local only sources arrive strictly as Passage '
+            'pointers with zero source wording.'
+        ),
+        parameters={
+            'type': 'object',
+            'properties': {
+                'query': {
+                    'type': 'string',
+                    'description': 'Search words or phrase (1 to 1500 characters).',
+                },
+                'mode': {
+                    'type': 'string',
+                    'enum': ['exact', 'semantic'],
+                    'description': 'Search mode: "exact" (default, wholly local) or "semantic" (requires authorization and policy permission).',
+                },
+                'limit': {
+                    'type': 'integer',
+                    'description': 'Maximum direct matches to return (1 to 20; default 8).',
+                    'minimum': 1,
+                    'maximum': 20,
+                },
+                'connections': {
+                    'type': 'integer',
+                    'description': 'Maximum possible connections to return (0 to 10; default 4).',
+                    'minimum': 0,
+                    'maximum': 10,
+                },
+                'focus': {
+                    'type': 'string',
+                    'description': 'Optional research focus ID or name.',
+                },
+                'book': {
+                    'type': 'string',
+                    'description': 'Optional book title or work_id filter.',
+                },
+                'author': {
+                    'type': 'string',
+                    'description': 'Optional author name filter.',
+                },
+                'subject': {
+                    'type': 'string',
+                    'description': 'Optional subject filter.',
+                },
+                'scripture': {
+                    'type': 'string',
+                    'description': 'Optional Scripture reference filter (for example, "Jeremiah 31").',
+                },
+                'text_type': {
+                    'type': 'string',
+                    'description': 'Optional text type filter (for example, "commentary", "primary_source", "scripture").',
+                },
+            },
+            'required': ['query'],
+            'additionalProperties': False,
+        },
+    ),
+    ToolDefinition(
+        name=TOOL_READ_PASSAGE,
+        description=(
+            'Read a passage or reading unit from the author’s library by passage_id, unit_id, or '
+            'opaque Passage pointer handle (pp_...). External AI allowed sources return bounded '
+            'source text within in-app size limits. Local only sources return only a Passage pointer '
+            'with zero wording so the author can open and read the passage locally.'
+        ),
+        parameters={
+            'type': 'object',
+            'properties': {
+                'passage_id': {
+                    'type': 'string',
+                    'description': 'Indexed passage identifier from search_library or lookup_scripture_passage.',
+                },
+                'unit_id': {
+                    'type': 'string',
+                    'description': 'Reading unit identifier from get_book_contents or search results.',
+                },
+                'handle': {
+                    'type': 'string',
+                    'description': 'Opaque Passage pointer handle (pp_<24hex>) from an earlier tool result.',
+                },
+                'offset': {
+                    'type': 'integer',
+                    'description': 'Character continuation offset for passage_id reads (default 0).',
+                    'minimum': 0,
+                },
+                'cursor': {
+                    'type': 'integer',
+                    'description': 'Character continuation cursor for unit_id reads (default 0).',
+                    'minimum': 0,
+                },
+                'context': {
+                    'type': 'integer',
+                    'description': 'Number of surrounding passages on each side for External AI allowed reads (0 to 10; default 2).',
+                    'minimum': 0,
+                    'maximum': 10,
+                },
+                'max_chars': {
+                    'type': 'integer',
+                    'description': 'Optional character cap for External AI allowed text (1 to 12000).',
+                    'minimum': 1,
+                    'maximum': 12000,
+                },
+            },
+            'additionalProperties': False,
+        },
+    ),
+    ToolDefinition(
+        name=TOOL_GET_BOOK_CONTENTS,
+        description=(
+            'Look up the structural table of contents (outline nodes) for a book by work_id or '
+            'opaque Passage pointer handle (pp_...). For Local only books, headings that quote '
+            'source body wording are withheld and each node returns an opaque Passage pointer handle.'
+        ),
+        parameters={
+            'type': 'object',
+            'properties': {
+                'work_id': {
+                    'type': 'string',
+                    'description': 'Library book work_id from search_library or lookup_scripture_passage.',
+                },
+                'handle': {
+                    'type': 'string',
+                    'description': 'Opaque Passage pointer handle (pp_<24hex>) referencing a work or passage.',
+                },
+                'offset': {
+                    'type': 'integer',
+                    'description': 'Outline node offset for pagination (default 0).',
+                    'minimum': 0,
+                },
+                'limit': {
+                    'type': 'integer',
+                    'description': 'Maximum outline nodes to return (1 to 100; default 50).',
+                    'minimum': 1,
+                    'maximum': 100,
+                },
+            },
+            'additionalProperties': False,
+        },
+    ),
+    ToolDefinition(
+        name=TOOL_LOOKUP_SCRIPTURE_PASSAGE,
+        description=(
+            'Consult the library’s Scripture index for books and passages referencing a biblical text '
+            '(for example, "Jeremiah 31:31-34" or "Romans 8:1-4"). Preserves the distinction between '
+            'explicit Scripture references and contextually inferred references, and returns Passage '
+            'pointers with zero source wording for Local only sources.'
+        ),
+        parameters={
+            'type': 'object',
+            'properties': {
+                'reference': {
+                    'type': 'string',
+                    'description': 'Biblical Scripture reference (for example, "Jeremiah 31:31-34" or "Rom 8").',
+                },
+                'book': {
+                    'type': 'string',
+                    'description': 'Optional library book title or slug filter.',
+                },
+                'work_id': {
+                    'type': 'string',
+                    'description': 'Optional specific work_id filter.',
+                },
+                'text_type': {
+                    'type': 'string',
+                    'description': 'Optional text type filter (for example, "commentary", "scripture").',
+                },
+                'resolution_kind': {
+                    'type': 'string',
+                    'enum': ['all', 'explicit', 'inferred'],
+                    'description': 'Filter by explicit references, contextually inferred references, or all (default "all").',
+                },
+                'limit': {
+                    'type': 'integer',
+                    'description': 'Maximum Scripture matches to return (1 to 50; default 20).',
+                    'minimum': 1,
+                    'maximum': 50,
+                },
+            },
+            'required': ['reference'],
+            'additionalProperties': False,
+        },
+    ),
+)
+
+
+def _clip_line(value: Any, max_len: int = 240) -> str:
+    if value is None:
+        return ''
+    text = ' '.join(str(value).split()).strip()
+    if len(text) <= max_len:
+        return text
+    return text[: max(1, max_len - 1)].rstrip() + '…'
+
+
+def _clean_text_arg(
+    args: Mapping[str, Any],
+    key: str,
+    *,
+    required: bool = False,
+    max_len: int = 500,
+) -> str | None:
+    raw = args.get(key)
+    if raw is None:
+        if required:
+            raise ValueError(f'{key} is required.')
+        return None
+    if not isinstance(raw, str):
+        raise ValueError(f'{key} must be a string.')
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise ValueError(f'{key} cannot contain control characters.')
+    try:
+        raw.encode('utf-8')
+    except UnicodeEncodeError as exc:
+        raise ValueError(f'{key} contains invalid Unicode.') from exc
+    cleaned = raw.strip()
+    if not cleaned:
+        if required:
+            raise ValueError(f'{key} must not be empty.')
+        return None
+    if len(cleaned) > max_len:
+        raise ValueError(f'{key} must be at most {max_len} characters.')
+    return cleaned
+
+
+def _clean_int_arg(
+    args: Mapping[str, Any],
+    key: str,
+    *,
+    default: int | None,
+    minimum: int,
+    maximum: int,
+) -> int | None:
+    raw = args.get(key)
+    if raw is None:
+        return default
+    if not is_strict_int(raw):
+        raise ValueError(f'{key} must be an integer between {minimum} and {maximum}.')
+    if raw < minimum or raw > maximum:
+        raise ValueError(f'{key} must be between {minimum} and {maximum}.')
+    return int(raw)
+
+
+def _round_ledger_request_id(base_request_id: str, round_index: int) -> str:
+    """Derive a deterministic <=160-char budget ledger request_id for provider round ``round_index``."""
+    if round_index <= 0:
+        return base_request_id
+    suffix = f':s{round_index + 1}'
+    if len(base_request_id) + len(suffix) <= 160:
+        return f'{base_request_id}{suffix}'
+    digest = hashlib.sha256(f'{base_request_id}:{round_index + 1}'.encode('utf-8')).hexdigest()[:32]
+    return f'chat_step_{digest}{suffix}'
+
+
+def _merge_usage(left: TokenUsage, right: TokenUsage | None) -> TokenUsage:
+    if right is None:
+        return left
+    return TokenUsage(
+        input_tokens=left.input_tokens + right.input_tokens,
+        output_tokens=left.output_tokens + right.output_tokens,
+        total_tokens=left.total_tokens + right.total_tokens,
+        cached_input_tokens=left.cached_input_tokens + right.cached_input_tokens,
+        cache_creation_input_tokens=left.cache_creation_input_tokens + right.cache_creation_input_tokens,
+        reasoning_tokens=left.reasoning_tokens + right.reasoning_tokens,
+        complete=bool(left.complete and right.complete),
+    )
+
+
+def _combine_cost_basis(bases: Sequence[str]) -> str | None:
+    non_empty = [b for b in bases if isinstance(b, str) and b.strip()]
+    if not non_empty:
+        return None
+    for uncertain in (
+        'uncertain_timeout',
+        'uncertain_network',
+        'uncertain_response',
+        'uncertain_incomplete_usage',
+        'uncertain_error',
+    ):
+        if uncertain in non_empty:
+            return uncertain
+    if 'estimated_hold' in non_empty:
+        return 'estimated_hold'
+    if 'actual' in non_empty:
+        return 'actual'
+    return non_empty[-1]
+
+
+def _extract_work_title_safely(lib: Any, work_id: str | None) -> str:
+    if not work_id or not isinstance(work_id, str):
+        return ''
+    try:
+        cat = lib._catalog()
+        works = cat.get('works') if isinstance(cat, Mapping) else None
+        if isinstance(works, Mapping):
+            w = works.get(work_id)
+            if isinstance(w, Mapping) and isinstance(w.get('title'), str) and w['title'].strip():
+                return _clip_line(w['title'], 80)
+    except Exception:
+        return ''
+    return ''
+
+
+def tool_step_status_line(
+    lib: Any,
+    tool_name: str,
+    arguments: Mapping[str, Any],
+    *,
+    checkpoint: AgentCheckpoint | None = None,
+) -> str:
+    """Return a calm, plain-language status line for one tool step (never leaks restricted wording)."""
+    args = arguments if isinstance(arguments, Mapping) else {}
+    if tool_name == TOOL_SEARCH_LIBRARY:
+        query = _clip_line(args.get('query'), 80)
+        mode = str(args.get('mode') or 'exact').strip().lower()
+        if query:
+            if mode == 'semantic':
+                return f'Searching your library semantically for “{query}”…'
+            return f'Searching your library for “{query}”…'
+        return 'Searching your library…'
+    if tool_name == TOOL_LOOKUP_SCRIPTURE_PASSAGE:
+        ref = _clip_line(args.get('reference'), 80)
+        if ref:
+            return f'Checking Scripture index for “{ref}”…'
+        return 'Checking Scripture index…'
+    if tool_name == TOOL_GET_BOOK_CONTENTS:
+        wid = args.get('work_id') if isinstance(args.get('work_id'), str) else None
+        if not wid and isinstance(args.get('handle'), str) and POINTER_HANDLE_RE.fullmatch(args['handle'].strip()):
+            try:
+                target = lookup_pointer_target(
+                    lib,
+                    args['handle'].strip(),
+                    registry=checkpoint.pointer_registry() if checkpoint is not None else None,
+                )
+                if isinstance(target, Mapping) and isinstance(target.get('work_id'), str):
+                    wid = target['work_id']
+            except Exception:
+                wid = None
+        title = _extract_work_title_safely(lib, wid)
+        if title:
+            return f'Looking up contents of “{title}”…'
+        return 'Looking up book contents…'
+    if tool_name == TOOL_READ_PASSAGE:
+        wid: str | None = None
+        if isinstance(args.get('handle'), str) and POINTER_HANDLE_RE.fullmatch(args['handle'].strip()):
+            try:
+                target = lookup_pointer_target(
+                    lib,
+                    args['handle'].strip(),
+                    registry=checkpoint.pointer_registry() if checkpoint is not None else None,
+                )
+                if isinstance(target, Mapping) and isinstance(target.get('work_id'), str):
+                    wid = target['work_id']
+            except Exception:
+                wid = None
+        title = _extract_work_title_safely(lib, wid)
+        if title:
+            return f'Reading passage in “{title}”…'
+        return 'Reading passage from your library…'
+    return f'Running library tool “{_clip_line(tool_name, 48)}”…'
+
+
+def _compact_locator(raw_loc: Any) -> dict[str, Any]:
+    if not isinstance(raw_loc, Mapping):
+        return {
+            'rung': 'unavailable',
+            'display': 'Locator unavailable',
+            'value': '',
+            'origin': 'unavailable',
+            'origin_label': 'Unavailable',
+            'verified': False,
+        }
+    return {
+        'rung': _clip_line(raw_loc.get('rung') or 'unavailable', 40),
+        'display': _clip_line(raw_loc.get('display') or raw_loc.get('value') or 'Locator unavailable', 160),
+        'value': _clip_line(raw_loc.get('value') or '', 120),
+        'origin': _clip_line(raw_loc.get('origin') or 'unavailable', 60),
+        'origin_label': _clip_line(raw_loc.get('origin_label') or 'Unavailable', 80),
+        'verified': bool(raw_loc.get('verified', False)),
+    }
+
+
+def format_step_cap_decision(decision: StepCapDecision | Mapping[str, Any]) -> dict[str, Any]:
+    """Serialize a ``StepCapDecision`` to the canonical HTTP/OpenAPI wire schema."""
+    raw = decision.to_dict() if isinstance(decision, StepCapDecision) else dict(decision)
+    steps_taken = int(raw.get('steps_taken') or 0)
+    step_limit = int(raw.get('step_limit') or 1)
+    active_ceiling = int(raw.get('active_ceiling') or step_limit)
+    hard_limit = int(raw.get('hard_limit') or raw.get('max_total_steps') or MAX_TOTAL_STEPS_PER_QUESTION)
+    can_continue = bool(raw.get('can_continue', steps_taken < hard_limit))
+    ask = bool(raw.get('ask_to_continue', raw.get('status') == 'ask_to_continue'))
+    return {
+        'allowed': bool(raw.get('allowed', not ask)),
+        'ask_to_continue': ask,
+        'can_continue': can_continue,
+        'hard_limit_reached': bool(
+            raw.get('hard_limit_reached', steps_taken >= hard_limit or not can_continue)
+        ),
+        'next_step_number': int(raw.get('next_step_number') or (steps_taken + 1)),
+        'steps_taken': steps_taken,
+        'step_limit': step_limit,
+        'active_ceiling': active_ceiling,
+        'continuations_granted': int(
+            raw.get('continuations_granted', raw.get('continuation_round') or 0)
+        ),
+        'max_total_steps': hard_limit,
+        'remaining_in_window': int(
+            raw.get(
+                'remaining_in_window',
+                raw.get('remaining_steps', max(0, active_ceiling - steps_taken)),
+            )
+        ),
+        'remaining_total': int(raw.get('remaining_total', max(0, hard_limit - steps_taken))),
+        'prompt_message': str(raw.get('prompt_message') or ''),
+    }
+
+
+def _compact_pointer_record(
+    raw_pointer: Mapping[str, Any],
+    *,
+    work_id: str | None = None,
+    match_kind: str | None = None,
+    glossary_label: str | None = None,
+    resolution_kind: str | None = None,
+    normalized_ref: str | None = None,
+    inferred_from_ref: str | None = None,
+    tool_name: str | None = None,
+) -> dict[str, Any] | None:
+    """Build a strictly wording-free Passage pointer summary safe for SQLite and work records."""
+    raw_handle = raw_pointer.get('handle')
+    if not isinstance(raw_handle, str) or POINTER_HANDLE_RE.fullmatch(raw_handle) is None:
+        return None
+    source = raw_pointer.get('source') if isinstance(raw_pointer.get('source'), Mapping) else {}
+    resolved_wid = _clip_line(work_id or source.get('work_id') or '', 160)
+    loc = _compact_locator(raw_pointer.get('locator'))
+    pointer_only = bool(raw_pointer.get('pointer_only', True))
+    src_perm = str(raw_pointer.get('source_permission') or ('local_only' if pointer_only else 'external_allowed'))
+    if src_perm not in ('local_only', 'external_allowed'):
+        src_perm = 'local_only'
+    record: dict[str, Any] = {
+        'handle': raw_handle,
+        'scope': _clip_line(raw_pointer.get('scope') or 'passage', 32),
+        'work_id': resolved_wid,
+        'source_title': _clip_line(source.get('title') or '', 200),
+        'source_creator': _clip_line(source.get('creator') or '', 160),
+        'heading': _clip_line(raw_pointer.get('heading') or '', 160),
+        'heading_withheld': bool(raw_pointer.get('heading_withheld', False)),
+        'locator': loc,
+        'source_permission': src_perm,
+        'pointer_only': pointer_only,
+        'match_kind': _clip_line(match_kind or '', 40) or None,
+        'glossary_label': _clip_line(glossary_label or '', 80) or None,
+        'tool_name': _clip_line(tool_name or '', 64) or None,
+        'referenced_in_reply': False,
+    }
+    if resolution_kind in ('explicit', 'inferred'):
+        record['resolution_kind'] = resolution_kind
+    if normalized_ref:
+        record['normalized_ref'] = _clip_line(normalized_ref, 120)
+    if inferred_from_ref:
+        record['inferred_from_ref'] = _clip_line(inferred_from_ref, 120)
+    return record
+
+
+def _work_record_pointer_summary(pointer: Mapping[str, Any]) -> dict[str, Any]:
+    """Flatten a wording-free pointer record for compact work-record storage (depth <= 3)."""
+    loc = pointer.get('locator') if isinstance(pointer.get('locator'), Mapping) else {}
+    item: dict[str, Any] = {
+        'handle': str(pointer['handle']),
+        'scope': str(pointer.get('scope') or 'passage'),
+        'work_id': str(pointer.get('work_id') or ''),
+        'source_title': _clip_line(pointer.get('source_title') or '', 160),
+        'source_creator': _clip_line(pointer.get('source_creator') or '', 120),
+        'heading': _clip_line(pointer.get('heading') or '', 140),
+        'heading_withheld': bool(pointer.get('heading_withheld', False)),
+        'locator_display': _clip_line(loc.get('display') or '', 120),
+        'locator_rung': _clip_line(loc.get('rung') or 'unavailable', 32),
+        'source_permission': str(pointer.get('source_permission') or 'local_only'),
+        'pointer_only': bool(pointer.get('pointer_only', True)),
+    }
+    if pointer.get('match_kind'):
+        item['match_kind'] = str(pointer['match_kind'])
+    if pointer.get('resolution_kind') in ('explicit', 'inferred'):
+        item['resolution_kind'] = str(pointer['resolution_kind'])
+    if pointer.get('normalized_ref'):
+        item['normalized_ref'] = _clip_line(pointer['normalized_ref'], 100)
+    return item
+
+
+def _extract_pointers_from_tool_result(
+    tool_name: str,
+    payload: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    pointers: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def _add(item: dict[str, Any] | None) -> None:
+        if item is None:
+            return
+        h = item['handle']
+        if h in seen:
+            return
+        seen.add(h)
+        pointers.append(item)
+
+    if tool_name == TOOL_SEARCH_LIBRARY:
+        for key, kind, label in (
+            ('direct', 'direct', 'Direct match'),
+            ('connections', 'connection', 'Possible connection'),
+        ):
+            for hit in payload.get(key) or []:
+                if not isinstance(hit, Mapping):
+                    continue
+                raw_ptr = hit.get('passage_pointer')
+                if isinstance(raw_ptr, Mapping):
+                    _add(
+                        _compact_pointer_record(
+                            raw_ptr,
+                            work_id=str(hit.get('work_id') or ''),
+                            match_kind=kind,
+                            glossary_label=label,
+                            tool_name=tool_name,
+                        )
+                    )
+    elif tool_name == TOOL_READ_PASSAGE:
+        raw_ptr = payload.get('passage_pointer')
+        wid = (
+            str((payload.get('passage') or {}).get('work_id') or '')
+            if isinstance(payload.get('passage'), Mapping)
+            else ''
+        ) or (
+            str((payload.get('unit') or {}).get('work_id') or '')
+            if isinstance(payload.get('unit'), Mapping)
+            else ''
+        ) or (
+            str((payload.get('work') or {}).get('id') or '')
+            if isinstance(payload.get('work'), Mapping)
+            else ''
+        )
+        if isinstance(raw_ptr, Mapping):
+            _add(
+                _compact_pointer_record(
+                    raw_ptr,
+                    work_id=wid,
+                    match_kind='reading',
+                    glossary_label='Passage read',
+                    tool_name=tool_name,
+                )
+            )
+    elif tool_name == TOOL_GET_BOOK_CONTENTS:
+        wid = (
+            str((payload.get('work') or {}).get('id') or '')
+            if isinstance(payload.get('work'), Mapping)
+            else ''
+        )
+        raw_ptr = payload.get('passage_pointer')
+        if isinstance(raw_ptr, Mapping):
+            _add(
+                _compact_pointer_record(
+                    raw_ptr,
+                    work_id=wid,
+                    match_kind='contents',
+                    glossary_label='Book contents',
+                    tool_name=tool_name,
+                )
+            )
+
+        def _walk_nodes(nodes: Any) -> None:
+            if not isinstance(nodes, list):
+                return
+            for node in nodes:
+                if len(pointers) >= MAX_COLLECTED_POINTERS_IN_LOOP:
+                    return
+                if not isinstance(node, Mapping):
+                    continue
+                n_ptr = node.get('passage_pointer')
+                if isinstance(n_ptr, Mapping):
+                    _add(
+                        _compact_pointer_record(
+                            n_ptr,
+                            work_id=wid,
+                            match_kind='contents',
+                            glossary_label='Book section',
+                            tool_name=tool_name,
+                        )
+                    )
+                _walk_nodes(node.get('children'))
+
+        _walk_nodes(payload.get('nodes'))
+    elif tool_name == TOOL_LOOKUP_SCRIPTURE_PASSAGE:
+        for book_entry in payload.get('books') or []:
+            if not isinstance(book_entry, Mapping):
+                continue
+            wid = str(book_entry.get('work_id') or '')
+            for match in book_entry.get('matches') or []:
+                if not isinstance(match, Mapping):
+                    continue
+                raw_ptr = match.get('passage_pointer')
+                if not isinstance(raw_ptr, Mapping):
+                    continue
+                rk = str(match.get('resolution_kind') or 'explicit')
+                is_inf = rk == 'inferred'
+                _add(
+                    _compact_pointer_record(
+                        raw_ptr,
+                        work_id=wid,
+                        match_kind='scripture_inferred' if is_inf else 'scripture_explicit',
+                        glossary_label=(
+                            'Inferred Scripture reference'
+                            if is_inf
+                            else 'Explicit Scripture reference'
+                        ),
+                        resolution_kind='inferred' if is_inf else 'explicit',
+                        normalized_ref=str(match.get('normalized_ref') or ''),
+                        inferred_from_ref=str(match.get('inferred_from_ref') or '') if is_inf else None,
+                        tool_name=tool_name,
+                    )
+                )
+    return pointers
+
+
+def merge_pointer_records(
+    existing: list[dict[str, Any]],
+    incoming: Sequence[Mapping[str, Any]],
+    *,
+    limit: int = MAX_RECORDED_POINTERS_PER_TURN,
+) -> list[dict[str, Any]]:
+    """Merge wording-free Passage pointer records, preserving order and upgrading specificity."""
+    by_handle: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+    for item in existing:
+        if not isinstance(item, Mapping):
+            continue
+        h = item.get('handle')
+        if isinstance(h, str) and POINTER_HANDLE_RE.fullmatch(h):
+            by_handle[h] = dict(item)
+            order.append(h)
+
+    for raw in incoming:
+        if not isinstance(raw, Mapping):
+            continue
+        h = raw.get('handle')
+        if not isinstance(h, str) or POINTER_HANDLE_RE.fullmatch(h) is None:
+            continue
+        if h not in by_handle:
+            if len(order) >= limit:
+                continue
+            by_handle[h] = dict(raw)
+            order.append(h)
+        else:
+            cur = by_handle[h]
+            # Preserve direct/scripture provenance over generic 'contents'/'reading' if already set.
+            if not cur.get('match_kind') and raw.get('match_kind'):
+                cur['match_kind'] = raw['match_kind']
+                cur['glossary_label'] = raw.get('glossary_label')
+            if not cur.get('resolution_kind') and raw.get('resolution_kind'):
+                cur['resolution_kind'] = raw['resolution_kind']
+            if not cur.get('normalized_ref') and raw.get('normalized_ref'):
+                cur['normalized_ref'] = raw['normalized_ref']
+            if raw.get('referenced_in_reply'):
+                cur['referenced_in_reply'] = True
+
+    return [by_handle[h] for h in order]
+
+
+def mark_referenced_pointers(
+    pointers: Sequence[Mapping[str, Any]],
+    reply_text: str,
+) -> list[dict[str, Any]]:
+    """Mark pointers cited in ``reply_text`` and sort cited pointers first."""
+    cited = set(_HANDLE_IN_TEXT_RE.findall(reply_text or ''))
+    result: list[dict[str, Any]] = []
+    for item in pointers:
+        cloned = dict(item)
+        h = str(cloned.get('handle') or '')
+        if h in cited:
+            cloned['referenced_in_reply'] = True
+        result.append(cloned)
+    result.sort(key=lambda item: (0 if item.get('referenced_in_reply') else 1))
+    return result
+
+
+def resolve_turn_passage_pointers(
+    lib: Any,
+    raw_pointers: Sequence[Mapping[str, Any]] | None,
+    *,
+    reply_text: str = '',
+    resolved_cache: dict[str, dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Locally resolve stored wording-free Passage pointers to fresh reader/Bookshare handoff links.
+
+    Never returns source body wording and never sends local URLs to external providers.
+    Reply-cited handles are prioritized ahead of uncited handles before applying the per-turn cap.
+    """
+    items_by_handle: dict[str, dict[str, Any]] = {}
+    stored_order: list[str] = []
+    for raw in raw_pointers or []:
+        if not isinstance(raw, Mapping):
+            continue
+        h = raw.get('handle')
+        if not isinstance(h, str) or POINTER_HANDLE_RE.fullmatch(h) is None:
+            continue
+        if h not in items_by_handle:
+            items_by_handle[h] = dict(raw)
+            stored_order.append(h)
+
+    cited_handles: list[str] = []
+    cited_set: set[str] = set()
+    for handle in _HANDLE_IN_TEXT_RE.findall(reply_text or ''):
+        if POINTER_HANDLE_RE.fullmatch(handle) is None or handle in cited_set:
+            continue
+        cited_set.add(handle)
+        cited_handles.append(handle)
+        if handle not in items_by_handle:
+            items_by_handle[handle] = {
+                'handle': handle,
+                'scope': 'passage',
+                'work_id': '',
+                'source_title': '',
+                'source_creator': '',
+                'heading': '',
+                'heading_withheld': False,
+                'locator': _compact_locator(None),
+                'source_permission': 'local_only',
+                'pointer_only': True,
+                'match_kind': None,
+                'glossary_label': None,
+                'referenced_in_reply': True,
+            }
+
+    # Prioritize reply-cited handles before uncited stored handles so cited handles never get clipped by the cap.
+    ordered_handles: list[str] = []
+    seen_ordered: set[str] = set()
+    for h in cited_handles:
+        if h not in seen_ordered:
+            seen_ordered.add(h)
+            ordered_handles.append(h)
+    for h in stored_order:
+        if h not in seen_ordered:
+            seen_ordered.add(h)
+            ordered_handles.append(h)
+
+    if not ordered_handles:
+        return []
+
+    cache = resolved_cache if resolved_cache is not None else {}
+    missing_handles = [h for h in ordered_handles if h not in cache]
+    if missing_handles:
+        try:
+            batch_resolved = resolve_passage_pointers_batch(lib, missing_handles)
+        except Exception:
+            batch_resolved = {}
+        for h in missing_handles:
+            if h in batch_resolved:
+                cache[h] = batch_resolved[h]
+            else:
+                item = items_by_handle[h]
+                cache[h] = {
+                    'handle': h,
+                    'resolved': False,
+                    'available': False,
+                    'unavailable_reason': 'Passage pointer could not be resolved right now.',
+                    'scope': item.get('scope'),
+                    'work_id': item.get('work_id') or None,
+                    'passage_id': None,
+                    'unit_id': None,
+                    'section_id': None,
+                    'block_id': None,
+                    'read_url': None,
+                    'bookshare_reader_url': None,
+                    'handoff': None,
+                    'source_title': item.get('source_title') or '',
+                    'source_creator': item.get('source_creator') or '',
+                    'heading': item.get('heading') or '',
+                    'heading_withheld': bool(item.get('heading_withheld', False)),
+                    'locator': _compact_locator(item.get('locator')),
+                    'source_permission': item.get('source_permission') or 'local_only',
+                }
+
+    out: list[dict[str, Any]] = []
+    for raw_h in ordered_handles:
+        if len(out) >= MAX_RECORDED_POINTERS_PER_TURN:
+            break
+        item = items_by_handle[raw_h]
+        live = cache[raw_h]
+        # Skip cited-only handles that do not exist in the local pointer store at all.
+        if not live.get('resolved') and not item.get('source_title') and not item.get('work_id'):
+            continue
+        live_perm = str(live.get('source_permission') or item.get('source_permission') or 'local_only')
+        if live_perm not in ('local_only', 'external_allowed'):
+            live_perm = 'local_only'
+        pointer_only = bool(item.get('pointer_only', False) or live_perm == 'local_only')
+        live_loc = live.get('locator') if isinstance(live.get('locator'), Mapping) else None
+        stored_loc = item.get('locator') if isinstance(item.get('locator'), Mapping) else None
+        effective_loc = (
+            _compact_locator(live_loc)
+            if live_loc and live_loc.get('rung') != 'unavailable'
+            else _compact_locator(stored_loc or live_loc)
+        )
+        wire_locator = (
+            {
+                'kind': str(effective_loc.get('rung') or ''),
+                'value': str(effective_loc.get('value') or ''),
+                'display': str(effective_loc.get('display') or ''),
+            }
+            if effective_loc.get('rung') and effective_loc.get('rung') != 'unavailable'
+            else None
+        )
+        creator = str(live.get('source_creator') or item.get('source_creator') or '').strip()
+        authors = [creator] if creator else []
+        heading_raw = str(live.get('heading') if live.get('resolved') else (item.get('heading') or '')).strip()
+        heading_withheld = bool(
+            live.get('heading_withheld') if live.get('resolved') else item.get('heading_withheld', False)
+        )
+        rk = item.get('resolution_kind')
+        scripture_provenance = str(rk) if rk in ('explicit', 'inferred') else None
+        scripture_label = (
+            'Inferred Scripture reference (from context)'
+            if scripture_provenance == 'inferred'
+            else ('Explicit Scripture reference' if scripture_provenance == 'explicit' else None)
+        )
+        match_kind = str(item['match_kind']) if item.get('match_kind') else None
+        match_label = (
+            str(item['glossary_label'])
+            if item.get('glossary_label')
+            else (
+                'Direct match'
+                if match_kind == 'direct'
+                else ('Possible connection' if match_kind == 'connection' else None)
+            )
+        )
+        out.append({
+            'handle': raw_h,
+            'target_kind': str(live.get('scope') or item.get('scope') or 'passage'),
+            'work_id': str(live.get('work_id') or item.get('work_id') or ''),
+            'passage_id': str(live['passage_id']) if live.get('passage_id') else None,
+            'unit_id': str(live['unit_id']) if live.get('unit_id') else None,
+            'title': str(live.get('source_title') or item.get('source_title') or 'Untitled source'),
+            'authors': authors,
+            'heading': None if heading_withheld or not heading_raw else heading_raw,
+            'locator': wire_locator,
+            'ai_permission': live_perm,
+            'pointer_only': pointer_only,
+            'match_kind': match_kind,
+            'match_label': match_label,
+            'scripture_provenance': scripture_provenance,
+            'scripture_label': scripture_label,
+            'tool_name': str(item['tool_name']) if item.get('tool_name') else None,
+            'referenced_in_reply': bool(item.get('referenced_in_reply') or raw_h in cited_set),
+            'available_locally': bool(live.get('available', False)),
+            'read_url': str(live['read_url']) if live.get('read_url') else None,
+            'bookshare_reader_url': (
+                str(live['bookshare_reader_url']) if live.get('bookshare_reader_url') else None
+            ),
+            'bookshare_id': str(live['bookshare_id']) if live.get('bookshare_id') else None,
+        })
+
+    out.sort(key=lambda entry: (0 if entry.get('referenced_in_reply') else 1))
+    return out
+
+
+def _annotate_tool_payload_glossary(tool_name: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Ensure explicit glossary labels on search and Scripture payloads sent to the model."""
+    result = copy.deepcopy(payload)
+    if tool_name == TOOL_SEARCH_LIBRARY:
+        for hit in result.get('direct') or []:
+            if isinstance(hit, dict):
+                hit['match_kind'] = 'direct'
+                hit['glossary_category'] = 'Direct match'
+        for hit in result.get('connections') or []:
+            if isinstance(hit, dict):
+                hit['match_kind'] = 'connection'
+                hit['glossary_category'] = 'Possible connection'
+        result['glossary_distinction'] = (
+            'Items in "direct" are Direct matches (direct wording support). '
+            'Items in "connections" are Possible connections (leads to inspect in context, '
+            'never direct evidence that a source makes the query’s argument).'
+        )
+    elif tool_name == TOOL_LOOKUP_SCRIPTURE_PASSAGE:
+        for book_entry in result.get('books') or []:
+            if not isinstance(book_entry, dict):
+                continue
+            for match in book_entry.get('matches') or []:
+                if not isinstance(match, dict):
+                    continue
+                rk = str(match.get('resolution_kind') or 'explicit')
+                match['resolution_label'] = (
+                    'Inferred Scripture reference (from context)'
+                    if rk == 'inferred'
+                    else 'Explicit Scripture reference'
+                )
+        result['glossary_distinction'] = (
+            'Matches with resolution_kind="explicit" cite the passage directly. '
+            'Matches with resolution_kind="inferred" were inferred from surrounding context or '
+            'section headings and MUST be labeled as inferred when mentioned.'
+        )
+    return result
+
+
+def _opaque_turn_pointer_ref(pointer: Mapping[str, Any]) -> dict[str, Any]:
+    """Build an opaque, title/locator-free pointer reference for ``assistant_chat_assistant_turn.details``.
+
+    Display metadata (``source_title``, ``locator_display``, ``heading``, ``work_id``) lives on the
+    linked ``agent_search`` / ``agent_read`` work-record entry and is hydrated at export time only
+    when that entry is unredacted, so redacting a research-tool entry never leaks its query, title,
+    or location through the assistant turn entry.
+    """
+    item: dict[str, Any] = {
+        'handle': str(pointer['handle']),
+        'scope': str(pointer.get('scope') or 'passage'),
+        'source_permission': str(pointer.get('source_permission') or 'local_only'),
+        'pointer_only': bool(pointer.get('pointer_only', True)),
+    }
+    if pointer.get('match_kind'):
+        item['match_kind'] = str(pointer['match_kind'])
+    if pointer.get('resolution_kind') in ('explicit', 'inferred'):
+        item['resolution_kind'] = str(pointer['resolution_kind'])
+    if pointer.get('tool_name'):
+        item['tool_name'] = _clip_line(pointer['tool_name'], 64)
+    if isinstance(pointer.get('referenced_in_reply'), bool):
+        item['referenced_in_reply'] = pointer['referenced_in_reply']
+    return item
+
+
+def fit_assistant_turn_research_details(
+    details: dict[str, Any],
+    tool_calls: Sequence[Mapping[str, Any]] | None,
+    passage_pointers: Sequence[Mapping[str, Any]] | None,
+    *,
+    max_bytes: int,
+) -> None:
+    """Attach bounded opaque ``tool_calls`` and ``passage_pointers`` references to an assistant turn work-record entry.
+
+    Tool summaries, queries, book titles, headings, and locators are recorded on the linked
+    ``agent_search`` / ``agent_read`` / ``agent_policy_refusal`` entries rather than duplicated here,
+    so redacting any linked tool entry withholds only that entry with zero leakage into the turn entry.
+    """
+    if tool_calls:
+        compact_tools: list[dict[str, Any]] = []
+        for tc in list(tool_calls)[-MAX_RECORDED_TOOL_CALLS_PER_TURN:]:
+            entry: dict[str, Any] = {
+                'step_number': int(tc.get('step_number') or 0),
+                'tool_name': _clip_line(tc.get('tool_name') or '', 80),
+                'status': _clip_line(tc.get('status') or 'completed', 40),
+                'pointer_count': int(tc.get('pointer_count') or 0),
+            }
+            if tc.get('mode'):
+                entry['mode'] = _clip_line(tc.get('mode'), 24)
+            if tc.get('rule'):
+                entry['rule'] = _clip_line(tc.get('rule'), 80)
+            if tc.get('work_record_entry_id'):
+                entry['work_record_entry_id'] = _clip_line(tc.get('work_record_entry_id'), 160)
+            if isinstance(tc.get('work_record_seq'), int) and not isinstance(tc.get('work_record_seq'), bool):
+                entry['work_record_seq'] = int(tc['work_record_seq'])
+            compact_tools.append(entry)
+        kept_tools = list(compact_tools)
+        tools_truncated = len(tool_calls) > len(kept_tools)
+        while kept_tools:
+            details['tool_calls'] = kept_tools
+            if tools_truncated:
+                details['tool_calls_truncated'] = True
+            try:
+                validate_details(details, max_bytes=max_bytes)
+                break
+            except ValueError:
+                kept_tools.pop()
+                tools_truncated = True
+        else:
+            details.pop('tool_calls', None)
+            details['tool_calls_truncated'] = True
+
+    if passage_pointers:
+        compact_ptrs = [
+            _opaque_turn_pointer_ref(p)
+            for p in list(passage_pointers)[:MAX_RECORDED_POINTERS_PER_TURN]
+            if isinstance(p, Mapping) and isinstance(p.get('handle'), str) and p['handle']
+        ]
+        kept_ptrs = list(compact_ptrs)
+        ptrs_truncated = len(passage_pointers) > len(kept_ptrs)
+        while kept_ptrs:
+            details['passage_pointers'] = kept_ptrs
+            if ptrs_truncated:
+                details['passage_pointers_truncated'] = True
+            try:
+                validate_details(details, max_bytes=max_bytes)
+                break
+            except ValueError:
+                kept_ptrs.pop()
+                ptrs_truncated = True
+        else:
+            details.pop('passage_pointers', None)
+            details['passage_pointers_truncated'] = True
+
+
+def _fit_work_record_pointers(
+    details: dict[str, Any],
+    pointers: list[dict[str, Any]],
+) -> None:
+    """Attach compact wording-free ``passage_pointers`` to ``details`` safely within MAX_DETAILS_BYTES."""
+    if not pointers:
+        return
+    compact_all = [_work_record_pointer_summary(p) for p in pointers[:MAX_RECORDED_POINTERS_PER_ENTRY]]
+    truncated = len(pointers) > len(compact_all)
+    kept = list(compact_all)
+    while kept:
+        details['passage_pointers'] = kept
+        if truncated:
+            details['passage_pointers_truncated'] = True
+        try:
+            validate_details(details, max_bytes=MAX_DETAILS_BYTES)
+            return
+        except ValueError:
+            kept.pop()
+            truncated = True
+    details.pop('passage_pointers', None)
+    details['passage_pointers_truncated'] = True
+
+
+def _record_assistant_tool_work_record_entry(
+    lib: Any,
+    *,
+    project_id: str,
+    actor: Actor,
+    action: Literal['search', 'read', 'read-unit', 'contents', 'scripture passage'],
+    tool_name: str,
+    result: Mapping[str, Any],
+    context: Mapping[str, Any],
+    pointers: list[dict[str, Any]],
+    chat_id: str,
+    parent_turn_id: str | None,
+    request_id: str,
+    step_number: int,
+    pinned_record_in_work_record: bool | None,
+    pinned_work_record_generation: int | None,
+) -> tuple[str | None, int | None]:
+    """Append an attributed work-record entry for one executed in-app assistant library tool."""
+    if pinned_record_in_work_record is False:
+        return None, None
+
+    from ..work_records import (
+        _preflight_project_activity_locked,
+        _work_records_writer,
+        project_work_record_generation_locked,
+        work_record_store,
+    )
+
+    wr_store = work_record_store(lib)
+    pointer_only_count = sum(1 for p in pointers if p.get('pointer_only'))
+
+    if action == 'search':
+        entry_type = 'agent_search'
+        query = _clip_line(context.get('query') or result.get('query') or '', 2_000)
+        query_preview = _clip_line(query, 160)
+        direct = result.get('direct') or []
+        connections = result.get('connections') or []
+        exact = bool(context.get('exact', True))
+        cov_info = result.get('coverage') if isinstance(result.get('coverage'), Mapping) else {}
+        sem_info = (
+            cov_info.get('semantic')
+            if isinstance(cov_info.get('semantic'), Mapping)
+            else (result.get('semantic') if isinstance(result.get('semantic'), Mapping) else {})
+        )
+        engines_used = sem_info.get('engines_used') if isinstance(sem_info.get('engines_used'), list) else []
+        semantic_active = bool(engines_used)
+        engine_label = 'exact' if exact else (str(engines_used[0]) if engines_used else 'exact')
+        summary = _clip_line(
+            f'Assistant search ({engine_label}) for "{query_preview}" '
+            f'({len(direct)} direct, {len(connections)} connections).',
+            900,
+        )
+        all_direct_ids = [_clip_line(h['id'], 160) for h in direct if isinstance(h, Mapping) and h.get('id')]
+        all_conn_ids = [_clip_line(h['id'], 160) for h in connections if isinstance(h, Mapping) and h.get('id')]
+        raw_filters = context.get('filters') if isinstance(context.get('filters'), Mapping) else {}
+        clean_filters = {
+            _clip_line(k, 80): _clip_line(v, 240)
+            for k, v in raw_filters.items()
+            if _clip_line(k, 80)
+        }
+        details: dict[str, Any] = {
+            'cli_command': 'search',
+            'surface': RESEARCH_TOOL_SURFACE,
+            'tool_name': tool_name,
+            'step_number': step_number,
+            'chat_id': chat_id,
+            'parent_turn_id': parent_turn_id,
+            'request_id': request_id,
+            'dispatch_mode': 'in_app_pointer',
+            'query': query,
+            'focus': _clip_line(context.get('focus'), 120) or None,
+            'filters': clean_filters,
+            'exact': exact,
+            'semantic_requested': not exact,
+            'semantic_active': semantic_active,
+            'engine': engine_label,
+            'with_context': False,
+            'direct_count': len(direct),
+            'connections_count': len(connections),
+            'direct_passage_ids': all_direct_ids[:MAX_LOGGED_PASSAGE_IDS],
+            'connection_passage_ids': all_conn_ids[:MAX_LOGGED_PASSAGE_IDS],
+            'bounded': bool(result.get('bounded', True)),
+            'pointer_only_count': pointer_only_count,
+        }
+        if len(all_direct_ids) > MAX_LOGGED_PASSAGE_IDS:
+            details['direct_passage_ids_truncated'] = True
+        if len(all_conn_ids) > MAX_LOGGED_PASSAGE_IDS:
+            details['connection_passage_ids_truncated'] = True
+    elif action == 'read':
+        entry_type = 'agent_read'
+        passage = result.get('passage') if isinstance(result.get('passage'), Mapping) else {}
+        ptr = result.get('passage_pointer') if isinstance(result.get('passage_pointer'), Mapping) else {}
+        ptr_src = ptr.get('source') if isinstance(ptr.get('source'), Mapping) else {}
+        ptr_loc = ptr.get('locator') if isinstance(ptr.get('locator'), Mapping) else {}
+        passage_id = _clip_line(passage.get('id') or context.get('passage_id') or '', 160)
+        work_id = _clip_line(passage.get('work_id') or ptr_src.get('work_id') or '', 160)
+        title_text = _clip_line(ptr_src.get('title') or passage.get('title') or work_id, 160)
+        loc_text = _clip_line(ptr_loc.get('display') or '', 160)
+        offset = int(result.get('offset', context.get('offset', 0)) or 0)
+        loc_part = f' ({loc_text}, offset {offset})' if loc_text else f' (offset {offset})'
+        summary = _clip_line(f'Assistant read passage {passage_id} from "{title_text}"{loc_part}.', 900)
+        details = {
+            'cli_command': 'read',
+            'surface': RESEARCH_TOOL_SURFACE,
+            'tool_name': tool_name,
+            'step_number': step_number,
+            'chat_id': chat_id,
+            'parent_turn_id': parent_turn_id,
+            'request_id': request_id,
+            'dispatch_mode': 'in_app_pointer',
+            'passage_id': passage_id,
+            'work_id': work_id,
+            'title': _clip_line(ptr_src.get('title') or passage.get('title') or '', 240),
+            'location': loc_text,
+            'offset': offset,
+            'next_offset': result.get('next_offset'),
+            'truncated': bool(result.get('truncated', False)),
+            'block_count': len(result.get('blocks') or []),
+            'bounded': bool(result.get('bounded', True)),
+            'pointer_only': bool(result.get('pointer_only', False)),
+            'pointer_only_count': pointer_only_count,
+        }
+    elif action == 'read-unit':
+        entry_type = 'agent_read'
+        unit = result.get('unit') if isinstance(result.get('unit'), Mapping) else {}
+        work = result.get('work') if isinstance(result.get('work'), Mapping) else {}
+        ptr = result.get('passage_pointer') if isinstance(result.get('passage_pointer'), Mapping) else {}
+        ptr_src = ptr.get('source') if isinstance(ptr.get('source'), Mapping) else {}
+        unit_id = _clip_line(unit.get('id') or context.get('unit_id') or '', 160)
+        work_id = _clip_line(unit.get('work_id') or work.get('id') or ptr_src.get('work_id') or '', 160)
+        unit_title = _clip_line(ptr.get('heading') or unit.get('title') or unit_id, 160)
+        work_title = _clip_line(ptr_src.get('title') or work.get('title') or work_id, 160)
+        cursor = int(result.get('cursor', context.get('cursor', 0)) or 0)
+        blocks = result.get('blocks') or []
+        summary = _clip_line(
+            f'Assistant read unit "{unit_title}" in "{work_title}" ({unit_id}; cursor {cursor}, {len(blocks)} blocks).',
+            900,
+        )
+        details = {
+            'cli_command': 'read-unit',
+            'surface': RESEARCH_TOOL_SURFACE,
+            'tool_name': tool_name,
+            'step_number': step_number,
+            'chat_id': chat_id,
+            'parent_turn_id': parent_turn_id,
+            'request_id': request_id,
+            'dispatch_mode': 'in_app_pointer',
+            'unit_id': unit_id,
+            'work_id': work_id,
+            'unit_title': _clip_line(ptr.get('heading') or unit.get('title') or '', 240),
+            'work_title': _clip_line(ptr_src.get('title') or work.get('title') or '', 240),
+            'cursor': cursor,
+            'next_cursor': result.get('next_cursor'),
+            'block_count': len(blocks),
+            'bounded': bool(result.get('bounded', True)),
+            'pointer_only': bool(result.get('pointer_only', False)),
+            'pointer_only_count': pointer_only_count,
+        }
+    elif action == 'contents':
+        entry_type = 'agent_read'
+        work = result.get('work') if isinstance(result.get('work'), Mapping) else {}
+        ptr = result.get('passage_pointer') if isinstance(result.get('passage_pointer'), Mapping) else {}
+        ptr_src = ptr.get('source') if isinstance(ptr.get('source'), Mapping) else {}
+        work_id = _clip_line(work.get('id') or context.get('work_id') or '', 160)
+        work_title = _clip_line(ptr_src.get('title') or work.get('title') or work_id, 160)
+        offset = int(result.get('offset', context.get('offset', 0)) or 0)
+        total_nodes = int(result.get('total_nodes', 0) or 0)
+        summary = _clip_line(
+            f'Assistant listed contents of "{work_title}" ({work_id}; offset {offset}, {total_nodes} outline nodes).',
+            900,
+        )
+        details = {
+            'cli_command': 'contents',
+            'surface': RESEARCH_TOOL_SURFACE,
+            'tool_name': tool_name,
+            'step_number': step_number,
+            'chat_id': chat_id,
+            'parent_turn_id': parent_turn_id,
+            'request_id': request_id,
+            'dispatch_mode': 'in_app_pointer',
+            'work_id': work_id,
+            'title': _clip_line(ptr_src.get('title') or work.get('title') or '', 240),
+            'offset': offset,
+            'limit': context.get('limit'),
+            'total_nodes': total_nodes,
+            'returned_root_nodes': len(result.get('nodes') or []),
+            'next_offset': result.get('next_offset'),
+            'bounded': bool(result.get('bounded', True)),
+            'pointer_only': bool(result.get('pointer_only', False)),
+            'pointer_only_count': pointer_only_count,
+        }
+    else:  # scripture passage
+        entry_type = 'agent_search'
+        query_obj = result.get('query') if isinstance(result.get('query'), Mapping) else {}
+        ref_text = _clip_line(
+            context.get('reference') or query_obj.get('normalized_ref') or query_obj.get('raw_text') or '',
+            300,
+        )
+        ref_preview = _clip_line(ref_text, 160)
+        total_matches = int(result.get('total_matches') or 0)
+        explicit_matches = int(result.get('explicit_matches') or 0)
+        inferred_matches = int(result.get('inferred_matches') or 0)
+        total_books = int(result.get('total_books') or 0)
+        books = result.get('books') or []
+        work_ids = [
+            _clip_line(b['work_id'], 160)
+            for b in books
+            if isinstance(b, Mapping) and b.get('work_id')
+        ]
+        passage_ids: list[str] = []
+        seen_pids: set[str] = set()
+        for b in books:
+            if not isinstance(b, Mapping):
+                continue
+            for m in b.get('matches') or []:
+                if not isinstance(m, Mapping):
+                    continue
+                pid = _clip_line(m.get('passage_id') or '', 160)
+                if pid and pid not in seen_pids:
+                    seen_pids.add(pid)
+                    passage_ids.append(pid)
+        summary = _clip_line(
+            f'Assistant scripture passage lookup for "{ref_preview}" '
+            f'({total_matches} match(es) across {total_books} book(s); '
+            f'{explicit_matches} explicit, {inferred_matches} inferred).',
+            900,
+        )
+        details = {
+            'cli_command': 'scripture passage',
+            'surface': RESEARCH_TOOL_SURFACE,
+            'tool_name': tool_name,
+            'step_number': step_number,
+            'chat_id': chat_id,
+            'parent_turn_id': parent_turn_id,
+            'request_id': request_id,
+            'dispatch_mode': 'in_app_pointer',
+            'reference': ref_text,
+            'book': _clip_line(context.get('book'), 200) or None,
+            'work_id': _clip_line(context.get('work_id'), 160) or None,
+            'text_type': _clip_line(context.get('text_type'), 60) or None,
+            'resolution_kind': _clip_line(context.get('resolution_kind') or 'all', 20),
+            'total_matches': total_matches,
+            'explicit_matches': explicit_matches,
+            'inferred_matches': inferred_matches,
+            'total_books': total_books,
+            'work_ids': work_ids[:MAX_LOGGED_PASSAGE_IDS],
+            'passage_ids': passage_ids[:MAX_LOGGED_PASSAGE_IDS],
+            'bounded': bool(result.get('bounded', True)),
+            'pointer_only_count': pointer_only_count,
+        }
+
+    _fit_work_record_pointers(details, pointers)
+
+    with _work_records_writer(lib):
+        decorated = _preflight_project_activity_locked(
+            lib,
+            project_id,
+            wr_store,
+            require_enabled=False,
+            return_disabled=True,
+        )
+        if decorated is None:
+            return None, None
+        current_gen = project_work_record_generation_locked(lib, project_id)
+        if pinned_work_record_generation is not None and current_gen != pinned_work_record_generation:
+            return None, None
+        if pinned_record_in_work_record is None and not decorated.get('work_record_enabled'):
+            return None, None
+        entry = wr_store.append(
+            project_id,
+            actor=actor,
+            entry_type=entry_type,
+            category='ai_assistance',
+            attestation='system_recorded',
+            summary=summary[:MAX_SUMMARY],
+            details=details,
+            producer=RESEARCH_TOOL_PRODUCER,
+            timestamp=now(),
+        )
+        return entry.entry_id, entry.seq
+
+
+def record_forbid_all_ai_chat_refusal(
+    lib: Any,
+    project: Mapping[str, Any],
+    *,
+    provider: str,
+    chat_id: str | None = None,
+    parent_turn_id: str | None = None,
+    request_id: str | None = None,
+    action_label: str = 'assistant-chat',
+) -> tuple[bool, str | None]:
+    """Record an attributed ``agent_policy_refusal`` when ``forbid_all_ai`` blocks a project chat action."""
+    if not project.get('work_record_enabled') or project.get('archived'):
+        return False, None
+    from ..work_records import (
+        _preflight_project_activity_locked,
+        _work_records_writer,
+        work_record_store,
+    )
+
+    sources = project.get('ai_policy_restriction_sources')
+    source = str(sources.get('forbid_all_ai') or 'project') if isinstance(sources, Mapping) else 'project'
+    if source not in ('course', 'project', 'course_and_project'):
+        source = 'project'
+    provider_display = get_provider_info(provider).display_name if provider in ('openai', 'claude', 'gemini') else provider
+    actor = Actor.agent(f'Reading Room Assistant ({provider_display})', actor_id=f'assistant_{provider}')
+    rule_desc = RESTRICTION_DESCRIPTIONS.get('forbid_all_ai', 'Rule forbid_all_ai forbids this action.')
+    explanation = (
+        f"Refused agent command '{action_label}' because the {_policy_source_phrase(source)} "
+        f"enforces 'forbid_all_ai': {rule_desc}"
+    )
+    details: dict[str, Any] = {
+        'cli_command': action_label,
+        'surface': RESEARCH_TOOL_SURFACE,
+        'rule': 'forbid_all_ai',
+        'scope': 'project_policy',
+        'policy_source': source,
+        'override_allowed': True,
+    }
+    if chat_id:
+        details['chat_id'] = chat_id
+    if parent_turn_id:
+        details['parent_turn_id'] = parent_turn_id
+    if request_id:
+        details['request_id'] = request_id
+
+    wr_store = work_record_store(lib)
+    with _work_records_writer(lib):
+        decorated = _preflight_project_activity_locked(
+            lib,
+            str(project['id']),
+            wr_store,
+            require_enabled=False,
+            return_disabled=True,
+        )
+        if decorated is None or not decorated.get('work_record_enabled') or decorated.get('archived'):
+            return False, None
+        entry = wr_store.append(
+            str(project['id']),
+            actor=actor,
+            entry_type='agent_policy_refusal',
+            category='ai_assistance',
+            attestation='system_recorded',
+            summary=_clip_line(f'Refused {action_label} under forbid_all_ai: {explanation}', 900),
+            details=details,
+            producer=RESEARCH_TOOL_PRODUCER,
+            timestamp=now(),
+        )
+        return True, entry.entry_id
+
+
+def execute_research_tool(
+    lib: Any,
+    checkpoint: AgentCheckpoint,
+    tool_call: ToolCall,
+    *,
+    chat_id: str,
+    parent_turn_id: str | None,
+    request_id: str,
+    step_number: int,
+    status_line: str,
+    project_id: str | None = None,
+    pinned_record_in_work_record: bool | None = None,
+    pinned_work_record_generation: int | None = None,
+) -> tuple[str, dict[str, Any], list[dict[str, Any]], bool]:
+    """Execute one library research tool through ``AgentCheckpoint`` in pointer-only mode.
+
+    Returns ``(tool_output_json, tool_call_record, extracted_pointers, abort_forbid_all_ai)``.
+    """
+    tool_name = tool_call.name
+    args = tool_call.arguments if isinstance(tool_call.arguments, Mapping) else {}
+    checkpoint.set_refusal_context({
+        'surface': RESEARCH_TOOL_SURFACE,
+        'chat_id': chat_id,
+        'parent_turn_id': parent_turn_id,
+        'request_id': request_id,
+        'tool_name': tool_name,
+        'step_number': step_number,
+    })
+
+    # Verify work-record generation before allowing checkpoint to log refusals.
+    if project_id is not None and pinned_record_in_work_record is True and pinned_work_record_generation is not None:
+        from ..work_records import _work_records_writer, project_work_record_generation_locked
+
+        with _work_records_writer(lib):
+            current_gen = project_work_record_generation_locked(lib, project_id)
+        if current_gen != pinned_work_record_generation:
+            raise PolicyStateError(
+                'Project work record generation changed while this assistant request was running.'
+            )
+
+    try:
+        if tool_name not in RESEARCH_TOOL_NAMES:
+            err_payload = {
+                'error': f'Unsupported tool "{tool_name}". Only read-only library research tools are available.',
+                'code': 'unsupported_tool',
+            }
+            rec = {
+                'step_number': step_number,
+                'tool_name': tool_name,
+                'call_id': tool_call.id,
+                'status': 'error',
+                'status_line': status_line,
+                'summary': f'Unsupported tool "{tool_name}".',
+                'pointer_count': 0,
+                'work_record_entry_id': None,
+                'work_record_seq': None,
+            }
+            return json.dumps(err_payload, ensure_ascii=False), rec, [], False
+
+        if tool_name == TOOL_SEARCH_LIBRARY:
+            query = _clean_text_arg(args, 'query', required=True, max_len=1500)
+            assert query is not None
+            raw_mode = _clean_text_arg(args, 'mode', required=False, max_len=32) or 'exact'
+            mode_clean = raw_mode.lower()
+            if mode_clean not in ('exact', 'semantic'):
+                raise ValueError('mode must be "exact" or "semantic".')
+            limit = _clean_int_arg(args, 'limit', default=8, minimum=1, maximum=20)
+            connections = _clean_int_arg(args, 'connections', default=4, minimum=0, maximum=10)
+            focus = _clean_text_arg(args, 'focus', required=False, max_len=120)
+            filters: dict[str, str] = {}
+            for fk in ('book', 'author', 'subject', 'scripture', 'text_type'):
+                fv = _clean_text_arg(args, fk, required=False, max_len=240)
+                if fv is not None:
+                    filters[fk] = fv
+
+            exact_flag = mode_clean == 'exact'
+            semantic_flag = mode_clean == 'semantic'
+            raw_res = checkpoint.dispatch(
+                'search',
+                query=query,
+                exact=exact_flag,
+                semantic=semantic_flag,
+                limit=limit,
+                connections=connections,
+                focus=focus,
+                filters=filters or None,
+                with_context=False,
+            )
+            annotated = _annotate_tool_payload_glossary(tool_name, raw_res)
+            cov_info = annotated.get('coverage') if isinstance(annotated.get('coverage'), Mapping) else {}
+            sem_info = (
+                cov_info.get('semantic')
+                if isinstance(cov_info.get('semantic'), Mapping)
+                else (annotated.get('semantic') if isinstance(annotated.get('semantic'), Mapping) else {})
+            )
+            engines_used = sem_info.get('engines_used') if isinstance(sem_info.get('engines_used'), list) else []
+            semantic_active = bool(engines_used)
+            annotated['search_mode_requested'] = mode_clean
+            annotated['semantic_active'] = semantic_active
+            pointers = _extract_pointers_from_tool_result(tool_name, annotated)
+            direct_count = len(annotated.get('direct') or [])
+            connections_count = len(annotated.get('connections') or [])
+            wr_entry_id, wr_seq = (
+                _record_assistant_tool_work_record_entry(
+                    lib,
+                    project_id=project_id,
+                    actor=checkpoint.actor,
+                    action='search',
+                    tool_name=tool_name,
+                    result=annotated,
+                    context={
+                        'query': query,
+                        'exact': exact_flag,
+                        'focus': focus,
+                        'filters': filters,
+                    },
+                    pointers=pointers,
+                    chat_id=chat_id,
+                    parent_turn_id=parent_turn_id,
+                    request_id=request_id,
+                    step_number=step_number,
+                    pinned_record_in_work_record=pinned_record_in_work_record,
+                    pinned_work_record_generation=pinned_work_record_generation,
+                )
+                if project_id is not None
+                else (None, None)
+            )
+            mode_note = 'semantic' if semantic_active else 'exact'
+            rec = {
+                'step_number': step_number,
+                'tool_name': tool_name,
+                'call_id': tool_call.id,
+                'status': 'completed',
+                'status_line': status_line,
+                'summary': (
+                    f'Searched library ({mode_note}) for “{_clip_line(query, 80)}”: '
+                    f'{direct_count} direct {("match" if direct_count == 1 else "matches")}, '
+                    f'{connections_count} possible {("connection" if connections_count == 1 else "connections")}.'
+                ),
+                'mode': mode_clean,
+                'semantic_active': semantic_active,
+                'direct_count': direct_count,
+                'connections_count': connections_count,
+                'pointer_count': len(pointers),
+                'work_record_entry_id': wr_entry_id,
+                'work_record_seq': wr_seq,
+            }
+            return json.dumps(annotated, ensure_ascii=False), rec, pointers, False
+
+        if tool_name == TOOL_READ_PASSAGE:
+            # Enforce policy fail-closed BEFORE inspecting handle or validating target args.
+            checkpoint.refresh_policy_state()
+            checkpoint.enforce_project_policy('read')
+            passage_id = _clean_text_arg(args, 'passage_id', required=False, max_len=160)
+            unit_id = _clean_text_arg(args, 'unit_id', required=False, max_len=160)
+            handle = _clean_text_arg(args, 'handle', required=False, max_len=64)
+            offset = _clean_int_arg(args, 'offset', default=0, minimum=0, maximum=10_000_000) or 0
+            cursor = _clean_int_arg(args, 'cursor', default=0, minimum=0, maximum=10_000_000) or 0
+            context_n = _clean_int_arg(args, 'context', default=2, minimum=0, maximum=10)
+            max_chars = _clean_int_arg(args, 'max_chars', default=None, minimum=1, maximum=12_000)
+
+            if not passage_id and not unit_id and handle:
+                clean_h = validate_pointer_handle(handle)
+                target = lookup_pointer_target(lib, clean_h, registry=checkpoint.pointer_registry())
+                if target is None:
+                    raise ValueError(f'Unknown passage pointer handle {clean_h!r}.')
+                if target.get('passage_id'):
+                    passage_id = str(target['passage_id'])
+                elif target.get('unit_id'):
+                    unit_id = str(target['unit_id'])
+                elif target.get('scope') == 'passage' and target.get('target_id'):
+                    passage_id = str(target['target_id'])
+                elif target.get('scope') == 'unit' and target.get('target_id'):
+                    unit_id = str(target['target_id'])
+                else:
+                    raise ValueError(
+                        'That pointer refers to a book or section rather than a specific passage or unit. '
+                        'Call get_book_contents to inspect its outline first.'
+                    )
+
+            if not passage_id and not unit_id:
+                raise ValueError('Provide passage_id, unit_id, or a passage pointer handle.')
+
+            if unit_id and not passage_id:
+                dispatch_kwargs: dict[str, Any] = {'unit_id': unit_id, 'cursor': cursor}
+                if max_chars is not None:
+                    dispatch_kwargs['max_chars'] = max_chars
+                raw_res = checkpoint.dispatch('read_unit', **dispatch_kwargs)
+                action_kind: Literal['read', 'read-unit'] = 'read-unit'
+                action_ctx: dict[str, Any] = {'unit_id': unit_id, 'cursor': cursor, 'max_chars': max_chars}
+            else:
+                assert passage_id is not None
+                dispatch_kwargs = {'passage_id': passage_id, 'offset': offset, 'context': context_n}
+                if max_chars is not None:
+                    dispatch_kwargs['max_chars'] = max_chars
+                raw_res = checkpoint.dispatch('read', **dispatch_kwargs)
+                action_kind = 'read'
+                action_ctx = {'passage_id': passage_id, 'offset': offset, 'context': context_n, 'max_chars': max_chars}
+
+            pointers = _extract_pointers_from_tool_result(tool_name, raw_res)
+            wr_entry_id, wr_seq = (
+                _record_assistant_tool_work_record_entry(
+                    lib,
+                    project_id=project_id,
+                    actor=checkpoint.actor,
+                    action=action_kind,
+                    tool_name=tool_name,
+                    result=raw_res,
+                    context=action_ctx,
+                    pointers=pointers,
+                    chat_id=chat_id,
+                    parent_turn_id=parent_turn_id,
+                    request_id=request_id,
+                    step_number=step_number,
+                    pinned_record_in_work_record=pinned_record_in_work_record,
+                    pinned_work_record_generation=pinned_work_record_generation,
+                )
+                if project_id is not None
+                else (None, None)
+            )
+            ptr_src = (
+                raw_res.get('passage_pointer', {}).get('source', {})
+                if isinstance(raw_res.get('passage_pointer'), Mapping)
+                else {}
+            )
+            title_lbl = _clip_line(ptr_src.get('title') or 'source', 80)
+            is_ptr_only = bool(raw_res.get('pointer_only', False))
+            rec = {
+                'step_number': step_number,
+                'tool_name': tool_name,
+                'call_id': tool_call.id,
+                'status': 'completed',
+                'status_line': status_line,
+                'summary': (
+                    f'Returned Passage pointer for “{title_lbl}” (Local only — zero wording sent).'
+                    if is_ptr_only
+                    else f'Read passage from “{title_lbl}”.'
+                ),
+                'pointer_count': len(pointers),
+                'work_record_entry_id': wr_entry_id,
+                'work_record_seq': wr_seq,
+            }
+            return json.dumps(raw_res, ensure_ascii=False), rec, pointers, False
+
+        if tool_name == TOOL_GET_BOOK_CONTENTS:
+            checkpoint.refresh_policy_state()
+            checkpoint.enforce_project_policy('contents')
+            work_id = _clean_text_arg(args, 'work_id', required=False, max_len=160)
+            handle = _clean_text_arg(args, 'handle', required=False, max_len=64)
+            offset = _clean_int_arg(args, 'offset', default=0, minimum=0, maximum=100_000) or 0
+            limit = _clean_int_arg(args, 'limit', default=50, minimum=1, maximum=100) or 50
+
+            if not work_id and handle:
+                clean_h = validate_pointer_handle(handle)
+                target = lookup_pointer_target(lib, clean_h, registry=checkpoint.pointer_registry())
+                if target is None or not target.get('work_id'):
+                    raise ValueError(f'Unknown passage pointer handle {clean_h!r}.')
+                work_id = str(target['work_id'])
+            if not work_id:
+                raise ValueError('Provide work_id or a passage pointer handle to look up book contents.')
+
+            raw_res = checkpoint.dispatch('contents', work_id=work_id, offset=offset, limit=limit)
+            pointers = _extract_pointers_from_tool_result(tool_name, raw_res)
+            wr_entry_id, wr_seq = (
+                _record_assistant_tool_work_record_entry(
+                    lib,
+                    project_id=project_id,
+                    actor=checkpoint.actor,
+                    action='contents',
+                    tool_name=tool_name,
+                    result=raw_res,
+                    context={'work_id': work_id, 'offset': offset, 'limit': limit},
+                    pointers=pointers,
+                    chat_id=chat_id,
+                    parent_turn_id=parent_turn_id,
+                    request_id=request_id,
+                    step_number=step_number,
+                    pinned_record_in_work_record=pinned_record_in_work_record,
+                    pinned_work_record_generation=pinned_work_record_generation,
+                )
+                if project_id is not None
+                else (None, None)
+            )
+            work_info = raw_res.get('work') if isinstance(raw_res.get('work'), Mapping) else {}
+            title_lbl = _clip_line(work_info.get('title') or work_id, 80)
+            total_nodes = int(raw_res.get('total_nodes', 0) or 0)
+            rec = {
+                'step_number': step_number,
+                'tool_name': tool_name,
+                'call_id': tool_call.id,
+                'status': 'completed',
+                'status_line': status_line,
+                'summary': f'Looked up contents of “{title_lbl}” ({total_nodes} outline nodes).',
+                'pointer_count': len(pointers),
+                'work_record_entry_id': wr_entry_id,
+                'work_record_seq': wr_seq,
+            }
+            return json.dumps(raw_res, ensure_ascii=False), rec, pointers, False
+
+        # TOOL_LOOKUP_SCRIPTURE_PASSAGE
+        reference = _clean_text_arg(args, 'reference', required=True, max_len=240)
+        assert reference is not None
+        book_filter = _clean_text_arg(args, 'book', required=False, max_len=200)
+        work_id_filter = _clean_text_arg(args, 'work_id', required=False, max_len=160)
+        text_type_filter = _clean_text_arg(args, 'text_type', required=False, max_len=60)
+        resolution_kind = _clean_text_arg(args, 'resolution_kind', required=False, max_len=20) or 'all'
+        if resolution_kind not in ('all', 'explicit', 'inferred'):
+            raise ValueError('resolution_kind must be "all", "explicit", or "inferred".')
+        limit = _clean_int_arg(args, 'limit', default=20, minimum=1, maximum=50) or 20
+
+        raw_res = checkpoint.dispatch(
+            'scripture_passage',
+            reference=reference,
+            book=book_filter,
+            work_id=work_id_filter,
+            text_type=text_type_filter,
+            resolution_kind=resolution_kind,
+            limit=limit,
+        )
+        annotated = _annotate_tool_payload_glossary(tool_name, raw_res)
+        pointers = _extract_pointers_from_tool_result(tool_name, annotated)
+        total_matches = int(annotated.get('total_matches') or 0)
+        explicit_matches = int(annotated.get('explicit_matches') or 0)
+        inferred_matches = int(annotated.get('inferred_matches') or 0)
+        wr_entry_id, wr_seq = (
+            _record_assistant_tool_work_record_entry(
+                lib,
+                project_id=project_id,
+                actor=checkpoint.actor,
+                action='scripture passage',
+                tool_name=tool_name,
+                result=annotated,
+                context={
+                    'reference': reference,
+                    'book': book_filter,
+                    'work_id': work_id_filter,
+                    'text_type': text_type_filter,
+                    'resolution_kind': resolution_kind,
+                },
+                pointers=pointers,
+                chat_id=chat_id,
+                parent_turn_id=parent_turn_id,
+                request_id=request_id,
+                step_number=step_number,
+                pinned_record_in_work_record=pinned_record_in_work_record,
+                pinned_work_record_generation=pinned_work_record_generation,
+            )
+            if project_id is not None
+            else (None, None)
+        )
+        rec = {
+            'step_number': step_number,
+            'tool_name': tool_name,
+            'call_id': tool_call.id,
+            'status': 'completed',
+            'status_line': status_line,
+            'summary': (
+                f'Checked Scripture index for “{_clip_line(reference, 80)}”: '
+                f'{total_matches} {("match" if total_matches == 1 else "matches")} '
+                f'({explicit_matches} explicit, {inferred_matches} inferred).'
+            ),
+            'explicit_matches': explicit_matches,
+            'inferred_matches': inferred_matches,
+            'pointer_count': len(pointers),
+            'work_record_entry_id': wr_entry_id,
+            'work_record_seq': wr_seq,
+        }
+        return json.dumps(annotated, ensure_ascii=False), rec, pointers, False
+
+    except PolicyRefusalError as exc:
+        ref = exc.refusal if isinstance(getattr(exc, 'refusal', None), Mapping) else {}
+        rule = str(ref.get('rule') or '')
+        scope = str(ref.get('scope') or 'project_policy')
+        policy_source = str(ref.get('policy_source') or 'project')
+        explanation = str(ref.get('explanation') or str(exc))
+        override_allowed = bool(ref.get('override_allowed', False))
+        wr_entry_id = ref.get('work_record_entry_id')
+        refusal_payload = {
+            'refused': True,
+            'rule': rule,
+            'scope': scope,
+            'policy_source': policy_source,
+            'message': explanation,
+            'override_allowed': override_allowed,
+        }
+        rec = {
+            'step_number': step_number,
+            'tool_name': tool_name,
+            'call_id': tool_call.id,
+            'status': 'refused',
+            'status_line': status_line,
+            'summary': f'Refused by policy ({rule}): {_clip_line(explanation, 220)}',
+            'mode': (
+                str(args.get('mode') or 'exact').strip().lower()
+                if tool_name == TOOL_SEARCH_LIBRARY
+                else None
+            ),
+            'semantic_active': False if tool_name == TOOL_SEARCH_LIBRARY else None,
+            'rule': rule or None,
+            'policy_source': policy_source or None,
+            'pointer_count': 0,
+            'work_record_entry_id': str(wr_entry_id) if wr_entry_id else None,
+            'work_record_seq': None,
+        }
+        abort_all_ai = rule == 'forbid_all_ai'
+        return json.dumps(refusal_payload, ensure_ascii=False), rec, [], abort_all_ai
+
+    except (PolicyStateError, PolicyConfigurationError):
+        raise
+
+    except (ValueError, KeyError, PaidRequestsDisabledError) as exc:
+        err_payload = {
+            'error': str(exc),
+            'code': 'tool_error',
+        }
+        rec = {
+            'step_number': step_number,
+            'tool_name': tool_name,
+            'call_id': tool_call.id,
+            'status': 'error',
+            'status_line': status_line,
+            'summary': f'Tool error: {_clip_line(str(exc), 220)}',
+            'mode': (
+                str(args.get('mode') or 'exact').strip().lower()
+                if tool_name == TOOL_SEARCH_LIBRARY
+                else None
+            ),
+            'semantic_active': False if tool_name == TOOL_SEARCH_LIBRARY else None,
+            'pointer_count': 0,
+            'work_record_entry_id': None,
+            'work_record_seq': None,
+        }
+        return json.dumps(err_payload, ensure_ascii=False), rec, [], False
+    finally:
+        checkpoint.set_refusal_context(None)
+
+
+def serialize_chat_messages(messages: Sequence[ChatMessage]) -> list[dict[str, Any]]:
+    """Serialize provider-safe ``ChatMessage`` history for durable step-cap continuation."""
+    out: list[dict[str, Any]] = []
+    for msg in messages:
+        entry: dict[str, Any] = {
+            'role': msg.role,
+            'content': msg.content,
+        }
+        if msg.tool_calls:
+            entry['tool_calls'] = [
+                {
+                    'id': tc.id,
+                    'name': tc.name,
+                    'arguments': tc.arguments,
+                    'raw_arguments': tc.raw_arguments,
+                }
+                for tc in msg.tool_calls
+            ]
+        if msg.tool_call_id is not None:
+            entry['tool_call_id'] = msg.tool_call_id
+        if msg.tool_name is not None:
+            entry['tool_name'] = msg.tool_name
+        if msg.continuation_items:
+            entry['continuation_items'] = [
+                {
+                    'provider': item.provider,
+                    'payload': item.payload,
+                    'after_tool_call_id': item.after_tool_call_id,
+                }
+                for item in msg.continuation_items
+            ]
+        out.append(entry)
+    return out
+
+
+def deserialize_chat_messages(raw_messages: Any) -> list[ChatMessage]:
+    """Reconstruct ``ChatMessage`` sequence from persisted step-cap continuation state."""
+    if not isinstance(raw_messages, list) or not raw_messages:
+        raise ValueError('Serialized continuation messages must be a non-empty list.')
+    out: list[ChatMessage] = []
+    for item in raw_messages:
+        if not isinstance(item, Mapping):
+            raise ValueError('Serialized continuation message must be a JSON object.')
+        tcs: list[ToolCall] = []
+        for raw_tc in item.get('tool_calls') or []:
+            if not isinstance(raw_tc, Mapping):
+                raise ValueError('Serialized tool call must be a JSON object.')
+            tcs.append(
+                ToolCall(
+                    id=str(raw_tc['id']),
+                    name=str(raw_tc['name']),
+                    arguments=dict(raw_tc.get('arguments') or {}),
+                    raw_arguments=str(raw_tc.get('raw_arguments') or ''),
+                )
+            )
+        conts: list[ProviderContinuationItem] = []
+        for raw_cont in item.get('continuation_items') or []:
+            if not isinstance(raw_cont, Mapping):
+                raise ValueError('Serialized continuation item must be a JSON object.')
+            conts.append(
+                ProviderContinuationItem(
+                    provider=str(raw_cont['provider']),
+                    payload=dict(raw_cont.get('payload') or {}),
+                    after_tool_call_id=(
+                        str(raw_cont['after_tool_call_id'])
+                        if raw_cont.get('after_tool_call_id') is not None
+                        else None
+                    ),
+                )
+            )
+        out.append(
+            ChatMessage(
+                role=item['role'],  # type: ignore[arg-type]
+                content=str(item.get('content') or ''),
+                tool_calls=tuple(tcs),
+                tool_call_id=str(item['tool_call_id']) if item.get('tool_call_id') is not None else None,
+                tool_name=str(item['tool_name']) if item.get('tool_name') is not None else None,
+                continuation_items=tuple(conts),
+            )
+        )
+    return out
+
+
+def serialize_tool_calls(calls: Sequence[ToolCall]) -> list[dict[str, Any]]:
+    return [
+        {
+            'id': tc.id,
+            'name': tc.name,
+            'arguments': tc.arguments,
+            'raw_arguments': tc.raw_arguments,
+        }
+        for tc in calls
+    ]
+
+
+def deserialize_tool_calls(raw_calls: Any) -> list[ToolCall]:
+    if not isinstance(raw_calls, list):
+        raise ValueError('Serialized pending tool calls must be a list.')
+    out: list[ToolCall] = []
+    for raw_tc in raw_calls:
+        if not isinstance(raw_tc, Mapping):
+            raise ValueError('Serialized pending tool call must be a JSON object.')
+        out.append(
+            ToolCall(
+                id=str(raw_tc['id']),
+                name=str(raw_tc['name']),
+                arguments=dict(raw_tc.get('arguments') or {}),
+                raw_arguments=str(raw_tc.get('raw_arguments') or ''),
+            )
+        )
+    return out
+
+
+_WORDING_PAYLOAD_KEYS: frozenset[str] = frozenset({
+    'excerpt',
+    'snippet',
+    'text',
+    'blocks',
+    'passages',
+    'context_before',
+    'context_after',
+})
+
+
+def _payload_item_has_wording(item: Mapping[str, Any]) -> bool:
+    if item.get('pointer_only') is False:
+        return True
+    for k in _WORDING_PAYLOAD_KEYS:
+        val = item.get(k)
+        if isinstance(val, str) and val.strip():
+            return True
+        if isinstance(val, list) and len(val) > 0:
+            return True
+    return False
+
+
+def _work_id_from_item(item: Mapping[str, Any]) -> str:
+    direct_wid = item.get('work_id')
+    if isinstance(direct_wid, str) and direct_wid.strip():
+        return direct_wid.strip()
+    ptr = item.get('passage_pointer')
+    if isinstance(ptr, Mapping):
+        src = ptr.get('source')
+        if isinstance(src, Mapping) and isinstance(src.get('work_id'), str) and src['work_id'].strip():
+            return src['work_id'].strip()
+    for nested_key in ('passage', 'unit', 'work'):
+        nested = item.get(nested_key)
+        if isinstance(nested, Mapping):
+            wid = nested.get('work_id') or nested.get('id')
+            if isinstance(wid, str) and wid.strip():
+                return wid.strip()
+    return ''
+
+
+def _extract_wording_source_work_ids(
+    tool_name: str,
+    payload: Mapping[str, Any],
+) -> tuple[list[str], bool]:
+    """Return ``(work_ids, has_unattributed_wording)`` for any wording-bearing tool output."""
+    if payload.get('refused') is True or payload.get('stopped_at_step_cap') is True or 'error' in payload:
+        return [], False
+
+    work_ids: list[str] = []
+    seen: set[str] = set()
+    unattributed = False
+
+    def _record(wid: str) -> None:
+        nonlocal unattributed
+        if wid:
+            if wid not in seen:
+                seen.add(wid)
+                work_ids.append(wid)
+        else:
+            unattributed = True
+
+    if tool_name == TOOL_SEARCH_LIBRARY or ('direct' in payload or 'connections' in payload):
+        for group_key in ('direct', 'connections'):
+            for hit in payload.get(group_key) or []:
+                if isinstance(hit, Mapping) and _payload_item_has_wording(hit):
+                    _record(_work_id_from_item(hit))
+        return work_ids, unattributed
+
+    if tool_name == TOOL_LOOKUP_SCRIPTURE_PASSAGE or 'books' in payload:
+        for book_entry in payload.get('books') or []:
+            if not isinstance(book_entry, Mapping):
+                continue
+            b_wid = str(book_entry.get('work_id') or '').strip()
+            for match in book_entry.get('matches') or []:
+                if isinstance(match, Mapping) and _payload_item_has_wording(match):
+                    _record(_work_id_from_item(match) or b_wid)
+        return work_ids, unattributed
+
+    if tool_name == TOOL_GET_BOOK_CONTENTS or 'nodes' in payload:
+        # Outline headings are withheld for Local only sources when pointer_only=True; if an
+        # external_allowed outline was cached and the source later flips to Local only, fail closed.
+        if payload.get('pointer_only') is False or _payload_item_has_wording(payload):
+            _record(_work_id_from_item(payload))
+        return work_ids, unattributed
+
+    if _payload_item_has_wording(payload):
+        _record(_work_id_from_item(payload))
+    return work_ids, unattributed
+
+
+def _extract_wording_work_ids_from_messages(
+    messages: Sequence[ChatMessage],
+) -> tuple[list[str], bool]:
+    """Inspect cached ``role='tool'`` messages for any wording-bearing source ``work_id``s."""
+    work_ids: list[str] = []
+    seen: set[str] = set()
+    unattributed = False
+    for msg in messages:
+        if msg.role != 'tool' or not msg.content or not msg.content.strip():
+            continue
+        try:
+            parsed = json.loads(msg.content)
+        except ValueError:
+            unattributed = True
+            continue
+        if not isinstance(parsed, Mapping):
+            unattributed = True
+            continue
+        wids, item_unattr = _extract_wording_source_work_ids(msg.tool_name or '', parsed)
+        if item_unattr:
+            unattributed = True
+        for wid in wids:
+            if wid not in seen:
+                seen.add(wid)
+                work_ids.append(wid)
+    return work_ids, unattributed
+
+
+def assert_wording_sources_still_allowed(
+    lib: Any,
+    wording_work_ids: Sequence[str] = (),
+    *,
+    messages: Sequence[ChatMessage] | None = None,
+    project_id: str | None = None,
+) -> None:
+    """Fail closed before replaying cached wording-bearing tool results if source permissions
+    or project ``require_local_only`` narrowed since the tool call ran (Invariant 5)."""
+    from .chat import PrivateChatConflictError
+
+    all_wids: list[str] = []
+    seen: set[str] = set()
+    for raw_wid in wording_work_ids:
+        if isinstance(raw_wid, str) and raw_wid.strip() and raw_wid.strip() not in seen:
+            seen.add(raw_wid.strip())
+            all_wids.append(raw_wid.strip())
+    unattributed = False
+    if messages:
+        msg_wids, unattributed = _extract_wording_work_ids_from_messages(messages)
+        for wid in msg_wids:
+            if wid not in seen:
+                seen.add(wid)
+                all_wids.append(wid)
+
+    if unattributed:
+        raise PrivateChatConflictError(
+            'Cached library tool results could not be verified against current Local only permissions. '
+            'Choose Stop here and send a new message so no Local only text leaves this computer.',
+            code='local_only_changed_during_pause',
+        )
+    if not all_wids:
+        return
+
+    if project_id is not None:
+        from ..projects import get_project
+
+        try:
+            proj = get_project(lib, project_id)
+        except (KeyError, ValueError) as exc:
+            raise PolicyStateError(f'Could not verify current project AI policy: {exc}') from None
+        restrictions = proj.get('effective_ai_policy_restrictions')
+        if isinstance(restrictions, Mapping) and restrictions.get('require_local_only'):
+            raise PrivateChatConflictError(
+                'This project’s AI policy now enforces Local only handling (require_local_only). '
+                'Choose Stop here and send a new message so no cached source wording leaves this computer.',
+                code='local_only_changed_during_pause',
+            )
+
+    for wid in all_wids:
+        try:
+            perm_info = lib.ai_permission(wid)
+        except Exception as exc:
+            raise PolicyStateError(
+                f'Could not verify current AI permission for source {wid!r}: {exc}'
+            ) from None
+        effective_perm = (
+            str(perm_info.get('permission') or '')
+            if isinstance(perm_info, Mapping)
+            else str(perm_info or '')
+        )
+        if effective_perm != 'external_allowed':
+            raise PrivateChatConflictError(
+                'A source read during earlier research steps is now marked Local only. '
+                'Choose Stop here and send a new message so no Local only text leaves this computer.',
+                code='local_only_changed_during_pause',
+            )
+
+
+def run_research_tool_loop(
+    lib: Any,
+    *,
+    chat_id: str,
+    project_id: str | None,
+    parent_turn_id: str | None,
+    request_id: str,
+    budget_request_id: str,
+    provider_id: str,
+    requested_model_id: str,
+    level_label: str,
+    target_level: str,
+    system_prompt: str,
+    max_output_tokens: int,
+    messages: list[ChatMessage],
+    pending_tool_calls: list[ToolCall],
+    step_cap: ToolStepCap,
+    provider_adapter: ProviderAdapter,
+    secret: str,
+    cfg: Mapping[str, Any],
+    active_settings_model: Any,
+    active_budget: AssistantBudget,
+    dispatch_fn: Callable[..., Iterator[dict[str, Any] | tuple[str, CompletionResponse]]],
+    active_req: Any,
+    is_cancelled: Callable[[], bool],
+    stream: bool,
+    streamed_parts: list[str],
+    check_project_policy_before_round: Callable[[], None] | None = None,
+    record_forbid_all_ai_refusal: Callable[[Mapping[str, Any]], None] | None = None,
+    extra_tools: tuple[ToolDefinition, ...] = (),
+    outbound_policy: Mapping[str, Any] | None = None,
+    prior_declines: Sequence[Mapping[str, Any]] = (),
+    initial_reservation: AssistantBudgetReservation | None = None,
+    initial_pricing: ResolvedRequestPricing | None = None,
+    starting_round: int = 0,
+    finish_without_more_tools: bool = False,
+    prior_tool_calls: Sequence[Mapping[str, Any]] = (),
+    prior_pointers: Sequence[Mapping[str, Any]] = (),
+    prior_wording_work_ids: Sequence[str] = (),
+    prior_usage: TokenUsage | None = None,
+    prior_cost_usd: Decimal = Decimal('0'),
+    prior_cost_bases: Sequence[str] = (),
+    pinned_record_in_work_record: bool | None = None,
+    pinned_work_record_generation: int | None = None,
+    on_active_reservation_change: Callable[
+        [AssistantBudgetReservation | None, ResolvedRequestPricing | None], None
+    ] | None = None,
+) -> Iterator[dict[str, Any] | tuple[str, dict[str, Any]]]:
+    """Run or resume the multi-step pointer-only research tool loop.
+
+    Yields status/tool_step/tool_result/delta UI events, and concludes by yielding
+    either ``('__completed__', outcome_dict)`` or ``('__ask_to_continue__', pause_dict)``.
+    """
+    state_dir = Path(lib.state)
+    provider_display = (
+        get_provider_info(provider_id).display_name
+        if provider_id in ('openai', 'claude', 'gemini')
+        else provider_id
+    )
+    log_refusals = bool(
+        project_id is not None and pinned_record_in_work_record is not False
+    )
+    checkpoint = resolve_in_app_checkpoint(
+        lib,
+        project_id=project_id,
+        agent_name=f'Reading Room Assistant ({provider_display})',
+        actor_id=f'assistant_{provider_id}',
+        producer=RESEARCH_TOOL_PRODUCER,
+        log_refusals=log_refusals,
+        persist_pointers=True,
+    )
+
+    working_messages: list[ChatMessage] = list(messages)
+    pending_calls: list[ToolCall] = list(pending_tool_calls)
+    recorded_tool_calls: list[dict[str, Any]] = [dict(t) for t in prior_tool_calls]
+    recorded_declines: list[dict[str, Any]] = [dict(d) for d in prior_declines]
+    seen_decline_rules: set[str] = {
+        str(d.get('rule') or '') for d in recorded_declines if isinstance(d.get('rule'), str) and d.get('rule')
+    }
+    decline_only_rounds_used = 0
+    last_decline_fallback_text = ''
+    collected_pointers: list[dict[str, Any]] = merge_pointer_records(
+        [],
+        prior_pointers,
+        limit=MAX_COLLECTED_POINTERS_IN_LOOP,
+    )
+    wording_work_ids: set[str] = {
+        str(wid).strip() for wid in prior_wording_work_ids if isinstance(wid, str) and wid.strip()
+    }
+    msg_init_wids, _ = _extract_wording_work_ids_from_messages(working_messages)
+    wording_work_ids.update(msg_init_wids)
+    total_usage = prior_usage or TokenUsage(
+        input_tokens=0, output_tokens=0, total_tokens=0, complete=True
+    )
+    total_cost_usd = Decimal(prior_cost_usd)
+    cost_bases: list[str] = list(prior_cost_bases)
+    last_settlement: AssistantBudgetSettlement | None = None
+    last_reported_model = requested_model_id
+    round_index = int(starting_round)
+    next_initial_res = initial_reservation
+    next_initial_pricing = initial_pricing
+
+    def _maybe_record_deferred_forbid_all_ai(exc: BaseException) -> None:
+        proj_obj = getattr(exc, '_forbid_all_ai_refusal_project', None)
+        if proj_obj is not None and record_forbid_all_ai_refusal is not None:
+            setattr(exc, '_forbid_all_ai_refusal_project', None)
+            record_forbid_all_ai_refusal(proj_obj)
+
+    def _set_active_res(
+        res: AssistantBudgetReservation | None,
+        prc: ResolvedRequestPricing | None,
+    ) -> None:
+        if on_active_reservation_change is not None:
+            on_active_reservation_change(res, prc)
+
+    def _settle_round(
+        res: AssistantBudgetReservation,
+        prc: ResolvedRequestPricing,
+        *,
+        action: Literal['settle', 'release', 'uncertain'],
+        usage: TokenUsage | None = None,
+        cost_basis: Any = 'uncertain_error',
+        note: str = '',
+    ) -> AssistantBudgetSettlement:
+        if action == 'settle' and usage is not None:
+            out = active_budget.settle(res, prc, usage)
+        elif action == 'release':
+            out = active_budget.release(res, cost_basis=cost_basis, note=note)
+        else:
+            out = active_budget.mark_uncertain(res, cost_basis=cost_basis, note=note)
+        _set_active_res(None, None)
+        return out
+
+    def _attach_accumulated(exc: BaseException) -> BaseException:
+        setattr(exc, 'accumulated_tool_calls', list(recorded_tool_calls))
+        setattr(exc, 'accumulated_pointers', list(collected_pointers))
+        setattr(exc, 'accumulated_declines', list(recorded_declines))
+        setattr(exc, 'accumulated_usage', total_usage)
+        setattr(exc, 'accumulated_cost_usd', format(total_cost_usd, 'f') if cost_bases else None)
+        setattr(exc, 'accumulated_cost_basis', _combine_cost_basis(cost_bases))
+        setattr(exc, 'last_settlement', last_settlement)
+        return exc
+
+    def _build_loop_state_payload(
+        remaining_calls: list[ToolCall],
+        *,
+        pause_reason: str = 'step_cap',
+    ) -> dict[str, Any]:
+        return {
+            'messages': serialize_chat_messages(working_messages),
+            'pending_tool_calls': serialize_tool_calls(remaining_calls),
+            'step_cap': step_cap.to_dict(),
+            'tool_calls': recorded_tool_calls[-MAX_RECORDED_TOOL_CALLS_PER_TURN:],
+            'passage_pointers': collected_pointers[:MAX_COLLECTED_POINTERS_IN_LOOP],
+            'policy_declines': list(recorded_declines),
+            'wording_source_work_ids': sorted(wording_work_ids),
+            'usage_totals': total_usage.to_dict(),
+            'cost_usd_total': format(total_cost_usd, 'f'),
+            'cost_bases': cost_bases,
+            'provider_round': round_index,
+            'reported_model': last_reported_model,
+            'pause_reason': pause_reason,
+        }
+
+    # If the user chose "Answer with what you have" at a step-cap pause, close any
+    # unexecuted pending tool calls with a clear non-executing notice before one final reply.
+    if finish_without_more_tools and pending_calls:
+        for tc in pending_calls:
+            working_messages.append(
+                ChatMessage(
+                    role='tool',
+                    content=json.dumps(
+                        {
+                            'stopped_at_step_cap': True,
+                            'message': (
+                                'The author stopped additional library tool calls at the step cap and '
+                                'asked you to answer now using only the sources already gathered.'
+                            ),
+                        },
+                        ensure_ascii=False,
+                    ),
+                    tool_call_id=tc.id,
+                    tool_name=tc.name,
+                )
+            )
+        pending_calls = []
+
+    while True:
+        # Phase A: execute any pending tool calls from the latest assistant message.
+        if pending_calls:
+            idx = 0
+            while idx < len(pending_calls):
+                tc = pending_calls[idx]
+                if is_cancelled():
+                    raise _attach_accumulated(
+                        ChatRequestCancelledError(
+                            'Stopped while running library research tools.',
+                            dispatched=True,
+                            partial_text=''.join(streamed_parts),
+                            usage=total_usage if (total_usage.total_tokens > 0 and total_usage.complete) else None,
+                            reported_model=last_reported_model,
+                        )
+                    )
+
+                if outbound_policy is not None:
+                    from .chat_policy import (
+                        DECLINE_ACTIVITY_TOOL_NAME,
+                        validate_activity_decline_tool_call,
+                    )
+
+                    if tc.name == DECLINE_ACTIVITY_TOOL_NAME:
+                        decline_rec, decline_payload = validate_activity_decline_tool_call(tc, outbound_policy)
+                        if decline_rec is not None:
+                            rule_key = str(decline_rec['rule'])
+                            if rule_key not in seen_decline_rules:
+                                seen_decline_rules.add(rule_key)
+                                recorded_declines.append(decline_rec)
+                            else:
+                                decline_payload = {**decline_payload, 'duplicate': True}
+                        working_messages.append(
+                            ChatMessage(
+                                role='tool',
+                                content=json.dumps(decline_payload, ensure_ascii=False),
+                                tool_call_id=tc.id,
+                                tool_name=tc.name,
+                            )
+                        )
+                        idx += 1
+                        continue
+
+                decision: StepCapDecision = step_cap.check_next_step()
+                if decision.ask_to_continue:
+                    remaining_calls = pending_calls[idx:]
+                    yield (
+                        '__ask_to_continue__',
+                        {
+                            'decision': format_step_cap_decision(decision),
+                            'step_cap': step_cap.to_dict(),
+                            'tool_calls': list(recorded_tool_calls),
+                            'passage_pointers': list(collected_pointers),
+                            'usage': total_usage.to_dict(),
+                            'cost_usd': format(total_cost_usd, 'f') if cost_bases else None,
+                            'cost_basis': _combine_cost_basis(cost_bases),
+                            'settlement': last_settlement,
+                            'reported_model': last_reported_model,
+                            'continuation_state': _build_loop_state_payload(remaining_calls),
+                        },
+                    )
+                    return
+
+                try:
+                    status_line = tool_step_status_line(lib, tc.name, tc.arguments, checkpoint=checkpoint)
+                except BaseException as exc:
+                    raise _attach_accumulated(exc)
+                step_num = decision.next_step_number
+                yield {
+                    'type': 'tool_step',
+                    'stage': 'tool_call',
+                    'step_number': step_num,
+                    'step_limit': decision.step_limit,
+                    'active_ceiling': decision.active_ceiling,
+                    'tool_name': tc.name,
+                    'message': status_line,
+                    'request_id': request_id,
+                }
+                step_cap.record_step(tc.name, summary=status_line)
+
+                try:
+                    tool_json, tool_rec, extracted_ptrs, abort_forbid_all = execute_research_tool(
+                        lib,
+                        checkpoint,
+                        tc,
+                        chat_id=chat_id,
+                        parent_turn_id=parent_turn_id,
+                        request_id=request_id,
+                        step_number=step_num,
+                        status_line=status_line,
+                        project_id=project_id,
+                        pinned_record_in_work_record=pinned_record_in_work_record,
+                        pinned_work_record_generation=pinned_work_record_generation,
+                    )
+                except BaseException as exc:
+                    raise _attach_accumulated(exc)
+                recorded_tool_calls.append(tool_rec)
+                if extracted_ptrs:
+                    collected_pointers = merge_pointer_records(
+                        collected_pointers,
+                        extracted_ptrs,
+                        limit=MAX_COLLECTED_POINTERS_IN_LOOP,
+                    )
+                try:
+                    parsed_tool_out = json.loads(tool_json)
+                except ValueError:
+                    parsed_tool_out = None
+                if isinstance(parsed_tool_out, Mapping):
+                    step_wids, _ = _extract_wording_source_work_ids(tc.name, parsed_tool_out)
+                    wording_work_ids.update(step_wids)
+
+                yield {
+                    'type': 'tool_result',
+                    'step_number': step_num,
+                    'tool_name': tc.name,
+                    'status': tool_rec['status'],
+                    'summary': tool_rec['summary'],
+                    'pointer_count': tool_rec['pointer_count'],
+                    'rule': tool_rec.get('rule'),
+                    'request_id': request_id,
+                }
+
+                if abort_forbid_all:
+                    from .chat import PrivateChatConflictError
+
+                    err = PrivateChatConflictError(
+                        'Assistant chat was stopped because this project’s AI policy now enforces '
+                        '“No AI assistance permitted” (forbid_all_ai).',
+                        code='ai_policy_forbidden',
+                    )
+                    raise _attach_accumulated(err)
+
+                working_messages.append(
+                    ChatMessage(
+                        role='tool',
+                        content=tool_json,
+                        tool_call_id=tc.id,
+                        tool_name=tc.name,
+                    )
+                )
+                idx += 1
+            pending_calls = []
+
+        # Phase B: check cancellation, live consent, and project policy before next provider call.
+        if is_cancelled():
+            raise _attach_accumulated(
+                ChatRequestCancelledError(
+                    'Stopped before sending next research step to the provider.',
+                    dispatched=bool(round_index > 0 or active_req.dispatched),
+                    partial_text=''.join(streamed_parts),
+                    usage=total_usage if (total_usage.total_tokens > 0 and total_usage.complete) else None,
+                    reported_model=last_reported_model,
+                )
+            )
+
+        if check_project_policy_before_round is not None:
+            try:
+                check_project_policy_before_round()
+            except BaseException as exc:
+                _maybe_record_deferred_forbid_all_ai(exc)
+                raise _attach_accumulated(exc)
+
+        # Invariant 5: before replaying ANY cached tool results to the provider, verify that no
+        # wording-bearing source flipped to Local only and no project policy activated require_local_only.
+        if wording_work_ids or any(m.role == 'tool' for m in working_messages):
+            try:
+                assert_wording_sources_still_allowed(
+                    lib,
+                    sorted(wording_work_ids),
+                    messages=working_messages,
+                    project_id=project_id,
+                )
+            except BaseException as exc:
+                raise _attach_accumulated(exc)
+
+        has_tool_history = any(
+            m.role == 'tool' or bool(m.tool_calls) for m in working_messages
+        )
+        base_tools = (*LIBRARY_RESEARCH_TOOL_DEFINITIONS, *extra_tools)
+        # Keep tool definitions present whenever tool_use/tool_result blocks appear in history
+        # (Anthropic Claude Messages API rejects tool_use/tool_result blocks if top-level tools is omitted).
+        round_tools = (
+            base_tools
+            if (not finish_without_more_tools or has_tool_history)
+            else ()
+        )
+        round_tool_choice: Literal['auto', 'none'] | None = (
+            'none' if (finish_without_more_tools and round_tools) else None
+        )
+        completion_request = CompletionRequest(
+            model=requested_model_id,
+            messages=tuple(working_messages),
+            system_prompt=system_prompt,
+            tools=round_tools,
+            tool_choice=round_tool_choice,
+            structured_output=None,
+            max_output_tokens=max_output_tokens,
+        )
+        try:
+            validate_fn = getattr(provider_adapter, 'validate_request', None)
+            if callable(validate_fn):
+                validate_fn(completion_request)
+            validate_sendable_completion_request(completion_request)
+        except BaseException as exc:
+            raise _attach_accumulated(exc)
+
+        # Acquire budget reservation for this provider round (reuse caller's initial reservation on round 0).
+        if next_initial_res is not None and next_initial_pricing is not None:
+            round_res = next_initial_res
+            round_pricing = next_initial_pricing
+            next_initial_res = None
+            next_initial_pricing = None
+            _set_active_res(round_res, round_pricing)
+        else:
+            try:
+                latest_cfg = read_assistant_config(state_dir)
+                if latest_cfg['enabled'] is not True:
+                    raise AssistantDisabledError(
+                        'The in-app AI assistant is turned off. Turn it on in AI assistant settings '
+                        'before sending assistant requests.'
+                    )
+                if latest_cfg['provider'] != cfg['provider']:
+                    from .chat import PrivateChatError
+
+                    raise PrivateChatError(
+                        'AI assistant provider settings changed while preparing the next step. Please try again.'
+                    )
+                latest_settings_model = active_model_selection(latest_cfg)
+                expected_pricing = resolve_request_pricing(latest_cfg, latest_settings_model, completion_request)
+            except BaseException as exc:
+                raise _attach_accumulated(exc)
+
+            def _recheck_round() -> None:
+                if is_cancelled():
+                    raise ChatRequestCancelledError('Stopped before sending.', dispatched=bool(round_index > 0))
+                require_paid_requests_allowed('In-app AI assistant request')
+                if check_project_policy_before_round is not None:
+                    check_project_policy_before_round()
+                if wording_work_ids or any(m.role == 'tool' for m in working_messages):
+                    assert_wording_sources_still_allowed(
+                        lib,
+                        sorted(wording_work_ids),
+                        messages=working_messages,
+                        project_id=project_id,
+                    )
+                re_cfg = read_assistant_config(state_dir)
+                if re_cfg['enabled'] is not True:
+                    raise AssistantDisabledError(
+                        'The in-app AI assistant is turned off. Turn it on in AI assistant settings '
+                        'before sending assistant requests.'
+                    )
+                if re_cfg['provider'] != cfg['provider']:
+                    from .chat import PrivateChatError
+
+                    raise PrivateChatError(
+                        'AI assistant provider settings changed while preparing the next step. Please try again.'
+                    )
+                re_pricing = resolve_request_pricing(
+                    re_cfg,
+                    active_model_selection(re_cfg),
+                    completion_request,
+                )
+                if re_pricing != expected_pricing:
+                    from .chat import PrivateChatError
+
+                    raise PrivateChatError(
+                        'AI assistant model pricing changed while preparing the next step. Please try again.'
+                    )
+
+            from .chat import _inspect_prior_ledger_request, _retry_ledger_prefix
+
+            base_round_req_id = _round_ledger_request_id(budget_request_id, round_index)
+            prior_round_outcome, next_round_attempt = _inspect_prior_ledger_request(
+                state_dir, base_round_req_id
+            )
+            round_req_id = (
+                f'{_retry_ledger_prefix(base_round_req_id)}{next_round_attempt}'
+                if prior_round_outcome == 'released'
+                else base_round_req_id
+            )
+            try:
+                round_res, round_pricing = active_budget.reserve(
+                    latest_cfg,
+                    latest_settings_model,
+                    completion_request,
+                    request_id=round_req_id,
+                    before_reserve=_recheck_round,
+                )
+            except AssistantBudgetExceededError as exc:
+                if bool(recorded_tool_calls):
+                    honest = AssistantBudgetExceededError(
+                        'Earlier library research steps for this question already settled, '
+                        'and the next step would exceed this month’s assistant budget limit. '
+                        'Raise this month’s limit if you want to continue.',
+                        period=exc.period,
+                        limit_usd=exc.limit_usd,
+                        spent_or_reserved_usd=exc.spent_or_reserved_usd,
+                        remaining_usd=exc.remaining_usd,
+                        required_usd=exc.required_usd,
+                        suggested_raise_usd=exc.suggested_raise_usd,
+                        can_raise=exc.can_raise,
+                        raise_endpoint=exc.raise_endpoint,
+                    )
+                    setattr(
+                        honest,
+                        'resumable_continuation_state',
+                        _build_loop_state_payload(pending_calls, pause_reason='budget_exceeded'),
+                    )
+                    raise _attach_accumulated(honest) from None
+                if round_index > 0:
+                    honest_followup = AssistantBudgetExceededError(
+                        (
+                            'The initial assistant step was sent and settled, but the follow-up reply '
+                            'exceeded this month’s assistant budget limit. Raise this month’s limit or try again next month.'
+                        ),
+                        period=exc.period,
+                        limit_usd=exc.limit_usd,
+                        spent_or_reserved_usd=exc.spent_or_reserved_usd,
+                        remaining_usd=exc.remaining_usd,
+                        required_usd=exc.required_usd,
+                        suggested_raise_usd=exc.suggested_raise_usd,
+                        can_raise=exc.can_raise,
+                        raise_endpoint=exc.raise_endpoint,
+                    )
+                    raise _attach_accumulated(honest_followup) from None
+                raise _attach_accumulated(exc)
+            except BaseException as exc:
+                _maybe_record_deferred_forbid_all_ai(exc)
+                raise _attach_accumulated(exc)
+            _set_active_res(round_res, round_pricing)
+
+        if is_cancelled():
+            _settle_round(
+                round_res,
+                round_pricing,
+                action='release',
+                cost_basis='released_pre_dispatch',
+                note='Stopped by user before sending round to provider.',
+            )
+            raise _attach_accumulated(
+                ChatRequestCancelledError(
+                    'Stopped before sending to provider.',
+                    dispatched=bool(round_index > 0),
+                    partial_text=''.join(streamed_parts),
+                    usage=total_usage if (total_usage.total_tokens > 0 and total_usage.complete) else None,
+                    reported_model=last_reported_model,
+                )
+            )
+
+        try:
+            require_paid_requests_allowed('In-app AI assistant request')
+        except BaseException as exc:
+            _settle_round(
+                round_res,
+                round_pricing,
+                action='release',
+                cost_basis='released_pre_dispatch',
+                note=str(exc),
+            )
+            raise _attach_accumulated(exc)
+        if round_index > 0:
+            yield {
+                'type': 'status',
+                'stage': 'waiting',
+                'message': (
+                    f'Writing reply with Assistant ({level_label})…'
+                    if (finish_without_more_tools or not recorded_tool_calls)
+                    else f'Reviewing library results with Assistant ({level_label})…'
+                ),
+                'request_id': request_id,
+                'provider': provider_id,
+                'model': requested_model_id,
+                'level': target_level,
+                'level_label': level_label,
+            }
+
+        round_streamed: list[str] = []
+        response: CompletionResponse | None = None
+        try:
+            for item in dispatch_fn(
+                provider_adapter=provider_adapter,
+                completion_request=completion_request,
+                secret=secret,
+                stream=stream,
+                active_req=active_req,
+                is_cancelled=is_cancelled,
+                streamed_parts=round_streamed,
+                level_label=level_label,
+                clean_req_id=request_id,
+                provider_id=provider_id,
+                requested_model_id=requested_model_id,
+            ):
+                if isinstance(item, tuple) and item[0] == '__response__':
+                    response = item[1]
+                else:
+                    assert isinstance(item, dict)
+                    if item.get('type') == 'delta' and isinstance(item.get('text'), str):
+                        streamed_parts.append(item['text'])
+                    yield item
+        except ChatRequestCancelledError as exc:
+            if not exc.dispatched:
+                released_settlement = _settle_round(
+                    round_res,
+                    round_pricing,
+                    action='release',
+                    cost_basis='released_pre_dispatch',
+                    note='Stopped by user before sending to provider.',
+                )
+                if last_settlement is None:
+                    last_settlement = released_settlement
+                if round_index > 0:
+                    exc = ChatRequestCancelledError(
+                        str(exc),
+                        dispatched=True,
+                        partial_text=exc.partial_text,
+                        usage=exc.usage,
+                        reported_model=exc.reported_model,
+                    )
+            elif isinstance(exc.usage, TokenUsage) and exc.usage.complete:
+                last_settlement = _settle_round(round_res, round_pricing, action='settle', usage=exc.usage)
+                total_usage = _merge_usage(total_usage, exc.usage)
+                total_cost_usd += last_settlement.dollars
+                cost_bases.append(last_settlement.cost_basis)
+            else:
+                last_settlement = _settle_round(
+                    round_res,
+                    round_pricing,
+                    action='uncertain',
+                    cost_basis='uncertain_error',
+                    note='Stopped by user during generation; conservative reservation retained.',
+                )
+                total_cost_usd += last_settlement.dollars
+                cost_bases.append(last_settlement.cost_basis)
+            raise _attach_accumulated(exc)
+        except ProviderError as exc:
+            confirmed_free, basis = _is_confirmed_non_billed_provider_error(exc)
+            if confirmed_free:
+                last_settlement = _settle_round(
+                    round_res,
+                    round_pricing,
+                    action='release',
+                    cost_basis=basis,
+                    note=str(exc),
+                )
+            elif isinstance(exc.usage, TokenUsage) and exc.usage.complete and not exc.uncertain_cost:
+                last_settlement = _settle_round(round_res, round_pricing, action='settle', usage=exc.usage)
+                total_usage = _merge_usage(total_usage, exc.usage)
+                total_cost_usd += last_settlement.dollars
+                cost_bases.append(last_settlement.cost_basis)
+            else:
+                last_settlement = _settle_round(
+                    round_res,
+                    round_pricing,
+                    action='uncertain',
+                    cost_basis=basis,
+                    note=str(exc),
+                )
+                total_cost_usd += last_settlement.dollars
+                cost_bases.append(last_settlement.cost_basis)
+            raise _attach_accumulated(exc)
+        except BaseException as exc:
+            last_settlement = _settle_round(
+                round_res,
+                round_pricing,
+                action='uncertain',
+                cost_basis='uncertain_error',
+                note=f'Interrupted ({type(exc).__name__}); conservative reservation retained.',
+            )
+            total_cost_usd += last_settlement.dollars
+            cost_bases.append(last_settlement.cost_basis)
+            raise _attach_accumulated(exc)
+
+        if not isinstance(response, CompletionResponse):
+            last_settlement = _settle_round(
+                round_res,
+                round_pricing,
+                action='uncertain',
+                cost_basis='uncertain_response',
+                note='Provider returned an unreadable reply.',
+            )
+            total_cost_usd += last_settlement.dollars
+            cost_bases.append(last_settlement.cost_basis)
+            raise _attach_accumulated(
+                ProviderResponseError(
+                    'The provider returned an unreadable reply.',
+                    provider=provider_id,
+                    model=requested_model_id,
+                    uncertain_cost=True,
+                )
+            )
+
+        # Settle this round immediately.
+        last_settlement = _settle_round(
+            round_res,
+            round_pricing,
+            action='settle',
+            usage=response.usage,
+        )
+        total_usage = _merge_usage(total_usage, response.usage)
+        total_cost_usd += last_settlement.dollars
+        cost_bases.append(last_settlement.cost_basis)
+        last_reported_model = response.model or requested_model_id
+        round_index += 1
+
+        if finish_without_more_tools and response.tool_calls:
+            # Never save a tool-call preamble (e.g. "Let me run one more search...") as a completed answer.
+            err = ProviderResponseError(
+                'The provider requested another tool call instead of answering with the sources already gathered.',
+                provider=response.provider or provider_id,
+                model=last_reported_model,
+                uncertain_cost=False,
+                usage=total_usage,
+            )
+            raise _attach_accumulated(err)
+
+        if response.tool_calls and not finish_without_more_tools:
+            if outbound_policy is not None:
+                from .chat_policy import (
+                    DECLINE_ACTIVITY_TOOL_NAME,
+                    build_fallback_decline_reply,
+                    validate_activity_decline_tool_call,
+                )
+
+                decline_calls = [tc for tc in response.tool_calls if tc.name == DECLINE_ACTIVITY_TOOL_NAME]
+                research_calls = [tc for tc in response.tool_calls if tc.name != DECLINE_ACTIVITY_TOOL_NAME]
+                if decline_calls and not research_calls:
+                    tool_result_msgs: list[ChatMessage] = []
+                    all_calls_valid_declines = True
+                    for tc in decline_calls:
+                        decline_rec, decline_payload = validate_activity_decline_tool_call(tc, outbound_policy)
+                        if decline_rec is not None:
+                            rule_key = str(decline_rec['rule'])
+                            if rule_key not in seen_decline_rules:
+                                seen_decline_rules.add(rule_key)
+                                recorded_declines.append(decline_rec)
+                            else:
+                                decline_payload = {**decline_payload, 'duplicate': True}
+                        else:
+                            all_calls_valid_declines = False
+                        tool_result_msgs.append(
+                            ChatMessage(
+                                role='tool',
+                                tool_call_id=tc.id,
+                                tool_name=tc.name,
+                                content=json.dumps(decline_payload, ensure_ascii=False),
+                            )
+                        )
+
+                    # Single-turn completion shortcut or bounded Call 2 follow-up completion.
+                    shortcut_complete = (
+                        all_calls_valid_declines
+                        and bool(recorded_declines)
+                        and bool(response.text.strip())
+                        and response.finish_reason != 'tool_calls'
+                    )
+                    if shortcut_complete or decline_only_rounds_used >= 1:
+                        reply_out = response.text
+                        if not reply_out.strip() and last_decline_fallback_text.strip():
+                            reply_out = last_decline_fallback_text
+                        if not reply_out.strip() and recorded_declines:
+                            reply_out = build_fallback_decline_reply(recorded_declines, outbound_policy)
+                        if not reply_out.strip() and response.refusal:
+                            reply_out = response.refusal
+                        if not reply_out.strip():
+                            err = ProviderResponseError(
+                                'The provider returned an empty reply.',
+                                provider=response.provider or provider_id,
+                                model=last_reported_model,
+                                uncertain_cost=False,
+                                usage=total_usage,
+                            )
+                            raise _attach_accumulated(err)
+                        if stream and not streamed_parts and reply_out:
+                            streamed_parts.append(reply_out)
+                            yield {
+                                'type': 'status',
+                                'stage': 'receiving',
+                                'message': f'Receiving reply from Assistant ({level_label})…',
+                                'request_id': request_id,
+                            }
+                            yield {'type': 'delta', 'text': reply_out}
+                        final_pointers = mark_referenced_pointers(collected_pointers, reply_out)
+                        yield (
+                            '__completed__',
+                            {
+                                'response': response,
+                                'provider_reply_text': reply_out,
+                                'reported_model': last_reported_model,
+                                'finish_reason': response.finish_reason,
+                                'usage': total_usage.to_dict(),
+                                'cost_usd': format(total_cost_usd, 'f') if cost_bases else None,
+                                'cost_basis': _combine_cost_basis(cost_bases),
+                                'settlement': last_settlement,
+                                'tool_calls': recorded_tool_calls[-MAX_RECORDED_TOOL_CALLS_PER_TURN:],
+                                'passage_pointers': final_pointers[:MAX_RECORDED_POINTERS_PER_TURN],
+                                'policy_declines': list(recorded_declines),
+                                'steps_taken': step_cap.steps_taken,
+                            },
+                        )
+                        return
+
+                    if is_cancelled():
+                        raise _attach_accumulated(
+                            ChatRequestCancelledError(
+                                'Stopped after recording decline tool call.',
+                                dispatched=True,
+                                partial_text=response.text,
+                                usage=None,
+                                reported_model=last_reported_model,
+                            )
+                        )
+                    decline_only_rounds_used += 1
+                    last_decline_fallback_text = response.text
+                    yield {
+                        'type': 'status',
+                        'stage': 'declining',
+                        'message': (
+                            'Recording activity-rule decline and preparing reply…'
+                            if recorded_declines
+                            else 'Checking policy rules and preparing reply…'
+                        ),
+                        'request_id': request_id,
+                    }
+                    working_messages.append(response.to_assistant_message())
+                    working_messages.extend(tool_result_msgs)
+                    streamed_parts.clear()
+                    continue
+
+            # Preserve exact assistant message (including provider continuation items & tool_calls).
+            working_messages.append(response.to_assistant_message())
+            pending_calls = list(response.tool_calls)
+            streamed_parts.clear()
+            continue
+
+        # Final reply reached.
+        provider_reply_text = response.text
+        if not provider_reply_text.strip() and last_decline_fallback_text.strip():
+            provider_reply_text = last_decline_fallback_text
+        if not provider_reply_text.strip() and recorded_declines and outbound_policy is not None:
+            from .chat_policy import build_fallback_decline_reply
+
+            provider_reply_text = build_fallback_decline_reply(recorded_declines, outbound_policy)
+        if not provider_reply_text.strip() and response.refusal:
+            provider_reply_text = response.refusal
+        if not provider_reply_text.strip():
+            err = ProviderResponseError(
+                'The provider returned an empty reply.',
+                provider=response.provider or provider_id,
+                model=last_reported_model,
+                uncertain_cost=False,
+                usage=total_usage,
+            )
+            raise _attach_accumulated(err)
+        if stream and not streamed_parts and provider_reply_text:
+            streamed_parts.append(provider_reply_text)
+            yield {
+                'type': 'status',
+                'stage': 'receiving',
+                'message': f'Receiving reply from Assistant ({level_label})…',
+                'request_id': request_id,
+            }
+            yield {'type': 'delta', 'text': provider_reply_text}
+
+        final_pointers = mark_referenced_pointers(collected_pointers, provider_reply_text)
+        yield (
+            '__completed__',
+            {
+                'response': response,
+                'provider_reply_text': provider_reply_text,
+                'reported_model': last_reported_model,
+                'finish_reason': response.finish_reason,
+                'usage': total_usage.to_dict(),
+                'cost_usd': format(total_cost_usd, 'f') if cost_bases else None,
+                'cost_basis': _combine_cost_basis(cost_bases),
+                'settlement': last_settlement,
+                'tool_calls': recorded_tool_calls[-MAX_RECORDED_TOOL_CALLS_PER_TURN:],
+                'passage_pointers': final_pointers[:MAX_RECORDED_POINTERS_PER_TURN],
+                'policy_declines': list(recorded_declines),
+                'steps_taken': step_cap.steps_taken,
+            },
+        )
+        return

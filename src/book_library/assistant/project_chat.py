@@ -43,6 +43,7 @@ import threading
 import time
 from typing import Any
 
+from ..agent_checkpoint import PolicyStateError
 from ..ai_policy import TOOL_RULE_ENFORCEMENT_LABEL
 from ..budget import PaidRequestsDisabledError, require_paid_requests_allowed
 from ..projects import get_project
@@ -89,21 +90,28 @@ from .chat import (
     _accepts_kwarg,
     _auto_title_from_text,
     _chat_store_lock,
+    _check_continuation_messages_outgoing_safe,
+    _clear_pending_continuation,
     _compact_restore_map_payload,
     _db_exists_for_update,
     _default_level_for_new_chat,
     _finalize_reservation_once,
     _inspect_prior_ledger_request,
     _level_label,
+    _load_pending_continuation_ro,
+    _lookup_continue_receipt_ro,
     _merge_placeholder_entries,
     _open_chat_db_ro,
     _open_chat_db_rw,
     _outgoing_prompt_payload_from_matches,
     _parse_optional_json_dict,
+    _parse_optional_json_list,
+    _record_continue_receipt_in_conn,
     _register_active_request,
     _resolve_chat_model,
     _restore_conversation_placeholders,
     _retry_ledger_prefix,
+    _save_pending_continuation,
     _summarize_outgoing_for_turn,
     _unregister_active_request,
     has_active_chat_request,
@@ -111,19 +119,19 @@ from .chat import (
     validate_chat_level,
     validate_chat_message,
     validate_chat_title,
+    validate_continuation_id,
+    validate_continue_action,
     validate_request_id,
 )
 from .chat_policy import (
     DECLINE_ACTIVITY_TOOL_NAME,
     assert_chat_scope_allows_ai,
     build_activity_decline_tool,
-    build_fallback_decline_reply,
     build_scoped_chat_instructions,
     finalize_decline_syllabus_quoting,
     policy_instruction_fingerprint,
     policy_source_display_label,
     resolve_chat_policy_for_project,
-    validate_activity_decline_tool_call,
 )
 from .instructions import (
     BASE_INSTRUCTIONS_DOC_PATH,
@@ -143,6 +151,16 @@ from .provider import (
     TokenUsage,
     ToolDefinition,
 )
+from .research_tools import (
+    LIBRARY_RESEARCH_TOOL_DEFINITIONS,
+    _combine_cost_basis,
+    assert_wording_sources_still_allowed,
+    deserialize_chat_messages,
+    deserialize_tool_calls,
+    fit_assistant_turn_research_details,
+    resolve_turn_passage_pointers,
+    run_research_tool_loop,
+)
 from .settings import (
     _resolve_adapter,
     _resolve_keychain,
@@ -150,6 +168,7 @@ from .settings import (
     read_assistant_config,
     require_assistant_allowed,
 )
+from .step_cap import ToolStepCap
 
 DEFAULT_PROJECT_CHAT_TITLE = 'New project chat'
 PROJECT_CHAT_JOURNAL_DIRNAME = 'assistant-chat-journal'
@@ -361,8 +380,8 @@ def _upsert_chat_turn_sqlite(conn: sqlite3.Connection, rec: Mapping[str, Any]) -
             'request_fingerprint, usage_json, cost_usd, cost_basis, outgoing_check_json, '
             'restore_map_json, parent_turn_id, replaces_turn_id, regenerates_turn_id, '
             'reply_received, status_reason, work_record_entry_id, work_record_seq, '
-            'work_record_recorded, policy_declines_json, created_at'
-            ') VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            'work_record_recorded, policy_declines_json, tool_calls_json, passage_pointers_json, created_at'
+            ') VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
             (
                 turn_id,
                 chat_id,
@@ -393,9 +412,33 @@ def _upsert_chat_turn_sqlite(conn: sqlite3.Connection, rec: Mapping[str, Any]) -
                 wr_seq,
                 wr_recorded,
                 policy_declines_json,
+                rec.get('tool_calls_json'),
+                rec.get('passage_pointers_json'),
                 created_at,
             ),
         )
+
+    clear_cont_id = rec.get('clear_continuation_id')
+    if isinstance(clear_cont_id, str) and clear_cont_id:
+        conn.execute(
+            'DELETE FROM chat_continuations WHERE chat_id = ? AND id = ?',
+            (chat_id, clear_cont_id),
+        )
+        cont_req_id = rec.get('continue_request_id')
+        cont_outcome = rec.get('continue_outcome_type')
+        if isinstance(cont_req_id, str) and cont_req_id and isinstance(cont_outcome, str) and cont_outcome:
+            _record_continue_receipt_in_conn(
+                conn,
+                continuation_id=clear_cont_id,
+                chat_id=chat_id,
+                request_id=cont_req_id,
+                action=str(rec.get('continue_action') or 'continue'),
+                outcome_type=cont_outcome,
+                user_turn_id=str(rec.get('parent_turn_id') or '') or None,
+                assistant_turn_id=turn_id,
+                error_message=str(rec.get('continue_error_message') or '') or None,
+                created_at=created_at,
+            )
 
     next_title = rec.get('next_title')
     if role == 'user' and isinstance(next_title, str) and next_title.strip():
@@ -470,13 +513,6 @@ def _project_recording_notice(work_record_enabled: bool, archived: bool) -> str:
     )
 
 
-def _forbid_all_ai_reason(project: Mapping[str, Any]) -> str | None:
-    """Return a plain-language refusal message if effective project/course AI policy forbids all AI."""
-    policy = resolve_chat_policy_for_project(project)
-    reason = policy.get('forbid_all_ai_reason')
-    return str(reason) if isinstance(reason, str) and reason else None
-
-
 def _record_forbid_all_ai_block_if_enabled(
     lib: Any,
     *,
@@ -545,14 +581,6 @@ def _record_forbid_all_ai_block_if_enabled(
     except (WorkRecordIntegrityError, ValueError, KeyError, OSError):
         # Never mask the code-enforced 409 policy block if work-record logging cannot run.
         return
-
-
-def _bounded_step_budget_request_id(budget_request_id: str, step_num: int) -> str:
-    candidate = f'{budget_request_id}:s{step_num}'
-    if len(candidate) <= 160:
-        return candidate
-    digest = hashlib.sha256(f'{budget_request_id}:s{step_num}'.encode('utf-8')).hexdigest()[:32]
-    return f'chat_step_{digest}:s{step_num}'
 
 
 def _combine_token_usage(usages: list[TokenUsage]) -> TokenUsage | None:
@@ -756,6 +784,8 @@ def _select_project_turn_rows_ro(conn: sqlite3.Connection, chat_id: str) -> list
         'work_record_seq',
         'work_record_recorded',
         'policy_declines_json',
+        'tool_calls_json',
+        'passage_pointers_json',
         'created_at',
     ]
     select_exprs = [c if c in cols else f'NULL AS {c}' for c in wanted]
@@ -765,9 +795,37 @@ def _select_project_turn_rows_ro(conn: sqlite3.Connection, chat_id: str) -> list
     ).fetchall()
 
 
-def _serialize_project_turn_row(row: sqlite3.Row) -> dict[str, Any]:
+def _serialize_project_turn_row(
+    row: sqlite3.Row,
+    *,
+    lib: Any = None,
+    resolved_cache: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     usage = _parse_optional_json_dict(row['usage_json'], 'turn usage')
     outgoing = _parse_optional_json_dict(row['outgoing_check_json'], 'turn outgoing check')
+    row_keys = set(row.keys())
+    raw_tool_calls = (
+        _parse_optional_json_list(row['tool_calls_json'], 'turn tool calls')
+        if 'tool_calls_json' in row_keys
+        else None
+    )
+    raw_pointers = (
+        _parse_optional_json_list(row['passage_pointers_json'], 'turn passage pointers')
+        if 'passage_pointers_json' in row_keys
+        else None
+    )
+    content = str(row['content'])
+    is_assistant = str(row['role']) == 'assistant'
+    resolved_pointers = (
+        resolve_turn_passage_pointers(
+            lib,
+            raw_pointers,
+            reply_text=content if is_assistant else '',
+            resolved_cache=resolved_cache,
+        )
+        if lib is not None and (raw_pointers or (is_assistant and '[pp_' in content))
+        else (raw_pointers or [])
+    )
     level = str(row['level'])
     has_restored_withheld = bool(outgoing and outgoing.get('restored_withheld_count', 0) > 0)
     raw_reply_received = row['reply_received']
@@ -807,6 +865,8 @@ def _serialize_project_turn_row(row: sqlite3.Row) -> dict[str, Any]:
         'work_record_seq': wr_seq,
         'work_record_recorded': bool(row['work_record_recorded']),
         'policy_declines': _parse_policy_declines_json(row['policy_declines_json']),
+        'tool_calls': raw_tool_calls or [],
+        'passage_pointers': resolved_pointers,
         'created_at': str(row['created_at']),
     }
 
@@ -953,12 +1013,21 @@ def get_project_chat(lib: Any, project_id: str, chat_id: str) -> dict[str, Any]:
             if chat_row is None:
                 raise PrivateChatNotFoundError('That project chat was not found.')
             turn_rows = _select_project_turn_rows_ro(conn, clean_chat_id)
+            shared_ptr_cache: dict[str, dict[str, Any]] = {}
+            pending_cont, _ = _load_pending_continuation_ro(
+                lib,
+                conn,
+                clean_chat_id,
+                home_kind='project',
+                project_id=str(project['id']),
+                resolved_cache=shared_ptr_cache,
+            )
     except PrivateChatNotFoundError:
         raise
     except sqlite3.Error as exc:
         raise PrivateChatStorageError(f'Project chat could not be read: {exc}') from None
 
-    raw_turns = [_serialize_project_turn_row(r) for r in turn_rows]
+    raw_turns = [_serialize_project_turn_row(r, lib=lib, resolved_cache=shared_ptr_cache) for r in turn_rows]
     latest_path, all_turns, latest_ids, branch_count, recorded_count = _annotate_project_turns(raw_turns)
     summary = _serialize_project_chat_summary(
         chat_row,
@@ -973,6 +1042,7 @@ def get_project_chat(lib: Any, project_id: str, chat_id: str) -> dict[str, Any]:
         'turns': latest_path,
         'all_turns': all_turns,
         'latest_path_turn_ids': latest_ids,
+        'pending_continuation': pending_cont,
     }
 
 
@@ -1162,6 +1232,8 @@ def delete_project_chat(
                         'Recorded chats are removed only through explicit work-record deletion on the project page.'
                     )
                 deleted_title = str(row['title'])
+                conn.execute('DELETE FROM chat_continue_receipts WHERE chat_id = ?', (clean_chat_id,))
+                conn.execute('DELETE FROM chat_continuations WHERE chat_id = ?', (clean_chat_id,))
                 conn.execute('DELETE FROM chat_turns WHERE chat_id = ?', (clean_chat_id,))
                 conn.execute(
                     "DELETE FROM chats WHERE id = ? AND home_kind = 'project' AND project_id = ?",
@@ -1206,6 +1278,8 @@ def delete_project_chats_for_deleted_record(
             if not target_ids:
                 return 0
             for cid in target_ids:
+                conn.execute('DELETE FROM chat_continue_receipts WHERE chat_id = ?', (cid,))
+                conn.execute('DELETE FROM chat_continuations WHERE chat_id = ?', (cid,))
                 conn.execute('DELETE FROM chat_turns WHERE chat_id = ?', (cid,))
                 conn.execute('DELETE FROM chats WHERE id = ?', (cid,))
             _purge_journal_files_locked(
@@ -1467,7 +1541,7 @@ def _lookup_project_request_turns(
                 'restore_map_json', 'parent_turn_id', 'replaces_turn_id',
                 'regenerates_turn_id', 'reply_received', 'status_reason',
                 'work_record_entry_id', 'work_record_seq', 'work_record_recorded',
-                'policy_declines_json', 'created_at',
+                'policy_declines_json', 'tool_calls_json', 'passage_pointers_json', 'created_at',
             ]
             select_exprs = [c if c in cols else f'NULL AS {c}' for c in wanted]
             rows = conn.execute(
@@ -1486,8 +1560,8 @@ def _lookup_project_request_turns(
     user_row = next((r for r in rows if str(r['role']) == 'user'), None)
     asst_row = next((r for r in rows if str(r['role']) == 'assistant'), None)
     return (
-        _serialize_project_turn_row(user_row) if user_row is not None else None,
-        _serialize_project_turn_row(asst_row) if asst_row is not None else None,
+        _serialize_project_turn_row(user_row, lib=lib) if user_row is not None else None,
+        _serialize_project_turn_row(asst_row, lib=lib) if asst_row is not None else None,
     )
 
 
@@ -1994,7 +2068,7 @@ def _append_user_turn_live(
 
         _delete_journal_file(turn_journal_path)
 
-    return _serialize_project_turn_row(saved_user), wr_recorded, next_title, pinned_generation
+    return _serialize_project_turn_row(saved_user, lib=lib), wr_recorded, next_title, pinned_generation
 
 
 def _decline_record_from_wr_entry(entry: Any) -> dict[str, Any]:
@@ -2079,8 +2153,15 @@ def _append_assistant_turn_under_writer_locked(
     attempt_journal_path: Path | None = None,
     fallback_turn_index: int | None = None,
     fallback_wr_chat_title: str | None = None,
+    tool_calls: list[dict[str, Any]] | None = None,
+    passage_pointers: list[dict[str, Any]] | None = None,
     cost_usd_override: str | None = None,
     cost_basis_override: str | None = None,
+    clear_continuation_id: str | None = None,
+    continue_request_id: str | None = None,
+    continue_action: str | None = None,
+    continue_outcome_type: str | None = None,
+    continue_error_message: str | None = None,
 ) -> sqlite3.Row:
     """Append an assistant turn to work record AND SQLite while caller already holds ``_work_records_writer(lib)``."""
     from ..work_records import (
@@ -2094,8 +2175,16 @@ def _append_assistant_turn_under_writer_locked(
     asst_turn_id = validate_turn_id(assistant_turn_id, 'assistant turn') if assistant_turn_id else uid('turn')
     provider_display = get_provider_info(provider).display_name if provider in ('openai', 'claude', 'gemini') else provider
     level_lbl = _level_label(level)
-    cost_usd = format(settlement.dollars, 'f') if settlement is not None else cost_usd_override
-    cost_basis = settlement.cost_basis if settlement is not None else cost_basis_override
+    cost_usd = (
+        cost_usd_override
+        if cost_usd_override is not None
+        else (format(settlement.dollars, 'f') if settlement is not None else None)
+    )
+    cost_basis = (
+        cost_basis_override
+        if cost_basis_override is not None
+        else (settlement.cost_basis if settlement is not None else None)
+    )
     cleaned_reason = _clip_status_reason(status_reason) if status_reason is not None else (
         _clip_status_reason('Request did not complete.') if assistant_status != 'completed' else None
     )
@@ -2167,6 +2256,8 @@ def _append_assistant_turn_under_writer_locked(
     asst_og_json = json.dumps(assistant_outgoing_meta, ensure_ascii=False) if assistant_outgoing_meta is not None else None
     asst_rm_json = json.dumps(dict(new_restore_map), ensure_ascii=False) if new_restore_map else None
     policy_declines_json = json.dumps(declines_to_save, ensure_ascii=False) if declines_to_save else None
+    tool_calls_json = json.dumps(tool_calls, ensure_ascii=False) if tool_calls else None
+    passage_pointers_json = json.dumps(passage_pointers, ensure_ascii=False) if passage_pointers else None
     expected_wr_entry_id = f'wre_chat_{asst_turn_id[5:]}' if should_record else None
 
     turn_journal_path = _journal_turn_path(state_dir, project_id, asst_turn_id)
@@ -2210,6 +2301,13 @@ def _append_assistant_turn_under_writer_locked(
             pinned_work_record_generation if pinned_work_record_generation is not None else current_gen
         ),
         'history_provider_updates': dict(history_provider_updates) if history_provider_updates else None,
+        'tool_calls_json': tool_calls_json,
+        'passage_pointers_json': passage_pointers_json,
+        'clear_continuation_id': clear_continuation_id,
+        'continue_request_id': continue_request_id,
+        'continue_action': continue_action,
+        'continue_outcome_type': continue_outcome_type,
+        'continue_error_message': continue_error_message,
         'created_at': assistant_created_at,
     }
     _write_journal_atomic(state_dir, turn_journal_path, turn_record)
@@ -2337,6 +2435,13 @@ def _append_assistant_turn_under_writer_locked(
                 details['outgoing_check'] = assistant_outgoing_meta
             if recorded_decline_entry_ids:
                 details['policy_decline_entry_ids'] = recorded_decline_entry_ids
+            if tool_calls or passage_pointers:
+                fit_assistant_turn_research_details(
+                    details,
+                    tool_calls,
+                    passage_pointers,
+                    max_bytes=MAX_ASSISTANT_CHAT_DETAILS_BYTES,
+                )
 
             if assistant_status == 'completed':
                 action_phrase = 'regenerated reply' if regenerates_turn_id else 'assistant reply'
@@ -2436,6 +2541,15 @@ def _append_assistant_turn_live(
     pinned_work_record_generation: int | None = None,
     assistant_turn_id: str | None = None,
     attempt_journal_path: Path | None = None,
+    tool_calls: list[dict[str, Any]] | None = None,
+    passage_pointers: list[dict[str, Any]] | None = None,
+    cost_usd_override: str | None = None,
+    cost_basis_override: str | None = None,
+    clear_continuation_id: str | None = None,
+    continue_request_id: str | None = None,
+    continue_action: str | None = None,
+    continue_outcome_type: str | None = None,
+    continue_error_message: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Durably append the assistant turn (completed, stopped, failed, or interrupted) to work record AND SQLite."""
     from ..work_records import _work_records_writer
@@ -2471,10 +2585,19 @@ def _append_assistant_turn_live(
             pinned_work_record_generation=pinned_work_record_generation,
             assistant_turn_id=assistant_turn_id,
             attempt_journal_path=attempt_journal_path,
+            tool_calls=tool_calls,
+            passage_pointers=passage_pointers,
+            cost_usd_override=cost_usd_override,
+            cost_basis_override=cost_basis_override,
+            clear_continuation_id=clear_continuation_id,
+            continue_request_id=continue_request_id,
+            continue_action=continue_action,
+            continue_outcome_type=continue_outcome_type,
+            continue_error_message=continue_error_message,
         )
 
     chat_full = get_project_chat(lib, project_id, chat_id)
-    return chat_full, _serialize_project_turn_row(saved_asst)
+    return chat_full, _serialize_project_turn_row(saved_asst, lib=lib)
 
 
 def _reconcile_project_chat_journal_locked(
@@ -2766,7 +2889,11 @@ def _reconcile_project_chat_journal_locked(
                                 'AND (id = ? OR request_id = ?)',
                                 (cid, asst_tid, req_id),
                             ).fetchone()
-                            already_in_sqlite = asst_row is not None
+                            cont_row = conn.execute(
+                                'SELECT id FROM chat_continuations WHERE chat_id = ? AND request_id = ?',
+                                (cid, req_id),
+                            ).fetchone()
+                            already_in_sqlite = asst_row is not None or cont_row is not None
         except (sqlite3.Error, PrivateChatStorageError) as exc:
             if not tolerate_sqlite_error:
                 if isinstance(exc, PrivateChatStorageError):
@@ -2816,6 +2943,20 @@ def _reconcile_project_chat_journal_locked(
                     entry_ids=raw_dec_ids if isinstance(raw_dec_ids, list) else None,
                 )
                 rec_declines = [_decline_record_from_wr_entry(w_ent) for w_ent in matched_refusals]
+            recovered_tool_calls: list[dict[str, Any]] | None = None
+            if isinstance(d.get('tool_calls'), list) and d['tool_calls']:
+                wr_by_id = {e.entry_id: e for e in (wr_entries or ())}
+                recovered_tool_calls = []
+                for raw_tc in d['tool_calls']:
+                    if not isinstance(raw_tc, dict):
+                        continue
+                    tc_item = dict(raw_tc)
+                    tc_eid = str(tc_item.get('work_record_entry_id') or '').strip()
+                    linked = wr_by_id.get(tc_eid) if tc_eid else None
+                    if linked is not None and linked.summary:
+                        tc_item.setdefault('summary', linked.summary)
+                        tc_item.setdefault('status_line', linked.summary)
+                    recovered_tool_calls.append(tc_item)
             reconstructed: dict[str, Any] = {
                 'turn_id': str(d.get('turn_id') or asst_tid),
                 'chat_id': cid,
@@ -2850,6 +2991,16 @@ def _reconcile_project_chat_journal_locked(
                 'work_record_seq': existing_wr_asst.seq,
                 'work_record_recorded': True,
                 'policy_declines_json': json.dumps(rec_declines, ensure_ascii=False) if rec_declines else None,
+                'tool_calls_json': (
+                    json.dumps(recovered_tool_calls, ensure_ascii=False)
+                    if recovered_tool_calls
+                    else None
+                ),
+                'passage_pointers_json': (
+                    json.dumps(d['passage_pointers'], ensure_ascii=False)
+                    if isinstance(d.get('passage_pointers'), list) and d['passage_pointers']
+                    else None
+                ),
                 'created_at': str(existing_wr_asst.timestamp),
             }
             try:
@@ -3180,376 +3331,6 @@ def _dispatch_provider_call(
     yield ('__response__', response)
 
 
-def _run_provider_turn_with_declines(
-    *,
-    lib: Any,
-    clean_pid: str,
-    state_dir: Path,
-    cfg: Mapping[str, Any],
-    active_settings_model: Mapping[str, Any],
-    provider_adapter: ProviderAdapter,
-    completion_request: CompletionRequest,
-    secret: str,
-    stream: bool,
-    active_req: Any,
-    active_budget: AssistantBudget,
-    is_cancelled: Any,
-    streamed_parts: list[str],
-    level_label: str,
-    clean_req_id: str,
-    budget_request_id: str,
-    provider_id: str,
-    requested_model_id: str,
-    policy: Mapping[str, Any],
-    turn_state: dict[str, Any],
-) -> Iterator[dict[str, Any] | tuple[str, dict[str, Any]]]:
-    """Execute Call 1 and (when a decline tool call is emitted) one bounded tool-result follow-up."""
-    response: CompletionResponse | None = None
-    for item in _dispatch_provider_call(
-        provider_adapter=provider_adapter,
-        completion_request=completion_request,
-        secret=secret,
-        stream=stream,
-        active_req=active_req,
-        is_cancelled=is_cancelled,
-        streamed_parts=streamed_parts,
-        level_label=level_label,
-        clean_req_id=clean_req_id,
-        provider_id=provider_id,
-        requested_model_id=requested_model_id,
-        turn_state=turn_state,
-    ):
-        if isinstance(item, tuple) and item[0] == '__response__':
-            response = item[1]
-        else:
-            assert isinstance(item, dict)
-            yield item
-
-    assert response is not None
-
-    first_res = turn_state.get('current_reservation')
-    first_pricing = turn_state.get('current_pricing')
-    if first_res is not None and first_pricing is not None:
-        settled_1 = _finalize_reservation_once(
-            active_req,
-            active_budget,
-            first_res,
-            first_pricing,
-            action='settle',
-            usage=response.usage,
-        )
-        if settled_1 is not None:
-            turn_state['settlements'].append(settled_1)
-    turn_state['usages'].append(response.usage)
-    turn_state['current_reservation'] = None
-    turn_state['current_pricing'] = None
-    turn_state['current_reservation_dispatched'] = False
-
-    if not response.tool_calls:
-        provider_reply_text = response.text
-        if not provider_reply_text.strip() and response.refusal:
-            provider_reply_text = response.refusal
-        if not provider_reply_text.strip():
-            raise ProviderResponseError(
-                'The provider returned an empty reply.',
-                provider=response.provider or provider_id,
-                model=response.model or requested_model_id,
-                uncertain_cost=False,
-                usage=response.usage,
-            )
-        if stream and not streamed_parts and provider_reply_text:
-            streamed_parts.append(provider_reply_text)
-            yield {
-                'type': 'status',
-                'stage': 'receiving',
-                'message': f'Receiving reply from Assistant ({level_label})…',
-                'request_id': clean_req_id,
-            }
-            yield {'type': 'delta', 'text': provider_reply_text}
-        yield ('__turn_result__', {'response': response, 'provider_reply_text': provider_reply_text})
-        return
-
-    # Process every tool call structurally against the turn's effective policy.
-    fallback_text = response.text
-    tool_result_messages: list[ChatMessage] = []
-    seen_rules: set[str] = set()
-    all_calls_valid_declines = True
-    for tc in response.tool_calls:
-        decline_rec, tool_result_payload = validate_activity_decline_tool_call(tc, policy)
-        if decline_rec is not None:
-            rule_key = str(decline_rec['rule'])
-            if rule_key not in seen_rules:
-                seen_rules.add(rule_key)
-                turn_state['recorded_declines'].append(decline_rec)
-            else:
-                tool_result_payload = {**tool_result_payload, 'duplicate': True}
-        else:
-            all_calls_valid_declines = False
-        tool_result_messages.append(
-            ChatMessage(
-                role='tool',
-                tool_call_id=tc.id,
-                tool_name=tc.name,
-                content=json.dumps(tool_result_payload, ensure_ascii=False),
-            )
-        )
-
-    # Single-turn completion shortcut: model already emitted valid decline tool call(s) AND its final reply with finish_reason != 'tool_calls'.
-    if (
-        all_calls_valid_declines
-        and turn_state['recorded_declines']
-        and fallback_text.strip()
-        and response.finish_reason != 'tool_calls'
-    ):
-        if stream and not streamed_parts:
-            streamed_parts.append(fallback_text)
-            yield {
-                'type': 'status',
-                'stage': 'receiving',
-                'message': f'Receiving reply from Assistant ({level_label})…',
-                'request_id': clean_req_id,
-            }
-            yield {'type': 'delta', 'text': fallback_text}
-        yield ('__turn_result__', {'response': response, 'provider_reply_text': fallback_text})
-        return
-
-    if is_cancelled():
-        raise ChatRequestCancelledError(
-            'Stopped after recording decline tool call.',
-            dispatched=True,
-            partial_text=fallback_text,
-            usage=None,
-            reported_model=response.model or requested_model_id,
-        )
-
-    yield {
-        'type': 'status',
-        'stage': 'declining',
-        'message': (
-            'Recording activity-rule decline and preparing reply…'
-            if turn_state['recorded_declines']
-            else 'Checking policy rules and preparing reply…'
-        ),
-        'request_id': clean_req_id,
-    }
-
-    followup_messages = (
-        *completion_request.messages,
-        response.to_assistant_message(),
-        *tool_result_messages,
-    )
-    followup_request = CompletionRequest(
-        model=completion_request.model,
-        messages=followup_messages,
-        system_prompt=completion_request.system_prompt,
-        tools=completion_request.tools,
-        structured_output=None,
-        max_output_tokens=completion_request.max_output_tokens,
-    )
-    validate_fn = getattr(provider_adapter, 'validate_request', None)
-    if callable(validate_fn):
-        validate_fn(followup_request)
-    validate_sendable_completion_request(followup_request)
-
-    expected_pricing_2 = resolve_request_pricing(cfg, active_settings_model, followup_request)
-
-    def _recheck_followup_under_lock() -> None:
-        if is_cancelled():
-            raise ChatRequestCancelledError('Stopped before follow-up reply.', dispatched=True, partial_text=fallback_text)
-        require_paid_requests_allowed('In-app AI assistant request')
-        latest_project = _resolve_project(lib, clean_pid)
-        if latest_project.get('archived'):
-            raise PrivateChatConflictError(
-                'This project is archived. Restore the project before sending messages.'
-            )
-        latest_policy = resolve_chat_policy_for_project(latest_project)
-        if latest_policy['forbid_all_ai']:
-            forbid_err = PrivateChatConflictError(
-                str(latest_policy['forbid_all_ai_reason'] or 'Assistant chat is unavailable under forbid_all_ai.'),
-                code='ai_policy_forbidden',
-            )
-            setattr(forbid_err, 'recorded_policy', latest_policy)
-            setattr(forbid_err, '_log_forbid_refusal', True)
-            raise forbid_err
-        latest_cfg = read_assistant_config(state_dir)
-        if latest_cfg['enabled'] is not True:
-            raise AssistantDisabledError(
-                'The in-app AI assistant is turned off. Turn it on in AI assistant settings '
-                'before sending assistant requests.'
-            )
-        if latest_cfg['provider'] != cfg['provider']:
-            raise PrivateChatError(
-                'AI assistant provider settings changed while preparing this reply. Please try again.'
-            )
-        latest_pricing_2 = resolve_request_pricing(
-            latest_cfg,
-            active_model_selection(latest_cfg),
-            followup_request,
-        )
-        if latest_pricing_2 != expected_pricing_2:
-            raise PrivateChatError(
-                'AI assistant model pricing changed while preparing this reply. Please try again.'
-            )
-
-    require_paid_requests_allowed('In-app AI assistant request')
-    try:
-        res_2, pricing_2 = active_budget.reserve(
-            cfg,
-            active_settings_model,
-            followup_request,
-            request_id=_bounded_step_budget_request_id(budget_request_id, 2),
-            before_reserve=_recheck_followup_under_lock,
-        )
-    except AssistantBudgetExceededError as exc_step2:
-        raise AssistantBudgetExceededError(
-            (
-                'The initial assistant step was sent and settled, but the follow-up decline reply '
-                'exceeded this month’s assistant budget limit. Raise this month’s limit or try again next month.'
-            ),
-            period=exc_step2.period,
-            limit_usd=exc_step2.limit_usd,
-            spent_or_reserved_usd=exc_step2.spent_or_reserved_usd,
-            remaining_usd=exc_step2.remaining_usd,
-            required_usd=exc_step2.required_usd,
-            suggested_raise_usd=exc_step2.suggested_raise_usd,
-            can_raise=exc_step2.can_raise,
-            raise_endpoint=exc_step2.raise_endpoint,
-        ) from exc_step2
-    turn_state['current_reservation'] = res_2
-    turn_state['current_pricing'] = pricing_2
-    turn_state['current_reservation_dispatched'] = False
-
-    if is_cancelled():
-        rel_2 = _finalize_reservation_once(
-            active_req,
-            active_budget,
-            res_2,
-            pricing_2,
-            action='release',
-            cost_basis='released_pre_dispatch',
-            note='Stopped by user before follow-up reply was sent.',
-        )
-        if rel_2 is not None:
-            turn_state['settlements'].append(rel_2)
-        turn_state['current_reservation'] = None
-        turn_state['current_pricing'] = None
-        turn_state['current_reservation_dispatched'] = False
-        raise ChatRequestCancelledError(
-            'Stopped before sending follow-up reply.',
-            dispatched=True,
-            partial_text=fallback_text,
-            usage=None,
-            reported_model=response.model or requested_model_id,
-        )
-
-    latest_cfg = read_assistant_config(state_dir)
-    if latest_cfg['enabled'] is not True:
-        rel_2 = _finalize_reservation_once(
-            active_req,
-            active_budget,
-            res_2,
-            pricing_2,
-            action='release',
-            cost_basis='released_pre_dispatch',
-            note='Assistant turned off before follow-up reply.',
-        )
-        if rel_2 is not None:
-            turn_state['settlements'].append(rel_2)
-        turn_state['current_reservation'] = None
-        turn_state['current_pricing'] = None
-        turn_state['current_reservation_dispatched'] = False
-        raise AssistantDisabledError(
-            'The in-app AI assistant is turned off. Turn it on in AI assistant settings '
-            'before sending assistant requests.'
-        )
-
-    streamed_parts.clear()
-    response_2: CompletionResponse | None = None
-    for item in _dispatch_provider_call(
-        provider_adapter=provider_adapter,
-        completion_request=followup_request,
-        secret=secret,
-        stream=stream,
-        active_req=active_req,
-        is_cancelled=is_cancelled,
-        streamed_parts=streamed_parts,
-        level_label=level_label,
-        clean_req_id=clean_req_id,
-        provider_id=provider_id,
-        requested_model_id=requested_model_id,
-        turn_state=turn_state,
-    ):
-        if isinstance(item, tuple) and item[0] == '__response__':
-            response_2 = item[1]
-        else:
-            assert isinstance(item, dict)
-            yield item
-
-    assert response_2 is not None
-    settled_2 = _finalize_reservation_once(
-        active_req,
-        active_budget,
-        res_2,
-        pricing_2,
-        action='settle',
-        usage=response_2.usage,
-    )
-    if settled_2 is not None:
-        turn_state['settlements'].append(settled_2)
-    turn_state['usages'].append(response_2.usage)
-    turn_state['current_reservation'] = None
-    turn_state['current_pricing'] = None
-    turn_state['current_reservation_dispatched'] = False
-
-    # Validate and merge any valid decline tool calls emitted on Call 2 (still bounded to 2 provider calls total).
-    if response_2.tool_calls:
-        seen_rules_step2 = {
-            str(d['rule'])
-            for d in turn_state['recorded_declines']
-            if isinstance(d, Mapping) and isinstance(d.get('rule'), str)
-        }
-        for tc2 in response_2.tool_calls:
-            decline_rec_2, _tool_res_2 = validate_activity_decline_tool_call(tc2, policy)
-            if decline_rec_2 is not None:
-                rule_key_2 = str(decline_rec_2['rule'])
-                if rule_key_2 not in seen_rules_step2:
-                    seen_rules_step2.add(rule_key_2)
-                    turn_state['recorded_declines'].append(decline_rec_2)
-
-    final_reply_text = response_2.text
-    if not final_reply_text.strip() and response_2.refusal:
-        final_reply_text = response_2.refusal
-    if not final_reply_text.strip() and fallback_text.strip():
-        final_reply_text = fallback_text
-    if not final_reply_text.strip() and response_2.tool_calls and turn_state['recorded_declines']:
-        final_reply_text = build_fallback_decline_reply(turn_state['recorded_declines'], policy)
-    if not final_reply_text.strip():
-        err_msg = (
-            'The provider returned another tool call without a reply after the decline tool call.'
-            if response_2.tool_calls
-            else 'The provider returned an empty reply after the decline tool call.'
-        )
-        raise ProviderResponseError(
-            err_msg,
-            provider=response_2.provider or provider_id,
-            model=response_2.model or requested_model_id,
-            uncertain_cost=False,
-            usage=_combine_token_usage(turn_state['usages']),
-        )
-
-    if stream and not streamed_parts and final_reply_text.strip():
-        streamed_parts.append(final_reply_text)
-        yield {
-            'type': 'status',
-            'stage': 'receiving',
-            'message': f'Receiving reply from Assistant ({level_label})…',
-            'request_id': clean_req_id,
-        }
-        yield {'type': 'delta', 'text': final_reply_text}
-
-    yield ('__turn_result__', {'response': response_2, 'provider_reply_text': final_reply_text})
-
-
 def _normalize_outgoing_decision_inputs(
     outgoing_decision: str | None,
     match_decisions: Mapping[str, str] | None,
@@ -3710,6 +3491,7 @@ def stream_project_chat_message(
     pinned_record_in_work_record: bool | None = None
     pinned_wr_generation: int | None = None
     terminal_turn_committed = False
+    paused_at_step_cap = False
     live_chat_title = DEFAULT_PROJECT_CHAT_TITLE
 
     prepared_text = clean_message
@@ -3793,8 +3575,40 @@ def stream_project_chat_message(
         )
 
         replayed_user, replayed_asst = _lookup_project_request_turns(lib, clean_chat_id, clean_req_id, fingerprint)
+        pending_cont_conn = _open_chat_db_ro(state_dir)
+        pending_cont_view: dict[str, Any] | None = None
+        pending_cont_row: sqlite3.Row | None = None
+        if pending_cont_conn is not None:
+            with pending_cont_conn:
+                pending_cont_view, pending_cont_row = _load_pending_continuation_ro(
+                    lib,
+                    pending_cont_conn,
+                    clean_chat_id,
+                    home_kind='project',
+                    project_id=clean_pid,
+                )
         if replayed_user is not None:
             if replayed_asst is None:
+                if (
+                    pending_cont_row is not None
+                    and pending_cont_view is not None
+                    and str(pending_cont_row['request_id']) == clean_req_id
+                    and str(pending_cont_row['request_fingerprint']) == fingerprint
+                ):
+                    chat_now = get_project_chat(lib, clean_pid, clean_chat_id)
+                    yield {
+                        'type': 'ask_to_continue',
+                        'replayed': True,
+                        'request_id': clean_req_id,
+                        'continuation_id': str(pending_cont_row['id']),
+                        'decision': pending_cont_view['decision'],
+                        'pending_continuation': pending_cont_view,
+                        'chat': chat_now,
+                        'user_turn': replayed_user,
+                        'budget': assistant_budget_meter(lib),
+                        'message': str(pending_cont_view['decision'].get('prompt_message') or 'Tool-step limit reached.'),
+                    }
+                    return
                 raise PrivateChatConflictError(
                     'That message was already sent and interrupted before a reply arrived. '
                     'Use Try again on that turn to request a reply without duplicating your prompt.'
@@ -3843,6 +3657,13 @@ def stream_project_chat_message(
                 'settlement': None,
             }
             return
+
+        if pending_cont_row is not None:
+            raise PrivateChatConflictError(
+                'This project chat is paused at the tool-step limit. Choose Continue, Answer with what you have, '
+                'or Stop before sending another message.',
+                code='continuation_pending',
+            )
 
         prior_ledger_outcome, next_attempt = _inspect_prior_ledger_request(state_dir, clean_req_id)
         budget_request_id = clean_req_id
@@ -4263,7 +4084,7 @@ def stream_project_chat_message(
             model=requested_model_id,
             messages=completion_messages,
             system_prompt=scoped_system_prompt,
-            tools=(decline_tool,) if decline_tool is not None else (),
+            tools=(*LIBRARY_RESEARCH_TOOL_DEFINITIONS, *((decline_tool,) if decline_tool is not None else ())),
             structured_output=None,
             max_output_tokens=int(model_info['default_max_output_tokens']),
         )
@@ -4434,43 +4255,145 @@ def stream_project_chat_message(
         )
         attempt_written = True
 
-        # Step 5: Dispatch to provider (plus bounded decline-tool follow-up when emitted; zero file locks held).
-        turn_result: dict[str, Any] | None = None
-        for item in _run_provider_turn_with_declines(
-            lib=lib,
-            clean_pid=clean_pid,
-            state_dir=state_dir,
-            cfg=cfg,
-            active_settings_model=active_settings_model,
-            provider_adapter=provider_adapter,
-            completion_request=completion_request,
-            secret=secret,
-            stream=stream,
-            active_req=active_req,
-            active_budget=active_budget,
-            is_cancelled=_is_cancelled,
-            streamed_parts=streamed_parts,
-            level_label=level_label,
-            clean_req_id=clean_req_id,
+        # Step 5: Run multi-step pointer-only research + activity-rule decline tool loop (zero file locks held).
+        step_cap = ToolStepCap.for_library(lib)
+
+        def _track_active_res(
+            next_res: AssistantBudgetReservation | None,
+            next_prc: ResolvedRequestPricing | None,
+        ) -> None:
+            turn_state['current_reservation'] = next_res
+            turn_state['current_pricing'] = next_prc
+            turn_state['current_reservation_dispatched'] = False
+
+        def _check_project_policy_before_round() -> None:
+            latest_proj = _resolve_project(lib, clean_pid)
+            if latest_proj.get('archived'):
+                raise PrivateChatConflictError(
+                    'This project is archived. Restore the project before continuing this chat.'
+                )
+            latest_policy = resolve_chat_policy_for_project(latest_proj)
+            if latest_policy['forbid_all_ai']:
+                forbid_err = PrivateChatConflictError(
+                    str(latest_policy['forbid_all_ai_reason'] or 'Assistant chat is unavailable under forbid_all_ai.'),
+                    code='ai_policy_forbidden',
+                )
+                setattr(forbid_err, 'recorded_policy', latest_policy)
+                setattr(forbid_err, '_forbid_all_ai_refusal_project', latest_policy)
+                raise forbid_err
+
+        def _record_deferred_forbid_send(refusal_policy: Mapping[str, Any]) -> None:
+            _record_forbid_all_ai_block_if_enabled(
+                lib,
+                project_id=clean_pid,
+                chat_id=clean_chat_id,
+                request_id=clean_req_id,
+                policy=refusal_policy,
+            )
+
+        loop_outcome_kind: str | None = None
+        loop_outcome: dict[str, Any] | None = None
+        for item in run_research_tool_loop(
+            lib,
+            chat_id=clean_chat_id,
+            project_id=clean_pid,
+            parent_turn_id=user_turn_id,
+            request_id=clean_req_id,
             budget_request_id=budget_request_id,
             provider_id=provider_id,
             requested_model_id=requested_model_id,
-            policy=outbound_policy,
-            turn_state=turn_state,
+            level_label=level_label,
+            target_level=target_level,
+            system_prompt=scoped_system_prompt,
+            max_output_tokens=int(model_info['default_max_output_tokens']),
+            messages=list(completion_messages),
+            pending_tool_calls=[],
+            step_cap=step_cap,
+            provider_adapter=provider_adapter,
+            secret=secret,
+            cfg=cfg,
+            active_settings_model=active_settings_model,
+            active_budget=active_budget,
+            dispatch_fn=_dispatch_provider_call,
+            active_req=active_req,
+            is_cancelled=_is_cancelled,
+            stream=stream,
+            streamed_parts=streamed_parts,
+            check_project_policy_before_round=_check_project_policy_before_round,
+            record_forbid_all_ai_refusal=_record_deferred_forbid_send,
+            extra_tools=(decline_tool,) if decline_tool is not None else (),
+            outbound_policy=outbound_policy,
+            initial_reservation=reservation,
+            initial_pricing=pricing,
+            starting_round=0,
+            pinned_record_in_work_record=pinned_record_in_work_record,
+            pinned_work_record_generation=pinned_wr_generation,
+            on_active_reservation_change=_track_active_res,
         ):
-            if isinstance(item, tuple) and item[0] == '__turn_result__':
-                turn_result = item[1]
+            if isinstance(item, tuple) and item[0] in ('__completed__', '__ask_to_continue__'):
+                loop_outcome_kind, loop_outcome = item[0], item[1]
             else:
                 assert isinstance(item, dict)
                 yield item
 
-        assert turn_result is not None
-        response: CompletionResponse = turn_result['response']
-        provider_reply_text: str = turn_result['provider_reply_text']
+        if loop_outcome_kind == '__ask_to_continue__' and loop_outcome is not None:
+            cont_state = dict(loop_outcome['continuation_state'])
+            cont_state['pinned_record_in_work_record'] = pinned_record_in_work_record
+            cont_state['pinned_work_record_generation'] = pinned_wr_generation
+            cont_state['live_chat_title'] = live_chat_title
+            cont_state['action_kind'] = 'send'
+            cont_state['outbound_policy'] = dict(outbound_policy)
+            cont_state['scoped_system_prompt'] = scoped_system_prompt
+            cont_id = _save_pending_continuation(
+                state_dir,
+                chat_id=clean_chat_id,
+                home_kind='project',
+                project_id=clean_pid,
+                request_id=clean_req_id,
+                request_fingerprint=fingerprint,
+                user_turn_id=user_turn_id,
+                parent_turn_id=effective_parent_id,
+                regenerates_turn_id=None,
+                user_content=local_user_content,
+                user_provider_content=prepared_text,
+                user_outgoing_meta=user_outgoing_meta,
+                user_restore_map=user_restore_map_compact,
+                history_provider_updates=None,
+                user_created_at=user_created_at,
+                provider=provider_id,
+                requested_model=requested_model_id,
+                reported_model=str(loop_outcome.get('reported_model') or requested_model_id),
+                level=target_level,
+                instruction_version=PROJECT_BASE_INSTRUCTIONS_VERSION,
+                state_payload=cont_state,
+            )
+            paused_at_step_cap = True
+            if attempt_written:
+                _delete_journal_file(attempt_journal_path)
+                attempt_written = False
+            chat_full = get_project_chat(lib, clean_pid, clean_chat_id)
+            meter = assistant_budget_meter(lib)
+            yield {
+                'type': 'ask_to_continue',
+                'request_id': clean_req_id,
+                'continuation_id': cont_id,
+                'decision': loop_outcome['decision'],
+                'pending_continuation': chat_full.get('pending_continuation'),
+                'chat': chat_full,
+                'user_turn': user_turn_persisted,
+                'budget': meter,
+                'policy': _current_policy_snapshot(),
+                'message': str(loop_outcome['decision'].get('prompt_message') or 'Tool-step limit reached.'),
+            }
+            return
 
-        # Step 6: Combined usage/settlement + LIVE APPEND AT COMPLETION (including any policy refusal entries).
-        combined_usage = _combine_token_usage(turn_state['usages']) or response.usage
-        settlement = _combine_settlements(turn_state['settlements'], combined_usage=combined_usage)
+        if loop_outcome_kind != '__completed__' or loop_outcome is None:
+            raise PrivateChatError('The project chat request ended without producing a reply.')
+
+        response = loop_outcome['response']
+        settlement = loop_outcome.get('settlement')
+        provider_reply_text = str(loop_outcome['provider_reply_text'])
+        turn_state['recorded_declines'] = list(loop_outcome.get('policy_declines') or [])
 
         display_reply_text = provider_reply_text
         assistant_outgoing_meta: dict[str, Any] | None = None
@@ -4494,15 +4417,15 @@ def stream_project_chat_message(
             assistant_provider_content=provider_reply_text,
             provider=response.provider or provider_id,
             requested_model=requested_model_id,
-            reported_model=response.model or requested_model_id,
+            reported_model=str(loop_outcome.get('reported_model') or requested_model_id),
             level=target_level,
             assistant_status='completed',
             reply_received=True,
             status_reason=None,
-            finish_reason=response.finish_reason,
+            finish_reason=loop_outcome.get('finish_reason'),
             request_id=clean_req_id,
             request_fingerprint=fingerprint,
-            usage=combined_usage.to_dict(),
+            usage=loop_outcome.get('usage'),
             settlement=settlement,
             assistant_outgoing_meta=assistant_outgoing_meta,
             history_provider_updates=None,
@@ -4516,6 +4439,10 @@ def stream_project_chat_message(
             pinned_work_record_generation=pinned_wr_generation,
             assistant_turn_id=asst_turn_id,
             attempt_journal_path=attempt_journal_path if attempt_written else None,
+            tool_calls=list(loop_outcome.get('tool_calls') or []) or None,
+            passage_pointers=list(loop_outcome.get('passage_pointers') or []) or None,
+            cost_usd_override=loop_outcome.get('cost_usd'),
+            cost_basis_override=loop_outcome.get('cost_basis'),
         )
         terminal_turn_committed = True
         meter = assistant_budget_meter(lib)
@@ -4532,6 +4459,9 @@ def stream_project_chat_message(
         }
 
     except ChatRequestCancelledError as exc:
+        acc_declines = getattr(exc, 'accumulated_declines', None)
+        if acc_declines:
+            turn_state['recorded_declines'] = list(acc_declines)
         was_dispatched = bool(exc.dispatched or active_req.dispatched)
         open_res = turn_state.get('current_reservation')
         open_pricing = turn_state.get('current_pricing')
@@ -4573,7 +4503,11 @@ def stream_project_chat_message(
             turn_state['current_pricing'] = None
             turn_state['current_reservation_dispatched'] = False
         combined_usage = _combine_token_usage(turn_state['usages'])
-        settlement = _combine_settlements(turn_state['settlements'], combined_usage=combined_usage)
+        settlement = (
+            _combine_settlements(turn_state['settlements'], combined_usage=combined_usage)
+            if turn_state['settlements']
+            else getattr(exc, 'last_settlement', None)
+        )
         if user_turn_persisted is not None:
             raw_partial = (exc.partial_text or ''.join(streamed_parts)) if was_dispatched else ''
             reply_received = bool(raw_partial.strip())
@@ -4594,6 +4528,18 @@ def stream_project_chat_message(
                 reason_text = 'Stopped by user during generation (partial reply received).'
             else:
                 reason_text = 'Stopped by user before a reply arrived.'
+            acc_tools = getattr(exc, 'accumulated_tool_calls', None)
+            acc_ptrs = getattr(exc, 'accumulated_pointers', None)
+            acc_usage = getattr(exc, 'accumulated_usage', None)
+            usage_dict = (
+                acc_usage.to_dict()
+                if isinstance(acc_usage, TokenUsage) and acc_usage.total_tokens > 0
+                else (
+                    combined_usage.to_dict()
+                    if combined_usage is not None
+                    else (exc.usage.to_dict() if isinstance(exc.usage, TokenUsage) else None)
+                )
+            )
             chat_full, asst_turn = _append_assistant_turn_live(
                 lib,
                 project_id=clean_pid,
@@ -4613,7 +4559,7 @@ def stream_project_chat_message(
                 finish_reason='cancelled',
                 request_id=clean_req_id,
                 request_fingerprint=fingerprint,
-                usage=combined_usage.to_dict() if combined_usage is not None else None,
+                usage=usage_dict,
                 settlement=settlement,
                 assistant_outgoing_meta=asst_og_meta,
                 history_provider_updates=None,
@@ -4627,6 +4573,10 @@ def stream_project_chat_message(
                 pinned_work_record_generation=pinned_wr_generation,
                 assistant_turn_id=asst_turn_id,
                 attempt_journal_path=attempt_journal_path if attempt_written else None,
+                tool_calls=list(acc_tools) if acc_tools else None,
+                passage_pointers=list(acc_ptrs) if acc_ptrs else None,
+                cost_usd_override=getattr(exc, 'accumulated_cost_usd', None),
+                cost_basis_override=getattr(exc, 'accumulated_cost_basis', None),
             )
             terminal_turn_committed = True
             if not was_dispatched:
@@ -4651,6 +4601,9 @@ def stream_project_chat_message(
             yield _stopped_pre_dispatch_event(settlement)
 
     except PrivateChatConflictError as exc:
+        acc_declines = getattr(exc, 'accumulated_declines', None)
+        if acc_declines:
+            turn_state['recorded_declines'] = list(acc_declines)
         open_res = turn_state.get('current_reservation')
         open_pricing = turn_state.get('current_pricing')
         if open_res is not None and open_pricing is not None:
@@ -4679,7 +4632,19 @@ def stream_project_chat_message(
             )
         if user_turn_persisted is not None and not terminal_turn_committed:
             combined_usage = _combine_token_usage(turn_state['usages'])
-            settlement = _combine_settlements(turn_state['settlements'], combined_usage=combined_usage)
+            settlement = (
+                _combine_settlements(turn_state['settlements'], combined_usage=combined_usage)
+                if turn_state['settlements']
+                else getattr(exc, 'last_settlement', None)
+            )
+            acc_tools = getattr(exc, 'accumulated_tool_calls', None)
+            acc_ptrs = getattr(exc, 'accumulated_pointers', None)
+            acc_usage = getattr(exc, 'accumulated_usage', None)
+            usage_dict = (
+                acc_usage.to_dict()
+                if isinstance(acc_usage, TokenUsage) and acc_usage.total_tokens > 0
+                else (combined_usage.to_dict() if combined_usage is not None else None)
+            )
             chat_full, asst_turn = _append_assistant_turn_live(
                 lib,
                 project_id=clean_pid,
@@ -4699,7 +4664,7 @@ def stream_project_chat_message(
                 finish_reason=exc.code,
                 request_id=clean_req_id,
                 request_fingerprint=fingerprint,
-                usage=combined_usage.to_dict() if combined_usage is not None else None,
+                usage=usage_dict,
                 settlement=settlement,
                 assistant_outgoing_meta=None,
                 history_provider_updates=None,
@@ -4713,6 +4678,10 @@ def stream_project_chat_message(
                 pinned_work_record_generation=pinned_wr_generation,
                 assistant_turn_id=asst_turn_id,
                 attempt_journal_path=attempt_journal_path if attempt_written else None,
+                tool_calls=list(acc_tools) if acc_tools else None,
+                passage_pointers=list(acc_ptrs) if acc_ptrs else None,
+                cost_usd_override=getattr(exc, 'accumulated_cost_usd', None),
+                cost_basis_override=getattr(exc, 'accumulated_cost_basis', None),
             )
             terminal_turn_committed = True
             setattr(exc, 'recorded_chat', chat_full)
@@ -4722,7 +4691,10 @@ def stream_project_chat_message(
             setattr(exc, 'recorded_policy', _current_policy_snapshot())
         raise
 
-    except (AssistantBudgetExceededError, AssistantDisabledError, PaidRequestsDisabledError) as exc:
+    except (AssistantBudgetExceededError, AssistantDisabledError, PaidRequestsDisabledError, PolicyStateError) as exc:
+        acc_declines = getattr(exc, 'accumulated_declines', None)
+        if acc_declines:
+            turn_state['recorded_declines'] = list(acc_declines)
         open_res = turn_state.get('current_reservation')
         open_pricing = turn_state.get('current_pricing')
         if open_res is not None and open_pricing is not None:
@@ -4740,11 +4712,69 @@ def stream_project_chat_message(
             turn_state['current_reservation'] = None
             turn_state['current_pricing'] = None
             turn_state['current_reservation_dispatched'] = False
+        resumable_state = (
+            getattr(exc, 'resumable_continuation_state', None)
+            if isinstance(exc, AssistantBudgetExceededError)
+            else None
+        )
+        if user_turn_persisted is not None and isinstance(resumable_state, Mapping):
+            cont_state = dict(resumable_state)
+            cont_state['pinned_record_in_work_record'] = pinned_record_in_work_record
+            cont_state['pinned_work_record_generation'] = pinned_wr_generation
+            cont_state['live_chat_title'] = live_chat_title
+            cont_state['action_kind'] = 'send'
+            cont_state['outbound_policy'] = dict(outbound_policy)
+            cont_state['scoped_system_prompt'] = scoped_system_prompt
+            _save_pending_continuation(
+                state_dir,
+                chat_id=clean_chat_id,
+                home_kind='project',
+                project_id=clean_pid,
+                request_id=clean_req_id,
+                request_fingerprint=fingerprint,
+                user_turn_id=user_turn_id,
+                parent_turn_id=effective_parent_id,
+                regenerates_turn_id=None,
+                user_content=local_user_content,
+                user_provider_content=prepared_text,
+                user_outgoing_meta=user_outgoing_meta,
+                user_restore_map=user_restore_map_compact,
+                history_provider_updates=None,
+                user_created_at=user_created_at,
+                provider=provider_id,
+                requested_model=requested_model_id,
+                reported_model=str(cont_state.get('reported_model') or requested_model_id),
+                level=target_level,
+                instruction_version=PROJECT_BASE_INSTRUCTIONS_VERSION,
+                state_payload=cont_state,
+            )
+            paused_at_step_cap = True
+            if attempt_written:
+                _delete_journal_file(attempt_journal_path)
+                attempt_written = False
+            chat_full = get_project_chat(lib, clean_pid, clean_chat_id)
+            setattr(exc, 'recorded_chat', chat_full)
+            setattr(exc, 'recorded_user_turn', user_turn_persisted)
+            setattr(exc, 'pending_continuation', chat_full.get('pending_continuation'))
+            setattr(exc, 'recorded_policy', _current_policy_snapshot())
+            raise
         if user_turn_persisted is not None and not terminal_turn_committed:
             combined_usage = _combine_token_usage(turn_state['usages'])
-            settlement = _combine_settlements(turn_state['settlements'], combined_usage=combined_usage)
+            settlement = (
+                _combine_settlements(turn_state['settlements'], combined_usage=combined_usage)
+                if turn_state['settlements']
+                else getattr(exc, 'last_settlement', None)
+            )
+            acc_tools = getattr(exc, 'accumulated_tool_calls', None)
+            acc_ptrs = getattr(exc, 'accumulated_pointers', None)
+            acc_usage = getattr(exc, 'accumulated_usage', None)
+            usage_dict = (
+                acc_usage.to_dict()
+                if isinstance(acc_usage, TokenUsage) and acc_usage.total_tokens > 0
+                else (combined_usage.to_dict() if combined_usage is not None else None)
+            )
             reason_msg = getattr(exc, 'user_message', str(exc))
-            err_code = getattr(exc, 'code', 'assistant_unavailable')
+            err_code = getattr(exc, 'code', None) or type(exc).__name__.lower()
             chat_full, asst_turn = _append_assistant_turn_live(
                 lib,
                 project_id=clean_pid,
@@ -4764,7 +4794,7 @@ def stream_project_chat_message(
                 finish_reason=str(err_code),
                 request_id=clean_req_id,
                 request_fingerprint=fingerprint,
-                usage=combined_usage.to_dict() if combined_usage is not None else None,
+                usage=usage_dict,
                 settlement=settlement,
                 assistant_outgoing_meta=None,
                 history_provider_updates=None,
@@ -4778,6 +4808,10 @@ def stream_project_chat_message(
                 pinned_work_record_generation=pinned_wr_generation,
                 assistant_turn_id=asst_turn_id,
                 attempt_journal_path=attempt_journal_path if attempt_written else None,
+                tool_calls=list(acc_tools) if acc_tools else None,
+                passage_pointers=list(acc_ptrs) if acc_ptrs else None,
+                cost_usd_override=getattr(exc, 'accumulated_cost_usd', None),
+                cost_basis_override=getattr(exc, 'accumulated_cost_basis', None),
             )
             terminal_turn_committed = True
             setattr(exc, 'recorded_chat', chat_full)
@@ -4787,6 +4821,9 @@ def stream_project_chat_message(
         raise
 
     except ProviderError as exc:
+        acc_declines = getattr(exc, 'accumulated_declines', None)
+        if acc_declines:
+            turn_state['recorded_declines'] = list(acc_declines)
         open_res = turn_state.get('current_reservation')
         open_pricing = turn_state.get('current_pricing')
         if open_res is not None and open_pricing is not None:
@@ -4831,7 +4868,11 @@ def stream_project_chat_message(
             turn_state['current_pricing'] = None
             turn_state['current_reservation_dispatched'] = False
         combined_usage = _combine_token_usage(turn_state['usages'])
-        settlement = _combine_settlements(turn_state['settlements'], combined_usage=combined_usage)
+        settlement = (
+            _combine_settlements(turn_state['settlements'], combined_usage=combined_usage)
+            if turn_state['settlements']
+            else getattr(exc, 'last_settlement', None)
+        )
         if user_turn_persisted is not None:
             raw_partial = ''.join(streamed_parts)
             reply_received = bool(raw_partial.strip())
@@ -4846,6 +4887,18 @@ def stream_project_chat_message(
                 if restored_count > 0:
                     display_partial = restored_text
                     asst_og_meta = {'restored_withheld_count': restored_count}
+            acc_tools = getattr(exc, 'accumulated_tool_calls', None)
+            acc_ptrs = getattr(exc, 'accumulated_pointers', None)
+            acc_usage = getattr(exc, 'accumulated_usage', None)
+            usage_dict = (
+                acc_usage.to_dict()
+                if isinstance(acc_usage, TokenUsage) and acc_usage.total_tokens > 0
+                else (
+                    combined_usage.to_dict()
+                    if combined_usage is not None
+                    else (exc.usage.to_dict() if isinstance(exc.usage, TokenUsage) else None)
+                )
+            )
             chat_full, asst_turn = _append_assistant_turn_live(
                 lib,
                 project_id=clean_pid,
@@ -4865,7 +4918,7 @@ def stream_project_chat_message(
                 finish_reason=exc.code,
                 request_id=clean_req_id,
                 request_fingerprint=fingerprint,
-                usage=combined_usage.to_dict() if combined_usage is not None else None,
+                usage=usage_dict,
                 settlement=settlement,
                 assistant_outgoing_meta=asst_og_meta,
                 history_provider_updates=None,
@@ -4879,6 +4932,10 @@ def stream_project_chat_message(
                 pinned_work_record_generation=pinned_wr_generation,
                 assistant_turn_id=asst_turn_id,
                 attempt_journal_path=attempt_journal_path if attempt_written else None,
+                tool_calls=list(acc_tools) if acc_tools else None,
+                passage_pointers=list(acc_ptrs) if acc_ptrs else None,
+                cost_usd_override=getattr(exc, 'accumulated_cost_usd', None),
+                cost_basis_override=getattr(exc, 'accumulated_cost_basis', None),
             )
             terminal_turn_committed = True
             setattr(exc, 'recorded_chat', chat_full)
@@ -4888,10 +4945,13 @@ def stream_project_chat_message(
         raise
 
     except BaseException as exc:
-        if terminal_turn_committed:
+        if terminal_turn_committed or paused_at_step_cap:
             if attempt_written:
                 _delete_journal_file(attempt_journal_path)
             raise
+        acc_declines = getattr(exc, 'accumulated_declines', None)
+        if acc_declines:
+            turn_state['recorded_declines'] = list(acc_declines)
         open_res = turn_state.get('current_reservation')
         open_pricing = turn_state.get('current_pricing')
         open_res_dispatched = bool(turn_state.get('current_reservation_dispatched'))
@@ -4926,7 +4986,11 @@ def stream_project_chat_message(
                 _delete_journal_file(attempt_journal_path)
             raise
         combined_usage = _combine_token_usage(turn_state['usages'])
-        settlement = _combine_settlements(turn_state['settlements'], combined_usage=combined_usage)
+        settlement = (
+            _combine_settlements(turn_state['settlements'], combined_usage=combined_usage)
+            if turn_state['settlements']
+            else getattr(exc, 'last_settlement', None)
+        )
         if user_turn_persisted is not None:
             raw_partial = ''.join(streamed_parts)
             reply_received = bool(raw_partial.strip())
@@ -4945,6 +5009,14 @@ def stream_project_chat_message(
                 'Request interrupted before the reply finished (partial reply saved).'
                 if reply_received
                 else 'Request interrupted before a reply arrived.'
+            )
+            acc_tools = getattr(exc, 'accumulated_tool_calls', None)
+            acc_ptrs = getattr(exc, 'accumulated_pointers', None)
+            acc_usage = getattr(exc, 'accumulated_usage', None)
+            usage_dict = (
+                acc_usage.to_dict()
+                if isinstance(acc_usage, TokenUsage) and acc_usage.total_tokens > 0
+                else (combined_usage.to_dict() if combined_usage is not None else None)
             )
             try:
                 chat_full, asst_turn = _append_assistant_turn_live(
@@ -4966,7 +5038,7 @@ def stream_project_chat_message(
                     finish_reason='interrupted',
                     request_id=clean_req_id,
                     request_fingerprint=fingerprint,
-                    usage=combined_usage.to_dict() if combined_usage is not None else None,
+                    usage=usage_dict,
                     settlement=settlement,
                     assistant_outgoing_meta=asst_og_meta,
                     history_provider_updates=None,
@@ -4980,6 +5052,10 @@ def stream_project_chat_message(
                     pinned_work_record_generation=pinned_wr_generation,
                     assistant_turn_id=asst_turn_id,
                     attempt_journal_path=attempt_journal_path if attempt_written else None,
+                    tool_calls=list(acc_tools) if acc_tools else None,
+                    passage_pointers=list(acc_ptrs) if acc_ptrs else None,
+                    cost_usd_override=getattr(exc, 'accumulated_cost_usd', None),
+                    cost_basis_override=getattr(exc, 'accumulated_cost_basis', None),
                 )
                 terminal_turn_committed = True
                 setattr(exc, 'recorded_chat', chat_full)
@@ -4991,7 +5067,7 @@ def stream_project_chat_message(
         raise
 
     finally:
-        if attempt_written and (terminal_turn_committed or not active_req.dispatched):
+        if attempt_written and (terminal_turn_committed or paused_at_step_cap or not active_req.dispatched):
             _delete_journal_file(attempt_journal_path)
         _unregister_active_request(active_req)
 
@@ -5033,7 +5109,7 @@ def send_project_chat_message(
         cancel_event=cancel_event,
     ):
         ev_type = event.get('type')
-        if ev_type in ('outgoing_check_required', 'done', 'stopped', 'error'):
+        if ev_type in ('outgoing_check_required', 'ask_to_continue', 'done', 'stopped', 'error'):
             final_event = event
     if final_event is None:
         raise PrivateChatError('The project chat request ended without producing a result.')
@@ -5042,6 +5118,7 @@ def send_project_chat_message(
             'status': 'outgoing_check_required',
             'allow_send_anyway': False,
             'outgoing_check': final_event['outgoing_check'],
+            'pending_continuation': None,
             'request_id': final_event['request_id'],
             'chat': None,
             'user_turn': None,
@@ -5051,11 +5128,27 @@ def send_project_chat_message(
             'settlement': None,
             'message': 'Review matched Local only text before sending.',
         }
+    if final_event['type'] == 'ask_to_continue':
+        return {
+            'status': 'ask_to_continue',
+            'allow_send_anyway': False,
+            'outgoing_check': None,
+            'pending_continuation': final_event['pending_continuation'],
+            'request_id': final_event.get('request_id') or request_id or '',
+            'chat': final_event['chat'],
+            'user_turn': final_event.get('user_turn'),
+            'assistant_turn': None,
+            'budget': final_event['budget'],
+            'policy': final_event.get('policy'),
+            'settlement': None,
+            'message': final_event['message'],
+        }
     if final_event['type'] == 'stopped':
         return {
             'status': 'stopped',
             'allow_send_anyway': False,
             'outgoing_check': None,
+            'pending_continuation': None,
             'request_id': final_event.get('request_id') or request_id or '',
             'chat': final_event['chat'],
             'user_turn': final_event['user_turn'],
@@ -5070,6 +5163,7 @@ def send_project_chat_message(
             'status': 'failed',
             'allow_send_anyway': False,
             'outgoing_check': None,
+            'pending_continuation': None,
             'request_id': final_event.get('request_id') or request_id or '',
             'chat': final_event.get('chat'),
             'user_turn': final_event.get('user_turn'),
@@ -5083,6 +5177,7 @@ def send_project_chat_message(
         'status': 'completed',
         'allow_send_anyway': False,
         'outgoing_check': None,
+        'pending_continuation': None,
         'request_id': final_event.get('request_id') or final_event['assistant_turn']['request_id'] or '',
         'chat': final_event['chat'],
         'user_turn': final_event['user_turn'],
@@ -5229,6 +5324,7 @@ def stream_project_chat_regenerate(
     attempt_journal_path = _journal_attempt_path(state_dir, clean_pid, clean_chat_id, clean_req_id)
     attempt_written = False
     terminal_turn_committed = False
+    paused_at_step_cap = False
 
     try:
         chat_meta, all_turns, row_by_id, next_placeholder_num, conversation_restore = _load_project_chat_tree(
@@ -5265,7 +5361,7 @@ def stream_project_chat_regenerate(
             ]
             regenerates_turn_id = str(existing_replies[-1]['id']) if existing_replies else None
 
-        target_user_turn_dict = _serialize_project_turn_row(user_row)
+        target_user_turn_dict = _serialize_project_turn_row(user_row, lib=lib)
         user_parent_raw = user_row['parent_turn_id']
         user_parent_id = str(user_parent_raw) if isinstance(user_parent_raw, str) and user_parent_raw else None
 
@@ -5292,6 +5388,18 @@ def stream_project_chat_regenerate(
         )
 
         _replayed_user, replayed_asst = _lookup_project_request_turns(lib, clean_chat_id, clean_req_id, fingerprint)
+        pending_cont_conn = _open_chat_db_ro(state_dir)
+        pending_cont_view: dict[str, Any] | None = None
+        pending_cont_row: sqlite3.Row | None = None
+        if pending_cont_conn is not None:
+            with pending_cont_conn:
+                pending_cont_view, pending_cont_row = _load_pending_continuation_ro(
+                    lib,
+                    pending_cont_conn,
+                    clean_chat_id,
+                    home_kind='project',
+                    project_id=clean_pid,
+                )
         if replayed_asst is not None:
             meter = assistant_budget_meter(lib)
             chat_now = get_project_chat(lib, clean_pid, clean_chat_id)
@@ -5337,6 +5445,32 @@ def stream_project_chat_regenerate(
                 'settlement': None,
             }
             return
+
+        if pending_cont_row is not None:
+            if (
+                pending_cont_view is not None
+                and str(pending_cont_row['request_id']) == clean_req_id
+                and str(pending_cont_row['request_fingerprint']) == fingerprint
+            ):
+                chat_now = get_project_chat(lib, clean_pid, clean_chat_id)
+                yield {
+                    'type': 'ask_to_continue',
+                    'replayed': True,
+                    'request_id': clean_req_id,
+                    'continuation_id': str(pending_cont_row['id']),
+                    'decision': pending_cont_view['decision'],
+                    'pending_continuation': pending_cont_view,
+                    'chat': chat_now,
+                    'user_turn': target_user_turn_dict,
+                    'budget': assistant_budget_meter(lib),
+                    'message': str(pending_cont_view['decision'].get('prompt_message') or 'Tool-step limit reached.'),
+                }
+                return
+            raise PrivateChatConflictError(
+                'This project chat is paused at the tool-step limit. Choose Continue, Answer with what you have, '
+                'or Stop before regenerating.',
+                code='continuation_pending',
+            )
 
         prior_ledger_outcome, next_attempt = _inspect_prior_ledger_request(state_dir, clean_req_id)
         budget_request_id = clean_req_id
@@ -5669,7 +5803,7 @@ def stream_project_chat_regenerate(
             model=requested_model_id,
             messages=tuple(outbound_msgs),
             system_prompt=scoped_system_prompt,
-            tools=(decline_tool,) if decline_tool is not None else (),
+            tools=(*LIBRARY_RESEARCH_TOOL_DEFINITIONS, *((decline_tool,) if decline_tool is not None else ())),
             structured_output=None,
             max_output_tokens=int(model_info['default_max_output_tokens']),
         )
@@ -5834,41 +5968,146 @@ def stream_project_chat_regenerate(
         )
         attempt_written = True
 
-        turn_result: dict[str, Any] | None = None
-        for item in _run_provider_turn_with_declines(
-            lib=lib,
-            clean_pid=clean_pid,
-            state_dir=state_dir,
-            cfg=cfg,
-            active_settings_model=active_settings_model,
-            provider_adapter=provider_adapter,
-            completion_request=completion_request,
-            secret=secret,
-            stream=stream,
-            active_req=active_req,
-            active_budget=active_budget,
-            is_cancelled=_is_cancelled,
-            streamed_parts=streamed_parts,
-            level_label=level_label,
-            clean_req_id=clean_req_id,
+        step_cap = ToolStepCap.for_library(lib)
+
+        def _track_active_res(
+            next_res: AssistantBudgetReservation | None,
+            next_prc: ResolvedRequestPricing | None,
+        ) -> None:
+            turn_state['current_reservation'] = next_res
+            turn_state['current_pricing'] = next_prc
+            turn_state['current_reservation_dispatched'] = False
+
+        def _check_project_policy_before_round() -> None:
+            latest_proj = _resolve_project(lib, clean_pid)
+            if latest_proj.get('archived'):
+                raise PrivateChatConflictError(
+                    'This project is archived. Restore the project before continuing regeneration.'
+                )
+            latest_policy = resolve_chat_policy_for_project(latest_proj)
+            if latest_policy['forbid_all_ai']:
+                forbid_err = PrivateChatConflictError(
+                    str(latest_policy['forbid_all_ai_reason'] or 'Assistant chat is unavailable under forbid_all_ai.'),
+                    code='ai_policy_forbidden',
+                )
+                setattr(forbid_err, 'recorded_policy', latest_policy)
+                setattr(forbid_err, '_forbid_all_ai_refusal_project', latest_policy)
+                raise forbid_err
+
+        def _record_deferred_forbid_regen(refusal_policy: Mapping[str, Any]) -> None:
+            _record_forbid_all_ai_block_if_enabled(
+                lib,
+                project_id=clean_pid,
+                chat_id=clean_chat_id,
+                request_id=clean_req_id,
+                policy=refusal_policy,
+            )
+
+        loop_outcome_kind: str | None = None
+        loop_outcome: dict[str, Any] | None = None
+        for item in run_research_tool_loop(
+            lib,
+            chat_id=clean_chat_id,
+            project_id=clean_pid,
+            parent_turn_id=target_user_turn_id,
+            request_id=clean_req_id,
             budget_request_id=budget_request_id,
             provider_id=provider_id,
             requested_model_id=requested_model_id,
-            policy=outbound_policy,
-            turn_state=turn_state,
+            level_label=level_label,
+            target_level=target_level,
+            system_prompt=scoped_system_prompt,
+            max_output_tokens=int(model_info['default_max_output_tokens']),
+            messages=list(outbound_msgs),
+            pending_tool_calls=[],
+            step_cap=step_cap,
+            provider_adapter=provider_adapter,
+            secret=secret,
+            cfg=cfg,
+            active_settings_model=active_settings_model,
+            active_budget=active_budget,
+            dispatch_fn=_dispatch_provider_call,
+            active_req=active_req,
+            is_cancelled=_is_cancelled,
+            stream=stream,
+            streamed_parts=streamed_parts,
+            check_project_policy_before_round=_check_project_policy_before_round,
+            record_forbid_all_ai_refusal=_record_deferred_forbid_regen,
+            extra_tools=(decline_tool,) if decline_tool is not None else (),
+            outbound_policy=outbound_policy,
+            initial_reservation=reservation,
+            initial_pricing=pricing,
+            starting_round=0,
+            pinned_record_in_work_record=pinned_record_in_work_record,
+            pinned_work_record_generation=pinned_wr_generation,
+            on_active_reservation_change=_track_active_res,
         ):
-            if isinstance(item, tuple) and item[0] == '__turn_result__':
-                turn_result = item[1]
+            if isinstance(item, tuple) and item[0] in ('__completed__', '__ask_to_continue__'):
+                loop_outcome_kind, loop_outcome = item[0], item[1]
             else:
                 assert isinstance(item, dict)
                 yield item
 
-        assert turn_result is not None
-        response: CompletionResponse = turn_result['response']
-        provider_reply_text: str = turn_result['provider_reply_text']
+        if loop_outcome_kind == '__ask_to_continue__' and loop_outcome is not None:
+            cont_state = dict(loop_outcome['continuation_state'])
+            cont_state['pinned_record_in_work_record'] = pinned_record_in_work_record
+            cont_state['pinned_work_record_generation'] = pinned_wr_generation
+            cont_state['live_chat_title'] = live_chat_title
+            cont_state['action_kind'] = 'regenerate'
+            cont_state['regen_outgoing_meta'] = regen_outgoing_meta
+            cont_state['new_restore_map'] = dict(new_restore_compact) if new_restore_compact else None
+            cont_state['outbound_policy'] = dict(outbound_policy)
+            cont_state['scoped_system_prompt'] = scoped_system_prompt
+            cont_id = _save_pending_continuation(
+                state_dir,
+                chat_id=clean_chat_id,
+                home_kind='project',
+                project_id=clean_pid,
+                request_id=clean_req_id,
+                request_fingerprint=fingerprint,
+                user_turn_id=target_user_turn_id,
+                parent_turn_id=user_parent_id,
+                regenerates_turn_id=regenerates_turn_id,
+                user_content=str(user_row['content']),
+                user_provider_content=prompt_provider_text,
+                user_outgoing_meta=regen_outgoing_meta,
+                user_restore_map=new_restore_compact or None,
+                history_provider_updates=history_provider_updates or None,
+                user_created_at=str(user_row['created_at']),
+                provider=provider_id,
+                requested_model=requested_model_id,
+                reported_model=str(loop_outcome.get('reported_model') or requested_model_id),
+                level=target_level,
+                instruction_version=PROJECT_BASE_INSTRUCTIONS_VERSION,
+                state_payload=cont_state,
+            )
+            paused_at_step_cap = True
+            if attempt_written:
+                _delete_journal_file(attempt_journal_path)
+                attempt_written = False
+            chat_full = get_project_chat(lib, clean_pid, clean_chat_id)
+            meter = assistant_budget_meter(lib)
+            yield {
+                'type': 'ask_to_continue',
+                'request_id': clean_req_id,
+                'continuation_id': cont_id,
+                'decision': loop_outcome['decision'],
+                'pending_continuation': chat_full.get('pending_continuation'),
+                'chat': chat_full,
+                'user_turn': target_user_turn_dict,
+                'budget': meter,
+                'policy': _current_policy_snapshot(),
+                'message': str(loop_outcome['decision'].get('prompt_message') or 'Tool-step limit reached.'),
+            }
+            return
 
-        combined_usage = _combine_token_usage(turn_state['usages']) or response.usage
-        settlement = _combine_settlements(turn_state['settlements'], combined_usage=combined_usage)
+        if loop_outcome_kind != '__completed__' or loop_outcome is None:
+            raise PrivateChatError('The project chat regenerate request ended without producing a reply.')
+
+        response = loop_outcome['response']
+        settlement = loop_outcome.get('settlement')
+        provider_reply_text = str(loop_outcome['provider_reply_text'])
+        turn_state['recorded_declines'] = list(loop_outcome.get('policy_declines') or [])
 
         display_reply_text = provider_reply_text
         assistant_outgoing_meta: dict[str, Any] | None = dict(regen_outgoing_meta) if regen_outgoing_meta else None
@@ -5895,15 +6134,15 @@ def stream_project_chat_regenerate(
             assistant_provider_content=provider_reply_text,
             provider=response.provider or provider_id,
             requested_model=requested_model_id,
-            reported_model=response.model or requested_model_id,
+            reported_model=str(loop_outcome.get('reported_model') or requested_model_id),
             level=target_level,
             assistant_status='completed',
             reply_received=True,
             status_reason=None,
-            finish_reason=response.finish_reason,
+            finish_reason=loop_outcome.get('finish_reason'),
             request_id=clean_req_id,
             request_fingerprint=fingerprint,
-            usage=combined_usage.to_dict(),
+            usage=loop_outcome.get('usage'),
             settlement=settlement,
             assistant_outgoing_meta=assistant_outgoing_meta,
             history_provider_updates=history_provider_updates or None,
@@ -5917,6 +6156,10 @@ def stream_project_chat_regenerate(
             pinned_work_record_generation=pinned_wr_generation,
             assistant_turn_id=asst_turn_id,
             attempt_journal_path=attempt_journal_path if attempt_written else None,
+            tool_calls=list(loop_outcome.get('tool_calls') or []) or None,
+            passage_pointers=list(loop_outcome.get('passage_pointers') or []) or None,
+            cost_usd_override=loop_outcome.get('cost_usd'),
+            cost_basis_override=loop_outcome.get('cost_basis'),
         )
         terminal_turn_committed = True
         meter = assistant_budget_meter(lib)
@@ -5933,6 +6176,9 @@ def stream_project_chat_regenerate(
         }
 
     except ChatRequestCancelledError as exc:
+        acc_declines = getattr(exc, 'accumulated_declines', None)
+        if acc_declines:
+            turn_state['recorded_declines'] = list(acc_declines)
         was_dispatched = bool(exc.dispatched or active_req.dispatched)
         open_res = turn_state.get('current_reservation')
         open_pricing = turn_state.get('current_pricing')
@@ -5974,7 +6220,11 @@ def stream_project_chat_regenerate(
             turn_state['current_pricing'] = None
             turn_state['current_reservation_dispatched'] = False
         combined_usage = _combine_token_usage(turn_state['usages'])
-        settlement = _combine_settlements(turn_state['settlements'], combined_usage=combined_usage)
+        settlement = (
+            _combine_settlements(turn_state['settlements'], combined_usage=combined_usage)
+            if turn_state['settlements']
+            else getattr(exc, 'last_settlement', None)
+        )
         if was_dispatched:
             raw_partial = exc.partial_text or ''.join(streamed_parts)
             reply_received = bool(raw_partial.strip())
@@ -5997,6 +6247,18 @@ def stream_project_chat_regenerate(
                 if reply_received
                 else 'Stopped by user before a regenerated reply arrived.'
             )
+            acc_tools = getattr(exc, 'accumulated_tool_calls', None)
+            acc_ptrs = getattr(exc, 'accumulated_pointers', None)
+            acc_usage = getattr(exc, 'accumulated_usage', None)
+            usage_dict = (
+                acc_usage.to_dict()
+                if isinstance(acc_usage, TokenUsage) and acc_usage.total_tokens > 0
+                else (
+                    combined_usage.to_dict()
+                    if combined_usage is not None
+                    else (exc.usage.to_dict() if isinstance(exc.usage, TokenUsage) else None)
+                )
+            )
             chat_full, asst_turn = _append_assistant_turn_live(
                 lib,
                 project_id=clean_pid,
@@ -6016,7 +6278,7 @@ def stream_project_chat_regenerate(
                 finish_reason='cancelled',
                 request_id=clean_req_id,
                 request_fingerprint=fingerprint,
-                usage=combined_usage.to_dict() if combined_usage is not None else None,
+                usage=usage_dict,
                 settlement=settlement,
                 assistant_outgoing_meta=asst_og_meta,
                 history_provider_updates=history_provider_updates or None,
@@ -6030,6 +6292,10 @@ def stream_project_chat_regenerate(
                 pinned_work_record_generation=pinned_wr_generation,
                 assistant_turn_id=asst_turn_id,
                 attempt_journal_path=attempt_journal_path if attempt_written else None,
+                tool_calls=list(acc_tools) if acc_tools else None,
+                passage_pointers=list(acc_ptrs) if acc_ptrs else None,
+                cost_usd_override=getattr(exc, 'accumulated_cost_usd', None),
+                cost_basis_override=getattr(exc, 'accumulated_cost_basis', None),
             )
             terminal_turn_committed = True
             honest_note = (
@@ -6053,6 +6319,9 @@ def stream_project_chat_regenerate(
             yield _stopped_pre_dispatch_event(settlement)
 
     except PrivateChatConflictError as exc:
+        acc_declines = getattr(exc, 'accumulated_declines', None)
+        if acc_declines:
+            turn_state['recorded_declines'] = list(acc_declines)
         open_res = turn_state.get('current_reservation')
         open_pricing = turn_state.get('current_pricing')
         if open_res is not None and open_pricing is not None:
@@ -6081,7 +6350,19 @@ def stream_project_chat_regenerate(
             )
         if active_req.dispatched and not terminal_turn_committed:
             combined_usage = _combine_token_usage(turn_state['usages'])
-            settlement = _combine_settlements(turn_state['settlements'], combined_usage=combined_usage)
+            settlement = (
+                _combine_settlements(turn_state['settlements'], combined_usage=combined_usage)
+                if turn_state['settlements']
+                else getattr(exc, 'last_settlement', None)
+            )
+            acc_tools = getattr(exc, 'accumulated_tool_calls', None)
+            acc_ptrs = getattr(exc, 'accumulated_pointers', None)
+            acc_usage = getattr(exc, 'accumulated_usage', None)
+            usage_dict = (
+                acc_usage.to_dict()
+                if isinstance(acc_usage, TokenUsage) and acc_usage.total_tokens > 0
+                else (combined_usage.to_dict() if combined_usage is not None else None)
+            )
             chat_full, asst_turn = _append_assistant_turn_live(
                 lib,
                 project_id=clean_pid,
@@ -6101,7 +6382,7 @@ def stream_project_chat_regenerate(
                 finish_reason=exc.code,
                 request_id=clean_req_id,
                 request_fingerprint=fingerprint,
-                usage=combined_usage.to_dict() if combined_usage is not None else None,
+                usage=usage_dict,
                 settlement=settlement,
                 assistant_outgoing_meta=dict(regen_outgoing_meta) if regen_outgoing_meta else None,
                 history_provider_updates=history_provider_updates or None,
@@ -6115,6 +6396,10 @@ def stream_project_chat_regenerate(
                 pinned_work_record_generation=pinned_wr_generation,
                 assistant_turn_id=asst_turn_id,
                 attempt_journal_path=attempt_journal_path if attempt_written else None,
+                tool_calls=list(acc_tools) if acc_tools else None,
+                passage_pointers=list(acc_ptrs) if acc_ptrs else None,
+                cost_usd_override=getattr(exc, 'accumulated_cost_usd', None),
+                cost_basis_override=getattr(exc, 'accumulated_cost_basis', None),
             )
             terminal_turn_committed = True
             setattr(exc, 'recorded_chat', chat_full)
@@ -6124,7 +6409,10 @@ def stream_project_chat_regenerate(
             setattr(exc, 'recorded_policy', _current_policy_snapshot())
         raise
 
-    except (AssistantBudgetExceededError, AssistantDisabledError, PaidRequestsDisabledError) as exc:
+    except (AssistantBudgetExceededError, AssistantDisabledError, PaidRequestsDisabledError, PolicyStateError) as exc:
+        acc_declines = getattr(exc, 'accumulated_declines', None)
+        if acc_declines:
+            turn_state['recorded_declines'] = list(acc_declines)
         open_res = turn_state.get('current_reservation')
         open_pricing = turn_state.get('current_pricing')
         if open_res is not None and open_pricing is not None:
@@ -6142,11 +6430,71 @@ def stream_project_chat_regenerate(
             turn_state['current_reservation'] = None
             turn_state['current_pricing'] = None
             turn_state['current_reservation_dispatched'] = False
+        resumable_state = (
+            getattr(exc, 'resumable_continuation_state', None)
+            if isinstance(exc, AssistantBudgetExceededError)
+            else None
+        )
+        if active_req.dispatched and isinstance(resumable_state, Mapping):
+            cont_state = dict(resumable_state)
+            cont_state['pinned_record_in_work_record'] = pinned_record_in_work_record
+            cont_state['pinned_work_record_generation'] = pinned_wr_generation
+            cont_state['live_chat_title'] = live_chat_title
+            cont_state['action_kind'] = 'regenerate'
+            cont_state['regen_outgoing_meta'] = regen_outgoing_meta
+            cont_state['new_restore_map'] = dict(new_restore_compact) if new_restore_compact else None
+            cont_state['outbound_policy'] = dict(outbound_policy)
+            cont_state['scoped_system_prompt'] = scoped_system_prompt
+            _save_pending_continuation(
+                state_dir,
+                chat_id=clean_chat_id,
+                home_kind='project',
+                project_id=clean_pid,
+                request_id=clean_req_id,
+                request_fingerprint=fingerprint,
+                user_turn_id=target_user_turn_id,
+                parent_turn_id=user_parent_id,
+                regenerates_turn_id=regenerates_turn_id,
+                user_content=str(user_row['content']),
+                user_provider_content=prompt_provider_text,
+                user_outgoing_meta=regen_outgoing_meta,
+                user_restore_map=new_restore_compact or None,
+                history_provider_updates=history_provider_updates or None,
+                user_created_at=str(user_row['created_at']),
+                provider=provider_id,
+                requested_model=requested_model_id,
+                reported_model=str(cont_state.get('reported_model') or requested_model_id),
+                level=target_level,
+                instruction_version=PROJECT_BASE_INSTRUCTIONS_VERSION,
+                state_payload=cont_state,
+            )
+            paused_at_step_cap = True
+            if attempt_written:
+                _delete_journal_file(attempt_journal_path)
+                attempt_written = False
+            chat_full = get_project_chat(lib, clean_pid, clean_chat_id)
+            setattr(exc, 'recorded_chat', chat_full)
+            setattr(exc, 'recorded_user_turn', target_user_turn_dict)
+            setattr(exc, 'pending_continuation', chat_full.get('pending_continuation'))
+            setattr(exc, 'recorded_policy', _current_policy_snapshot())
+            raise
         if active_req.dispatched and not terminal_turn_committed:
             combined_usage = _combine_token_usage(turn_state['usages'])
-            settlement = _combine_settlements(turn_state['settlements'], combined_usage=combined_usage)
+            settlement = (
+                _combine_settlements(turn_state['settlements'], combined_usage=combined_usage)
+                if turn_state['settlements']
+                else getattr(exc, 'last_settlement', None)
+            )
+            acc_tools = getattr(exc, 'accumulated_tool_calls', None)
+            acc_ptrs = getattr(exc, 'accumulated_pointers', None)
+            acc_usage = getattr(exc, 'accumulated_usage', None)
+            usage_dict = (
+                acc_usage.to_dict()
+                if isinstance(acc_usage, TokenUsage) and acc_usage.total_tokens > 0
+                else (combined_usage.to_dict() if combined_usage is not None else None)
+            )
             reason_msg = getattr(exc, 'user_message', str(exc))
-            err_code = getattr(exc, 'code', 'assistant_unavailable')
+            err_code = getattr(exc, 'code', None) or type(exc).__name__.lower()
             chat_full, asst_turn = _append_assistant_turn_live(
                 lib,
                 project_id=clean_pid,
@@ -6166,7 +6514,7 @@ def stream_project_chat_regenerate(
                 finish_reason=str(err_code),
                 request_id=clean_req_id,
                 request_fingerprint=fingerprint,
-                usage=combined_usage.to_dict() if combined_usage is not None else None,
+                usage=usage_dict,
                 settlement=settlement,
                 assistant_outgoing_meta=dict(regen_outgoing_meta) if regen_outgoing_meta else None,
                 history_provider_updates=history_provider_updates or None,
@@ -6180,6 +6528,10 @@ def stream_project_chat_regenerate(
                 pinned_work_record_generation=pinned_wr_generation,
                 assistant_turn_id=asst_turn_id,
                 attempt_journal_path=attempt_journal_path if attempt_written else None,
+                tool_calls=list(acc_tools) if acc_tools else None,
+                passage_pointers=list(acc_ptrs) if acc_ptrs else None,
+                cost_usd_override=getattr(exc, 'accumulated_cost_usd', None),
+                cost_basis_override=getattr(exc, 'accumulated_cost_basis', None),
             )
             terminal_turn_committed = True
             setattr(exc, 'recorded_chat', chat_full)
@@ -6189,6 +6541,9 @@ def stream_project_chat_regenerate(
         raise
 
     except ProviderError as exc:
+        acc_declines = getattr(exc, 'accumulated_declines', None)
+        if acc_declines:
+            turn_state['recorded_declines'] = list(acc_declines)
         open_res = turn_state.get('current_reservation')
         open_pricing = turn_state.get('current_pricing')
         if open_res is not None and open_pricing is not None:
@@ -6233,7 +6588,11 @@ def stream_project_chat_regenerate(
             turn_state['current_pricing'] = None
             turn_state['current_reservation_dispatched'] = False
         combined_usage = _combine_token_usage(turn_state['usages'])
-        settlement = _combine_settlements(turn_state['settlements'], combined_usage=combined_usage)
+        settlement = (
+            _combine_settlements(turn_state['settlements'], combined_usage=combined_usage)
+            if turn_state['settlements']
+            else getattr(exc, 'last_settlement', None)
+        )
         if active_req.dispatched:
             raw_partial = ''.join(streamed_parts)
             reply_received = bool(raw_partial.strip())
@@ -6251,6 +6610,18 @@ def stream_project_chat_regenerate(
                         asst_og_meta = {'restored_withheld_count': restored_count}
                     else:
                         asst_og_meta['restored_withheld_count'] = restored_count
+            acc_tools = getattr(exc, 'accumulated_tool_calls', None)
+            acc_ptrs = getattr(exc, 'accumulated_pointers', None)
+            acc_usage = getattr(exc, 'accumulated_usage', None)
+            usage_dict = (
+                acc_usage.to_dict()
+                if isinstance(acc_usage, TokenUsage) and acc_usage.total_tokens > 0
+                else (
+                    combined_usage.to_dict()
+                    if combined_usage is not None
+                    else (exc.usage.to_dict() if isinstance(exc.usage, TokenUsage) else None)
+                )
+            )
             chat_full, asst_turn = _append_assistant_turn_live(
                 lib,
                 project_id=clean_pid,
@@ -6270,7 +6641,7 @@ def stream_project_chat_regenerate(
                 finish_reason=exc.code,
                 request_id=clean_req_id,
                 request_fingerprint=fingerprint,
-                usage=combined_usage.to_dict() if combined_usage is not None else None,
+                usage=usage_dict,
                 settlement=settlement,
                 assistant_outgoing_meta=asst_og_meta,
                 history_provider_updates=history_provider_updates or None,
@@ -6284,6 +6655,10 @@ def stream_project_chat_regenerate(
                 pinned_work_record_generation=pinned_wr_generation,
                 assistant_turn_id=asst_turn_id,
                 attempt_journal_path=attempt_journal_path if attempt_written else None,
+                tool_calls=list(acc_tools) if acc_tools else None,
+                passage_pointers=list(acc_ptrs) if acc_ptrs else None,
+                cost_usd_override=getattr(exc, 'accumulated_cost_usd', None),
+                cost_basis_override=getattr(exc, 'accumulated_cost_basis', None),
             )
             terminal_turn_committed = True
             setattr(exc, 'recorded_chat', chat_full)
@@ -6293,10 +6668,13 @@ def stream_project_chat_regenerate(
         raise
 
     except BaseException as exc:
-        if terminal_turn_committed:
+        if terminal_turn_committed or paused_at_step_cap:
             if attempt_written:
                 _delete_journal_file(attempt_journal_path)
             raise
+        acc_declines = getattr(exc, 'accumulated_declines', None)
+        if acc_declines:
+            turn_state['recorded_declines'] = list(acc_declines)
         open_res = turn_state.get('current_reservation')
         open_pricing = turn_state.get('current_pricing')
         open_res_dispatched = bool(turn_state.get('current_reservation_dispatched'))
@@ -6331,7 +6709,11 @@ def stream_project_chat_regenerate(
                 _delete_journal_file(attempt_journal_path)
             raise
         combined_usage = _combine_token_usage(turn_state['usages'])
-        settlement = _combine_settlements(turn_state['settlements'], combined_usage=combined_usage)
+        settlement = (
+            _combine_settlements(turn_state['settlements'], combined_usage=combined_usage)
+            if turn_state['settlements']
+            else getattr(exc, 'last_settlement', None)
+        )
         if active_req.dispatched:
             raw_partial = ''.join(streamed_parts)
             reply_received = bool(raw_partial.strip())
@@ -6354,6 +6736,14 @@ def stream_project_chat_regenerate(
                 if reply_received
                 else 'Regenerate request interrupted before a reply arrived.'
             )
+            acc_tools = getattr(exc, 'accumulated_tool_calls', None)
+            acc_ptrs = getattr(exc, 'accumulated_pointers', None)
+            acc_usage = getattr(exc, 'accumulated_usage', None)
+            usage_dict = (
+                acc_usage.to_dict()
+                if isinstance(acc_usage, TokenUsage) and acc_usage.total_tokens > 0
+                else (combined_usage.to_dict() if combined_usage is not None else None)
+            )
             try:
                 chat_full, asst_turn = _append_assistant_turn_live(
                     lib,
@@ -6374,7 +6764,7 @@ def stream_project_chat_regenerate(
                     finish_reason='interrupted',
                     request_id=clean_req_id,
                     request_fingerprint=fingerprint,
-                    usage=combined_usage.to_dict() if combined_usage is not None else None,
+                    usage=usage_dict,
                     settlement=settlement,
                     assistant_outgoing_meta=asst_og_meta,
                     history_provider_updates=history_provider_updates or None,
@@ -6388,6 +6778,10 @@ def stream_project_chat_regenerate(
                     pinned_work_record_generation=pinned_wr_generation,
                     assistant_turn_id=asst_turn_id,
                     attempt_journal_path=attempt_journal_path if attempt_written else None,
+                    tool_calls=list(acc_tools) if acc_tools else None,
+                    passage_pointers=list(acc_ptrs) if acc_ptrs else None,
+                    cost_usd_override=getattr(exc, 'accumulated_cost_usd', None),
+                    cost_basis_override=getattr(exc, 'accumulated_cost_basis', None),
                 )
                 terminal_turn_committed = True
                 setattr(exc, 'recorded_chat', chat_full)
@@ -6399,7 +6793,7 @@ def stream_project_chat_regenerate(
         raise
 
     finally:
-        if attempt_written and (terminal_turn_committed or not active_req.dispatched):
+        if attempt_written and (terminal_turn_committed or paused_at_step_cap or not active_req.dispatched):
             _delete_journal_file(attempt_journal_path)
         _unregister_active_request(active_req)
 
@@ -6437,7 +6831,7 @@ def regenerate_project_chat_reply(
         cancel_event=cancel_event,
     ):
         ev_type = event.get('type')
-        if ev_type in ('outgoing_check_required', 'done', 'stopped', 'error'):
+        if ev_type in ('outgoing_check_required', 'ask_to_continue', 'done', 'stopped', 'error'):
             final_event = event
     if final_event is None:
         raise PrivateChatError('The project chat regenerate request ended without producing a result.')
@@ -6446,6 +6840,7 @@ def regenerate_project_chat_reply(
             'status': 'outgoing_check_required',
             'allow_send_anyway': False,
             'outgoing_check': final_event['outgoing_check'],
+            'pending_continuation': None,
             'request_id': final_event['request_id'],
             'chat': None,
             'user_turn': None,
@@ -6455,11 +6850,27 @@ def regenerate_project_chat_reply(
             'settlement': None,
             'message': 'Review matched Local only text before regenerating.',
         }
+    if final_event['type'] == 'ask_to_continue':
+        return {
+            'status': 'ask_to_continue',
+            'allow_send_anyway': False,
+            'outgoing_check': None,
+            'pending_continuation': final_event['pending_continuation'],
+            'request_id': final_event.get('request_id') or request_id or '',
+            'chat': final_event['chat'],
+            'user_turn': final_event.get('user_turn'),
+            'assistant_turn': None,
+            'budget': final_event['budget'],
+            'policy': final_event.get('policy'),
+            'settlement': None,
+            'message': final_event['message'],
+        }
     if final_event['type'] == 'stopped':
         return {
             'status': 'stopped',
             'allow_send_anyway': False,
             'outgoing_check': None,
+            'pending_continuation': None,
             'request_id': final_event.get('request_id') or request_id or '',
             'chat': final_event['chat'],
             'user_turn': final_event['user_turn'],
@@ -6474,6 +6885,7 @@ def regenerate_project_chat_reply(
             'status': 'failed',
             'allow_send_anyway': False,
             'outgoing_check': None,
+            'pending_continuation': None,
             'request_id': final_event.get('request_id') or request_id or '',
             'chat': final_event.get('chat'),
             'user_turn': final_event.get('user_turn'),
@@ -6487,7 +6899,1192 @@ def regenerate_project_chat_reply(
         'status': 'completed',
         'allow_send_anyway': False,
         'outgoing_check': None,
+        'pending_continuation': None,
         'request_id': final_event.get('request_id') or final_event['assistant_turn']['request_id'] or '',
+        'chat': final_event['chat'],
+        'user_turn': final_event['user_turn'],
+        'assistant_turn': final_event['assistant_turn'],
+        'budget': final_event['budget'],
+        'policy': final_event.get('policy'),
+        'settlement': final_event['settlement'],
+        'message': 'Assistant replied.',
+    }
+
+
+def stream_continue_project_chat(
+    lib: Any,
+    project_id: str,
+    chat_id: str,
+    continuation_id: str,
+    *,
+    action: str = 'continue',
+    stream: bool = True,
+    request_id: str | None = None,
+    keychain: KeychainBackend | None = None,
+    adapter: ProviderAdapter | None = None,
+    budget: AssistantBudget | None = None,
+    cancel_event: threading.Event | None = None,
+) -> Iterator[dict[str, Any]]:
+    """Resume, finish-now, or stop a paused project chat tool-step loop with live work-record persistence."""
+    from ..work_records import (
+        _work_records_writer,
+        preflight_project_activity,
+        project_work_record_generation_locked,
+    )
+
+    project = _resolve_project(lib, project_id)
+    clean_pid = str(project['id'])
+    clean_chat_id = validate_chat_id(chat_id)
+    clean_cont_id = validate_continuation_id(continuation_id)
+    clean_action = validate_continue_action(action)
+    clean_req_id = validate_request_id(request_id) if request_id is not None else uid('chat_req')
+
+    if project.get('archived'):
+        raise PrivateChatConflictError(
+            'This project is archived. Restore the project before continuing project chats.'
+        )
+
+    state_dir = Path(lib.state)
+    reconcile_project_chat_journal(lib, clean_pid)
+    active_req = _register_active_request(
+        clean_chat_id,
+        clean_req_id,
+        project_id=clean_pid,
+        state_dir=state_dir,
+    )
+    if cancel_event is not None and cancel_event.is_set():
+        active_req.cancel()
+
+    def _is_cancelled() -> bool:
+        return active_req.cancel_event.is_set() or (cancel_event is not None and cancel_event.is_set())
+
+    initial_policy = resolve_chat_policy_for_project(project)
+
+    def _current_policy_snapshot() -> dict[str, Any]:
+        try:
+            return resolve_chat_policy_for_project(_resolve_project(lib, clean_pid))
+        except Exception:
+            return initial_policy
+
+    active_budget = budget if budget is not None else AssistantBudget(state_dir)
+    reservation: AssistantBudgetReservation | None = None
+    pricing: ResolvedRequestPricing | None = None
+    streamed_parts: list[str] = []
+    cont_loaded = False
+    resumed_progress = False
+    terminal_turn_committed = False
+    paused_again = False
+    state_obj: dict[str, Any] = {}
+    cont_row: sqlite3.Row | None = None
+    prior_tools: list[dict[str, Any]] = []
+    prior_ptrs: list[dict[str, Any]] = []
+    prior_declines: list[dict[str, Any]] = []
+    outbound_policy: dict[str, Any] = dict(initial_policy)
+    scoped_system_prompt = build_scoped_chat_instructions(outbound_policy)
+    prior_usage = TokenUsage()
+    prior_cost_usd = Decimal('0')
+    prior_cost_bases: list[str] = []
+
+    def _finalized_continue_declines(
+        declines_list: list[dict[str, Any]] | None,
+        *,
+        reply_text: str,
+        reply_received: bool,
+    ) -> list[dict[str, Any]] | None:
+        if not declines_list:
+            return None
+        return finalize_decline_syllabus_quoting(
+            declines_list,
+            reply_text=reply_text,
+            reply_received=reply_received,
+            syllabus_statement=str(outbound_policy.get('syllabus_ai_statement') or ''),
+        )
+    provider_id = ''
+    requested_model_id = ''
+    reported_model_id = ''
+    target_level: ChatLevel = 'standard'
+    orig_req_id = clean_req_id
+    orig_fp = ''
+    parent_user_turn_id = ''
+    regenerates_turn_id: str | None = None
+    pinned_record_in_work_record: bool | None = None
+    pinned_wr_generation: int | None = None
+    live_chat_title = DEFAULT_PROJECT_CHAT_TITLE
+    regen_outgoing_meta: dict[str, Any] | None = None
+    new_restore_compact: dict[str, str] | None = None
+    history_provider_updates: dict[str, str] | None = None
+    conversation_restore: dict[str, str | None] = {}
+    user_turn_dict: dict[str, Any] | None = None
+
+    try:
+        conn = _open_chat_db_ro(state_dir)
+        if conn is None:
+            raise PrivateChatNotFoundError('That project chat was not found.')
+        receipt_row: sqlite3.Row | None = None
+        with conn:
+            _, cont_row = _load_pending_continuation_ro(
+                lib,
+                conn,
+                clean_chat_id,
+                home_kind='project',
+                project_id=clean_pid,
+            )
+            if cont_row is None or str(cont_row['id']) != clean_cont_id:
+                receipt_row = _lookup_continue_receipt_ro(conn, clean_chat_id, clean_cont_id)
+        if cont_row is None or str(cont_row['id']) != clean_cont_id:
+            if receipt_row is not None and str(receipt_row['request_id']) == clean_req_id:
+                if str(receipt_row['action']) != clean_action:
+                    raise PrivateChatConflictError(
+                        'That continue request ID was already used for a different action.',
+                        code='continue_request_conflict',
+                    )
+                rec_outcome = str(receipt_row['outcome_type'])
+                chat_now = get_project_chat(lib, clean_pid, clean_chat_id)
+                meter = assistant_budget_meter(lib)
+                if rec_outcome == 'ask_to_continue':
+                    next_cid = str(receipt_row['next_continuation_id'] or '')
+                    pending_now = chat_now.get('pending_continuation')
+                    if isinstance(pending_now, Mapping) and str(pending_now.get('id') or '') == next_cid:
+                        u_tid = str(receipt_row['user_turn_id'] or '')
+                        u_turn = next((t for t in chat_now['turns'] if t['id'] == u_tid), None)
+                        yield {
+                            'type': 'ask_to_continue',
+                            'replayed': True,
+                            'request_id': clean_req_id,
+                            'continuation_id': next_cid,
+                            'decision': pending_now['decision'],
+                            'pending_continuation': pending_now,
+                            'chat': chat_now,
+                            'user_turn': u_turn,
+                            'budget': meter,
+                            'message': str(pending_now['decision'].get('prompt_message') or 'Tool-step limit reached.'),
+                        }
+                        return
+                elif rec_outcome in ('done', 'stopped'):
+                    u_tid = str(receipt_row['user_turn_id'] or '')
+                    a_tid = str(receipt_row['assistant_turn_id'] or '')
+                    u_turn = next((t for t in chat_now['turns'] if t['id'] == u_tid), None)
+                    a_turn = next((t for t in chat_now['turns'] if t['id'] == a_tid), None)
+                    if a_turn is not None:
+                        if rec_outcome == 'stopped':
+                            yield {
+                                'type': 'stopped',
+                                'replayed': True,
+                                'dispatched': True,
+                                'request_id': clean_req_id,
+                                'message': 'Stopped at the tool-step limit. Earlier completed steps were already settled.',
+                                'chat': chat_now,
+                                'user_turn': u_turn,
+                                'assistant_turn': a_turn,
+                                'budget': meter,
+                                'settlement': None,
+                            }
+                        else:
+                            yield {
+                                'type': 'done',
+                                'replayed': True,
+                                'request_id': clean_req_id,
+                                'chat': chat_now,
+                                'user_turn': u_turn,
+                                'assistant_turn': a_turn,
+                                'budget': meter,
+                                'settlement': None,
+                            }
+                        return
+                elif rec_outcome == 'failed':
+                    raise PrivateChatConflictError(
+                        str(
+                            receipt_row['error_message']
+                            or 'That continued research request already failed. Send a fresh message to try again.'
+                        ),
+                        code='continue_already_failed',
+                    )
+            raise PrivateChatNotFoundError('That paused tool-step continuation was not found or already finished.')
+        if _is_cancelled():
+            yield {
+                'type': 'stopped',
+                'dispatched': False,
+                'request_id': clean_req_id,
+                'message': 'Stopped before continuing. Paused research steps were kept.',
+                'chat': get_project_chat(lib, clean_pid, clean_chat_id),
+                'user_turn': None,
+                'assistant_turn': None,
+                'budget': assistant_budget_meter(lib),
+                'settlement': None,
+            }
+            return
+
+        state_obj = _parse_optional_json_dict(cont_row['state_json'], 'chat continuation') or {}
+        step_cap = ToolStepCap.from_dict(state_obj.get('step_cap'))
+        pause_reason = str(state_obj.get('pause_reason') or 'step_cap')
+        messages = deserialize_chat_messages(state_obj.get('messages'))
+        pending_calls = deserialize_tool_calls(state_obj.get('pending_tool_calls'))
+        prior_tools = list(state_obj.get('tool_calls') or [])
+        prior_ptrs = list(state_obj.get('passage_pointers') or [])
+        prior_declines = [dict(d) for d in (state_obj.get('policy_declines') or []) if isinstance(d, Mapping)]
+        saved_pol = state_obj.get('outbound_policy')
+        if isinstance(saved_pol, Mapping):
+            outbound_policy = dict(saved_pol)
+        saved_sys = state_obj.get('scoped_system_prompt')
+        if isinstance(saved_sys, str) and saved_sys.strip():
+            scoped_system_prompt = saved_sys
+        else:
+            scoped_system_prompt = build_scoped_chat_instructions(outbound_policy)
+        prior_wording_work_ids = [
+            str(w).strip()
+            for w in (state_obj.get('wording_source_work_ids') or [])
+            if isinstance(w, str) and w.strip()
+        ]
+        usage_raw = state_obj.get('usage_totals') if isinstance(state_obj.get('usage_totals'), dict) else {}
+        prior_usage = TokenUsage(
+            input_tokens=int(usage_raw.get('input_tokens') or 0),
+            output_tokens=int(usage_raw.get('output_tokens') or 0),
+            total_tokens=int(usage_raw.get('total_tokens') or 0),
+            cached_input_tokens=int(usage_raw.get('cached_input_tokens') or 0),
+            cache_creation_input_tokens=int(usage_raw.get('cache_creation_input_tokens') or 0),
+            reasoning_tokens=int(usage_raw.get('reasoning_tokens') or 0),
+            complete=bool(usage_raw.get('complete', True)),
+        )
+        prior_cost_usd = Decimal(str(state_obj.get('cost_usd_total') or '0'))
+        prior_cost_bases = list(state_obj.get('cost_bases') or [])
+        starting_round = int(state_obj.get('provider_round') or 1)
+        provider_id = str(cont_row['provider'])
+        requested_model_id = str(cont_row['requested_model'])
+        reported_model_id = str(cont_row['reported_model'] or requested_model_id)
+        target_level = str(cont_row['level'])  # type: ignore[assignment]
+        level_label = _level_label(target_level)
+        orig_req_id = str(cont_row['request_id'])
+        orig_fp = str(cont_row['request_fingerprint'])
+        parent_user_turn_id = str(cont_row['user_turn_id'] or '')
+        if not parent_user_turn_id:
+            raise PrivateChatStorageError('Paused project continuation is missing its user_turn_id.')
+        regenerates_turn_id = (
+            str(cont_row['regenerates_turn_id'])
+            if cont_row['regenerates_turn_id'] is not None
+            else None
+        )
+        pinned_record_raw = state_obj.get('pinned_record_in_work_record')
+        pinned_record_in_work_record = (
+            bool(pinned_record_raw) if isinstance(pinned_record_raw, bool) else None
+        )
+        pinned_gen_raw = state_obj.get('pinned_work_record_generation')
+        pinned_wr_generation = (
+            int(pinned_gen_raw) if isinstance(pinned_gen_raw, int) and not isinstance(pinned_gen_raw, bool) else None
+        )
+        live_chat_title = str(state_obj.get('live_chat_title') or DEFAULT_PROJECT_CHAT_TITLE)
+        regen_outgoing_meta = (
+            dict(state_obj['regen_outgoing_meta'])
+            if isinstance(state_obj.get('regen_outgoing_meta'), Mapping)
+            else None
+        )
+        new_restore_raw = state_obj.get('new_restore_map')
+        new_restore_compact = (
+            {str(k): str(v) for k, v in new_restore_raw.items()}
+            if isinstance(new_restore_raw, Mapping)
+            else None
+        )
+        hist_updates_raw = _parse_optional_json_dict(
+            cont_row['history_provider_updates_json'], 'continuation history updates'
+        )
+        history_provider_updates = (
+            {str(k): str(v) for k, v in hist_updates_raw.items()}
+            if isinstance(hist_updates_raw, dict)
+            else None
+        )
+
+        _, _, row_by_id, _, conversation_restore = _load_project_chat_tree(lib, clean_pid, clean_chat_id)
+        if new_restore_compact:
+            _merge_placeholder_entries(conversation_restore, new_restore_compact)
+        user_row_ref = row_by_id.get(parent_user_turn_id)
+        user_turn_dict = _serialize_project_turn_row(user_row_ref, lib=lib) if user_row_ref is not None else None
+        cont_loaded = True
+
+        if clean_action == 'stop':
+            chat_full, asst_turn = _append_assistant_turn_live(
+                lib,
+                project_id=clean_pid,
+                chat_id=clean_chat_id,
+                chat_title=live_chat_title,
+                parent_user_turn_id=parent_user_turn_id,
+                regenerates_turn_id=regenerates_turn_id,
+                assistant_content='',
+                assistant_provider_content='',
+                provider=provider_id,
+                requested_model=requested_model_id,
+                reported_model=reported_model_id,
+                level=target_level,
+                assistant_status='stopped',
+                reply_received=False,
+                status_reason='Stopped at the tool-step limit by user.',
+                finish_reason='step_cap_stopped',
+                request_id=orig_req_id,
+                request_fingerprint=orig_fp,
+                usage=prior_usage.to_dict() if prior_usage.total_tokens > 0 else None,
+                settlement=None,
+                assistant_outgoing_meta=regen_outgoing_meta,
+                history_provider_updates=history_provider_updates,
+                new_restore_map=new_restore_compact,
+                assistant_created_at=now(),
+                policy_declines=_finalized_continue_declines(
+                    prior_declines,
+                    reply_text='',
+                    reply_received=False,
+                ),
+                pinned_record_in_work_record=pinned_record_in_work_record,
+                pinned_work_record_generation=pinned_wr_generation,
+                tool_calls=prior_tools or None,
+                passage_pointers=prior_ptrs or None,
+                cost_usd_override=format(prior_cost_usd, 'f') if prior_cost_bases else None,
+                cost_basis_override=_combine_cost_basis(prior_cost_bases),
+                clear_continuation_id=clean_cont_id,
+                continue_request_id=clean_req_id,
+                continue_action=clean_action,
+                continue_outcome_type='stopped',
+            )
+            terminal_turn_committed = True
+            yield {
+                'type': 'stopped',
+                'dispatched': True,
+                'request_id': clean_req_id,
+                'message': 'Stopped at the tool-step limit. Earlier completed steps were already settled.',
+                'chat': chat_full,
+                'user_turn': user_turn_dict,
+                'assistant_turn': asst_turn,
+                'budget': assistant_budget_meter(lib),
+                'policy': _current_policy_snapshot(),
+                'settlement': None,
+            }
+            return
+
+        # Continuing or finishing requires live AI permission + work record integrity + Outgoing-text check.
+        live_policy_cont = resolve_chat_policy_for_project(project)
+        if live_policy_cont['forbid_all_ai']:
+            _record_forbid_all_ai_block_if_enabled(
+                lib,
+                project_id=clean_pid,
+                chat_id=clean_chat_id,
+                request_id=clean_req_id,
+                policy=live_policy_cont,
+            )
+            forbid_err = PrivateChatConflictError(
+                str(live_policy_cont['forbid_all_ai_reason'] or 'Assistant chat is unavailable under forbid_all_ai.'),
+                code='ai_policy_forbidden',
+            )
+            setattr(forbid_err, 'recorded_policy', live_policy_cont)
+            raise forbid_err
+
+        preflight_project_activity(
+            lib,
+            clean_pid,
+            actor=Actor.user(),
+            producer='reading_room_ui',
+            require_enabled=False,
+            return_disabled=True,
+        )
+        if pinned_record_in_work_record is True and pinned_wr_generation is not None:
+            with _work_records_writer(lib):
+                cur_gen = project_work_record_generation_locked(lib, clean_pid)
+            if cur_gen != pinned_wr_generation:
+                raise PrivateChatConflictError(
+                    'This project’s work record was deleted or reset while the chat was paused. '
+                    'Stop here or start a new project chat.',
+                    code='work_record_changed_during_pause',
+                )
+
+        if clean_action == 'continue':
+            cur_decision = step_cap.check_next_step()
+            if pause_reason == 'budget_exceeded' and not cur_decision.ask_to_continue:
+                pass
+            else:
+                if not cur_decision.can_continue:
+                    raise PrivateChatConflictError(
+                        str(cur_decision.prompt_message or 'The maximum tool-step limit for one question was reached.'),
+                        code='step_cap_hard_limit',
+                    )
+                step_cap.grant_continuation()
+
+        # Invariant 5: fail closed if ANY source read during earlier tool calls became Local only
+        # (both structured source-permission / project policy revalidation AND outgoing-text check).
+        assert_wording_sources_still_allowed(
+            lib,
+            prior_wording_work_ids,
+            messages=messages,
+            project_id=clean_pid,
+        )
+        _check_continuation_messages_outgoing_safe(lib, messages)
+
+        cfg, active_settings_model, secret = require_assistant_allowed(lib, keychain=keychain)
+        if cfg['provider'] != provider_id:
+            raise PrivateChatConflictError(
+                'The active AI provider changed while this chat was paused. Stop here and send a fresh message.',
+                code='provider_changed_during_pause',
+            )
+        model_info = _resolve_chat_model(cfg, target_level)
+        if model_info['model_id'] != requested_model_id:
+            raise PrivateChatConflictError(
+                'The configured model for this level changed while this chat was paused. Stop here and send a fresh message.',
+                code='model_changed_during_pause',
+            )
+        provider_adapter = _resolve_adapter(lib, provider_id, adapter)
+
+        def _track_active_res(
+            next_res: AssistantBudgetReservation | None,
+            next_prc: ResolvedRequestPricing | None,
+        ) -> None:
+            nonlocal reservation, pricing
+            reservation = next_res
+            pricing = next_prc
+
+        def _check_project_policy_before_round() -> None:
+            latest_proj = _resolve_project(lib, clean_pid)
+            if latest_proj.get('archived'):
+                raise PrivateChatConflictError(
+                    'This project is archived. Restore the project before continuing this chat.'
+                )
+            latest_pol = resolve_chat_policy_for_project(latest_proj)
+            if latest_pol['forbid_all_ai']:
+                forbid_err = PrivateChatConflictError(
+                    str(latest_pol['forbid_all_ai_reason'] or 'Assistant chat is unavailable under forbid_all_ai.'),
+                    code='ai_policy_forbidden',
+                )
+                setattr(forbid_err, 'recorded_policy', latest_pol)
+                setattr(forbid_err, '_forbid_all_ai_refusal_project', latest_pol)
+                raise forbid_err
+
+        def _record_deferred_forbid_continue(refusal_pol: Mapping[str, Any]) -> None:
+            _record_forbid_all_ai_block_if_enabled(
+                lib,
+                project_id=clean_pid,
+                chat_id=clean_chat_id,
+                request_id=clean_req_id,
+                policy=refusal_pol,
+            )
+
+        decline_tool_cont = build_activity_decline_tool(outbound_policy)
+
+        yield {
+            'type': 'status',
+            'stage': 'waiting',
+            'message': (
+                f'Writing reply from gathered sources with Assistant ({level_label})…'
+                if clean_action == 'finish_now'
+                else f'Continuing library research with Assistant ({level_label})…'
+            ),
+            'request_id': clean_req_id,
+            'provider': provider_id,
+            'model': requested_model_id,
+            'level': target_level,
+            'level_label': level_label,
+        }
+
+        loop_outcome_kind: str | None = None
+        loop_outcome: dict[str, Any] | None = None
+        for item in run_research_tool_loop(
+            lib,
+            chat_id=clean_chat_id,
+            project_id=clean_pid,
+            parent_turn_id=parent_user_turn_id,
+            request_id=clean_req_id,
+            budget_request_id=orig_req_id,
+            provider_id=provider_id,
+            requested_model_id=requested_model_id,
+            level_label=level_label,
+            target_level=target_level,
+            system_prompt=scoped_system_prompt,
+            max_output_tokens=int(model_info['default_max_output_tokens']),
+            messages=messages,
+            pending_tool_calls=pending_calls,
+            step_cap=step_cap,
+            provider_adapter=provider_adapter,
+            secret=secret,
+            cfg=cfg,
+            active_settings_model=active_settings_model,
+            active_budget=active_budget,
+            dispatch_fn=_dispatch_provider_call,
+            active_req=active_req,
+            is_cancelled=_is_cancelled,
+            stream=stream,
+            streamed_parts=streamed_parts,
+            check_project_policy_before_round=_check_project_policy_before_round,
+            record_forbid_all_ai_refusal=_record_deferred_forbid_continue,
+            extra_tools=(decline_tool_cont,) if decline_tool_cont is not None else (),
+            outbound_policy=outbound_policy,
+            prior_declines=prior_declines,
+            initial_reservation=None,
+            initial_pricing=None,
+            starting_round=starting_round,
+            finish_without_more_tools=(clean_action == 'finish_now'),
+            prior_tool_calls=prior_tools,
+            prior_pointers=prior_ptrs,
+            prior_wording_work_ids=prior_wording_work_ids,
+            prior_usage=prior_usage,
+            prior_cost_usd=prior_cost_usd,
+            prior_cost_bases=prior_cost_bases,
+            pinned_record_in_work_record=pinned_record_in_work_record,
+            pinned_work_record_generation=pinned_wr_generation,
+            on_active_reservation_change=_track_active_res,
+        ):
+            if isinstance(item, tuple) and item[0] in ('__completed__', '__ask_to_continue__'):
+                loop_outcome_kind, loop_outcome = item[0], item[1]
+            else:
+                assert isinstance(item, dict)
+                if item.get('type') in ('tool_step', 'tool_result', 'delta'):
+                    resumed_progress = True
+                yield item
+
+        if loop_outcome_kind == '__ask_to_continue__' and loop_outcome is not None:
+            cont_state = dict(loop_outcome['continuation_state'])
+            cont_state['pinned_record_in_work_record'] = pinned_record_in_work_record
+            cont_state['pinned_work_record_generation'] = pinned_wr_generation
+            cont_state['live_chat_title'] = live_chat_title
+            cont_state['action_kind'] = state_obj.get('action_kind', 'send')
+            cont_state['regen_outgoing_meta'] = regen_outgoing_meta
+            cont_state['new_restore_map'] = new_restore_compact
+            cont_state['outbound_policy'] = dict(outbound_policy)
+            cont_state['scoped_system_prompt'] = scoped_system_prompt
+            new_cont_id = _save_pending_continuation(
+                state_dir,
+                continuation_id=None,
+                replace_continuation_id=clean_cont_id,
+                continue_request_id=clean_req_id,
+                continue_action=clean_action,
+                chat_id=clean_chat_id,
+                home_kind='project',
+                project_id=clean_pid,
+                request_id=orig_req_id,
+                request_fingerprint=orig_fp,
+                user_turn_id=parent_user_turn_id,
+                parent_turn_id=(
+                    str(cont_row['parent_turn_id']) if cont_row['parent_turn_id'] is not None else None
+                ),
+                regenerates_turn_id=regenerates_turn_id,
+                user_content=str(cont_row['user_content']),
+                user_provider_content=str(cont_row['user_provider_content']),
+                user_outgoing_meta=_parse_optional_json_dict(
+                    cont_row['user_outgoing_check_json'], 'continuation outgoing'
+                ),
+                user_restore_map=new_restore_compact,
+                history_provider_updates=history_provider_updates,
+                user_created_at=str(cont_row['user_created_at']),
+                provider=provider_id,
+                requested_model=requested_model_id,
+                reported_model=str(loop_outcome.get('reported_model') or reported_model_id),
+                level=target_level,
+                instruction_version=PROJECT_BASE_INSTRUCTIONS_VERSION,
+                state_payload=cont_state,
+            )
+            paused_again = True
+            chat_full = get_project_chat(lib, clean_pid, clean_chat_id)
+            meter = assistant_budget_meter(lib)
+            yield {
+                'type': 'ask_to_continue',
+                'request_id': clean_req_id,
+                'continuation_id': new_cont_id,
+                'decision': loop_outcome['decision'],
+                'pending_continuation': chat_full.get('pending_continuation'),
+                'chat': chat_full,
+                'user_turn': user_turn_dict,
+                'budget': meter,
+                'policy': _current_policy_snapshot(),
+                'message': str(loop_outcome['decision'].get('prompt_message') or 'Tool-step limit reached.'),
+            }
+            return
+
+        if loop_outcome_kind != '__completed__' or loop_outcome is None:
+            raise PrivateChatError('The continued project chat request ended without producing a reply.')
+
+        response = loop_outcome['response']
+        settlement = loop_outcome.get('settlement')
+        provider_reply_text = str(loop_outcome['provider_reply_text'])
+        display_reply_text = provider_reply_text
+        assistant_outgoing_meta: dict[str, Any] | None = dict(regen_outgoing_meta) if regen_outgoing_meta else None
+        if conversation_restore and provider_reply_text:
+            restored_text, restored_count = _restore_conversation_placeholders(
+                provider_reply_text,
+                conversation_restore,
+            )
+            if restored_count > 0:
+                display_reply_text = restored_text
+                if assistant_outgoing_meta is None:
+                    assistant_outgoing_meta = {'restored_withheld_count': restored_count}
+                else:
+                    assistant_outgoing_meta['restored_withheld_count'] = restored_count
+
+        chat_full, asst_turn = _append_assistant_turn_live(
+            lib,
+            project_id=clean_pid,
+            chat_id=clean_chat_id,
+            chat_title=live_chat_title,
+            parent_user_turn_id=parent_user_turn_id,
+            regenerates_turn_id=regenerates_turn_id,
+            assistant_content=display_reply_text,
+            assistant_provider_content=provider_reply_text,
+            provider=response.provider or provider_id,
+            requested_model=requested_model_id,
+            reported_model=str(loop_outcome.get('reported_model') or requested_model_id),
+            level=target_level,
+            assistant_status='completed',
+            reply_received=True,
+            status_reason=None,
+            finish_reason=loop_outcome.get('finish_reason'),
+            request_id=orig_req_id,
+            request_fingerprint=orig_fp,
+            usage=loop_outcome.get('usage'),
+            settlement=settlement,
+            assistant_outgoing_meta=assistant_outgoing_meta,
+            history_provider_updates=history_provider_updates,
+            new_restore_map=new_restore_compact,
+            assistant_created_at=now(),
+            policy_declines=_finalized_continue_declines(
+                list(loop_outcome.get('policy_declines') or []),
+                reply_text=provider_reply_text,
+                reply_received=True,
+            ),
+            pinned_record_in_work_record=pinned_record_in_work_record,
+            pinned_work_record_generation=pinned_wr_generation,
+            tool_calls=list(loop_outcome.get('tool_calls') or []) or None,
+            passage_pointers=list(loop_outcome.get('passage_pointers') or []) or None,
+            cost_usd_override=loop_outcome.get('cost_usd'),
+            cost_basis_override=loop_outcome.get('cost_basis'),
+            clear_continuation_id=clean_cont_id,
+            continue_request_id=clean_req_id,
+            continue_action=clean_action,
+            continue_outcome_type='done',
+        )
+        terminal_turn_committed = True
+        yield {
+            'type': 'done',
+            'replayed': False,
+            'request_id': clean_req_id,
+            'chat': chat_full,
+            'user_turn': user_turn_dict,
+            'assistant_turn': asst_turn,
+            'budget': assistant_budget_meter(lib),
+            'policy': _current_policy_snapshot(),
+            'settlement': settlement.to_dict() if settlement is not None else None,
+        }
+
+    except ChatRequestCancelledError as exc:
+        settlement = getattr(exc, 'last_settlement', None)
+        if reservation is not None and pricing is not None:
+            settlement = _finalize_reservation_once(
+                active_req,
+                active_budget,
+                reservation,
+                pricing,
+                action='uncertain' if active_req.dispatched else 'release',
+                cost_basis='uncertain_error' if active_req.dispatched else 'released_pre_dispatch',
+                note='Stopped by user during continued research.',
+            )
+        raw_partial = exc.partial_text or ''.join(streamed_parts)
+        reply_received = bool(raw_partial.strip())
+        partial_provider = raw_partial if reply_received else ''
+        display_partial = partial_provider
+        asst_og_meta = dict(regen_outgoing_meta) if regen_outgoing_meta else None
+        if conversation_restore and partial_provider:
+            restored_text, restored_count = _restore_conversation_placeholders(
+                partial_provider,
+                conversation_restore,
+            )
+            if restored_count > 0:
+                display_partial = restored_text
+                if asst_og_meta is None:
+                    asst_og_meta = {'restored_withheld_count': restored_count}
+                else:
+                    asst_og_meta['restored_withheld_count'] = restored_count
+        acc_tools = getattr(exc, 'accumulated_tool_calls', None) or prior_tools
+        acc_ptrs = getattr(exc, 'accumulated_pointers', None) or prior_ptrs
+        acc_declines = getattr(exc, 'accumulated_declines', None) or prior_declines
+        acc_usage = getattr(exc, 'accumulated_usage', None) or prior_usage
+        acc_cost_usd = getattr(exc, 'accumulated_cost_usd', None) or (
+            format(prior_cost_usd, 'f') if prior_cost_bases else None
+        )
+        acc_cost_basis = getattr(exc, 'accumulated_cost_basis', None) or _combine_cost_basis(prior_cost_bases)
+        chat_full, asst_turn = _append_assistant_turn_live(
+            lib,
+            project_id=clean_pid,
+            chat_id=clean_chat_id,
+            chat_title=live_chat_title,
+            parent_user_turn_id=parent_user_turn_id,
+            regenerates_turn_id=regenerates_turn_id,
+            assistant_content=display_partial,
+            assistant_provider_content=partial_provider,
+            provider=provider_id,
+            requested_model=requested_model_id,
+            reported_model=exc.reported_model or reported_model_id,
+            level=target_level,
+            assistant_status='stopped',
+            reply_received=reply_received,
+            status_reason=(
+                'Stopped by user during continued research (partial reply received).'
+                if reply_received
+                else 'Stopped by user during continued research.'
+            ),
+            finish_reason='cancelled',
+            request_id=orig_req_id,
+            request_fingerprint=orig_fp,
+            usage=acc_usage.to_dict() if isinstance(acc_usage, TokenUsage) and acc_usage.total_tokens > 0 else None,
+            settlement=settlement,
+            assistant_outgoing_meta=asst_og_meta,
+            history_provider_updates=history_provider_updates,
+            new_restore_map=new_restore_compact,
+            assistant_created_at=now(),
+            policy_declines=_finalized_continue_declines(
+                list(acc_declines) if acc_declines else None,
+                reply_text=partial_provider,
+                reply_received=reply_received,
+            ),
+            pinned_record_in_work_record=pinned_record_in_work_record,
+            pinned_work_record_generation=pinned_wr_generation,
+            tool_calls=list(acc_tools) if acc_tools else None,
+            passage_pointers=list(acc_ptrs) if acc_ptrs else None,
+            cost_usd_override=acc_cost_usd,
+            cost_basis_override=acc_cost_basis,
+            clear_continuation_id=clean_cont_id,
+            continue_request_id=clean_req_id,
+            continue_action=clean_action,
+            continue_outcome_type='stopped',
+        )
+        terminal_turn_committed = True
+        yield {
+            'type': 'stopped',
+            'dispatched': True,
+            'request_id': clean_req_id,
+            'message': 'Stopped during continued research.',
+            'chat': chat_full,
+            'user_turn': user_turn_dict,
+            'assistant_turn': asst_turn,
+            'budget': assistant_budget_meter(lib),
+            'policy': _current_policy_snapshot(),
+            'settlement': settlement.to_dict() if settlement is not None else None,
+        }
+
+    except AssistantBudgetExceededError as exc:
+        if reservation is not None and pricing is not None:
+            _finalize_reservation_once(
+                active_req,
+                active_budget,
+                reservation,
+                pricing,
+                action='release',
+                cost_basis='released_pre_dispatch',
+                note=str(exc),
+            )
+        resumable_state = getattr(exc, 'resumable_continuation_state', None)
+        if cont_loaded and cont_row is not None and isinstance(resumable_state, Mapping):
+            cont_state = dict(resumable_state)
+            cont_state['pinned_record_in_work_record'] = pinned_record_in_work_record
+            cont_state['pinned_work_record_generation'] = pinned_wr_generation
+            cont_state['live_chat_title'] = live_chat_title
+            cont_state['action_kind'] = state_obj.get('action_kind', 'send')
+            cont_state['regen_outgoing_meta'] = regen_outgoing_meta
+            cont_state['new_restore_map'] = new_restore_compact
+            cont_state['outbound_policy'] = dict(outbound_policy)
+            cont_state['scoped_system_prompt'] = scoped_system_prompt
+            _save_pending_continuation(
+                state_dir,
+                continuation_id=None,
+                replace_continuation_id=clean_cont_id,
+                continue_request_id=clean_req_id,
+                continue_action=clean_action,
+                chat_id=clean_chat_id,
+                home_kind='project',
+                project_id=clean_pid,
+                request_id=orig_req_id,
+                request_fingerprint=orig_fp,
+                user_turn_id=parent_user_turn_id,
+                parent_turn_id=(
+                    str(cont_row['parent_turn_id']) if cont_row['parent_turn_id'] is not None else None
+                ),
+                regenerates_turn_id=regenerates_turn_id,
+                user_content=str(cont_row['user_content']),
+                user_provider_content=str(cont_row['user_provider_content']),
+                user_outgoing_meta=_parse_optional_json_dict(
+                    cont_row['user_outgoing_check_json'], 'continuation outgoing'
+                ),
+                user_restore_map=new_restore_compact,
+                history_provider_updates=history_provider_updates,
+                user_created_at=str(cont_row['user_created_at']),
+                provider=provider_id,
+                requested_model=requested_model_id,
+                reported_model=str(cont_state.get('reported_model') or reported_model_id),
+                level=target_level,
+                instruction_version=PROJECT_BASE_INSTRUCTIONS_VERSION,
+                state_payload=cont_state,
+            )
+            paused_again = True
+            chat_full = get_project_chat(lib, clean_pid, clean_chat_id)
+            setattr(exc, 'recorded_chat', chat_full)
+            setattr(exc, 'recorded_user_turn', user_turn_dict)
+            setattr(exc, 'pending_continuation', chat_full.get('pending_continuation'))
+            setattr(exc, 'recorded_policy', _current_policy_snapshot())
+        raise
+
+    except ProviderError as exc:
+        settlement = getattr(exc, 'last_settlement', None)
+        if reservation is not None and pricing is not None:
+            confirmed_free, basis = _is_confirmed_non_billed_provider_error(exc)
+            if confirmed_free:
+                settlement = _finalize_reservation_once(
+                    active_req,
+                    active_budget,
+                    reservation,
+                    pricing,
+                    action='release',
+                    cost_basis=basis,
+                    note=str(exc),
+                )
+            elif isinstance(exc.usage, TokenUsage) and exc.usage.complete and not exc.uncertain_cost:
+                settlement = _finalize_reservation_once(
+                    active_req,
+                    active_budget,
+                    reservation,
+                    pricing,
+                    action='settle',
+                    usage=exc.usage,
+                )
+            else:
+                settlement = _finalize_reservation_once(
+                    active_req,
+                    active_budget,
+                    reservation,
+                    pricing,
+                    action='uncertain',
+                    cost_basis=basis,
+                    note=str(exc),
+                )
+        if cont_loaded:
+            raw_partial = ''.join(streamed_parts)
+            reply_received = bool(raw_partial.strip())
+            partial_provider = raw_partial if reply_received else ''
+            display_partial = partial_provider
+            asst_og_meta = dict(regen_outgoing_meta) if regen_outgoing_meta else None
+            if conversation_restore and partial_provider:
+                restored_text, restored_count = _restore_conversation_placeholders(
+                    partial_provider,
+                    conversation_restore,
+                )
+                if restored_count > 0:
+                    display_partial = restored_text
+                    if asst_og_meta is None:
+                        asst_og_meta = {'restored_withheld_count': restored_count}
+                    else:
+                        asst_og_meta['restored_withheld_count'] = restored_count
+            acc_tools = getattr(exc, 'accumulated_tool_calls', None) or prior_tools
+            acc_ptrs = getattr(exc, 'accumulated_pointers', None) or prior_ptrs
+            acc_declines = getattr(exc, 'accumulated_declines', None) or prior_declines
+            acc_usage = getattr(exc, 'accumulated_usage', None) or prior_usage
+            acc_cost_usd = getattr(exc, 'accumulated_cost_usd', None) or (
+                format(prior_cost_usd, 'f') if prior_cost_bases else None
+            )
+            acc_cost_basis = getattr(exc, 'accumulated_cost_basis', None) or _combine_cost_basis(prior_cost_bases)
+            chat_full, asst_turn = _append_assistant_turn_live(
+                lib,
+                project_id=clean_pid,
+                chat_id=clean_chat_id,
+                chat_title=live_chat_title,
+                parent_user_turn_id=parent_user_turn_id,
+                regenerates_turn_id=regenerates_turn_id,
+                assistant_content=display_partial,
+                assistant_provider_content=partial_provider,
+                provider=provider_id,
+                requested_model=requested_model_id,
+                reported_model=reported_model_id,
+                level=target_level,
+                assistant_status='failed',
+                reply_received=reply_received,
+                status_reason=exc.user_message,
+                finish_reason=exc.code,
+                request_id=orig_req_id,
+                request_fingerprint=orig_fp,
+                usage=acc_usage.to_dict() if isinstance(acc_usage, TokenUsage) and acc_usage.total_tokens > 0 else None,
+                settlement=settlement,
+                assistant_outgoing_meta=asst_og_meta,
+                history_provider_updates=history_provider_updates,
+                new_restore_map=new_restore_compact,
+                assistant_created_at=now(),
+                policy_declines=_finalized_continue_declines(
+                    list(acc_declines) if acc_declines else None,
+                    reply_text=partial_provider,
+                    reply_received=reply_received,
+                ),
+                pinned_record_in_work_record=pinned_record_in_work_record,
+                pinned_work_record_generation=pinned_wr_generation,
+                tool_calls=list(acc_tools) if acc_tools else None,
+                passage_pointers=list(acc_ptrs) if acc_ptrs else None,
+                cost_usd_override=acc_cost_usd,
+                cost_basis_override=acc_cost_basis,
+                clear_continuation_id=clean_cont_id,
+                continue_request_id=clean_req_id,
+                continue_action=clean_action,
+                continue_outcome_type='failed',
+                continue_error_message=exc.user_message,
+            )
+            terminal_turn_committed = True
+            setattr(exc, 'recorded_chat', chat_full)
+            setattr(exc, 'recorded_user_turn', user_turn_dict)
+            setattr(exc, 'recorded_assistant_turn', asst_turn)
+            setattr(exc, 'recorded_policy', _current_policy_snapshot())
+        raise
+
+    except (AssistantDisabledError, PaidRequestsDisabledError, PrivateChatConflictError, PolicyStateError) as exc:
+        if reservation is not None and pricing is not None:
+            _finalize_reservation_once(
+                active_req,
+                active_budget,
+                reservation,
+                pricing,
+                action='release',
+                cost_basis='released_pre_dispatch',
+                note=str(exc),
+            )
+        should_commit_failed = cont_loaded and (
+            resumed_progress
+            or active_req.dispatched
+            or (
+                isinstance(exc, PrivateChatConflictError)
+                and getattr(exc, 'code', None) == 'ai_policy_forbidden'
+                and hasattr(exc, 'accumulated_tool_calls')
+            )
+        )
+        if should_commit_failed:
+            acc_tools = getattr(exc, 'accumulated_tool_calls', None) or prior_tools
+            acc_ptrs = getattr(exc, 'accumulated_pointers', None) or prior_ptrs
+            acc_declines = getattr(exc, 'accumulated_declines', None) or prior_declines
+            acc_usage = getattr(exc, 'accumulated_usage', None) or prior_usage
+            acc_cost_usd = getattr(exc, 'accumulated_cost_usd', None) or (
+                format(prior_cost_usd, 'f') if prior_cost_bases else None
+            )
+            acc_cost_basis = getattr(exc, 'accumulated_cost_basis', None) or _combine_cost_basis(prior_cost_bases)
+            finish_code = getattr(exc, 'code', None) or type(exc).__name__.lower()
+            chat_full, asst_turn = _append_assistant_turn_live(
+                lib,
+                project_id=clean_pid,
+                chat_id=clean_chat_id,
+                chat_title=live_chat_title,
+                parent_user_turn_id=parent_user_turn_id,
+                regenerates_turn_id=regenerates_turn_id,
+                assistant_content='',
+                assistant_provider_content='',
+                provider=provider_id,
+                requested_model=requested_model_id,
+                reported_model=reported_model_id,
+                level=target_level,
+                assistant_status='failed',
+                reply_received=False,
+                status_reason=str(exc),
+                finish_reason=str(finish_code),
+                request_id=orig_req_id,
+                request_fingerprint=orig_fp,
+                usage=acc_usage.to_dict() if isinstance(acc_usage, TokenUsage) and acc_usage.total_tokens > 0 else None,
+                settlement=getattr(exc, 'last_settlement', None),
+                assistant_outgoing_meta=regen_outgoing_meta,
+                history_provider_updates=history_provider_updates,
+                new_restore_map=new_restore_compact,
+                assistant_created_at=now(),
+                policy_declines=_finalized_continue_declines(
+                    list(acc_declines) if acc_declines else None,
+                    reply_text='',
+                    reply_received=False,
+                ),
+                pinned_record_in_work_record=pinned_record_in_work_record,
+                pinned_work_record_generation=pinned_wr_generation,
+                tool_calls=list(acc_tools) if acc_tools else None,
+                passage_pointers=list(acc_ptrs) if acc_ptrs else None,
+                cost_usd_override=acc_cost_usd,
+                cost_basis_override=acc_cost_basis,
+                clear_continuation_id=clean_cont_id,
+                continue_request_id=clean_req_id,
+                continue_action=clean_action,
+                continue_outcome_type='failed',
+                continue_error_message=str(exc),
+            )
+            terminal_turn_committed = True
+            setattr(exc, 'recorded_chat', chat_full)
+            setattr(exc, 'recorded_user_turn', user_turn_dict)
+            setattr(exc, 'recorded_assistant_turn', asst_turn)
+        if getattr(exc, 'recorded_policy', None) is None:
+            setattr(exc, 'recorded_policy', _current_policy_snapshot())
+        raise
+
+    except BaseException as exc:
+        settlement = getattr(exc, 'last_settlement', None)
+        if reservation is not None and pricing is not None:
+            settlement = _finalize_reservation_once(
+                active_req,
+                active_budget,
+                reservation,
+                pricing,
+                action='uncertain' if active_req.dispatched else 'release',
+                cost_basis='uncertain_error' if active_req.dispatched else 'released_pre_dispatch',
+                note=f'Interrupted during continued research ({type(exc).__name__}).',
+            )
+        if cont_loaded and (resumed_progress or active_req.dispatched) and not terminal_turn_committed and not paused_again:
+            try:
+                raw_partial = ''.join(streamed_parts)
+                reply_received = bool(raw_partial.strip())
+                partial_provider = raw_partial if reply_received else ''
+                display_partial = partial_provider
+                asst_og_meta = dict(regen_outgoing_meta) if regen_outgoing_meta else None
+                if conversation_restore and partial_provider:
+                    restored_text, restored_count = _restore_conversation_placeholders(
+                        partial_provider,
+                        conversation_restore,
+                    )
+                    if restored_count > 0:
+                        display_partial = restored_text
+                        if asst_og_meta is None:
+                            asst_og_meta = {'restored_withheld_count': restored_count}
+                        else:
+                            asst_og_meta['restored_withheld_count'] = restored_count
+                acc_tools = getattr(exc, 'accumulated_tool_calls', None) or prior_tools
+                acc_ptrs = getattr(exc, 'accumulated_pointers', None) or prior_ptrs
+                acc_declines = getattr(exc, 'accumulated_declines', None) or prior_declines
+                acc_usage = getattr(exc, 'accumulated_usage', None) or prior_usage
+                acc_cost_usd = getattr(exc, 'accumulated_cost_usd', None) or (
+                    format(prior_cost_usd, 'f') if prior_cost_bases else None
+                )
+                acc_cost_basis = getattr(exc, 'accumulated_cost_basis', None) or _combine_cost_basis(prior_cost_bases)
+                interrupted_reason = f'Interrupted during continued research ({type(exc).__name__}).'
+                chat_full, asst_turn = _append_assistant_turn_live(
+                    lib,
+                    project_id=clean_pid,
+                    chat_id=clean_chat_id,
+                    chat_title=live_chat_title,
+                    parent_user_turn_id=parent_user_turn_id,
+                    regenerates_turn_id=regenerates_turn_id,
+                    assistant_content=display_partial,
+                    assistant_provider_content=partial_provider,
+                    provider=provider_id,
+                    requested_model=requested_model_id,
+                    reported_model=reported_model_id,
+                    level=target_level,
+                    assistant_status='interrupted',
+                    reply_received=reply_received,
+                    status_reason=interrupted_reason,
+                    finish_reason='interrupted',
+                    request_id=orig_req_id,
+                    request_fingerprint=orig_fp,
+                    usage=acc_usage.to_dict() if isinstance(acc_usage, TokenUsage) and acc_usage.total_tokens > 0 else None,
+                    settlement=settlement,
+                    assistant_outgoing_meta=asst_og_meta,
+                    history_provider_updates=history_provider_updates,
+                    new_restore_map=new_restore_compact,
+                    assistant_created_at=now(),
+                    policy_declines=_finalized_continue_declines(
+                        list(acc_declines) if acc_declines else None,
+                        reply_text=partial_provider,
+                        reply_received=reply_received,
+                    ),
+                    pinned_record_in_work_record=pinned_record_in_work_record,
+                    pinned_work_record_generation=pinned_wr_generation,
+                    tool_calls=list(acc_tools) if acc_tools else None,
+                    passage_pointers=list(acc_ptrs) if acc_ptrs else None,
+                    cost_usd_override=acc_cost_usd,
+                    cost_basis_override=acc_cost_basis,
+                    clear_continuation_id=clean_cont_id,
+                    continue_request_id=clean_req_id,
+                    continue_action=clean_action,
+                    continue_outcome_type='failed',
+                    continue_error_message=interrupted_reason,
+                )
+                terminal_turn_committed = True
+                setattr(exc, 'recorded_chat', chat_full)
+                setattr(exc, 'recorded_user_turn', user_turn_dict)
+                setattr(exc, 'recorded_assistant_turn', asst_turn)
+                setattr(exc, 'recorded_policy', _current_policy_snapshot())
+            except Exception:
+                pass
+        raise
+
+    finally:
+        _unregister_active_request(active_req)
+
+
+def continue_project_chat(
+    lib: Any,
+    project_id: str,
+    chat_id: str,
+    continuation_id: str,
+    *,
+    action: str = 'continue',
+    request_id: str | None = None,
+    keychain: KeychainBackend | None = None,
+    adapter: ProviderAdapter | None = None,
+    budget: AssistantBudget | None = None,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
+    """Resume, finish-now, or stop a paused project chat all-at-once."""
+    final_event: dict[str, Any] | None = None
+    for event in stream_continue_project_chat(
+        lib,
+        project_id,
+        chat_id,
+        continuation_id,
+        action=action,
+        stream=False,
+        request_id=request_id,
+        keychain=keychain,
+        adapter=adapter,
+        budget=budget,
+        cancel_event=cancel_event,
+    ):
+        ev_type = event.get('type')
+        if ev_type in ('ask_to_continue', 'done', 'stopped', 'error'):
+            final_event = event
+    if final_event is None:
+        raise PrivateChatError('The continued project chat request ended without producing a result.')
+    if final_event['type'] == 'ask_to_continue':
+        return {
+            'status': 'ask_to_continue',
+            'allow_send_anyway': False,
+            'outgoing_check': None,
+            'pending_continuation': final_event['pending_continuation'],
+            'request_id': final_event.get('request_id') or request_id or '',
+            'chat': final_event['chat'],
+            'user_turn': final_event.get('user_turn'),
+            'assistant_turn': None,
+            'budget': final_event['budget'],
+            'policy': final_event.get('policy'),
+            'settlement': None,
+            'message': final_event['message'],
+        }
+    if final_event['type'] == 'stopped':
+        return {
+            'status': 'stopped',
+            'allow_send_anyway': False,
+            'outgoing_check': None,
+            'pending_continuation': None,
+            'request_id': final_event.get('request_id') or request_id or '',
+            'chat': final_event['chat'],
+            'user_turn': final_event['user_turn'],
+            'assistant_turn': final_event['assistant_turn'],
+            'budget': final_event['budget'],
+            'policy': final_event.get('policy'),
+            'settlement': final_event['settlement'],
+            'message': final_event['message'],
+        }
+    if final_event['type'] == 'error':
+        return {
+            'status': 'failed',
+            'allow_send_anyway': False,
+            'outgoing_check': None,
+            'pending_continuation': None,
+            'request_id': final_event.get('request_id') or request_id or '',
+            'chat': final_event.get('chat'),
+            'user_turn': final_event.get('user_turn'),
+            'assistant_turn': final_event.get('assistant_turn'),
+            'budget': final_event.get('budget'),
+            'policy': final_event.get('policy'),
+            'settlement': None,
+            'message': str(final_event.get('error') or 'The continued project chat request failed.'),
+        }
+    return {
+        'status': 'completed',
+        'allow_send_anyway': False,
+        'outgoing_check': None,
+        'pending_continuation': None,
+        'request_id': final_event.get('request_id') or request_id or '',
         'chat': final_event['chat'],
         'user_turn': final_event['user_turn'],
         'assistant_turn': final_event['assistant_turn'],

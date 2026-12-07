@@ -36,7 +36,9 @@ from book_library.assistant import (
     MemoryKeychainBackend,
     PRIVATE_CHAT_DB_FILENAME,
     PRIVATE_CHAT_LOCK_FILENAME,
+    ToolCall,
     accept_assistant_budget,
+    configure_tool_step_cap,
     get_provider_info,
     save_provider_key,
     set_assistant_enabled,
@@ -231,13 +233,87 @@ class _BrowserFakeAssistantProvider(FakeAssistantProvider):
         self.stream_held_event = threading.Event()
         self.stream_release_event = threading.Event()
         self.last_request_messages: list[str] = []
+        self.all_request_payloads: list[str] = []
+        self.tool_script: list[dict] = []
+
+    def _record_request(self, request) -> None:
+        self.last_request_messages = [m.content for m in request.messages]
+        parts = [request.system_prompt or ""]
+        for m in request.messages:
+            parts.append(m.content)
+        self.all_request_payloads.append("\n".join(parts))
+
+    def _pop_scripted_response(self, request):
+        if not self.tool_script:
+            return None
+        step = self.tool_script.pop(0)
+        import re as _re
+
+        handles: list[str] = []
+        for m in request.messages:
+            if m.role == "tool":
+                for h in _re.findall(r"\bpp_[0-9a-f]{24}\b", m.content):
+                    if h not in handles:
+                        handles.append(h)
+
+        def _subst(val: str) -> str:
+            out = val
+            if handles:
+                out = out.replace("{{FIRST_HANDLE}}", handles[0])
+                out = out.replace("{{SECOND_HANDLE}}", handles[1] if len(handles) > 1 else handles[0])
+            return out
+
+        raw_calls = step.get("tool_calls")
+        if isinstance(raw_calls, list) and raw_calls:
+            tcs = []
+            for idx, tc in enumerate(raw_calls):
+                raw_args = tc.get("arguments") if isinstance(tc.get("arguments"), dict) else {}
+                args = {
+                    str(k): (_subst(v) if isinstance(v, str) else v)
+                    for k, v in raw_args.items()
+                }
+                tcs.append(
+                    ToolCall(
+                        id=str(tc.get("id") or f"call_browser_{idx + 1}"),
+                        name=str(tc["name"]),
+                        arguments=args,
+                    )
+                )
+            return CompletionResponse(
+                provider=self.provider_id,
+                model=request.model,
+                requested_model=request.model,
+                text="",
+                finish_reason="tool_calls",
+                usage=self.default_usage,
+                tool_calls=tuple(tcs),
+            )
+        text = _subst(str(step.get("text") or self.default_reply_text))
+        return CompletionResponse(
+            provider=self.provider_id,
+            model=request.model,
+            requested_model=request.model,
+            text=text,
+            finish_reason="stop",
+            usage=self.default_usage,
+        )
 
     def complete(self, request, *, api_key: str):
-        self.last_request_messages = [m.content for m in request.messages]
+        self._record_request(request)
+        if not (
+            self.timeout_on_connect
+            or self.network_unavailable
+            or self.reject_all_keys
+            or self.rate_limited
+            or request.model not in self._default_available_models()
+        ):
+            scripted = self._pop_scripted_response(request)
+            if scripted is not None:
+                return scripted
         return super().complete(request, api_key=api_key)
 
     def stream_complete(self, request, *, api_key: str, on_delta, cancel_event):
-        self.last_request_messages = [m.content for m in request.messages]
+        self._record_request(request)
         if self.scripted_responses:
             return super().stream_complete(
                 request,
@@ -254,6 +330,11 @@ class _BrowserFakeAssistantProvider(FakeAssistantProvider):
             or request.model not in self._default_available_models()
         ):
             return super().complete(request, api_key=api_key)
+        scripted = self._pop_scripted_response(request)
+        if scripted is not None:
+            if scripted.text and not scripted.tool_calls:
+                on_delta(scripted.text)
+            return scripted
         chunks = list(self.stream_chunks) if self.stream_chunks else [self.default_reply_text]
         collected: list[str] = []
         for idx, chunk in enumerate(chunks):
@@ -363,6 +444,9 @@ async def configure_testing_assistant(request_body: dict):
             fake.stream_release_event.clear()
         if request_body.get("release_stream"):
             fake.stream_release_event.set()
+        if "tool_script" in request_body and isinstance(request_body["tool_script"], list):
+            fake.tool_script = [dict(item) for item in request_body["tool_script"] if isinstance(item, dict)]
+            fake.all_request_payloads = []
     if request_body.get("reset_keychain") or request_body.get("reset"):
         for pid in assistant_fake_providers:
             assistant_keychain.delete_key(pid)
@@ -387,6 +471,8 @@ async def configure_testing_assistant(request_body: dict):
                 "Synthetic reply paragraph one.\n\nSynthetic reply paragraph two."
             )
             fake.last_request_messages = []
+            fake.all_request_payloads = []
+            fake.tool_script = []
     if request_body.get("reset"):
         from book_library.assistant.budget import ASSISTANT_COSTS_FILENAME, default_assistant_budget_config
         from book_library.assistant.settings import default_assistant_config
@@ -461,6 +547,14 @@ async def configure_testing_assistant(request_body: dict):
                 usage=TokenUsage(input_tokens=220, output_tokens=70, total_tokens=290),
             )
         )
+    if "tool_step_cap" in request_body and isinstance(request_body["tool_step_cap"], int):
+        configure_tool_step_cap(library, request_body["tool_step_cap"])
+    project_policy = request_body.get("project_policy")
+    if isinstance(project_policy, dict) and isinstance(project_policy.get("project_id"), str):
+        library.update_project(
+            project_policy["project_id"],
+            ai_policy_restrictions=project_policy.get("restrictions") or {},
+        )
     spend_usd = request_body.get("record_spend_usd")
     if spend_usd is not None:
         from decimal import Decimal
@@ -531,6 +625,7 @@ async def testing_assistant_state():
     return {
         "stream_held": assistant_fake_provider.stream_held_event.is_set(),
         "last_request_messages": list(assistant_fake_provider.last_request_messages),
+        "all_request_payloads": list(assistant_fake_provider.all_request_payloads),
     }
 
 

@@ -8,7 +8,7 @@ import {
   type FormEvent,
   type KeyboardEvent,
 } from 'react';
-import { Link, useNavigate, useParams } from 'react-router-dom';
+import { Link, useLocation, useNavigate, useNavigationType, useParams } from 'react-router-dom';
 import type { AssistantBudgetMeterData } from '../api';
 import {
   ChatApiError,
@@ -17,12 +17,12 @@ import {
   apiDeleteProjectChat,
   apiGetProjectChat,
   apiGetProjectChatWorkspace,
-  apiRegenerateProjectChatReply,
   apiRenameProjectChat,
-  apiSendProjectChatMessage,
   apiSetProjectChatLevel,
+  apiStreamContinueProjectChat,
   apiStreamProjectChatMessage,
   apiStreamProjectChatRegenerate,
+  type ChatContinueAction,
   type ChatLevelOptionKind,
   type ChatOutgoingPrompt,
   type OutgoingDecision,
@@ -36,8 +36,20 @@ import {
 import { branchSlotKey, isSameTurnPath, resolveProjectBranchPath } from '../chatBranchPath';
 import { useChatPreferences } from '../chatPreferences';
 import { useChatReadAloud } from '../chatReadAloud';
+import {
+  consumeChatPositionForPath,
+  saveChatReturnPosition,
+  type ChatReturnSnapshot,
+} from '../chatReturn';
 import { matchChatShortcut } from '../chatShortcuts';
 import { AssistantBudgetMeter } from '../components/AssistantBudgetMeter';
+import {
+  ChatStepCapPrompt,
+  ChatTurnSources,
+  ChatTurnToolActivity,
+  readableReplyTextForSpeech,
+  renderChatReplyParagraphs,
+} from '../components/ChatResearchView';
 import { prefersReducedMotion } from '../readAloud';
 
 function generateChatRequestId(): string {
@@ -224,6 +236,8 @@ export function ProjectChatPage() {
     chatId?: string;
   }>();
   const navigate = useNavigate();
+  const location = useLocation();
+  const navigationType = useNavigationType();
   const {
     layout,
     replyDelivery,
@@ -244,6 +258,9 @@ export function ProjectChatPage() {
   const [editDraftText, setEditDraftText] = useState('');
   const [isSending, setIsSending] = useState(false);
   const [progressText, setProgressText] = useState('');
+  const [liveToolSteps, setLiveToolSteps] = useState<
+    Array<{ stepNumber: number; message: string; summary?: string; status?: string }>
+  >([]);
   const [streamingPreview, setStreamingPreview] = useState('');
 
   const [outgoingPrompt, setOutgoingPrompt] = useState<PendingOutgoingPrompt | null>(null);
@@ -290,6 +307,8 @@ export function ProjectChatPage() {
   const editTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const newChatButtonRef = useRef<HTMLButtonElement | null>(null);
   const outgoingHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const stepCapHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const restoredLocationKeyRef = useRef<string | null>(null);
   const turnHeadingRefs = useRef<Map<string, HTMLHeadingElement>>(new Map());
   const replyBodyRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const deleteTriggerRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
@@ -460,12 +479,104 @@ export function ProjectChatPage() {
     !loadingChat &&
     (!routeChatId || activeChat?.id === routeChatId);
   const currentLevel: ChatLevelOptionKind = activeChat?.level ?? draftLevel;
+  const pendingContinuation = activeChat?.pending_continuation ?? null;
+  const currentChatPath =
+    projectId && activeChat
+      ? `/projects/${encodeURIComponent(projectId)}/chat/${encodeURIComponent(activeChat.id)}`
+      : projectId
+        ? `/projects/${encodeURIComponent(projectId)}/chat`
+        : '/projects';
+
+  const buildReturnState = useCallback(
+    (turnId: string) =>
+      (focusId: string): ChatReturnSnapshot | null => ({
+        chatPath: currentChatPath,
+        chatTitle: activeChat?.title || workspace?.project.title || 'Project chat',
+        scrollY: typeof window !== 'undefined' ? window.scrollY : 0,
+        focusId,
+        turnId,
+        ...(Object.keys(branchSelections).length > 0
+          ? { branchSelections: { ...branchSelections } }
+          : {}),
+        savedAt: Date.now(),
+      }),
+    [currentChatPath, activeChat?.title, workspace?.project.title, branchSelections],
+  );
+
+  const handleBeforeOpenPassage = useCallback(
+    (turnId: string) => (focusId: string) => {
+      saveChatReturnPosition({
+        chatPath: currentChatPath,
+        chatTitle: activeChat?.title || workspace?.project.title || 'Project chat',
+        scrollY: typeof window !== 'undefined' ? window.scrollY : 0,
+        focusId,
+        turnId,
+        ...(Object.keys(branchSelections).length > 0
+          ? { branchSelections: { ...branchSelections } }
+          : {}),
+      });
+    },
+    [currentChatPath, activeChat?.title, workspace?.project.title, branchSelections],
+  );
+
+  const [pendingRestoreSnap, setPendingRestoreSnap] = useState<ChatReturnSnapshot | null>(null);
+
+  useEffect(() => {
+    if (!isRouteChatReady || !activeChat) return;
+    if (restoredLocationKeyRef.current === location.key) return;
+    const snap = consumeChatPositionForPath(currentChatPath, location.state, navigationType);
+    if (!snap) return;
+    restoredLocationKeyRef.current = location.key;
+    if (snap.branchSelections && Object.keys(snap.branchSelections).length > 0) {
+      setBranchSelections(snap.branchSelections);
+    }
+    setPendingRestoreSnap(snap);
+  }, [isRouteChatReady, activeChat, currentChatPath, location.key, location.state, navigationType]);
 
   const displayedTurns = useMemo(() => {
     if (!activeChat) return [];
     const source = activeChat.all_turns.length > 0 ? activeChat.all_turns : activeChat.turns;
     return resolveProjectBranchPath(source, branchSelections, activeChat.latest_path_turn_ids);
   }, [activeChat, branchSelections]);
+
+  useEffect(() => {
+    if (!pendingRestoreSnap || !isRouteChatReady || !activeChat) return;
+    if (pendingRestoreSnap.chatPath !== currentChatPath) {
+      setPendingRestoreSnap(null);
+      return;
+    }
+    if (
+      pendingRestoreSnap.turnId &&
+      displayedTurns.length > 0 &&
+      !displayedTurns.some((turn) => turn.id === pendingRestoreSnap.turnId)
+    ) {
+      // Wait one commit for restored branchSelections to mount the target turn if present.
+      const existsInChat = (
+        activeChat.all_turns.length > 0 ? activeChat.all_turns : activeChat.turns
+      ).some((turn) => turn.id === pendingRestoreSnap.turnId);
+      if (existsInChat) return;
+    }
+    const snap = pendingRestoreSnap;
+    setPendingRestoreSnap(null);
+    scheduleFocus(() => {
+      window.scrollTo(0, snap.scrollY);
+      const focusEl =
+        (snap.focusId ? document.getElementById(snap.focusId) : null) ??
+        (snap.turnId ? (turnHeadingRefs.current.get(snap.turnId) ?? null) : null);
+      if (focusEl && typeof focusEl.focus === 'function') {
+        focusEl.focus({ preventScroll: true });
+      }
+      announceStatus('Returned to your previous position in chat.');
+    });
+  }, [
+    pendingRestoreSnap,
+    isRouteChatReady,
+    activeChat,
+    currentChatPath,
+    displayedTurns,
+    scheduleFocus,
+    announceStatus,
+  ]);
 
   const viewingEarlierBranch = useMemo(() => {
     if (!activeChat || displayedTurns.length === 0) return false;
@@ -995,6 +1106,7 @@ export function ProjectChatPage() {
     setModelSuggestion(null);
     setOutgoingPrompt(null);
     setStreamingPreview('');
+    setLiveToolSteps([]);
     setProgressText(isEditBranch ? 'Preparing edited branch…' : 'Preparing message…');
 
     let targetChat = activeChat;
@@ -1071,178 +1183,153 @@ export function ProjectChatPage() {
         request_id: reqId,
       };
 
-      if (replyDelivery === 'stream') {
-        let receivedReceivingAnnouncement = false;
-        let sawTerminalEvent = false;
-        await apiStreamProjectChatMessage(
-          projectId,
-          chatId,
-          sendPayload,
-          (ev: ProjectChatStreamEvent) => {
-            if (!isCurrentSendTarget()) return;
-            if (ev.type === 'status') {
-              setProgressText(ev.message || `Waiting for Assistant (${levelLabel})…`);
-              if (ev.stage === 'declining') {
-                setStreamingPreview('');
-                receivedReceivingAnnouncement = false;
-              } else if (ev.stage === 'receiving' && !receivedReceivingAnnouncement) {
-                receivedReceivingAnnouncement = true;
-                announceStatus('Receiving reply…');
-              }
-            } else if (ev.type === 'delta') {
-              setStreamingPreview((prev) => prev + ev.text);
-            } else if (ev.type === 'outgoing_check_required') {
-              sawTerminalEvent = true;
-              retryRequestRef.current = null;
-              if (ev.policy) applyPolicyUpdate(ev.policy);
-              setOutgoingPrompt({
-                kind: 'send',
-                message: messageText,
-                replacesTurnId: options.replacesTurnId,
-                parentTurnId: options.parentTurnId,
-                requestId: ev.request_id || reqId,
-                prompt: ev.outgoing_check,
-              });
-              announceStatus(
-                'Message matched a Local only source. Choose to withhold or remove matched text before sending.',
-              );
-              scheduleFocus(() => outgoingHeadingRef.current?.focus());
-            } else if (ev.type === 'done') {
-              sawTerminalEvent = true;
-              retryRequestRef.current = null;
-              applyUpdatedChat(ev.chat, true);
-              if (ev.policy) applyPolicyUpdate(ev.policy);
-              applyMeterUpdate(ev.budget);
-              if (isEditBranch) {
-                setEditingTurnId(null);
-                setEditDraftText('');
-              } else {
-                setDraftMessage('');
-              }
+      let receivedReceivingAnnouncement = false;
+      let sawTerminalEvent = false;
+      await apiStreamProjectChatMessage(
+        projectId,
+        chatId,
+        sendPayload,
+        (ev: ProjectChatStreamEvent) => {
+          if (!isCurrentSendTarget()) return;
+          if (ev.type === 'status') {
+            setProgressText(ev.message || `Waiting for Assistant (${levelLabel})…`);
+            if (ev.stage === 'declining') {
               setStreamingPreview('');
-              activeTurnNavIndexRef.current = ev.chat.turns.length - 1;
-              if (ev.assistant_turn.policy_declines.length > 0) {
-                const rulesList = ev.assistant_turn.policy_declines
-                  .map((d) => d.rule_label)
-                  .join(', ');
-                announceStatus(`Assistant declined under ${rulesList} and replied.`);
-              } else {
-                announceStatus('Assistant replied.');
-              }
-            } else if (ev.type === 'stopped') {
-              sawTerminalEvent = true;
-              retryRequestRef.current = null;
-              applyUpdatedChat(ev.chat, true);
-              if (ev.policy) applyPolicyUpdate(ev.policy);
-              applyMeterUpdate(ev.budget);
-              if (ev.dispatched) {
-                if (isEditBranch) {
-                  setEditingTurnId(null);
-                  setEditDraftText('');
-                } else {
-                  setDraftMessage('');
-                }
-              }
-              setStreamingPreview('');
-              announceStatus(ev.message);
-            } else if (ev.type === 'error') {
-              sawTerminalEvent = true;
-              setStreamingPreview('');
-              const streamErr = new ChatApiError(
-                ev.error,
-                ev.status_code ?? 500,
-                ev.code,
-                ev.budget,
-                ev.budget_exceeded,
-                ev.suggested_level,
-                ev.suggested_model_id,
-                ev.suggested_model_label,
-                ev.uncertain_cost,
-                ev.chat ?? null,
-                ev.user_turn ?? null,
-                ev.assistant_turn ?? null,
-                ev.policy ?? null,
-              );
-              if (!isAmbiguousTransportError(streamErr)) {
-                retryRequestRef.current = null;
-              }
-              if (ev.chat && !isEditBranch) {
-                setDraftMessage('');
-              }
-              applyChatError(streamErr);
+              receivedReceivingAnnouncement = false;
+            } else if (
+              replyDelivery === 'stream' &&
+              ev.stage === 'receiving' &&
+              !receivedReceivingAnnouncement
+            ) {
+              receivedReceivingAnnouncement = true;
+              announceStatus('Receiving reply…');
             }
-          },
-          controller.signal,
-        );
-        if (!sawTerminalEvent && isCurrentSendTarget()) {
-          const refreshed = await apiGetProjectChat(projectId, chatId).catch(() => null);
-          if (refreshed && isCurrentSendTarget()) {
-            applyUpdatedChat(refreshed, true);
-          }
-        }
-      } else {
-        const result = await apiSendProjectChatMessage(
-          projectId,
-          chatId,
-          sendPayload,
-          controller.signal,
-        );
-        if (!isCurrentSendTarget()) return;
-        if (result.policy) applyPolicyUpdate(result.policy);
-        if (result.status === 'outgoing_check_required' && result.outgoing_check) {
-          retryRequestRef.current = null;
-          setOutgoingPrompt({
-            kind: 'send',
-            message: messageText,
-            replacesTurnId: options.replacesTurnId,
-            parentTurnId: options.parentTurnId,
-            requestId: result.request_id || reqId,
-            prompt: result.outgoing_check,
-          });
-          announceStatus(
-            'Message matched a Local only source. Choose to withhold or remove matched text before sending.',
-          );
-          scheduleFocus(() => outgoingHeadingRef.current?.focus());
-        } else if (result.status === 'completed' && result.chat) {
-          retryRequestRef.current = null;
-          applyUpdatedChat(result.chat, true);
-          if (result.budget) applyMeterUpdate(result.budget);
-          if (isEditBranch) {
-            setEditingTurnId(null);
-            setEditDraftText('');
-          } else {
-            setDraftMessage('');
-          }
-          activeTurnNavIndexRef.current = result.chat.turns.length - 1;
-          if (result.assistant_turn && result.assistant_turn.policy_declines.length > 0) {
-            const rulesList = result.assistant_turn.policy_declines
-              .map((d) => d.rule_label)
-              .join(', ');
-            announceStatus(`Assistant declined under ${rulesList} and replied.`);
-          } else {
-            announceStatus('Assistant replied.');
-          }
-        } else if (result.status === 'stopped' && result.chat) {
-          retryRequestRef.current = null;
-          applyUpdatedChat(result.chat, true);
-          if (result.budget) applyMeterUpdate(result.budget);
-          if (result.assistant_turn) {
+          } else if (ev.type === 'tool_step') {
+            receivedReceivingAnnouncement = false;
+            setStreamingPreview('');
+            setProgressText(ev.message);
+            setLiveToolSteps((prev) => [
+              ...prev.filter((item) => item.stepNumber !== ev.step_number),
+              { stepNumber: ev.step_number, message: ev.message },
+            ]);
+            announceStatus(ev.message);
+          } else if (ev.type === 'tool_result') {
+            setLiveToolSteps((prev) =>
+              prev.map((item) =>
+                item.stepNumber === ev.step_number
+                  ? { ...item, summary: ev.summary, status: ev.status }
+                  : item,
+              ),
+            );
+          } else if (ev.type === 'ask_to_continue') {
+            sawTerminalEvent = true;
+            retryRequestRef.current = null;
+            applyUpdatedChat(ev.chat, true);
+            if (ev.policy) applyPolicyUpdate(ev.policy);
+            applyMeterUpdate(ev.budget);
             if (isEditBranch) {
               setEditingTurnId(null);
               setEditDraftText('');
             } else {
               setDraftMessage('');
             }
+            setStreamingPreview('');
+            announceStatus(
+              ev.message ||
+                'Tool-step limit reached. Choose Continue, Answer with what you have, or Stop here.',
+            );
+            scheduleFocus(() => stepCapHeadingRef.current?.focus());
+          } else if (ev.type === 'delta') {
+            if (replyDelivery === 'stream') {
+              setStreamingPreview((prev) => prev + ev.text);
+            }
+          } else if (ev.type === 'outgoing_check_required') {
+            sawTerminalEvent = true;
+            retryRequestRef.current = null;
+            if (ev.policy) applyPolicyUpdate(ev.policy);
+            setOutgoingPrompt({
+              kind: 'send',
+              message: messageText,
+              replacesTurnId: options.replacesTurnId,
+              parentTurnId: options.parentTurnId,
+              requestId: ev.request_id || reqId,
+              prompt: ev.outgoing_check,
+            });
+            announceStatus(
+              'Message matched a Local only source. Choose to withhold or remove matched text before sending.',
+            );
+            scheduleFocus(() => outgoingHeadingRef.current?.focus());
+          } else if (ev.type === 'done') {
+            sawTerminalEvent = true;
+            retryRequestRef.current = null;
+            applyUpdatedChat(ev.chat, true);
+            if (ev.policy) applyPolicyUpdate(ev.policy);
+            applyMeterUpdate(ev.budget);
+            if (isEditBranch) {
+              setEditingTurnId(null);
+              setEditDraftText('');
+            } else {
+              setDraftMessage('');
+            }
+            setStreamingPreview('');
+            activeTurnNavIndexRef.current = ev.chat.turns.length - 1;
+            if (ev.assistant_turn.policy_declines.length > 0) {
+              const rulesList = ev.assistant_turn.policy_declines
+                .map((d) => d.rule_label)
+                .join(', ');
+              announceStatus(`Assistant declined under ${rulesList} and replied.`);
+            } else {
+              announceStatus('Assistant replied.');
+            }
+          } else if (ev.type === 'stopped') {
+            sawTerminalEvent = true;
+            retryRequestRef.current = null;
+            applyUpdatedChat(ev.chat, true);
+            if (ev.policy) applyPolicyUpdate(ev.policy);
+            applyMeterUpdate(ev.budget);
+            if (ev.dispatched) {
+              if (isEditBranch) {
+                setEditingTurnId(null);
+                setEditDraftText('');
+              } else {
+                setDraftMessage('');
+              }
+            }
+            setStreamingPreview('');
+            announceStatus(ev.message);
+          } else if (ev.type === 'error') {
+            sawTerminalEvent = true;
+            setStreamingPreview('');
+            const streamErr = new ChatApiError(
+              ev.error,
+              ev.status_code ?? 500,
+              ev.code,
+              ev.budget,
+              ev.budget_exceeded,
+              ev.suggested_level,
+              ev.suggested_model_id,
+              ev.suggested_model_label,
+              ev.uncertain_cost,
+              ev.chat ?? null,
+              ev.user_turn ?? null,
+              ev.assistant_turn ?? null,
+              ev.policy ?? null,
+            );
+            if (!isAmbiguousTransportError(streamErr)) {
+              retryRequestRef.current = null;
+            }
+            if (ev.chat && !isEditBranch) {
+              setDraftMessage('');
+            }
+            applyChatError(streamErr);
           }
-          announceStatus(result.message || 'Stopped reply.');
-        } else if (result.status === 'failed') {
-          retryRequestRef.current = null;
-          if (result.chat) {
-            applyUpdatedChat(result.chat, true);
-            if (!isEditBranch) setDraftMessage('');
-          }
-          if (result.budget) applyMeterUpdate(result.budget);
-          setErrorMessage(result.message || 'The request did not receive a reply.');
+        },
+        controller.signal,
+      );
+      if (!sawTerminalEvent && isCurrentSendTarget()) {
+        const refreshed = await apiGetProjectChat(projectId, chatId).catch(() => null);
+        if (refreshed && isCurrentSendTarget()) {
+          applyUpdatedChat(refreshed, true);
         }
       }
     } catch (err) {
@@ -1318,6 +1405,7 @@ export function ProjectChatPage() {
     setModelSuggestion(null);
     setOutgoingPrompt(null);
     setStreamingPreview('');
+    setLiveToolSteps([]);
     setProgressText(`Regenerating reply with Assistant (${levelLabel})…`);
 
     const retrySignature = JSON.stringify([
@@ -1367,140 +1455,128 @@ export function ProjectChatPage() {
     };
 
     try {
-      if (replyDelivery === 'stream') {
-        let receivedReceivingAnnouncement = false;
-        let sawTerminalEvent = false;
-        await apiStreamProjectChatRegenerate(
-          projectId,
-          chatId,
-          regenPayload,
-          (ev: ProjectChatStreamEvent) => {
-            if (!isCurrentTarget()) return;
-            if (ev.type === 'status') {
-              setProgressText(ev.message || `Regenerating reply with Assistant (${levelLabel})…`);
-              if (ev.stage === 'declining') {
-                setStreamingPreview('');
-                receivedReceivingAnnouncement = false;
-              } else if (ev.stage === 'receiving' && !receivedReceivingAnnouncement) {
-                receivedReceivingAnnouncement = true;
-                announceStatus('Receiving regenerated reply…');
-              }
-            } else if (ev.type === 'delta') {
-              setStreamingPreview((prev) => prev + ev.text);
-            } else if (ev.type === 'outgoing_check_required') {
-              sawTerminalEvent = true;
-              retryRequestRef.current = null;
-              if (ev.policy) applyPolicyUpdate(ev.policy);
-              setOutgoingPrompt({
-                kind: 'regenerate',
-                targetTurnId,
-                requestId: ev.request_id || reqId,
-                prompt: ev.outgoing_check,
-              });
-              announceStatus(
-                'Matched Local only text found in this prompt or history. Choose to withhold or remove before regenerating.',
-              );
-              scheduleFocus(() => outgoingHeadingRef.current?.focus());
-            } else if (ev.type === 'done') {
-              sawTerminalEvent = true;
-              retryRequestRef.current = null;
-              applyUpdatedChat(ev.chat, true);
-              if (ev.policy) applyPolicyUpdate(ev.policy);
-              applyMeterUpdate(ev.budget);
+      let receivedReceivingAnnouncement = false;
+      let sawTerminalEvent = false;
+      await apiStreamProjectChatRegenerate(
+        projectId,
+        chatId,
+        regenPayload,
+        (ev: ProjectChatStreamEvent) => {
+          if (!isCurrentTarget()) return;
+          if (ev.type === 'status') {
+            setProgressText(ev.message || `Regenerating reply with Assistant (${levelLabel})…`);
+            if (ev.stage === 'declining') {
               setStreamingPreview('');
-              activeTurnNavIndexRef.current = ev.chat.turns.length - 1;
-              if (ev.assistant_turn.policy_declines.length > 0) {
-                const rulesList = ev.assistant_turn.policy_declines
-                  .map((d) => d.rule_label)
-                  .join(', ');
-                announceStatus(`Assistant declined under ${rulesList} and replied.`);
-              } else {
-                announceStatus('Assistant replied.');
-              }
-            } else if (ev.type === 'stopped') {
-              sawTerminalEvent = true;
-              retryRequestRef.current = null;
-              applyUpdatedChat(ev.chat, true);
-              if (ev.policy) applyPolicyUpdate(ev.policy);
-              applyMeterUpdate(ev.budget);
-              setStreamingPreview('');
-              announceStatus(ev.message);
-            } else if (ev.type === 'error') {
-              sawTerminalEvent = true;
-              setStreamingPreview('');
-              const streamErr = new ChatApiError(
-                ev.error,
-                ev.status_code ?? 500,
-                ev.code,
-                ev.budget,
-                ev.budget_exceeded,
-                ev.suggested_level,
-                ev.suggested_model_id,
-                ev.suggested_model_label,
-                ev.uncertain_cost,
-                ev.chat ?? null,
-                ev.user_turn ?? null,
-                ev.assistant_turn ?? null,
-                ev.policy ?? null,
-              );
-              if (!isAmbiguousTransportError(streamErr)) {
-                retryRequestRef.current = null;
-              }
-              applyChatError(streamErr);
+              receivedReceivingAnnouncement = false;
+            } else if (
+              replyDelivery === 'stream' &&
+              ev.stage === 'receiving' &&
+              !receivedReceivingAnnouncement
+            ) {
+              receivedReceivingAnnouncement = true;
+              announceStatus('Receiving regenerated reply…');
             }
-          },
-          controller.signal,
-        );
-        if (!sawTerminalEvent && isCurrentTarget()) {
-          const refreshed = await apiGetProjectChat(projectId, chatId).catch(() => null);
-          if (refreshed && isCurrentTarget()) {
-            applyUpdatedChat(refreshed, true);
+          } else if (ev.type === 'tool_step') {
+            receivedReceivingAnnouncement = false;
+            setStreamingPreview('');
+            setProgressText(ev.message);
+            setLiveToolSteps((prev) => [
+              ...prev.filter((item) => item.stepNumber !== ev.step_number),
+              { stepNumber: ev.step_number, message: ev.message },
+            ]);
+            announceStatus(ev.message);
+          } else if (ev.type === 'tool_result') {
+            setLiveToolSteps((prev) =>
+              prev.map((item) =>
+                item.stepNumber === ev.step_number
+                  ? { ...item, summary: ev.summary, status: ev.status }
+                  : item,
+              ),
+            );
+          } else if (ev.type === 'ask_to_continue') {
+            sawTerminalEvent = true;
+            retryRequestRef.current = null;
+            applyUpdatedChat(ev.chat, true);
+            if (ev.policy) applyPolicyUpdate(ev.policy);
+            applyMeterUpdate(ev.budget);
+            setStreamingPreview('');
+            announceStatus(
+              ev.message ||
+                'Tool-step limit reached. Choose Continue, Answer with what you have, or Stop here.',
+            );
+            scheduleFocus(() => stepCapHeadingRef.current?.focus());
+          } else if (ev.type === 'delta') {
+            if (replyDelivery === 'stream') {
+              setStreamingPreview((prev) => prev + ev.text);
+            }
+          } else if (ev.type === 'outgoing_check_required') {
+            sawTerminalEvent = true;
+            retryRequestRef.current = null;
+            if (ev.policy) applyPolicyUpdate(ev.policy);
+            setOutgoingPrompt({
+              kind: 'regenerate',
+              targetTurnId,
+              requestId: ev.request_id || reqId,
+              prompt: ev.outgoing_check,
+            });
+            announceStatus(
+              'Matched Local only text found in this prompt or history. Choose to withhold or remove before regenerating.',
+            );
+            scheduleFocus(() => outgoingHeadingRef.current?.focus());
+          } else if (ev.type === 'done') {
+            sawTerminalEvent = true;
+            retryRequestRef.current = null;
+            applyUpdatedChat(ev.chat, true);
+            if (ev.policy) applyPolicyUpdate(ev.policy);
+            applyMeterUpdate(ev.budget);
+            setStreamingPreview('');
+            activeTurnNavIndexRef.current = ev.chat.turns.length - 1;
+            if (ev.assistant_turn.policy_declines.length > 0) {
+              const rulesList = ev.assistant_turn.policy_declines
+                .map((d) => d.rule_label)
+                .join(', ');
+              announceStatus(`Assistant declined under ${rulesList} and replied.`);
+            } else {
+              announceStatus('Assistant replied.');
+            }
+          } else if (ev.type === 'stopped') {
+            sawTerminalEvent = true;
+            retryRequestRef.current = null;
+            applyUpdatedChat(ev.chat, true);
+            if (ev.policy) applyPolicyUpdate(ev.policy);
+            applyMeterUpdate(ev.budget);
+            setStreamingPreview('');
+            announceStatus(ev.message);
+          } else if (ev.type === 'error') {
+            sawTerminalEvent = true;
+            setStreamingPreview('');
+            const streamErr = new ChatApiError(
+              ev.error,
+              ev.status_code ?? 500,
+              ev.code,
+              ev.budget,
+              ev.budget_exceeded,
+              ev.suggested_level,
+              ev.suggested_model_id,
+              ev.suggested_model_label,
+              ev.uncertain_cost,
+              ev.chat ?? null,
+              ev.user_turn ?? null,
+              ev.assistant_turn ?? null,
+              ev.policy ?? null,
+            );
+            if (!isAmbiguousTransportError(streamErr)) {
+              retryRequestRef.current = null;
+            }
+            applyChatError(streamErr);
           }
-        }
-      } else {
-        const result = await apiRegenerateProjectChatReply(
-          projectId,
-          chatId,
-          regenPayload,
-          controller.signal,
-        );
-        if (!isCurrentTarget()) return;
-        if (result.policy) applyPolicyUpdate(result.policy);
-        if (result.status === 'outgoing_check_required' && result.outgoing_check) {
-          retryRequestRef.current = null;
-          setOutgoingPrompt({
-            kind: 'regenerate',
-            targetTurnId,
-            requestId: result.request_id || reqId,
-            prompt: result.outgoing_check,
-          });
-          announceStatus(
-            'Matched Local only text found in this prompt or history. Choose to withhold or remove before regenerating.',
-          );
-          scheduleFocus(() => outgoingHeadingRef.current?.focus());
-        } else if (result.status === 'completed' && result.chat) {
-          retryRequestRef.current = null;
-          applyUpdatedChat(result.chat, true);
-          if (result.budget) applyMeterUpdate(result.budget);
-          activeTurnNavIndexRef.current = result.chat.turns.length - 1;
-          if (result.assistant_turn && result.assistant_turn.policy_declines.length > 0) {
-            const rulesList = result.assistant_turn.policy_declines
-              .map((d) => d.rule_label)
-              .join(', ');
-            announceStatus(`Assistant declined under ${rulesList} and replied.`);
-          } else {
-            announceStatus('Assistant replied.');
-          }
-        } else if (result.status === 'stopped' && result.chat) {
-          retryRequestRef.current = null;
-          applyUpdatedChat(result.chat, true);
-          if (result.budget) applyMeterUpdate(result.budget);
-          announceStatus(result.message || 'Stopped reply.');
-        } else if (result.status === 'failed') {
-          retryRequestRef.current = null;
-          if (result.chat) applyUpdatedChat(result.chat, true);
-          if (result.budget) applyMeterUpdate(result.budget);
-          setErrorMessage(result.message || 'The regenerate request did not receive a reply.');
+        },
+        controller.signal,
+      );
+      if (!sawTerminalEvent && isCurrentTarget()) {
+        const refreshed = await apiGetProjectChat(projectId, chatId).catch(() => null);
+        if (refreshed && isCurrentTarget()) {
+          applyUpdatedChat(refreshed, true);
         }
       }
     } catch (err) {
@@ -1533,6 +1609,178 @@ export function ProjectChatPage() {
         if (mountedRef.current) {
           setIsSending(false);
           setProgressText('');
+          setLiveToolSteps([]);
+          setStreamingPreview('');
+        }
+      }
+    }
+  }
+
+  async function handleContinueAction(action: ChatContinueAction) {
+    if (
+      !projectId ||
+      !activeChat ||
+      !pendingContinuation ||
+      sendingGuardRef.current ||
+      isSending ||
+      meterBusy ||
+      !isRouteChatReady
+    ) {
+      return;
+    }
+    sendingGuardRef.current = true;
+    const mySeq = ++sendSeqRef.current;
+    const sendRouteEpoch = routeEpochRef.current;
+    const chatId = activeChat.id;
+    const reqId = generateChatRequestId();
+    const controller = new AbortController();
+    sendAbortRef.current = controller;
+    activeSendRef.current = { projectId, chatId, requestId: reqId };
+
+    setIsSending(true);
+    setErrorMessage('');
+    setStreamingPreview('');
+    setLiveToolSteps([]);
+    const startMsg =
+      action === 'stop'
+        ? 'Stopping paused research…'
+        : action === 'finish_now'
+          ? 'Writing reply from gathered sources…'
+          : 'Continuing library research…';
+    setProgressText(startMsg);
+    announceStatus(startMsg);
+
+    const isCurrentTarget = () =>
+      mountedRef.current &&
+      sendSeqRef.current === mySeq &&
+      routeEpochRef.current === sendRouteEpoch &&
+      currentProjectIdRef.current === projectId &&
+      (!currentRouteChatIdRef.current || currentRouteChatIdRef.current === chatId);
+
+    try {
+      let receivedReceivingAnnouncement = false;
+      let sawTerminalEvent = false;
+      await apiStreamContinueProjectChat(
+        projectId,
+        chatId,
+        {
+          continuation_id: pendingContinuation.id,
+          action,
+          request_id: reqId,
+        },
+        (ev: ProjectChatStreamEvent) => {
+          if (!isCurrentTarget()) return;
+          if (ev.type === 'status') {
+            setProgressText(ev.message || startMsg);
+            if (ev.stage === 'declining') {
+              setStreamingPreview('');
+              receivedReceivingAnnouncement = false;
+            } else if (
+              replyDelivery === 'stream' &&
+              ev.stage === 'receiving' &&
+              !receivedReceivingAnnouncement
+            ) {
+              receivedReceivingAnnouncement = true;
+              announceStatus('Receiving reply…');
+            }
+          } else if (ev.type === 'tool_step') {
+            receivedReceivingAnnouncement = false;
+            setStreamingPreview('');
+            setProgressText(ev.message);
+            setLiveToolSteps((prev) => [
+              ...prev.filter((item) => item.stepNumber !== ev.step_number),
+              { stepNumber: ev.step_number, message: ev.message },
+            ]);
+            announceStatus(ev.message);
+          } else if (ev.type === 'tool_result') {
+            setLiveToolSteps((prev) =>
+              prev.map((item) =>
+                item.stepNumber === ev.step_number
+                  ? { ...item, summary: ev.summary, status: ev.status }
+                  : item,
+              ),
+            );
+          } else if (ev.type === 'ask_to_continue') {
+            sawTerminalEvent = true;
+            applyUpdatedChat(ev.chat, true);
+            if (ev.policy) applyPolicyUpdate(ev.policy);
+            applyMeterUpdate(ev.budget);
+            setStreamingPreview('');
+            announceStatus(ev.message || 'Tool-step limit reached again.');
+            scheduleFocus(() => stepCapHeadingRef.current?.focus());
+          } else if (ev.type === 'delta') {
+            if (replyDelivery === 'stream') {
+              setStreamingPreview((prev) => prev + ev.text);
+            }
+          } else if (ev.type === 'done') {
+            sawTerminalEvent = true;
+            applyUpdatedChat(ev.chat, true);
+            if (ev.policy) applyPolicyUpdate(ev.policy);
+            applyMeterUpdate(ev.budget);
+            setStreamingPreview('');
+            activeTurnNavIndexRef.current = ev.chat.turns.length - 1;
+            if (ev.assistant_turn.policy_declines.length > 0) {
+              const rulesList = ev.assistant_turn.policy_declines
+                .map((d) => d.rule_label)
+                .join(', ');
+              announceStatus(`Assistant declined under ${rulesList} and replied.`);
+            } else {
+              announceStatus('Assistant replied.');
+            }
+          } else if (ev.type === 'stopped') {
+            sawTerminalEvent = true;
+            applyUpdatedChat(ev.chat, true);
+            if (ev.policy) applyPolicyUpdate(ev.policy);
+            applyMeterUpdate(ev.budget);
+            setStreamingPreview('');
+            announceStatus(ev.message || 'Stopped.');
+          } else if (ev.type === 'error') {
+            sawTerminalEvent = true;
+            setStreamingPreview('');
+            applyChatError(
+              new ChatApiError(
+                ev.error,
+                ev.status_code ?? 500,
+                ev.code,
+                ev.budget,
+                ev.budget_exceeded,
+                ev.suggested_level,
+                ev.suggested_model_id,
+                ev.suggested_model_label,
+                ev.uncertain_cost,
+                ev.chat ?? null,
+                ev.user_turn ?? null,
+                ev.assistant_turn ?? null,
+                ev.policy ?? null,
+              ),
+            );
+          }
+        },
+        controller.signal,
+      );
+      if (!sawTerminalEvent && isCurrentTarget()) {
+        const refreshed = await apiGetProjectChat(projectId, chatId).catch(() => null);
+        if (refreshed && isCurrentTarget()) {
+          applyUpdatedChat(refreshed, true);
+        }
+      }
+    } catch (err) {
+      if (!isCurrentTarget()) return;
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        const refreshed = await apiGetProjectChat(projectId, chatId).catch(() => null);
+        if (refreshed && isCurrentTarget()) applyUpdatedChat(refreshed, true);
+        announceStatus('Stopped reply.');
+      } else {
+        applyChatError(err);
+      }
+    } finally {
+      if (sendSeqRef.current === mySeq) {
+        sendingGuardRef.current = false;
+        activeSendRef.current = null;
+        if (mountedRef.current) {
+          setIsSending(false);
+          setProgressText('');
+          setLiveToolSteps([]);
           setStreamingPreview('');
         }
       }
@@ -1554,6 +1802,7 @@ export function ProjectChatPage() {
         !sendingGuardRef.current &&
         !isSending &&
         !meterBusy &&
+        !pendingContinuation &&
         isRouteChatReady &&
         workspace?.assistant.can_chat
       ) {
@@ -2353,7 +2602,15 @@ export function ProjectChatPage() {
                             }}
                           >
                             {hasContent ? (
-                              renderSelectableParagraphs(turn.content)
+                              turn.role === 'assistant' ? (
+                                renderChatReplyParagraphs(turn.content, turn.passage_pointers, {
+                                  turnId: turn.id,
+                                  buildReturnState: buildReturnState(turn.id),
+                                  onBeforeOpenPassage: handleBeforeOpenPassage(turn.id),
+                                })
+                              ) : (
+                                renderSelectableParagraphs(turn.content)
+                              )
                             ) : (
                               <p className="chat-turn-no-reply">
                                 <strong>No reply received.</strong>{' '}
@@ -2361,6 +2618,18 @@ export function ProjectChatPage() {
                               </p>
                             )}
                           </div>
+
+                          {turn.role === 'assistant' && (
+                            <>
+                              <ChatTurnToolActivity toolCalls={turn.tool_calls} />
+                              <ChatTurnSources
+                                turnId={turn.id}
+                                pointers={turn.passage_pointers}
+                                buildReturnState={buildReturnState(turn.id)}
+                                onBeforeOpenPassage={handleBeforeOpenPassage(turn.id)}
+                              />
+                            </>
+                          )}
 
                           {hasContent && statusLabel && (
                             <p className="hint chat-turn-status-note">
@@ -2378,6 +2647,7 @@ export function ProjectChatPage() {
                                 disabled={
                                   isSending ||
                                   meterBusy ||
+                                  Boolean(pendingContinuation) ||
                                   !assistant?.can_chat ||
                                   Boolean(project?.archived)
                                 }
@@ -2385,7 +2655,7 @@ export function ProjectChatPage() {
                               >
                                 Edit and resend
                               </button>
-                              {!turn.has_assistant_reply && (
+                              {!turn.has_assistant_reply && !pendingContinuation && (
                                 <button
                                   type="button"
                                   className="secondary chat-compact-button"
@@ -2489,9 +2759,16 @@ export function ProjectChatPage() {
                                     }
                                     aria-pressed={isReadingThis}
                                     onClick={() =>
-                                      readAloud.readReply(turn.id, turn.content, {
-                                        isLocalOnly: turn.has_restored_withheld,
-                                      })
+                                      readAloud.readReply(
+                                        turn.id,
+                                        readableReplyTextForSpeech(
+                                          turn.content,
+                                          turn.passage_pointers,
+                                        ),
+                                        {
+                                          isLocalOnly: turn.has_restored_withheld,
+                                        },
+                                      )
                                     }
                                   >
                                     {isReadingThis ? 'Stop reading aloud' : 'Read aloud'}
@@ -2505,6 +2782,7 @@ export function ProjectChatPage() {
                                 disabled={
                                   isSending ||
                                   meterBusy ||
+                                  Boolean(pendingContinuation) ||
                                   !assistant?.can_chat ||
                                   Boolean(project?.archived)
                                 }
@@ -2554,13 +2832,35 @@ export function ProjectChatPage() {
 
               {isSending && (
                 <section className="chat-progress-bar" aria-label="Reply progress">
-                  <p className="chat-progress-text">
-                    <strong>In progress:</strong> {progressText || 'Waiting for Assistant…'}
-                  </p>
+                  <div className="chat-progress-main">
+                    <p className="chat-progress-text">
+                      <strong>In progress:</strong> {progressText || 'Waiting for Assistant…'}
+                    </p>
+                    {liveToolSteps.length > 0 && (
+                      <ol className="chat-live-steps">
+                        {liveToolSteps.map((step) => (
+                          <li key={step.stepNumber}>
+                            <span>Step {step.stepNumber}:</span> {step.summary || step.message}
+                          </li>
+                        ))}
+                      </ol>
+                    )}
+                  </div>
                   <button type="button" className="danger-button" onClick={() => void handleStop()}>
                     Stop
                   </button>
                 </section>
+              )}
+
+              {pendingContinuation && !isSending && (
+                <ChatStepCapPrompt
+                  pending={pendingContinuation}
+                  busy={isSending || meterBusy}
+                  headingRef={stepCapHeadingRef}
+                  onAction={(action) => void handleContinueAction(action)}
+                  buildReturnState={buildReturnState(pendingContinuation.id)}
+                  onBeforeOpenPassage={handleBeforeOpenPassage(pendingContinuation.id)}
+                />
               )}
 
               {outgoingPrompt && (
@@ -2655,7 +2955,11 @@ export function ProjectChatPage() {
                     rows={4}
                     value={draftMessage}
                     disabled={
-                      isSending || !isRouteChatReady || Boolean(project?.archived) || forbidAllAi
+                      isSending ||
+                      !isRouteChatReady ||
+                      Boolean(project?.archived) ||
+                      forbidAllAi ||
+                      Boolean(pendingContinuation)
                     }
                     onFocus={cancelScheduledFocus}
                     onChange={(event) => {
@@ -2674,12 +2978,18 @@ export function ProjectChatPage() {
                     placeholder="Type or dictate your message…"
                   />
                   <p className="hint">
-                    Press Return for a new line (dictation-friendly). Choose Send or press
-                    Command+Return to send. Every message passes the local outgoing-text check
-                    before leaving this computer.
-                    {project?.work_record_enabled
-                      ? ' Sent prompts and replies are recorded live in this project’s work record.'
-                      : ''}
+                    {pendingContinuation ? (
+                      'Choose Continue, Answer with what you have, or Stop here above before sending another message.'
+                    ) : (
+                      <>
+                        Press Return for a new line (dictation-friendly). Choose Send or press
+                        Command+Return to send. Every message passes the local outgoing-text check
+                        before leaving this computer.
+                        {project?.work_record_enabled
+                          ? ' Sent prompts and replies are recorded live in this project’s work record.'
+                          : ''}
+                      </>
+                    )}
                   </p>
                   <div className="chat-composer-actions">
                     <button
@@ -2687,6 +2997,7 @@ export function ProjectChatPage() {
                       disabled={
                         isSending ||
                         meterBusy ||
+                        Boolean(pendingContinuation) ||
                         !isRouteChatReady ||
                         !draftMessage.trim() ||
                         !assistant?.can_chat ||

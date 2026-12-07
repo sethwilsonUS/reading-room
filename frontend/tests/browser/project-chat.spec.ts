@@ -84,7 +84,7 @@ test('Project chats: live work-record append, Edit & resend + Regenerate branche
   await expect(page.getByText('Initial project reply one.')).toBeVisible();
   await expect(page.getByRole('status')).toContainText('Assistant replied.');
   await expect(page.locator('.chat-turn--assistant .chat-turn-meta').first()).toContainText(
-    /gpt-6\.2-sol.*reading-room-project-v2/,
+    /gpt-6\.2-sol.*reading-room-project-v3/,
   );
 
   const verifyAfterFirst = await (

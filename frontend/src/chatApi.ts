@@ -49,15 +49,106 @@ export type PrivateChatSummary = Omit<
   belongs_to_work_record: false;
   deletable: true;
 };
+export type ChatToolCallRecord = {
+  step_number: number;
+  tool_name: string;
+  call_id: string | null;
+  status: 'completed' | 'refused' | 'error';
+  status_line: string;
+  summary: string;
+  mode: string | null;
+  semantic_active: boolean | null;
+  direct_count: number | null;
+  connections_count: number | null;
+  explicit_matches: number | null;
+  inferred_matches: number | null;
+  pointer_count: number;
+  rule: string | null;
+  policy_source: string | null;
+  work_record_entry_id: string | null;
+  work_record_seq: number | null;
+};
+
+export type ChatPassagePointerLocator = {
+  kind: string;
+  value: string;
+  display: string;
+};
+
+export type ChatPassagePointer = {
+  handle: string;
+  target_kind: string;
+  work_id: string;
+  passage_id: string | null;
+  unit_id: string | null;
+  title: string;
+  authors: string[];
+  heading: string | null;
+  locator: ChatPassagePointerLocator | null;
+  ai_permission: string;
+  pointer_only: boolean;
+  match_kind: string | null;
+  match_label: string | null;
+  scripture_provenance: string | null;
+  scripture_label: string | null;
+  tool_name: string | null;
+  referenced_in_reply: boolean;
+  available_locally: boolean;
+  read_url: string | null;
+  bookshare_reader_url: string | null;
+  bookshare_id: string | null;
+};
+
+export type ChatStepCapDecision = {
+  allowed: boolean;
+  ask_to_continue: boolean;
+  can_continue: boolean;
+  hard_limit_reached: boolean;
+  next_step_number: number;
+  steps_taken: number;
+  step_limit: number;
+  active_ceiling: number;
+  continuations_granted: number;
+  max_total_steps: number;
+  remaining_in_window: number;
+  remaining_total: number;
+  prompt_message: string;
+};
+
+export type ChatPendingContinuation = {
+  id: string;
+  chat_id: string;
+  home_kind: 'private' | 'project';
+  project_id: string | null;
+  request_id: string;
+  user_turn_id: string | null;
+  provider: string;
+  requested_model: string;
+  reported_model: string;
+  level: ChatLevelOptionKind;
+  level_label: string;
+  steps_taken: number;
+  decision: ChatStepCapDecision;
+  tool_calls: ChatToolCallRecord[];
+  passage_pointers: ChatPassagePointer[];
+  created_at: string;
+  updated_at: string;
+};
+
+export type ChatContinueAction = 'continue' | 'finish_now' | 'stop';
+
 export type PrivateChatTurn = Omit<
   components['schemas']['PrivateChatTurn'],
-  'status' | 'has_restored_withheld'
+  'status' | 'has_restored_withheld' | 'tool_calls' | 'passage_pointers'
 > & {
   status: 'completed' | 'stopped' | 'error';
   has_restored_withheld: boolean;
+  tool_calls?: ChatToolCallRecord[];
+  passage_pointers?: ChatPassagePointer[];
 };
 export type PrivateChatDetail = PrivateChatSummary & {
   turns: PrivateChatTurn[];
+  pending_continuation?: ChatPendingContinuation | null;
 };
 export type ChatWorkspaceData = {
   chats: PrivateChatSummary[];
@@ -80,9 +171,10 @@ export type ChatOutgoingPrompt = {
   coverage: OutgoingCoverage;
 };
 export type ChatSendResult = {
-  status: 'completed' | 'stopped' | 'outgoing_check_required';
+  status: 'completed' | 'stopped' | 'outgoing_check_required' | 'ask_to_continue';
   allow_send_anyway: false;
   outgoing_check: ChatOutgoingPrompt | null;
+  pending_continuation?: ChatPendingContinuation | null;
   request_id: string;
   chat: PrivateChatDetail | null;
   user_turn: PrivateChatTurn | null;
@@ -120,6 +212,10 @@ export class ChatApiError extends ApiError {
     public recordedUserTurn?: ProjectChatTurn | null,
     public recordedAssistantTurn?: ProjectChatTurn | null,
     public recordedPolicy?: ProjectChatPolicyInfo | null,
+    public privateChat?: PrivateChatDetail | null,
+    public privateUserTurn?: PrivateChatTurn | null,
+    public privateAssistantTurn?: PrivateChatTurn | null,
+    public pendingContinuation?: ChatPendingContinuation | null,
   ) {
     super(message, status);
     this.name = 'ChatApiError';
@@ -132,6 +228,37 @@ export type ChatStreamEvent =
       stage: string;
       message: string;
       request_id?: string;
+    }
+  | {
+      type: 'tool_step';
+      stage: string;
+      step_number: number;
+      step_limit: number;
+      active_ceiling: number;
+      tool_name: string;
+      message: string;
+      request_id?: string;
+    }
+  | {
+      type: 'tool_result';
+      step_number: number;
+      tool_name: string;
+      status: 'completed' | 'refused' | 'error';
+      summary: string;
+      pointer_count: number;
+      rule: string | null;
+      request_id?: string;
+    }
+  | {
+      type: 'ask_to_continue';
+      replayed?: boolean;
+      request_id?: string;
+      continuation_id: string;
+      decision: ChatStepCapDecision;
+      pending_continuation: ChatPendingContinuation;
+      chat: PrivateChatDetail;
+      budget: AssistantBudgetMeterData;
+      message: string;
     }
   | {
       type: 'outgoing_check_required';
@@ -173,6 +300,10 @@ export type ChatStreamEvent =
       suggested_model_id?: string | null;
       suggested_model_label?: string | null;
       uncertain_cost?: boolean;
+      chat?: PrivateChatDetail | null;
+      user_turn?: PrivateChatTurn | null;
+      assistant_turn?: PrivateChatTurn | null;
+      pending_continuation?: ChatPendingContinuation | null;
     };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -198,6 +329,169 @@ function isJsonRecord(value: unknown): value is Record<string, JsonValue> {
 
 function parseOptionalString(value: unknown): string | null {
   return typeof value === 'string' ? value : null;
+}
+
+function parseOptionalNumber(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function parseToolCallStatus(value: unknown): 'completed' | 'refused' | 'error' {
+  if (value === 'refused' || value === 'error') return value;
+  return 'completed';
+}
+
+export function parseChatToolCallRecord(raw: unknown): ChatToolCallRecord | null {
+  if (!isRecord(raw) || typeof raw.tool_name !== 'string') return null;
+  return {
+    step_number: typeof raw.step_number === 'number' ? raw.step_number : 0,
+    tool_name: raw.tool_name,
+    call_id: parseOptionalString(raw.call_id),
+    status: parseToolCallStatus(raw.status),
+    status_line: typeof raw.status_line === 'string' ? raw.status_line : '',
+    summary: typeof raw.summary === 'string' ? raw.summary : '',
+    mode: parseOptionalString(raw.mode),
+    semantic_active: typeof raw.semantic_active === 'boolean' ? raw.semantic_active : null,
+    direct_count: parseOptionalNumber(raw.direct_count),
+    connections_count: parseOptionalNumber(raw.connections_count),
+    explicit_matches: parseOptionalNumber(raw.explicit_matches),
+    inferred_matches: parseOptionalNumber(raw.inferred_matches),
+    pointer_count: typeof raw.pointer_count === 'number' ? raw.pointer_count : 0,
+    rule: parseOptionalString(raw.rule),
+    policy_source: parseOptionalString(raw.policy_source),
+    work_record_entry_id: parseOptionalString(raw.work_record_entry_id),
+    work_record_seq: parseOptionalNumber(raw.work_record_seq),
+  };
+}
+
+export function parseChatToolCalls(raw: unknown): ChatToolCallRecord[] {
+  if (!Array.isArray(raw)) return [];
+  const out: ChatToolCallRecord[] = [];
+  for (const item of raw) {
+    const parsed = parseChatToolCallRecord(item);
+    if (parsed) out.push(parsed);
+  }
+  return out;
+}
+
+export function parseChatPassagePointer(raw: unknown): ChatPassagePointer | null {
+  if (!isRecord(raw) || typeof raw.handle !== 'string' || !raw.handle) return null;
+  let locator: ChatPassagePointerLocator | null = null;
+  if (isRecord(raw.locator)) {
+    locator = {
+      kind: typeof raw.locator.kind === 'string' ? raw.locator.kind : '',
+      value: typeof raw.locator.value === 'string' ? raw.locator.value : '',
+      display: typeof raw.locator.display === 'string' ? raw.locator.display : '',
+    };
+  }
+  return {
+    handle: raw.handle,
+    target_kind: typeof raw.target_kind === 'string' ? raw.target_kind : 'passage',
+    work_id: typeof raw.work_id === 'string' ? raw.work_id : '',
+    passage_id: parseOptionalString(raw.passage_id),
+    unit_id: parseOptionalString(raw.unit_id),
+    title: typeof raw.title === 'string' ? raw.title : '',
+    authors: Array.isArray(raw.authors)
+      ? raw.authors.filter((a): a is string => typeof a === 'string')
+      : [],
+    heading: parseOptionalString(raw.heading),
+    locator,
+    ai_permission: typeof raw.ai_permission === 'string' ? raw.ai_permission : 'local_only',
+    pointer_only: typeof raw.pointer_only === 'boolean' ? raw.pointer_only : true,
+    match_kind: parseOptionalString(raw.match_kind),
+    match_label: parseOptionalString(raw.match_label),
+    scripture_provenance: parseOptionalString(raw.scripture_provenance),
+    scripture_label: parseOptionalString(raw.scripture_label),
+    tool_name: parseOptionalString(raw.tool_name),
+    referenced_in_reply:
+      typeof raw.referenced_in_reply === 'boolean' ? raw.referenced_in_reply : false,
+    available_locally: typeof raw.available_locally === 'boolean' ? raw.available_locally : false,
+    read_url: parseOptionalString(raw.read_url),
+    bookshare_reader_url: parseOptionalString(raw.bookshare_reader_url),
+    bookshare_id: parseOptionalString(raw.bookshare_id),
+  };
+}
+
+export function parseChatPassagePointers(raw: unknown): ChatPassagePointer[] {
+  if (!Array.isArray(raw)) return [];
+  const out: ChatPassagePointer[] = [];
+  for (const item of raw) {
+    const parsed = parseChatPassagePointer(item);
+    if (parsed) out.push(parsed);
+  }
+  return out;
+}
+
+export function parseChatStepCapDecision(raw: unknown, status = 500): ChatStepCapDecision {
+  if (
+    !isRecord(raw) ||
+    typeof raw.allowed !== 'boolean' ||
+    typeof raw.ask_to_continue !== 'boolean' ||
+    typeof raw.can_continue !== 'boolean' ||
+    typeof raw.hard_limit_reached !== 'boolean' ||
+    typeof raw.next_step_number !== 'number' ||
+    typeof raw.steps_taken !== 'number' ||
+    typeof raw.step_limit !== 'number' ||
+    typeof raw.active_ceiling !== 'number'
+  ) {
+    throw new ChatApiError('Incomplete tool-step decision payload from the library.', status);
+  }
+  return {
+    allowed: raw.allowed,
+    ask_to_continue: raw.ask_to_continue,
+    can_continue: raw.can_continue,
+    hard_limit_reached: raw.hard_limit_reached,
+    next_step_number: raw.next_step_number,
+    steps_taken: raw.steps_taken,
+    step_limit: raw.step_limit,
+    active_ceiling: raw.active_ceiling,
+    continuations_granted:
+      typeof raw.continuations_granted === 'number' ? raw.continuations_granted : 0,
+    max_total_steps: typeof raw.max_total_steps === 'number' ? raw.max_total_steps : 24,
+    remaining_in_window: typeof raw.remaining_in_window === 'number' ? raw.remaining_in_window : 0,
+    remaining_total: typeof raw.remaining_total === 'number' ? raw.remaining_total : 0,
+    prompt_message: typeof raw.prompt_message === 'string' ? raw.prompt_message : '',
+  };
+}
+
+export function parseChatPendingContinuation(
+  raw: unknown,
+  status = 500,
+): ChatPendingContinuation | null {
+  if (raw === null || raw === undefined) return null;
+  if (
+    !isRecord(raw) ||
+    typeof raw.id !== 'string' ||
+    typeof raw.chat_id !== 'string' ||
+    (raw.home_kind !== 'private' && raw.home_kind !== 'project') ||
+    typeof raw.request_id !== 'string' ||
+    typeof raw.provider !== 'string' ||
+    typeof raw.requested_model !== 'string' ||
+    !isChatLevelKind(raw.level) ||
+    typeof raw.created_at !== 'string' ||
+    typeof raw.updated_at !== 'string'
+  ) {
+    throw new ChatApiError('Incomplete paused continuation payload from the library.', status);
+  }
+  return {
+    id: raw.id,
+    chat_id: raw.chat_id,
+    home_kind: raw.home_kind,
+    project_id: parseOptionalString(raw.project_id),
+    request_id: raw.request_id,
+    user_turn_id: parseOptionalString(raw.user_turn_id),
+    provider: raw.provider,
+    requested_model: raw.requested_model,
+    reported_model:
+      typeof raw.reported_model === 'string' ? raw.reported_model : raw.requested_model,
+    level: raw.level,
+    level_label: typeof raw.level_label === 'string' ? raw.level_label : raw.level,
+    steps_taken: typeof raw.steps_taken === 'number' ? raw.steps_taken : 0,
+    decision: parseChatStepCapDecision(raw.decision, status),
+    tool_calls: parseChatToolCalls(raw.tool_calls),
+    passage_pointers: parseChatPassagePointers(raw.passage_pointers),
+    created_at: raw.created_at,
+    updated_at: raw.updated_at,
+  };
 }
 
 function parseBudgetMeter(raw: unknown): AssistantBudgetMeterData | undefined {
@@ -387,6 +681,8 @@ export function parsePrivateChatTurn(raw: unknown, status = 500): PrivateChatTur
     outgoing_check: isJsonRecord(raw.outgoing_check) ? raw.outgoing_check : null,
     has_restored_withheld:
       typeof raw.has_restored_withheld === 'boolean' ? raw.has_restored_withheld : false,
+    tool_calls: parseChatToolCalls(raw.tool_calls),
+    passage_pointers: parseChatPassagePointers(raw.passage_pointers),
     created_at: raw.created_at,
   };
 }
@@ -399,6 +695,7 @@ export function parsePrivateChatDetail(raw: unknown, status = 500): PrivateChatD
   return {
     ...summary,
     turns: raw.turns.map((turn) => parsePrivateChatTurn(turn, status)),
+    pending_continuation: parseChatPendingContinuation(raw.pending_continuation, status),
   };
 }
 
@@ -688,7 +985,8 @@ export function parseChatSendResult(raw: unknown, status = 500): ChatSendResult 
   if (
     raw.status !== 'completed' &&
     raw.status !== 'stopped' &&
-    raw.status !== 'outgoing_check_required'
+    raw.status !== 'outgoing_check_required' &&
+    raw.status !== 'ask_to_continue'
   ) {
     throw new ChatApiError('Incomplete chat send response from the library.', status);
   }
@@ -699,6 +997,7 @@ export function parseChatSendResult(raw: unknown, status = 500): ChatSendResult 
       raw.outgoing_check !== null && raw.outgoing_check !== undefined
         ? parseOutgoingPrompt(raw.outgoing_check, status)
         : null,
+    pending_continuation: parseChatPendingContinuation(raw.pending_continuation, status),
     request_id: typeof raw.request_id === 'string' ? raw.request_id : '',
     chat:
       raw.chat !== null && raw.chat !== undefined ? parsePrivateChatDetail(raw.chat, status) : null,
@@ -726,6 +1025,10 @@ function buildErrorFromPayload(
     let recordedUserTurn: ProjectChatTurn | null | undefined;
     let recordedAssistantTurn: ProjectChatTurn | null | undefined;
     let recordedPolicy: ProjectChatPolicyInfo | null | undefined;
+    let privateChat: PrivateChatDetail | null | undefined;
+    let privateUserTurn: PrivateChatTurn | null | undefined;
+    let privateAssistantTurn: PrivateChatTurn | null | undefined;
+    let pendingContinuation: ChatPendingContinuation | null | undefined;
     if (options.isProject) {
       if (isRecord(raw.chat)) {
         try {
@@ -755,6 +1058,35 @@ function buildErrorFromPayload(
           recordedPolicy = null;
         }
       }
+    } else {
+      if (isRecord(raw.chat)) {
+        try {
+          privateChat = parsePrivateChatDetail(raw.chat, status);
+        } catch {
+          privateChat = null;
+        }
+      }
+      if (isRecord(raw.user_turn)) {
+        try {
+          privateUserTurn = parsePrivateChatTurn(raw.user_turn, status);
+        } catch {
+          privateUserTurn = null;
+        }
+      }
+      if (isRecord(raw.assistant_turn)) {
+        try {
+          privateAssistantTurn = parsePrivateChatTurn(raw.assistant_turn, status);
+        } catch {
+          privateAssistantTurn = null;
+        }
+      }
+    }
+    if (isRecord(raw.pending_continuation)) {
+      try {
+        pendingContinuation = parseChatPendingContinuation(raw.pending_continuation, status);
+      } catch {
+        pendingContinuation = null;
+      }
     }
     return new ChatApiError(
       raw.error,
@@ -770,6 +1102,10 @@ function buildErrorFromPayload(
       recordedUserTurn,
       recordedAssistantTurn,
       recordedPolicy,
+      privateChat,
+      privateUserTurn,
+      privateAssistantTurn,
+      pendingContinuation,
     );
   }
   return new ChatApiError(
@@ -964,6 +1300,48 @@ export function parseChatStreamEvent(raw: unknown): ChatStreamEvent {
       request_id: typeof raw.request_id === 'string' ? raw.request_id : undefined,
     };
   }
+  if (raw.type === 'tool_step') {
+    return {
+      type: 'tool_step',
+      stage: typeof raw.stage === 'string' ? raw.stage : 'tool_call',
+      step_number: typeof raw.step_number === 'number' ? raw.step_number : 0,
+      step_limit: typeof raw.step_limit === 'number' ? raw.step_limit : 8,
+      active_ceiling: typeof raw.active_ceiling === 'number' ? raw.active_ceiling : 8,
+      tool_name: typeof raw.tool_name === 'string' ? raw.tool_name : '',
+      message: typeof raw.message === 'string' ? raw.message : '',
+      request_id: typeof raw.request_id === 'string' ? raw.request_id : undefined,
+    };
+  }
+  if (raw.type === 'tool_result') {
+    return {
+      type: 'tool_result',
+      step_number: typeof raw.step_number === 'number' ? raw.step_number : 0,
+      tool_name: typeof raw.tool_name === 'string' ? raw.tool_name : '',
+      status: parseToolCallStatus(raw.status),
+      summary: typeof raw.summary === 'string' ? raw.summary : '',
+      pointer_count: typeof raw.pointer_count === 'number' ? raw.pointer_count : 0,
+      rule: parseOptionalString(raw.rule),
+      request_id: typeof raw.request_id === 'string' ? raw.request_id : undefined,
+    };
+  }
+  if (raw.type === 'ask_to_continue') {
+    const budget = parseBudgetMeter(raw.budget);
+    const pending = parseChatPendingContinuation(raw.pending_continuation, 200);
+    if (!budget || !pending) {
+      throw new ChatApiError('Incomplete step-cap pause event from the library.', 500);
+    }
+    return {
+      type: 'ask_to_continue',
+      replayed: typeof raw.replayed === 'boolean' ? raw.replayed : false,
+      request_id: typeof raw.request_id === 'string' ? raw.request_id : undefined,
+      continuation_id: typeof raw.continuation_id === 'string' ? raw.continuation_id : pending.id,
+      decision: parseChatStepCapDecision(raw.decision, 200),
+      pending_continuation: pending,
+      chat: parsePrivateChatDetail(raw.chat, 200),
+      budget,
+      message: typeof raw.message === 'string' ? raw.message : pending.decision.prompt_message,
+    };
+  }
   if (raw.type === 'delta') {
     if (typeof raw.text !== 'string') {
       throw new ChatApiError('Received a malformed text chunk from the library.', 500);
@@ -1016,6 +1394,38 @@ export function parseChatStreamEvent(raw: unknown): ChatStreamEvent {
     };
   }
   if (raw.type === 'error') {
+    let chat: PrivateChatDetail | null | undefined;
+    let userTurn: PrivateChatTurn | null | undefined;
+    let assistantTurn: PrivateChatTurn | null | undefined;
+    let pendingContinuation: ChatPendingContinuation | null | undefined;
+    if (isRecord(raw.chat)) {
+      try {
+        chat = parsePrivateChatDetail(raw.chat, 200);
+      } catch {
+        chat = null;
+      }
+    }
+    if (isRecord(raw.user_turn)) {
+      try {
+        userTurn = parsePrivateChatTurn(raw.user_turn, 200);
+      } catch {
+        userTurn = null;
+      }
+    }
+    if (isRecord(raw.assistant_turn)) {
+      try {
+        assistantTurn = parsePrivateChatTurn(raw.assistant_turn, 200);
+      } catch {
+        assistantTurn = null;
+      }
+    }
+    if (isRecord(raw.pending_continuation)) {
+      try {
+        pendingContinuation = parseChatPendingContinuation(raw.pending_continuation, 200);
+      } catch {
+        pendingContinuation = null;
+      }
+    }
     return {
       type: 'error',
       status_code: typeof raw.status_code === 'number' ? raw.status_code : 500,
@@ -1030,6 +1440,10 @@ export function parseChatStreamEvent(raw: unknown): ChatStreamEvent {
       suggested_model_id: parseOptionalString(raw.suggested_model_id),
       suggested_model_label: parseOptionalString(raw.suggested_model_label),
       uncertain_cost: typeof raw.uncertain_cost === 'boolean' ? raw.uncertain_cost : undefined,
+      chat,
+      user_turn: userTurn,
+      assistant_turn: assistantTurn,
+      pending_continuation: pendingContinuation,
     };
   }
   throw new ChatApiError(`Unknown streaming event type: ${raw.type}`, 500);
@@ -1084,6 +1498,40 @@ export async function apiStreamChatMessage(
   } finally {
     reader.releaseLock();
   }
+}
+
+export interface ContinueChatOptions {
+  continuation_id: string;
+  action?: ChatContinueAction;
+  request_id?: string;
+}
+
+export async function apiContinueChat(
+  chatId: string,
+  options: ContinueChatOptions,
+  signal?: AbortSignal,
+): Promise<ChatSendResult> {
+  const response = await chatPostJson(
+    `/api/chat/${encodeURIComponent(chatId)}/continue`,
+    { ...options },
+    signal,
+  );
+  const raw: unknown = await response.json().catch(() => null);
+  return parseChatSendResult(raw, response.status);
+}
+
+export async function apiStreamContinueChat(
+  chatId: string,
+  options: ContinueChatOptions,
+  onEvent: (event: ChatStreamEvent) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const response = await chatPostJson(
+    `/api/chat/${encodeURIComponent(chatId)}/continue/stream`,
+    { ...options },
+    signal,
+  );
+  await readNdjsonStream(response, parseChatStreamEvent, onEvent);
 }
 
 // ---------------------------------------------------------------------------
@@ -1220,6 +1668,8 @@ export type ProjectChatTurn = {
   outgoing_check: Record<string, JsonValue> | null;
   has_restored_withheld: boolean;
   policy_declines: ProjectChatPolicyDecline[];
+  tool_calls?: ChatToolCallRecord[];
+  passage_pointers?: ChatPassagePointer[];
   created_at: string;
   branch_index: number;
   branch_count: number;
@@ -1232,6 +1682,7 @@ export type ProjectChatDetail = ProjectChatSummary & {
   turns: ProjectChatTurn[];
   all_turns: ProjectChatTurn[];
   latest_path_turn_ids: string[];
+  pending_continuation?: ChatPendingContinuation | null;
 };
 
 export type ProjectChatWorkspaceData = {
@@ -1246,9 +1697,10 @@ export type ProjectChatWorkspaceData = {
 };
 
 export type ProjectChatSendResult = {
-  status: 'completed' | 'stopped' | 'failed' | 'outgoing_check_required';
+  status: 'completed' | 'stopped' | 'failed' | 'outgoing_check_required' | 'ask_to_continue';
   allow_send_anyway: false;
   outgoing_check: ChatOutgoingPrompt | null;
+  pending_continuation?: ChatPendingContinuation | null;
   request_id: string;
   chat: ProjectChatDetail | null;
   user_turn: ProjectChatTurn | null;
@@ -1265,6 +1717,39 @@ export type ProjectChatStreamEvent =
       stage: string;
       message: string;
       request_id?: string;
+    }
+  | {
+      type: 'tool_step';
+      stage: string;
+      step_number: number;
+      step_limit: number;
+      active_ceiling: number;
+      tool_name: string;
+      message: string;
+      request_id?: string;
+    }
+  | {
+      type: 'tool_result';
+      step_number: number;
+      tool_name: string;
+      status: 'completed' | 'refused' | 'error';
+      summary: string;
+      pointer_count: number;
+      rule: string | null;
+      request_id?: string;
+    }
+  | {
+      type: 'ask_to_continue';
+      replayed?: boolean;
+      request_id?: string;
+      continuation_id: string;
+      decision: ChatStepCapDecision;
+      pending_continuation: ChatPendingContinuation;
+      chat: ProjectChatDetail;
+      user_turn: ProjectChatTurn | null;
+      budget: AssistantBudgetMeterData;
+      policy?: ProjectChatPolicyInfo | null;
+      message: string;
     }
   | {
       type: 'outgoing_check_required';
@@ -1685,6 +2170,8 @@ export function parseProjectChatTurn(raw: unknown, status = 500): ProjectChatTur
           .map((item) => parseProjectChatPolicyDecline(item))
           .filter((item): item is ProjectChatPolicyDecline => item !== null)
       : [],
+    tool_calls: parseChatToolCalls(raw.tool_calls),
+    passage_pointers: parseChatPassagePointers(raw.passage_pointers),
     created_at: raw.created_at,
     branch_index: typeof raw.branch_index === 'number' ? raw.branch_index : 1,
     branch_count: typeof raw.branch_count === 'number' ? raw.branch_count : siblingIds.length || 1,
@@ -1714,6 +2201,7 @@ export function parseProjectChatDetail(raw: unknown, status = 500): ProjectChatD
     turns,
     all_turns: allTurns,
     latest_path_turn_ids: latestIds,
+    pending_continuation: parseChatPendingContinuation(raw.pending_continuation, status),
   };
 }
 
@@ -1759,7 +2247,8 @@ export function parseProjectChatSendResult(raw: unknown, status = 500): ProjectC
     raw.status !== 'completed' &&
     raw.status !== 'stopped' &&
     raw.status !== 'failed' &&
-    raw.status !== 'outgoing_check_required'
+    raw.status !== 'outgoing_check_required' &&
+    raw.status !== 'ask_to_continue'
   ) {
     throw new ChatApiError('Incomplete project chat send response from the library.', status);
   }
@@ -1770,6 +2259,7 @@ export function parseProjectChatSendResult(raw: unknown, status = 500): ProjectC
       raw.outgoing_check !== null && raw.outgoing_check !== undefined
         ? parseOutgoingPrompt(raw.outgoing_check, status)
         : null,
+    pending_continuation: parseChatPendingContinuation(raw.pending_continuation, status),
     request_id: typeof raw.request_id === 'string' ? raw.request_id : '',
     chat:
       raw.chat !== null && raw.chat !== undefined ? parseProjectChatDetail(raw.chat, status) : null,
@@ -1798,6 +2288,53 @@ export function parseProjectChatStreamEvent(raw: unknown): ProjectChatStreamEven
       stage: typeof raw.stage === 'string' ? raw.stage : 'waiting',
       message: typeof raw.message === 'string' ? raw.message : '',
       request_id: typeof raw.request_id === 'string' ? raw.request_id : undefined,
+    };
+  }
+  if (raw.type === 'tool_step') {
+    return {
+      type: 'tool_step',
+      stage: typeof raw.stage === 'string' ? raw.stage : 'tool_call',
+      step_number: typeof raw.step_number === 'number' ? raw.step_number : 0,
+      step_limit: typeof raw.step_limit === 'number' ? raw.step_limit : 8,
+      active_ceiling: typeof raw.active_ceiling === 'number' ? raw.active_ceiling : 8,
+      tool_name: typeof raw.tool_name === 'string' ? raw.tool_name : '',
+      message: typeof raw.message === 'string' ? raw.message : '',
+      request_id: typeof raw.request_id === 'string' ? raw.request_id : undefined,
+    };
+  }
+  if (raw.type === 'tool_result') {
+    return {
+      type: 'tool_result',
+      step_number: typeof raw.step_number === 'number' ? raw.step_number : 0,
+      tool_name: typeof raw.tool_name === 'string' ? raw.tool_name : '',
+      status: parseToolCallStatus(raw.status),
+      summary: typeof raw.summary === 'string' ? raw.summary : '',
+      pointer_count: typeof raw.pointer_count === 'number' ? raw.pointer_count : 0,
+      rule: parseOptionalString(raw.rule),
+      request_id: typeof raw.request_id === 'string' ? raw.request_id : undefined,
+    };
+  }
+  if (raw.type === 'ask_to_continue') {
+    const budget = parseBudgetMeter(raw.budget);
+    const pending = parseChatPendingContinuation(raw.pending_continuation, 200);
+    if (!budget || !pending) {
+      throw new ChatApiError('Incomplete step-cap pause event from the library.', 500);
+    }
+    return {
+      type: 'ask_to_continue',
+      replayed: typeof raw.replayed === 'boolean' ? raw.replayed : false,
+      request_id: typeof raw.request_id === 'string' ? raw.request_id : undefined,
+      continuation_id: typeof raw.continuation_id === 'string' ? raw.continuation_id : pending.id,
+      decision: parseChatStepCapDecision(raw.decision, 200),
+      pending_continuation: pending,
+      chat: parseProjectChatDetail(raw.chat, 200),
+      user_turn:
+        raw.user_turn !== null && raw.user_turn !== undefined
+          ? parseProjectChatTurn(raw.user_turn, 200)
+          : null,
+      budget,
+      policy: isRecord(raw.policy) ? parseProjectChatPolicyInfo(raw.policy, 200) : null,
+      message: typeof raw.message === 'string' ? raw.message : pending.decision.prompt_message,
     };
   }
   if (raw.type === 'delta') {
@@ -2176,6 +2713,38 @@ export async function apiStreamProjectChatRegenerate(
 ): Promise<void> {
   const response = await chatPostJson(
     `/api/projects/${encodeURIComponent(projectId)}/chats/${encodeURIComponent(chatId)}/regenerate/stream`,
+    { ...options },
+    signal,
+    { isProject: true },
+  );
+  await readNdjsonStream(response, parseProjectChatStreamEvent, onEvent);
+}
+
+export async function apiContinueProjectChat(
+  projectId: string,
+  chatId: string,
+  options: ContinueChatOptions,
+  signal?: AbortSignal,
+): Promise<ProjectChatSendResult> {
+  const response = await chatPostJson(
+    `/api/projects/${encodeURIComponent(projectId)}/chats/${encodeURIComponent(chatId)}/continue`,
+    { ...options },
+    signal,
+    { isProject: true },
+  );
+  const raw: unknown = await response.json().catch(() => null);
+  return parseProjectChatSendResult(raw, response.status);
+}
+
+export async function apiStreamContinueProjectChat(
+  projectId: string,
+  chatId: string,
+  options: ContinueChatOptions,
+  onEvent: (event: ProjectChatStreamEvent) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const response = await chatPostJson(
+    `/api/projects/${encodeURIComponent(projectId)}/chats/${encodeURIComponent(chatId)}/continue/stream`,
     { ...options },
     signal,
     { isProject: true },

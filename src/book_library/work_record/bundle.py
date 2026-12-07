@@ -1544,6 +1544,7 @@ def _render_bundle_markdown(
                 entry_redactions,
                 is_conv_entry=is_conv_entry,
                 escape_multiline=True,
+                redacted_entry_ids=redacted_entry_ids,
             )
             lines.extend([
                 f'- **Previous hash:** {_md_code_span(entry.prev_hash)}',
@@ -2285,6 +2286,7 @@ def _render_bundle_html(
                         entry_redactions=entry_redactions,
                         detail_redacted_ids=frozenset(detail_redacted_ids),
                         withhold_content=False,
+                        redacted_entry_ids=redacted_entry_ids,
                     )
                 )
         part2_timeline_html = f'<ol class="entry-list">{"".join(timeline_lis)}</ol>'

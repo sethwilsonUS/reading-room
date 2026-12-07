@@ -385,6 +385,7 @@ class CompletionRequest:
     messages: tuple[ChatMessage, ...]
     system_prompt: str | None = None
     tools: tuple[ToolDefinition, ...] = ()
+    tool_choice: Literal['auto', 'none'] | None = None
     structured_output: StructuredOutputSchema | None = None
     max_output_tokens: int = 4096
     temperature: float | None = None
@@ -408,6 +409,8 @@ class CompletionRequest:
             if tool.name in seen_tools:
                 raise ValueError(f'Duplicate tool definition name: {tool.name!r}.')
             seen_tools.add(tool.name)
+        if self.tool_choice is not None and self.tool_choice not in ('auto', 'none'):
+            raise ValueError("tool_choice must be 'auto', 'none', or None.")
         if self.structured_output is not None and not isinstance(self.structured_output, StructuredOutputSchema):
             raise ValueError('structured_output must be a StructuredOutputSchema instance.')
         if type(self.max_output_tokens) is not int or not 1 <= self.max_output_tokens <= MAX_OUTPUT_TOKENS_CEILING:

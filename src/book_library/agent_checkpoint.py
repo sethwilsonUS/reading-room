@@ -17,6 +17,7 @@ bounded-excerpt / zero-external-provider boundary.
 from __future__ import annotations
 
 import bisect
+from collections.abc import Mapping
 import copy
 from dataclasses import dataclass
 import hashlib
@@ -798,6 +799,7 @@ def resolve_in_app_checkpoint(
     *,
     project_id: str | None = None,
     agent_name: str = 'Reading Room Assistant',
+    actor_id: str | None = None,
     producer: str = 'in_app_assistant',
     log_refusals: bool = True,
     readonly: bool = False,
@@ -817,7 +819,7 @@ def resolve_in_app_checkpoint(
     from .projects import get_project
     from .work_records import preflight_project_activity
 
-    agent_actor = Actor.agent(agent_name)
+    agent_actor = Actor.agent(agent_name, actor_id=actor_id)
     project = None
     if project_id is not None:
         if not isinstance(project_id, str) or not project_id.strip():
@@ -1025,6 +1027,19 @@ class AgentCheckpoint:
         self._pointer_registry: dict[str, dict[str, Any]] = {}
         self._work_body_index_cache: dict[str, WorkBodyIndex | None] = {}
         self._work_bib_cache: dict[str, dict[str, Any]] = {}
+        self._refusal_context: dict[str, Any] = {}
+
+    def set_refusal_context(self, context: Mapping[str, Any] | None = None) -> None:
+        """Attach optional wording-free metadata (e.g. chat_id, tool_name) to logged refusals."""
+        if not context:
+            self._refusal_context = {}
+            return
+        cleaned: dict[str, Any] = {}
+        for key in ('surface', 'chat_id', 'parent_turn_id', 'request_id', 'tool_name', 'step_number'):
+            val = context.get(key)
+            if val is not None and val != '':
+                cleaned[key] = val
+        self._refusal_context = cleaned
 
     @property
     def dispatch_mode(self) -> DispatchMode:
@@ -1749,6 +1764,10 @@ class AgentCheckpoint:
         }
         if work_id is not None:
             details['work_id'] = work_id
+        if self._refusal_context:
+            for ctx_key, ctx_val in self._refusal_context.items():
+                if ctx_key not in details:
+                    details[ctx_key] = ctx_val
         entry = record_project_activity(
             self.lib,
             self.project['id'],
