@@ -7,6 +7,7 @@ import {
   type ChangeEvent,
   type FormEvent,
 } from 'react';
+import { Link, useInRouterContext } from 'react-router-dom';
 import { apiQuotationAck, type Fields, type JsonObject, type UiPage } from '../api';
 import {
   FOOTNOTE_FIELD_LABELS,
@@ -341,6 +342,7 @@ function FindingCard({
   const fnComparisons = section === 'footnotes' ? records(target.field_comparisons) : [];
   const fnCandidates = section === 'footnotes' ? records(target.candidates) : [];
   const fnNoteText = section === 'footnotes' ? text(target.note_text) : '';
+  const inRouter = useInRouterContext();
 
   const [ackOpen, setAckOpen] = useState(false);
   const [ackReason, setAckReason] = useState('');
@@ -437,15 +439,35 @@ function FindingCard({
         ) : null}
 
         {fnCandidates.length > 0 ? (
-          <p className="hint">
-            <strong>Candidate library copies:</strong>{' '}
-            {fnCandidates
-              .map((cand) => {
-                const details = [text(cand.edition), text(cand.year)].filter(Boolean).join(', ');
-                return details ? `${text(cand.title)} (${details})` : text(cand.title);
-              })
-              .join('; ')}
-          </p>
+          <div className="footnote-candidates-box">
+            <p className="hint">
+              <strong>Candidate library copies:</strong>
+            </p>
+            <ul className="footnote-candidates-list">
+              {fnCandidates.map((cand, cIdx) => {
+                const cid = text(cand.work_id);
+                const titleText = text(cand.title, cid || `Candidate ${cIdx + 1}`);
+                const details = [text(cand.author), text(cand.edition), text(cand.year)]
+                  .filter(Boolean)
+                  .join(', ');
+                const bookHref = cid ? `/books/${encodeURIComponent(cid)}` : '';
+                return (
+                  <li key={cid || String(cIdx)}>
+                    {bookHref ? (
+                      inRouter ? (
+                        <Link to={bookHref}>{titleText}</Link>
+                      ) : (
+                        <a href={bookHref}>{titleText}</a>
+                      )
+                    ) : (
+                      titleText
+                    )}
+                    {details ? ` (${details})` : ''}
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
         ) : null}
 
         {text(expiredAck.acknowledgment_id) ? (

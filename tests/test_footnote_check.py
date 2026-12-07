@@ -20,7 +20,11 @@ from book_library import (
     studio,
     ui_models,
 )
-from book_library.agent_checkpoint import AgentCheckpoint, DISPATCH_MODE_IN_APP_POINTER
+from book_library.agent_checkpoint import (
+    AgentCheckpoint,
+    DISPATCH_MODE_AGENT_CLI,
+    DISPATCH_MODE_IN_APP_POINTER,
+)
 from book_library.footnote_check import NOT_IN_LIBRARY_MESSAGE
 from book_library.service import Library
 from book_library.web import create_app
@@ -1596,6 +1600,294 @@ def test_contributors_verification_explicit_null_coauthors_formats_nonlatin_and_
     assert unc2['target_sha256'] != sha_before
     assert unc2['acknowledged'] is False
     assert unc2['expired_acknowledgment'] is not None
+
+
+def test_agent_cli_mode_enforces_local_only_footnote_bounds_without_project_cap(
+    tmp_path: Path,
+) -> None:
+    fx = _build_synthetic_library(tmp_path)
+    lib: Library = fx['lib']  # type: ignore[assignment]
+    project = fx['project']  # type: ignore[assignment]
+    rc_2004 = fx['rc_2004']  # type: ignore[assignment]
+    rc_1997 = fx['rc_1997']  # type: ignore[assignment]
+    pid = project['id']
+
+    lib.configure_agent_policy(local_only_max_excerpt_chars=100, local_only_max_blocks=1)
+    lib.set_ai_permission(rc_2004['id'], 'local_only', reason='Synthetic local-only footnote test.')
+    lib.set_ai_permission(rc_1997['id'], 'external_allowed', reason='Synthetic external-allowed footnote test.')
+    _create_selection_for_work(lib, rc_2004['id'], pid)
+
+    long_tail = (
+        'Long verbatim paraphrase from the local-only book that must be bounded by the per-source '
+        'excerpt character budget so this SENTINEL_TAIL_PHRASE_MUST_BE_CLIPPED never escapes.'
+    )
+    md_draft = (
+        'Vance writes, "Revised river currents reshaped the harbor pier across two decades of storms."[^1] '
+        'An earlier note also cites the 1997 copy.[^2]\n\n'
+        f'[^1]: Elena Vance, *River Chronicles* (Harbor Press, 1997), 42. {long_tail}\n'
+        '[^2]: Elena Vance, *River Chronicles*, 1st ed. (Harbor Press, 1997), 12.\n'
+    )
+    raw_report = lib.pre_submission_check(pid, text=md_draft, fmt='md', filename='agent-cli-fn.md')
+
+    # Normal Agent CLI mode with NO project-wide cap: Local only footnote MUST STILL be bounded!
+    cp = AgentCheckpoint(
+        lib,
+        actor=Actor(kind='agent', id='cli-agent', name='cli-agent'),
+        project=project,
+        dispatch_mode=DISPATCH_MODE_AGENT_CLI,
+    )
+    bounded = cp.apply_pre_submission_bounds(raw_report)
+    assert bounded.get('pointer_only_mode') is not True
+    assert bounded['bounded'] is True
+    assert bounded.get('bound_reason')
+    assert bounded['sections']['footnotes']['bounded'] is True
+    assert bounded['sections']['footnotes'].get('bound_reason')
+
+    fn_findings = [f for f in bounded['findings'] if f['section'] == 'footnotes']
+    assert len(fn_findings) == 1
+    assert fn_findings[0]['bounded'] is True
+    assert fn_findings[0]['max_excerpt_chars'] == 100
+    assert 'SENTINEL_TAIL_PHRASE_MUST_BE_CLIPPED' not in json.dumps(fn_findings)
+    assert 'SENTINEL_TAIL_PHRASE_MUST_BE_CLIPPED' not in json.dumps(bounded['sections']['footnotes'])
+
+    fn_items = bounded['sections']['footnotes']['items']
+    by_nid = {it['note_id']: it for it in fn_items}
+    assert by_nid['1']['bounded'] is True
+    assert by_nid['1']['max_excerpt_chars'] == 100
+    # External-allowed footnote with no project cap remains unbounded
+    assert by_nid['2'].get('bounded') is not True
+
+    # Footnote-only draft referencing a Local only work (no quotation findings at all) also bounds cleanly
+    fn_only_draft = (
+        'Paraphrase without direct quotes.[^1]\n\n'
+        f'[^1]: Elena Vance, *River Chronicles*, 2nd ed. (Harbor Press, 1997), 42. {long_tail}\n'
+    )
+    raw_fn_only = lib.pre_submission_check(pid, text=fn_only_draft, fmt='md', filename='fn-only-cli.md')
+    bounded_fn_only = cp.apply_pre_submission_bounds(raw_fn_only)
+    assert bounded_fn_only['bounded'] is True
+    assert bounded_fn_only['sections']['footnotes']['bounded'] is True
+    assert 'SENTINEL_TAIL_PHRASE_MUST_BE_CLIPPED' not in json.dumps(bounded_fn_only['findings'])
+    assert 'SENTINEL_TAIL_PHRASE_MUST_BE_CLIPPED' not in json.dumps(bounded_fn_only['sections']['footnotes'])
+
+    # Unresolved work_id in a footnote item fails closed with zero-char allowlist scrubbing
+    crafted = json.loads(json.dumps(raw_fn_only))
+    crafted['sections']['footnotes']['items'][0]['source_match']['work_id'] = 'w_missing_from_catalog'
+    scrubbed_missing = cp.apply_pre_submission_bounds(crafted)
+    assert scrubbed_missing['bounded'] is True
+    assert scrubbed_missing['sections']['footnotes']['items'][0]['note_text'] == ''
+    assert scrubbed_missing['sections']['footnotes']['items'][0]['max_excerpt_chars'] == 0
+    assert scrubbed_missing['sections']['footnotes']['items'][0]['pointer_only'] is True
+    assert 'SENTINEL_TAIL_PHRASE_MUST_BE_CLIPPED' not in json.dumps(scrubbed_missing['sections']['footnotes'])
+
+
+def test_multi_essay_anthology_note_compares_each_essay_against_its_own_section(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / 'anth_multi'
+    anth_doc = docx(
+        root / 'Collected Harbor Essays' / 'Anthology.docx',
+        [
+            ('Heading1', 'Lanterns at Low Tide'),
+            'Tidal lanterns guide the morning ferry past the northern shoals.',
+            ('Heading1', 'Tide Tables'),
+            'Spring tide tables align the harbor bell with the outer channel.',
+            ('Heading1', 'Breakwater Notes'),
+            'Granite blocks absorb the eastern swell along the outer jetty.',
+            ('Heading1', 'Unattributed Harbor Notes'),
+            'Timber pilings require annual inspection before winter storms arrive.',
+        ],
+    )
+    (root / '.catalog').mkdir(parents=True, exist_ok=True)
+    (root / '.catalog' / 'library.json').write_text(
+        json.dumps(
+            {
+                'books': [
+                    {
+                        'title': 'Collected Harbor Essays',
+                        'author': 'Arthur Finch',
+                        'folder': str(anth_doc.parent),
+                        'files': [{'path': str(anth_doc), 'name': anth_doc.name, 'format': 'docx'}],
+                        'publication_year': '2021',
+                    }
+                ]
+            }
+        ),
+        encoding='utf-8',
+    )
+    lib = Library(root)
+    lib.sync(semantic=False)
+    anth_work = lib.books()[0]
+    lib.annotate(
+        anth_work['id'],
+        {
+            'field': 'bibliography',
+            'value': {
+                'title': 'Collected Harbor Essays',
+                'authors': [],
+                'editors': [{'given': 'Arthur', 'family': 'Finch'}],
+                'year': '2021',
+                'publisher': 'Harbor Press',
+            },
+            'verified_fields': ['title', 'authors', 'editors', 'year'],
+            'evidence': 'Synthetic anthology title page.',
+            'status': 'confirmed',
+        },
+    )
+    with lib._db() as db:
+        sec_rows = db.execute('SELECT id, data FROM sections WHERE work_id = ?', (anth_work['id'],)).fetchall()
+        secs_by_title = {json.loads(r['data']).get('title'): json.loads(r['data']) for r in sec_rows}
+
+    # Essay 1 & Essay 2 verified; Essay 3 recorded-unverified; Essay 4 has no contributor recorded
+    lib.annotate(
+        secs_by_title['Lanterns at Low Tide']['id'],
+        {
+            'field': 'bibliography',
+            'value': {
+                'type': 'chapter',
+                'title': 'Lanterns at Low Tide',
+                'authors': [{'given': 'Clara', 'family': 'Sato'}],
+            },
+            'verified_fields': ['title', 'authors'],
+            'evidence': 'Essay 1 byline.',
+            'status': 'confirmed',
+        },
+    )
+    lib.annotate(
+        secs_by_title['Tide Tables']['id'],
+        {
+            'field': 'bibliography',
+            'value': {
+                'type': 'chapter',
+                'title': 'Tide Tables',
+                'authors': [{'given': 'Jonah', 'family': 'Park'}],
+            },
+            'verified_fields': ['title', 'authors'],
+            'evidence': 'Essay 2 byline.',
+            'status': 'confirmed',
+        },
+    )
+    lib.annotate(
+        secs_by_title['Breakwater Notes']['id'],
+        {
+            'field': 'bibliography',
+            'value': {
+                'type': 'chapter',
+                'title': 'Breakwater Notes',
+                'authors': [{'given': 'Samira', 'family': 'Patel'}],
+            },
+            'verified_fields': [],
+            'evidence': 'Unverified TOC capture.',
+            'status': 'provisional',
+        },
+    )
+
+    project = lib.create_project(title='Anthology Multi-Essay')
+    pid = project['id']
+
+    md_draft = (
+        'Two verified essays[^1] followed by ibid[^2], wrong second author[^3], '
+        'unverified second essay[^4], unrecorded second essay[^5], '
+        'and pinned quote plus second essay: "Tidal lanterns guide the morning ferry past the northern shoals."[^6] '
+        'And ibid after pinned multi-essay[^7].\n\n'
+        '[^1]: Clara Sato, "Lanterns at Low Tide," in *Collected Harbor Essays*, ed. Arthur Finch (Harbor Press, 2021), 15; '
+        'Jonah Park, "Tide Tables," in *Collected Harbor Essays*, ed. Arthur Finch (Harbor Press, 2021), 52.\n'
+        '[^2]: Ibid., 54.\n'
+        '[^3]: Clara Sato, "Lanterns at Low Tide," in *Collected Harbor Essays*, ed. Arthur Finch (Harbor Press, 2021), 15; '
+        'Wrong Author, "Tide Tables," in *Collected Harbor Essays*, ed. Arthur Finch (Harbor Press, 2021), 52.\n'
+        '[^4]: Clara Sato, "Lanterns at Low Tide," in *Collected Harbor Essays*, ed. Arthur Finch (Harbor Press, 2021), 15; '
+        'Samira Patel, "Breakwater Notes," in *Collected Harbor Essays*, ed. Arthur Finch (Harbor Press, 2021), 80.\n'
+        '[^5]: Clara Sato, "Lanterns at Low Tide," in *Collected Harbor Essays*, ed. Arthur Finch (Harbor Press, 2021), 15; '
+        'Devon Reed, "Unattributed Harbor Notes," in *Collected Harbor Essays*, ed. Arthur Finch (Harbor Press, 2021), 95.\n'
+        '[^6]: Clara Sato, "Lanterns at Low Tide," in *Collected Harbor Essays*, ed. Arthur Finch (Harbor Press, 2021), 15; '
+        'Jonah Park, "Tide Tables," in *Collected Harbor Essays*, ed. Arthur Finch (Harbor Press, 2021), 52.\n'
+        '[^7]: Ibid., 18.\n'
+    )
+    rep = lib.check_footnotes(text=md_draft, fmt='md', filename='multi-essay.md', project_id=pid)
+    by_id = {it['note_id']: it for it in rep['items']}
+
+    # 1: Two distinct verified essays in same anthology -> matched_verified, zero false mismatch!
+    assert by_id['1']['status'] == 'matched_verified'
+    assert by_id['1']['metadata_verification'] == 'verified'
+    assert not by_id['1']['source_match']['section_id']
+
+    # 2: Ibid. following a 2-essay note stays uncertain_match (never guesses Essay 1)
+    assert by_id['2']['status'] == 'uncertain_match'
+
+    # 3: Wrong author on the 2nd essay MUST still be caught as a mismatch!
+    assert by_id['3']['status'] == 'mismatch'
+    assert 'author' in by_id['3']['mismatched_fields']
+    assert 'Jonah Park' in by_id['3']['summary']
+
+    # 4: 2nd essay has recorded-but-unverified contributor -> matched_unverified (mixed), NEVER matched_verified
+    assert by_id['4']['status'] == 'matched_unverified'
+    assert by_id['4']['metadata_verification'] == 'mixed'
+
+    # 5: 2nd essay has no recorded contributor -> matched_unverified (unknown_in_library), NEVER false mismatch or verified
+    assert by_id['5']['status'] == 'matched_unverified'
+    auth_5 = next(fc for fc in by_id['5']['field_comparisons'] if fc['field'] == 'author')
+    assert auth_5['status'] == 'unknown_in_library'
+
+    # 6 & 7: Quotation-check pinned note citing 2 essays passes cleanly and blocks subsequent Ibid.
+    assert by_id['6']['status'] == 'matched_verified'
+    assert by_id['7']['status'] == 'uncertain_match'
+
+
+def test_secondary_credits_never_report_matched_verified_when_unrecorded_or_unverified(
+    tmp_path: Path,
+) -> None:
+    fx = _build_synthetic_library(tmp_path)
+    lib: Library = fx['lib']  # type: ignore[assignment]
+    project = fx['project']  # type: ignore[assignment]
+    trans_work = fx['translated']  # type: ignore[assignment]
+    pid = project['id']
+
+    # Mark Northern Letters translator as provisional (recorded, not yet verified) while author/title/year stay verified
+    lib.annotate(
+        trans_work['id'],
+        {
+            'field': 'bibliography',
+            'value': {
+                'translators': [{'given': 'Nora', 'family': 'Klein'}],
+            },
+            'evidence': 'Provisional translator capture pending verification.',
+            'status': 'provisional',
+        },
+    )
+
+    md_draft = (
+        'Unrecorded translator[^1], unrecorded editor[^2], matching unverified translator[^3], '
+        'and unrecorded editor plus wrong translator[^4].\n\n'
+        '[^1]: Elena Vance, *River Chronicles*, 1st ed., trans. Wrong Person (Harbor Press, 1997), 12.\n'
+        '[^2]: Elena Vance, *River Chronicles*, 1st ed., ed. Unrecorded Editor (Harbor Press, 1997), 14.\n'
+        '[^3]: Martin Brandt, *Northern Letters*, trans. Nora Klein (Harbor Press, 2019), 20.\n'
+        '[^4]: Martin Brandt, *Northern Letters*, ed. Unrecorded Editor, trans. Wrong Translator (Harbor Press, 2019), 22.\n'
+    )
+    rep = lib.check_footnotes(text=md_draft, fmt='md', filename='secondary-credits.md', project_id=pid)
+    by_id = {it['note_id']: it for it in rep['items']}
+
+    # 1: Verified author + trans. Wrong Person when library has no translator -> unknown_in_library, NOT matched_verified
+    assert by_id['1']['status'] == 'matched_unverified'
+    assert by_id['1']['metadata_verification'] == 'mixed'
+    auth_1 = next(fc for fc in by_id['1']['field_comparisons'] if fc['field'] == 'author')
+    assert auth_1['status'] == 'unknown_in_library'
+
+    # 2: Verified author + ed. Unrecorded Editor when library has no editor -> unknown_in_library, NOT matched_verified
+    assert by_id['2']['status'] == 'matched_unverified'
+    assert by_id['2']['metadata_verification'] == 'mixed'
+    auth_2 = next(fc for fc in by_id['2']['field_comparisons'] if fc['field'] == 'author')
+    assert auth_2['status'] == 'unknown_in_library'
+
+    # 3: Verified author + matching unverified translator -> author field recorded_unverified, overall matched_unverified
+    assert by_id['3']['status'] == 'matched_unverified'
+    assert by_id['3']['metadata_verification'] == 'mixed'
+    auth_3 = next(fc for fc in by_id['3']['field_comparisons'] if fc['field'] == 'author')
+    assert auth_3['status'] == 'match'
+    assert auth_3['library_metadata_status'] == 'recorded_unverified'
+
+    # 4: Real translator mismatch still takes precedence over an unrecorded editor!
+    assert by_id['4']['status'] == 'mismatch'
+    assert 'author' in by_id['4']['mismatched_fields']
+    assert 'Nora Klein' in by_id['4']['summary']
 
 
 def test_modified_modules_resolve_type_hints_cleanly() -> None:

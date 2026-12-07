@@ -1,4 +1,5 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Fields, JsonObject, UiPage } from '../api';
 import * as api from '../api';
@@ -650,7 +651,20 @@ describe('PreSubmissionCheckSection', () => {
         target_key: 'footnote:footnote:8',
         target_sha256: '2'.repeat(64),
         candidates: [
-          { work_id: 'w1', title: 'River Chronicles', edition: '2nd edition', year: '2004' },
+          {
+            work_id: 'w1',
+            title: 'River Chronicles (1st)',
+            author: 'Elena Vance',
+            edition: '1st edition',
+            year: '1997',
+          },
+          {
+            work_id: 'w2',
+            title: 'River Chronicles (2nd)',
+            author: 'Elena Vance',
+            edition: '2nd edition',
+            year: '2004',
+          },
         ],
       },
     };
@@ -721,25 +735,33 @@ describe('PreSubmissionCheckSection', () => {
     });
 
     render(
-      <PreSubmissionCheckSection
-        project={{
-          id: 'project_1',
-          title: 'Harbor Essay',
-          archived: false,
-          include_assistive_technology_disclosure: false,
-        }}
-        workRecord={{}}
-        initialReport={reportWithFootnotes}
-        busy={false}
-        runAction={vi.fn().mockResolvedValue(undefined)}
-        announceStatus={vi.fn()}
-        announceError={vi.fn()}
-      />,
+      <MemoryRouter>
+        <PreSubmissionCheckSection
+          project={{
+            id: 'project_1',
+            title: 'Harbor Essay',
+            archived: false,
+            include_assistive_technology_disclosure: false,
+          }}
+          workRecord={{}}
+          initialReport={reportWithFootnotes}
+          busy={false}
+          runAction={vi.fn().mockResolvedValue(undefined)}
+          announceStatus={vi.fn()}
+          announceError={vi.fn()}
+        />
+      </MemoryRouter>,
     );
 
     expect(screen.getByText('Verified library metadata')).toBeInTheDocument();
     expect(screen.getByText(/Footnotes checked/i)).toBeInTheDocument();
     expect(screen.getByText(/1 not checked \(not in your library\)/i)).toBeInTheDocument();
+
+    // Candidate library copies on uncertain footnote findings link directly to their book records
+    const cand1Link = screen.getByRole('link', { name: 'River Chronicles (1st)' });
+    const cand2Link = screen.getByRole('link', { name: 'River Chronicles (2nd)' });
+    expect(cand1Link).toHaveAttribute('href', '/books/w1');
+    expect(cand2Link).toHaveAttribute('href', '/books/w2');
 
     // Acknowledge the blocking footnote mismatch -> report becomes Ready (soft gate)
     fireEvent.click(screen.getByRole('button', { name: 'Acknowledge with reason' }));

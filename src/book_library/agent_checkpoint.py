@@ -10047,7 +10047,8 @@ class AgentCheckpoint:
             'cite_url': str(src.get('cite_url') or ''),
             'pointer_only': True,
         }
-        self._strip_in_app_private_paths(safe_src)
+        if self.is_pointer_mode:
+            self._strip_in_app_private_paths(safe_src)
         return safe_src
 
     @staticmethod
@@ -10228,9 +10229,67 @@ class AgentCheckpoint:
         q_bounded = bool(isinstance(quot_sec, dict) and quot_sec.get('bounded'))
         q_reason = quot_sec.get('bound_reason') if isinstance(quot_sec, dict) else None
         fn_any_bounded = False
-        fn_bound_reason = (
+        fn_bound_reasons: list[str] = []
+        fn_pointer_bound_reason = (
             'Local only footnote-check findings carry pointer-safe status metadata with source and note wording withheld.'
         )
+
+        def _collect_footnote_work_ids(obj: dict[str, Any], *, is_finding: bool) -> tuple[str, list[str]]:
+            wids: list[str] = []
+            primary = ''
+            if is_finding:
+                f_t = obj.get('target') if isinstance(obj.get('target'), dict) else {}
+                primary = str(resolve_usage_work_id(self.lib, f_t) or '').strip()
+                cands = f_t.get('candidates')
+            else:
+                src_m = obj.get('source_match') if isinstance(obj.get('source_match'), dict) else None
+                primary = str(src_m.get('work_id') or '').strip() if src_m else ''
+                cands = obj.get('candidates')
+            if primary:
+                wids.append(primary)
+            if isinstance(cands, list):
+                for cand in cands:
+                    if isinstance(cand, dict):
+                        c_wid = str(cand.get('work_id') or '').strip()
+                        if c_wid and c_wid not in wids:
+                            wids.append(c_wid)
+            return primary, wids
+
+        def _clip_parsed_citation_in_budget(pc: Any, budget: int) -> int:
+            if not isinstance(pc, dict):
+                return 0
+            used_total = 0
+            rem = max(0, budget)
+            _, u_str = _clip_text_fields_in_budget(
+                pc,
+                ('title', 'contribution_title', 'year', 'edition'),
+                rem,
+            )
+            used_total += u_str
+            rem = max(0, rem - u_str)
+            for list_key in ('authors', 'editors', 'translators', 'formats'):
+                raw_list = pc.get(list_key)
+                if not isinstance(raw_list, list):
+                    continue
+                clipped_list: list[str] = []
+                for entry in raw_list:
+                    if not isinstance(entry, str):
+                        continue
+                    if rem <= 0:
+                        break
+                    if len(entry) <= rem:
+                        clipped_list.append(entry)
+                        used_total += len(entry)
+                        rem -= len(entry)
+                    else:
+                        clipped_entry, _ = truncate_excerpt(entry, rem)
+                        if clipped_entry:
+                            clipped_list.append(clipped_entry)
+                            used_total += len(clipped_entry)
+                        rem = 0
+                        break
+                pc[list_key] = clipped_list
+            return used_total
 
         if self.is_pointer_mode:
             # Scrub any finding targeting a local-only or unresolved work before applying general cap.
@@ -10260,6 +10319,8 @@ class AgentCheckpoint:
                     if is_local_finding:
                         if finding.get('section') == 'footnotes':
                             fn_any_bounded = True
+                            if fn_pointer_bound_reason not in fn_bound_reasons:
+                                fn_bound_reasons.append(fn_pointer_bound_reason)
                             self._scrub_local_footnote_finding_pointer_only(finding, f_wid=f_wid)
                             continue
                         for tk in (
@@ -10284,17 +10345,7 @@ class AgentCheckpoint:
                     for fn_idx, fn_item in enumerate(fn_items):
                         if not isinstance(fn_item, dict):
                             continue
-                        src = fn_item.get('source_match') if isinstance(fn_item.get('source_match'), dict) else None
-                        primary_wid = str(src.get('work_id') or '').strip() if src else ''
-                        ref_wids: list[str] = []
-                        if primary_wid:
-                            ref_wids.append(primary_wid)
-                        if isinstance(fn_item.get('candidates'), list):
-                            for cand in fn_item['candidates']:
-                                if isinstance(cand, dict):
-                                    c_wid = str(cand.get('work_id') or '').strip()
-                                    if c_wid:
-                                        ref_wids.append(c_wid)
+                        primary_wid, ref_wids = _collect_footnote_work_ids(fn_item, is_finding=False)
                         is_local_fn = False
                         for rw in ref_wids:
                             if not self._work_exists_in_catalog(rw) or self.resolve_source_policy(rw).pointer_only:
@@ -10302,26 +10353,178 @@ class AgentCheckpoint:
                                 break
                         if is_local_fn:
                             fn_any_bounded = True
+                            if fn_pointer_bound_reason not in fn_bound_reasons:
+                                fn_bound_reasons.append(fn_pointer_bound_reason)
                             fn_items[fn_idx] = self._scrub_local_footnote_item_pointer_only(
                                 fn_item,
                                 primary_wid=primary_wid,
                             )
                     if fn_any_bounded:
                         fn_section['bounded'] = True
-                        fn_section['bound_reason'] = fn_bound_reason
+                        fn_section['bound_reason'] = fn_pointer_bound_reason
                 fn_section['dispatch_mode'] = DISPATCH_MODE_IN_APP_POINTER
                 fn_section['pointer_only_mode'] = True
             self._strip_in_app_private_paths(result)
             result['dispatch_mode'] = DISPATCH_MODE_IN_APP_POINTER
             result['pointer_only_mode'] = True
+        else:
+            # Normal Agent CLI mode: enforce per-source limits (`local_only` / `max_excerpt_chars` /
+            # `pointer_only`) across footnote findings and `sections['footnotes']['items']` too!
+            fn_char_budgets: dict[str, int] = {}
+
+            def _resolve_fn_source_bounds(ref_wids: list[str]) -> tuple[bool, bool, int | None, list[str], str]:
+                """Return ``(is_bounded, zero_scrub, min_cap, bounded_wids, reason)`` across ``ref_wids``."""
+                bounded_wids: list[str] = []
+                zero_scrub = False
+                min_cap: int | None = None
+                first_reason = ''
+                for rw in ref_wids:
+                    if not self._work_exists_in_catalog(rw):
+                        zero_scrub = True
+                        bounded_wids.append(rw)
+                        min_cap = 0
+                        if not first_reason:
+                            first_reason = POINTER_ONLY_UNRESOLVED_REASON
+                        continue
+                    dec = self.resolve_source_policy(rw)
+                    if dec.pointer_only or (
+                        dec.excerpt_bounded and (dec.max_excerpt_chars == 0 or dec.max_excerpt_blocks == 0)
+                    ):
+                        zero_scrub = True
+                        bounded_wids.append(rw)
+                        min_cap = 0
+                        if dec.bound_reason and not first_reason:
+                            first_reason = dec.bound_reason
+                    elif dec.excerpt_bounded and dec.max_excerpt_chars is not None:
+                        bounded_wids.append(rw)
+                        if rw not in fn_char_budgets:
+                            fn_char_budgets[rw] = dec.max_excerpt_chars
+                        if min_cap is None or dec.max_excerpt_chars < min_cap:
+                            min_cap = dec.max_excerpt_chars
+                        if dec.bound_reason and not first_reason:
+                            first_reason = dec.bound_reason
+                if not bounded_wids:
+                    return False, False, None, [], ''
+                reason = first_reason or (
+                    'Footnote check references a Local only or bounded source; returned wording was bounded per policy.'
+                )
+                return True, zero_scrub, min_cap, bounded_wids, reason
+
+            findings_cli = result.get('findings')
+            if isinstance(findings_cli, list):
+                for finding in findings_cli:
+                    if not isinstance(finding, dict) or finding.get('section') != 'footnotes':
+                        continue
+                    primary_wid, ref_wids = _collect_footnote_work_ids(finding, is_finding=True)
+                    is_bnd, zero_scrub, min_cap, bounded_wids, b_reason = _resolve_fn_source_bounds(ref_wids)
+                    if not is_bnd:
+                        continue
+                    fn_any_bounded = True
+                    if b_reason not in fn_bound_reasons:
+                        fn_bound_reasons.append(b_reason)
+                    if zero_scrub:
+                        self._scrub_local_footnote_finding_pointer_only(finding, f_wid=primary_wid)
+                        finding['pointer_only'] = any(
+                            not self._work_exists_in_catalog(w) or self.resolve_source_policy(w).pointer_only
+                            for w in bounded_wids
+                        )
+                        finding['max_excerpt_chars'] = 0
+                        finding['bound_reason'] = b_reason
+                    else:
+                        avail = min(fn_char_budgets[w] for w in bounded_wids)
+                        rem = avail
+                        _, u_sum = _clip_text_fields_in_budget(finding, ('summary',), rem)
+                        rem = max(0, rem - u_sum)
+                        f_target = finding.get('target')
+                        if isinstance(f_target, dict):
+                            _, u_note = _clip_text_fields_in_budget(f_target, ('note_text',), rem)
+                            rem = max(0, rem - u_note)
+                            if isinstance(f_target.get('field_comparisons'), list):
+                                for fc in f_target['field_comparisons']:
+                                    if isinstance(fc, dict):
+                                        _, u_fc = _clip_text_fields_in_budget(
+                                            fc, ('note_value', 'library_value', 'message'), rem
+                                        )
+                                        rem = max(0, rem - u_fc)
+                        for ack_key in ('acknowledgment', 'expired_acknowledgment'):
+                            ack_obj = finding.get(ack_key)
+                            if isinstance(ack_obj, dict):
+                                _, u_ack = _clip_text_fields_in_budget(ack_obj, ('reason', 'finding_label'), rem)
+                                rem = max(0, rem - u_ack)
+                        used = max(0, avail - rem)
+                        for w in bounded_wids:
+                            fn_char_budgets[w] = max(0, fn_char_budgets[w] - used)
+                        finding['bounded'] = True
+                        finding['max_excerpt_chars'] = min_cap
+                        finding['bound_reason'] = b_reason
+
+            if isinstance(sections, dict) and isinstance(sections.get('footnotes'), dict):
+                fn_section = sections['footnotes']
+                fn_items = fn_section.get('items')
+                if isinstance(fn_items, list):
+                    for fn_idx, fn_item in enumerate(fn_items):
+                        if not isinstance(fn_item, dict):
+                            continue
+                        primary_wid, ref_wids = _collect_footnote_work_ids(fn_item, is_finding=False)
+                        is_bnd, zero_scrub, min_cap, bounded_wids, b_reason = _resolve_fn_source_bounds(ref_wids)
+                        if not is_bnd:
+                            continue
+                        fn_any_bounded = True
+                        if b_reason not in fn_bound_reasons:
+                            fn_bound_reasons.append(b_reason)
+                        if zero_scrub:
+                            scrubbed = self._scrub_local_footnote_item_pointer_only(
+                                fn_item,
+                                primary_wid=primary_wid,
+                            )
+                            scrubbed['pointer_only'] = any(
+                                not self._work_exists_in_catalog(w) or self.resolve_source_policy(w).pointer_only
+                                for w in bounded_wids
+                            )
+                            scrubbed['max_excerpt_chars'] = 0
+                            scrubbed['bound_reason'] = b_reason
+                            fn_items[fn_idx] = scrubbed
+                        else:
+                            avail = min(fn_char_budgets[w] for w in bounded_wids)
+                            rem = avail
+                            _, u_fn = _clip_text_fields_in_budget(
+                                fn_item, ('note_text', 'summary', 'match_reason'), rem
+                            )
+                            rem = max(0, rem - u_fn)
+                            u_pc = _clip_parsed_citation_in_budget(fn_item.get('parsed_citation'), rem)
+                            rem = max(0, rem - u_pc)
+                            if isinstance(fn_item.get('field_comparisons'), list):
+                                for fc in fn_item['field_comparisons']:
+                                    if isinstance(fc, dict):
+                                        _, u_fc = _clip_text_fields_in_budget(
+                                            fc, ('note_value', 'library_value', 'message'), rem
+                                        )
+                                        rem = max(0, rem - u_fc)
+                            for ack_key in ('acknowledgment', 'expired_acknowledgment'):
+                                ack_obj = fn_item.get(ack_key)
+                                if isinstance(ack_obj, dict):
+                                    _, u_ack = _clip_text_fields_in_budget(
+                                        ack_obj, ('reason', 'finding_label'), rem
+                                    )
+                                    rem = max(0, rem - u_ack)
+                            used = max(0, avail - rem)
+                            for w in bounded_wids:
+                                fn_char_budgets[w] = max(0, fn_char_budgets[w] - used)
+                            fn_item['bounded'] = True
+                            fn_item['max_excerpt_chars'] = min_cap
+                            fn_item['bound_reason'] = b_reason
+                if fn_any_bounded:
+                    fn_section['bounded'] = True
+                    fn_section['bound_reason'] = ' '.join(fn_bound_reasons)
 
         proj_cap = self._project_excerpt_cap()
         any_bounded = q_bounded or fn_any_bounded
         reasons: list[str] = []
         if q_bounded and q_reason:
             reasons.append(str(q_reason))
-        if fn_any_bounded:
-            reasons.append(fn_bound_reason)
+        for br in fn_bound_reasons:
+            if br not in reasons:
+                reasons.append(br)
 
         if proj_cap is not None:
             remaining = proj_cap
@@ -10375,6 +10578,8 @@ class AgentCheckpoint:
                             remaining,
                         )
                         remaining = max(0, remaining - fn_used)
+                        u_pc_proj = _clip_parsed_citation_in_budget(fn_item.get('parsed_citation'), remaining)
+                        remaining = max(0, remaining - u_pc_proj)
                         if isinstance(fn_item.get('field_comparisons'), list):
                             for fc in fn_item['field_comparisons']:
                                 if isinstance(fc, dict):

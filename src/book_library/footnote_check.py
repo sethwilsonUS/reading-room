@@ -2285,6 +2285,93 @@ def _compare_author_field(
     note_disp = _note_credit_display()
     lib_disp = _lib_credit_display()
 
+    def _combine_meta_statuses(statuses: Sequence[str]) -> str:
+        clean = [s for s in statuses if s]
+        if not clean or any(s == 'unknown' for s in clean):
+            return 'unknown'
+        if all(s == 'verified' for s in clean):
+            return 'verified'
+        return 'recorded_unverified'
+
+    def _check_secondary_roles(
+        *,
+        primary_status: str,
+        check_editors: bool,
+        check_translators: bool,
+    ) -> tuple[dict[str, Any] | None, str]:
+        """Verify every explicitly stated editor/translator credit and fold its verification status."""
+        checked_statuses = [primary_status]
+        unrecorded_roles: list[str] = []
+
+        if check_editors and note_editors:
+            if lib_editors:
+                if not _people_list_matches(
+                    note_editors, lib_editors, has_et_al=clause.has_et_al, is_full_note=clause.is_full_note
+                ):
+                    ed_phrase = _meta_inline_phrase(lib_editors_status)
+                    return (
+                        {
+                            'field': 'author',
+                            'status': 'mismatch',
+                            'note_value': note_disp,
+                            'library_value': lib_disp,
+                            'library_metadata_status': lib_editors_status,
+                            'library_metadata_label': _meta_status_label(lib_editors_status),
+                            'message': (
+                                f'{short_label} names {", ".join(note_editors)} as editor; '
+                                f'the library records {_format_people_display(lib_editors)} ({ed_phrase}).'
+                            ),
+                        },
+                        lib_editors_status,
+                    )
+                checked_statuses.append(lib_editors_status)
+            else:
+                unrecorded_roles.append(f'editor ({", ".join(note_editors)})')
+
+        if check_translators and note_translators:
+            if lib_translators:
+                if not _people_list_matches(
+                    note_translators, lib_translators, has_et_al=clause.has_et_al, is_full_note=clause.is_full_note
+                ):
+                    tr_phrase = _meta_inline_phrase(lib_translators_status)
+                    return (
+                        {
+                            'field': 'author',
+                            'status': 'mismatch',
+                            'note_value': note_disp,
+                            'library_value': lib_disp,
+                            'library_metadata_status': lib_translators_status,
+                            'library_metadata_label': _meta_status_label(lib_translators_status),
+                            'message': (
+                                f'{short_label} names {", ".join(note_translators)} as translator; '
+                                f'the library records {_format_people_display(lib_translators)} ({tr_phrase}).'
+                            ),
+                        },
+                        lib_translators_status,
+                    )
+                checked_statuses.append(lib_translators_status)
+            else:
+                unrecorded_roles.append(f'translator ({", ".join(note_translators)})')
+
+        if unrecorded_roles:
+            return (
+                {
+                    'field': 'author',
+                    'status': 'unknown_in_library',
+                    'note_value': note_disp,
+                    'library_value': lib_disp,
+                    'library_metadata_status': 'unknown',
+                    'library_metadata_label': _meta_status_label('unknown'),
+                    'message': (
+                        f'{short_label} names {" and ".join(unrecorded_roles)}, '
+                        f'which is not recorded for this copy in your library.'
+                    ),
+                },
+                'unknown',
+            )
+
+        return None, _combine_meta_statuses(checked_statuses)
+
     # Case 1: Contribution inside an edited/multi-author volume (or component with withheld single credit)
     if is_contribution:
         credit_withheld_reason = str(lib_bib.get('credit_withheld_reason') or '')
@@ -2331,48 +2418,23 @@ def _compare_author_field(
             if note_authors and _people_list_matches(
                 note_authors, lib_authors, has_et_al=clause.has_et_al, is_full_note=clause.is_full_note
             ):
-                # Also verify explicitly named editor if present in both note and library
-                if note_editors and lib_editors and not _people_list_matches(
-                    note_editors, lib_editors, has_et_al=clause.has_et_al, is_full_note=clause.is_full_note
-                ):
-                    ed_phrase = _meta_inline_phrase(lib_editors_status)
-                    return {
-                        'field': 'author',
-                        'status': 'mismatch',
-                        'note_value': note_disp,
-                        'library_value': lib_disp,
-                        'library_metadata_status': lib_editors_status,
-                        'library_metadata_label': _meta_status_label(lib_editors_status),
-                        'message': (
-                            f'{short_label} names {", ".join(note_editors)} as volume editor; '
-                            f'the library records {lib_ed_str} ({ed_phrase}).'
-                        ),
-                    }
-                if note_translators and lib_translators and not _people_list_matches(
-                    note_translators, lib_translators, has_et_al=clause.has_et_al, is_full_note=clause.is_full_note
-                ):
-                    tr_phrase = _meta_inline_phrase(lib_translators_status)
-                    return {
-                        'field': 'author',
-                        'status': 'mismatch',
-                        'note_value': note_disp,
-                        'library_value': lib_disp,
-                        'library_metadata_status': lib_translators_status,
-                        'library_metadata_label': _meta_status_label(lib_translators_status),
-                        'message': (
-                            f'{short_label} names {", ".join(note_translators)} as translator; '
-                            f'the library records {_format_people_display(lib_translators)} ({tr_phrase}).'
-                        ),
-                    }
+                sec_err, combined_status = _check_secondary_roles(
+                    primary_status=lib_authors_status,
+                    check_editors=True,
+                    check_translators=True,
+                )
+                if sec_err is not None:
+                    return sec_err
+                combined_phrase = _meta_inline_phrase(combined_status)
                 return {
                     'field': 'author',
                     'status': 'match',
                     'note_value': note_disp,
                     'library_value': lib_disp,
-                    'library_metadata_status': lib_authors_status,
-                    'library_metadata_label': _meta_status_label(lib_authors_status),
+                    'library_metadata_status': combined_status,
+                    'library_metadata_label': _meta_status_label(combined_status),
                     'message': (
-                        f'{short_label} matches contributor {lib_auth_str} ({meta_phrase}).'
+                        f'{short_label} matches contributor {lib_auth_str} ({combined_phrase}).'
                     ),
                 }
             return {
@@ -2418,6 +2480,37 @@ def _compare_author_field(
                         f'(contribution author is not yet recorded in your library; {ed_phrase}).'
                     ),
                 }
+            if note_editors and not _people_list_matches(
+                note_editors, lib_editors, has_et_al=clause.has_et_al, is_full_note=clause.is_full_note
+            ):
+                return {
+                    'field': 'author',
+                    'status': 'mismatch',
+                    'note_value': note_disp,
+                    'library_value': lib_disp,
+                    'library_metadata_status': lib_editors_status,
+                    'library_metadata_label': _meta_status_label(lib_editors_status),
+                    'message': (
+                        f'{short_label} names {", ".join(note_editors)} as volume editor; '
+                        f'the library records {lib_ed_str} ({ed_phrase}).'
+                    ),
+                }
+            if note_translators and lib_translators and not _people_list_matches(
+                note_translators, lib_translators, has_et_al=clause.has_et_al, is_full_note=clause.is_full_note
+            ):
+                tr_phrase = _meta_inline_phrase(lib_translators_status)
+                return {
+                    'field': 'author',
+                    'status': 'mismatch',
+                    'note_value': note_disp,
+                    'library_value': lib_disp,
+                    'library_metadata_status': lib_translators_status,
+                    'library_metadata_label': _meta_status_label(lib_translators_status),
+                    'message': (
+                        f'{short_label} names {", ".join(note_translators)} as translator; '
+                        f'the library records {_format_people_display(lib_translators)} ({tr_phrase}).'
+                    ),
+                }
             # Author named a distinct contributor while citing the edited volume properly -> don't falsely error
             return {
                 'field': 'author',
@@ -2439,14 +2532,22 @@ def _compare_author_field(
         if not note_authors and note_editors and _people_list_matches(
             note_editors, lib_editors, has_et_al=clause.has_et_al, is_full_note=clause.is_full_note
         ):
+            sec_err, combined_status = _check_secondary_roles(
+                primary_status=lib_editors_status,
+                check_editors=False,
+                check_translators=True,
+            )
+            if sec_err is not None:
+                return sec_err
+            combined_phrase = _meta_inline_phrase(combined_status)
             return {
                 'field': 'author',
                 'status': 'match',
                 'note_value': note_disp,
                 'library_value': lib_disp,
-                'library_metadata_status': lib_editors_status,
-                'library_metadata_label': _meta_status_label(lib_editors_status),
-                'message': f'{short_label} matches editor {lib_ed_str} ({ed_phrase}).',
+                'library_metadata_status': combined_status,
+                'library_metadata_label': _meta_status_label(combined_status),
+                'message': f'{short_label} matches editor {lib_ed_str} ({combined_phrase}).',
             }
         if note_authors and _any_person_matches(note_authors, lib_editors):
             return {
@@ -2476,6 +2577,22 @@ def _compare_author_field(
                     'message': (
                         f'{short_label} names {", ".join(note_editors)} as volume editor; '
                         f'the library records {lib_ed_str} ({ed_phrase}).'
+                    ),
+                }
+            if note_translators and lib_translators and not _people_list_matches(
+                note_translators, lib_translators, has_et_al=clause.has_et_al, is_full_note=clause.is_full_note
+            ):
+                tr_phrase = _meta_inline_phrase(lib_translators_status)
+                return {
+                    'field': 'author',
+                    'status': 'mismatch',
+                    'note_value': note_disp,
+                    'library_value': lib_disp,
+                    'library_metadata_status': lib_translators_status,
+                    'library_metadata_label': _meta_status_label(lib_translators_status),
+                    'message': (
+                        f'{short_label} names {", ".join(note_translators)} as translator; '
+                        f'the library records {_format_people_display(lib_translators)} ({tr_phrase}).'
                     ),
                 }
             return {
@@ -2544,46 +2661,22 @@ def _compare_author_field(
         if note_authors and _people_list_matches(
             note_authors, lib_authors, has_et_al=clause.has_et_al, is_full_note=clause.is_full_note
         ):
-            if note_editors and lib_editors and not _people_list_matches(
-                note_editors, lib_editors, has_et_al=clause.has_et_al, is_full_note=clause.is_full_note
-            ):
-                ed_phrase = _meta_inline_phrase(lib_editors_status)
-                return {
-                    'field': 'author',
-                    'status': 'mismatch',
-                    'note_value': note_disp,
-                    'library_value': lib_disp,
-                    'library_metadata_status': lib_editors_status,
-                    'library_metadata_label': _meta_status_label(lib_editors_status),
-                    'message': (
-                        f'{short_label} names {", ".join(note_editors)} as editor; '
-                        f'the library records {_format_people_display(lib_editors)} ({ed_phrase}).'
-                    ),
-                }
-            if note_translators and lib_translators and not _people_list_matches(
-                note_translators, lib_translators, has_et_al=clause.has_et_al, is_full_note=clause.is_full_note
-            ):
-                tr_phrase = _meta_inline_phrase(lib_translators_status)
-                return {
-                    'field': 'author',
-                    'status': 'mismatch',
-                    'note_value': note_disp,
-                    'library_value': lib_disp,
-                    'library_metadata_status': lib_translators_status,
-                    'library_metadata_label': _meta_status_label(lib_translators_status),
-                    'message': (
-                        f'{short_label} names {", ".join(note_translators)} as translator; '
-                        f'the library records {_format_people_display(lib_translators)} ({tr_phrase}).'
-                    ),
-                }
+            sec_err, combined_status = _check_secondary_roles(
+                primary_status=lib_authors_status,
+                check_editors=True,
+                check_translators=True,
+            )
+            if sec_err is not None:
+                return sec_err
+            combined_phrase = _meta_inline_phrase(combined_status)
             return {
                 'field': 'author',
                 'status': 'match',
                 'note_value': note_disp,
                 'library_value': lib_disp,
-                'library_metadata_status': lib_authors_status,
-                'library_metadata_label': _meta_status_label(lib_authors_status),
-                'message': f'{short_label} matches author {lib_auth_str} ({auth_phrase}).',
+                'library_metadata_status': combined_status,
+                'library_metadata_label': _meta_status_label(combined_status),
+                'message': f'{short_label} matches author {lib_auth_str} ({combined_phrase}).',
             }
         return {
             'field': 'author',
@@ -2602,14 +2695,22 @@ def _compare_author_field(
         if not note_authors and note_translators and _people_list_matches(
             note_translators, lib_translators, has_et_al=clause.has_et_al, is_full_note=clause.is_full_note
         ):
+            sec_err, combined_status = _check_secondary_roles(
+                primary_status=lib_translators_status,
+                check_editors=True,
+                check_translators=False,
+            )
+            if sec_err is not None:
+                return sec_err
+            combined_phrase = _meta_inline_phrase(combined_status)
             return {
                 'field': 'author',
                 'status': 'match',
                 'note_value': note_disp,
                 'library_value': lib_disp,
-                'library_metadata_status': lib_translators_status,
-                'library_metadata_label': _meta_status_label(lib_translators_status),
-                'message': f'{short_label} matches translator {lib_tr_str} ({tr_phrase}).',
+                'library_metadata_status': combined_status,
+                'library_metadata_label': _meta_status_label(combined_status),
+                'message': f'{short_label} matches translator {lib_tr_str} ({combined_phrase}).',
             }
         if note_authors and _any_person_matches(note_authors, lib_translators):
             return {
@@ -3048,6 +3149,12 @@ _FIELD_STATUS_PRIORITY: dict[str, int] = {
     'not_stated_in_note': 4,
 }
 
+_META_STATUS_PRIORITY: dict[str, int] = {
+    'unknown': 0,
+    'recorded_unverified': 1,
+    'verified': 2,
+}
+
 
 def _merge_clause_comparisons(
     clause_comparison_sets: Sequence[list[dict[str, Any]]],
@@ -3068,7 +3175,12 @@ def _merge_clause_comparisons(
         ]
         if not candidates:
             continue
-        candidates.sort(key=lambda fc: _FIELD_STATUS_PRIORITY.get(fc['status'], 99))
+        candidates.sort(
+            key=lambda fc: (
+                _FIELD_STATUS_PRIORITY.get(fc['status'], 99),
+                _META_STATUS_PRIORITY.get(str(fc.get('library_metadata_status') or 'unknown'), 99),
+            )
+        )
         merged.append(candidates[0])
     return merged
 
@@ -3554,7 +3666,7 @@ def check_footnotes(
             candidates: list[dict[str, Any]] = []
             match_reason = NOT_IN_LIBRARY_MESSAGE
             chosen_clause = parsed_clauses[0]
-            clauses_to_compare: list[_ParsedCitationClause] = [chosen_clause]
+            clauses_with_sections: list[tuple[_ParsedCitationClause, dict[str, Any] | None]] | None = None
             is_multi_source_note = False
             multi_source_extra_note = ''
 
@@ -3651,13 +3763,13 @@ def check_footnotes(
 
             # Account for EVERY clause in multi-clause notes (even when pinned by receipt or quotation check!)
             if len(parsed_clauses) > 1 and match_method in ('quotation_receipt', 'quotation_check') and matched_work_id in profiles_by_id:
-                pinned_matches: list[_ParsedCitationClause] = []
+                pinned_matches: list[tuple[_ParsedCitationClause, dict[str, Any] | None]] = []
                 other_outside_count = 0
                 other_library_cands: list[dict[str, Any]] = []
                 for cl in parsed_clauses:
-                    out_cl, prof_cl, _sec_cl, cands_cl, _r = _bibliographic_match_clause(cl, profiles)
+                    out_cl, prof_cl, sec_cl, cands_cl, _r = _bibliographic_match_clause(cl, profiles)
                     if out_cl == 'matched' and prof_cl is not None and prof_cl['work_id'] == matched_work_id:
-                        pinned_matches.append(cl)
+                        pinned_matches.append((cl, sec_cl))
                     elif out_cl == 'matched' and prof_cl is not None:
                         other_library_cands.append(_candidate_summary(prof_cl))
                     elif out_cl == 'uncertain':
@@ -3665,13 +3777,19 @@ def check_footnotes(
                     else:
                         other_outside_count += 1
                 if pinned_matches and not other_library_cands and other_outside_count == 0:
-                    # All clauses cite the same pinned work: verify EVERY clause!
-                    chosen_clause = pinned_matches[0]
-                    clauses_to_compare = pinned_matches
+                    # All clauses cite the same pinned work: verify EVERY clause against its own section!
+                    chosen_clause, chosen_sec = pinned_matches[0]
+                    clauses_with_sections = pinned_matches
+                    if matched_section_id is None and isinstance(chosen_sec, dict):
+                        matched_section_id = str(chosen_sec.get('id') or '') or None
                 elif other_library_cands or other_outside_count > 0:
                     is_multi_source_note = True
-                    chosen_clause = pinned_matches[0] if pinned_matches else parsed_clauses[0]
-                    clauses_to_compare = pinned_matches if pinned_matches else [chosen_clause]
+                    if pinned_matches:
+                        chosen_clause, _ = pinned_matches[0]
+                        clauses_with_sections = pinned_matches
+                    else:
+                        chosen_clause = parsed_clauses[0]
+                        clauses_with_sections = None
                     if other_outside_count > 0:
                         multi_source_extra_note = (
                             f'Additional cited source(s) in {short_label} could not be checked ({NOT_IN_LIBRARY_MESSAGE}).'
@@ -3724,9 +3842,9 @@ def check_footnotes(
 
                     distinct_cl_wids = list(dict.fromkeys(p['work_id'] for _, p, _ in clause_matches))
                     if len(distinct_cl_wids) == 1 and not clause_uncertain and clause_outside_count == 0:
-                        # Every clause refers to the ONE same library work — compare ALL clauses!
+                        # Every clause refers to the ONE same library work — compare ALL clauses against their own section!
                         chosen_clause, prof_cl, sec_cl = clause_matches[0]
-                        clauses_to_compare = [cl for cl, _p, _s in clause_matches]
+                        clauses_with_sections = [(cl, s) for cl, _p, s in clause_matches]
                         matched_work_id = prof_cl['work_id']
                         matched_section_id = str(sec_cl.get('id') or '') if isinstance(sec_cl, dict) else None
                         match_method = 'bibliographic'
@@ -3775,7 +3893,7 @@ def check_footnotes(
 
                         if mismatch_hit is not None:
                             chosen_clause, prof_m, sec_obj_m = mismatch_hit
-                            clauses_to_compare = [chosen_clause]
+                            clauses_with_sections = [(chosen_clause, sec_obj_m)]
                             matched_work_id = prof_m['work_id']
                             matched_section_id = str(sec_obj_m.get('id') or '') if isinstance(sec_obj_m, dict) else None
                             match_method = 'bibliographic'
@@ -3852,22 +3970,47 @@ def check_footnotes(
 
             else:
                 work = works[matched_work_id]
-                section_obj = _get_section(matched_section_id, matched_work_id)
-                if section_obj is None and chosen_clause.contribution_title:
-                    section_obj = _find_matching_section_for_contribution(
+                pinned_section_obj = _get_section(matched_section_id, matched_work_id)
+                if (
+                    pinned_section_obj is None
+                    and clauses_with_sections is None
+                    and chosen_clause.contribution_title
+                ):
+                    pinned_section_obj = _find_matching_section_for_contribution(
                         db, matched_work_id, chosen_clause.contribution_title, edits
                     )
-                    if section_obj is not None:
-                        matched_section_id = str(section_obj.get('id') or '') or None
+                    if pinned_section_obj is not None:
+                        matched_section_id = str(pinned_section_obj.get('id') or '') or None
 
-                lib_bib = _resolve_library_bib(
-                    work=work,
-                    section=section_obj,
-                    passage_id=matched_passage_id,
-                    matched_block_ids=matched_block_ids,
-                    catalog=catalog,
-                    edits=edits,
-                    db=db,
+                raw_pairs: list[tuple[_ParsedCitationClause, dict[str, Any] | None]] = (
+                    list(clauses_with_sections)
+                    if clauses_with_sections is not None
+                    else [(chosen_clause, pinned_section_obj)]
+                )
+
+                # Resolve each clause's own section object so distinct anthology essays are compared against their own credits
+                resolved_sec_per_clause: list[dict[str, Any] | None] = []
+                for cl_item, sec_cl_item in raw_pairs:
+                    sec_resolved = sec_cl_item
+                    if sec_resolved is None and cl_item.contribution_title:
+                        sec_resolved = _find_matching_section_for_contribution(
+                            db, matched_work_id, cl_item.contribution_title, edits
+                        )
+                    resolved_sec_per_clause.append(sec_resolved)
+
+                pinned_sec_id = (
+                    str(pinned_section_obj.get('id') or '')
+                    if isinstance(pinned_section_obj, dict)
+                    else ''
+                )
+                claimed_sec_ids = {
+                    str(s.get('id') or '')
+                    for s in resolved_sec_per_clause
+                    if isinstance(s, dict) and str(s.get('id') or '')
+                }
+                pinned_sec_unclaimed = bool(
+                    pinned_section_obj is not None
+                    and (not pinned_sec_id or pinned_sec_id not in claimed_sec_ids)
                 )
 
                 copy_phrase = (
@@ -3876,17 +4019,84 @@ def check_footnotes(
                     else 'the matched library copy'
                 )
 
-                clause_comp_sets = [
-                    _compare_clause_against_lib_bib(
-                        cl_item,
-                        lib_bib,
-                        short_label=short_label,
-                        copy_phrase=copy_phrase,
+                clause_bibs: list[dict[str, Any]] = []
+                clause_comp_sets: list[list[dict[str, Any]]] = []
+                target_keys: list[str] = []
+
+                for (cl_item, _orig_sec), sec_resolved in zip(raw_pairs, resolved_sec_per_clause):
+                    sec_for_clause = sec_resolved
+                    if sec_for_clause is None:
+                        if len(raw_pairs) == 1:
+                            sec_for_clause = pinned_section_obj
+                        elif pinned_sec_unclaimed:
+                            sec_for_clause = pinned_section_obj
+                            pinned_sec_unclaimed = False
+
+                    sec_for_id = (
+                        str(sec_for_clause.get('id') or '')
+                        if isinstance(sec_for_clause, dict)
+                        else ''
                     )
-                    for cl_item in clauses_to_compare
-                ]
+                    use_pinned_scope = bool(
+                        len(raw_pairs) == 1
+                        or (pinned_sec_id and sec_for_id == pinned_sec_id)
+                        or (not pinned_sec_id and sec_for_clause is None)
+                    )
+                    bib_item = _resolve_library_bib(
+                        work=work,
+                        section=sec_for_clause,
+                        passage_id=matched_passage_id if use_pinned_scope else None,
+                        matched_block_ids=matched_block_ids if use_pinned_scope else (),
+                        catalog=catalog,
+                        edits=edits,
+                        db=db,
+                    )
+                    clause_bibs.append(bib_item)
+                    clause_comp_sets.append(
+                        _compare_clause_against_lib_bib(
+                            cl_item,
+                            bib_item,
+                            short_label=short_label,
+                            copy_phrase=copy_phrase,
+                        )
+                    )
+                    tkey = (
+                        f'sec:{sec_for_id}'
+                        if sec_for_id
+                        else (
+                            f'contrib:{_norm_title(cl_item.contribution_title)}'
+                            if cl_item.contribution_title
+                            else 'work'
+                        )
+                    )
+                    if tkey not in target_keys:
+                        target_keys.append(tkey)
+
+                cites_multiple_sections = len(target_keys) > 1
                 field_comparisons = _merge_clause_comparisons(clause_comp_sets)
                 has_mismatch = any(fc['status'] == 'mismatch' for fc in field_comparisons)
+
+                if cites_multiple_sections:
+                    mismatched_indices = [
+                        idx
+                        for idx, cset in enumerate(clause_comp_sets)
+                        if any(fc['status'] == 'mismatch' for fc in cset)
+                    ]
+                    if len(mismatched_indices) == 1:
+                        lib_bib = clause_bibs[mismatched_indices[0]]
+                    else:
+                        lib_bib = _resolve_library_bib(
+                            work=work,
+                            section=None,
+                            passage_id=None,
+                            matched_block_ids=(),
+                            catalog=catalog,
+                            edits=edits,
+                            db=db,
+                        )
+                    matched_section_id = lib_bib['section_id']
+                else:
+                    lib_bib = clause_bibs[0]
 
                 # If a multi-source note (e.g. pinned library copy + outside source) has NO factual mismatch
                 # on the matched library clause, DO NOT certify the whole note as matched_verified/unverified!
@@ -4015,10 +4225,10 @@ def check_footnotes(
                         'read_url': f'{base_url}{read_path}',
                         'cite_url': f'{base_url}{cite_path}',
                     }
-                    # Multi-source notes NEVER serve as an unambiguous Ibid. predecessor!
+                    # Multi-source and multi-essay notes NEVER serve as an unambiguous Ibid. predecessor!
                     prev_resolution_by_type[ntype] = (
                         {'outcome': 'uncertain', 'short_label': short_label}
-                        if is_multi_source_note
+                        if (is_multi_source_note or cites_multiple_sections)
                         else {
                             'outcome': 'matched',
                             'work_id': matched_work_id,
