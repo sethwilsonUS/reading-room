@@ -1,0 +1,458 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { cleanup, render, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { createRef } from 'react';
+import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import type { ChatPassagePointer, ChatPendingContinuation, ChatToolCallRecord } from '../chatApi';
+import {
+  CHAT_RETURN_STORAGE_KEY,
+  clearSavedChatPosition,
+  consumeChatPositionForPath,
+  isSafeChatReturnPath,
+  isSafeLocalReaderPath,
+  saveChatReturnPosition,
+} from '../chatReturn';
+import {
+  ChatStepCapPrompt,
+  ChatTurnSources,
+  ChatTurnToolActivity,
+  ReturnToChatBanner,
+  readableReplyTextForSpeech,
+  renderChatReplyParagraphs,
+} from './ChatResearchView';
+
+const PTR_LOCAL: ChatPassagePointer = {
+  handle: 'pp_111111111111111111111111',
+  target_kind: 'passage',
+  work_id: 'work_local_1',
+  passage_id: 'pass_local_1',
+  unit_id: 'unit_local_1',
+  title: 'Harbor Ethics',
+  authors: ['Mira Vance'],
+  heading: 'Chapter 1: Watchkeeping',
+  locator: {
+    kind: 'page',
+    display: 'p. 14',
+    value: '14',
+  },
+  ai_permission: 'local_only',
+  pointer_only: true,
+  match_kind: 'direct',
+  match_label: 'Direct match',
+  scripture_provenance: 'explicit',
+  scripture_label: 'Explicit Scripture reference',
+  tool_name: 'search_library',
+  referenced_in_reply: true,
+  available_locally: true,
+  read_url: '/read/pass_local_1',
+  bookshare_reader_url: null,
+  bookshare_id: null,
+};
+
+const PTR_BOOKSHARE: ChatPassagePointer = {
+  handle: 'pp_222222222222222222222222',
+  target_kind: 'passage',
+  work_id: 'work_bs_1',
+  passage_id: 'pass_bs_1',
+  unit_id: null,
+  title: 'Civic Psalms Commentary',
+  authors: ['Clara Reed'],
+  heading: 'Psalm 23',
+  locator: {
+    kind: 'section',
+    display: 'sec. "Psalm 23"',
+    value: 'Psalm 23',
+  },
+  ai_permission: 'local_only',
+  pointer_only: true,
+  match_kind: 'connection',
+  match_label: 'Possible connection',
+  scripture_provenance: 'inferred',
+  scripture_label: 'Inferred Scripture reference (from context)',
+  tool_name: 'lookup_scripture_passage',
+  referenced_in_reply: true,
+  available_locally: false,
+  read_url: null,
+  bookshare_reader_url: 'https://read.bookshare.org/?bookshareId=9876543&href=psalm23.xhtml',
+  bookshare_id: '9876543',
+};
+
+const PTR_UNSAFE: ChatPassagePointer = {
+  handle: 'pp_333333333333333333333333',
+  target_kind: 'work',
+  work_id: 'work_bad_1',
+  passage_id: null,
+  unit_id: null,
+  title: 'Unsafe Links Source',
+  authors: [],
+  heading: null,
+  locator: null,
+  ai_permission: 'external_ai_allowed',
+  pointer_only: false,
+  match_kind: null,
+  match_label: null,
+  scripture_provenance: null,
+  scripture_label: null,
+  tool_name: 'get_book_contents',
+  referenced_in_reply: false,
+  available_locally: false,
+  read_url: '//evil.example/read/x',
+  bookshare_reader_url: 'javascript:alert(1)',
+  bookshare_id: null,
+};
+
+describe('chatReturn path validation and snapshot lifecycle', () => {
+  beforeEach(() => {
+    window.sessionStorage.clear();
+  });
+
+  afterEach(() => {
+    window.sessionStorage.clear();
+  });
+
+  it('strictly allowlists chat return and local reader paths', () => {
+    expect(isSafeChatReturnPath('/chat')).toBe(true);
+    expect(isSafeChatReturnPath('/chat/chat_abc123')).toBe(true);
+    expect(isSafeChatReturnPath('/projects/proj_1/chat')).toBe(true);
+    expect(isSafeChatReturnPath('/projects/proj_1/chat/chat_abc123')).toBe(true);
+    expect(isSafeChatReturnPath('//evil.example/chat')).toBe(false);
+    expect(isSafeChatReturnPath('https://evil.example/chat')).toBe(false);
+    expect(isSafeChatReturnPath('/chat/../settings')).toBe(false);
+    expect(isSafeChatReturnPath('/read/p_1')).toBe(false);
+
+    expect(isSafeLocalReaderPath('/read/pass_1')).toBe(true);
+    expect(isSafeLocalReaderPath('/units/unit_1#p2')).toBe(true);
+    expect(isSafeLocalReaderPath('/books/work_1')).toBe(true);
+    expect(isSafeLocalReaderPath('/selections/sel_123')).toBe(true);
+    expect(isSafeLocalReaderPath('/read/book%20title%3A1?q=a%2Fb')).toBe(true);
+    expect(isSafeLocalReaderPath('/units/unit%C3%A9#p2')).toBe(true);
+    expect(isSafeLocalReaderPath('/read/%2e%2e/admin')).toBe(false);
+    expect(isSafeLocalReaderPath('/read/foo%2fbar')).toBe(false);
+    expect(isSafeLocalReaderPath('/read/foo%5cbar')).toBe(false);
+    expect(isSafeLocalReaderPath('javascript:alert(1)')).toBe(false);
+    expect(isSafeLocalReaderPath('//evil.example/read/pass_1')).toBe(false);
+    expect(isSafeLocalReaderPath('/read/../admin')).toBe(false);
+  });
+
+  it('saves and consumes position via explicit state or POP navigation, never fresh PUSH', () => {
+    const snap = saveChatReturnPosition({
+      chatPath: '/projects/proj_1/chat/chat_abc',
+      chatTitle: 'Seminar Notes',
+      scrollY: 420,
+      focusId: 'chat-ptr-t1-pp_111111111111111111111111',
+      turnId: 't1',
+      branchSelections: { 'user:root': 'turn_2' },
+    });
+    expect(snap).not.toBeNull();
+    expect(window.sessionStorage.getItem(CHAT_RETURN_STORAGE_KEY)).toContain('Seminar Notes');
+
+    // Fresh PUSH navigation without explicit restoreChatPosition ignores stored scroll.
+    expect(consumeChatPositionForPath('/projects/proj_1/chat/chat_abc', null, 'PUSH')).toBeNull();
+
+    // Browser Back (POP) consumes stored position once.
+    const fromPop = consumeChatPositionForPath('/projects/proj_1/chat/chat_abc', null, 'POP');
+    expect(fromPop?.scrollY).toBe(420);
+    expect(fromPop?.focusId).toBe('chat-ptr-t1-pp_111111111111111111111111');
+    expect(fromPop?.branchSelections).toEqual({ 'user:root': 'turn_2' });
+    expect(consumeChatPositionForPath('/projects/proj_1/chat/chat_abc', null, 'POP')).toBeNull();
+
+    // Explicit Return-to-chat location state restores even on PUSH.
+    const explicit = consumeChatPositionForPath(
+      '/projects/proj_1/chat/chat_abc',
+      { restoreChatPosition: snap },
+      'PUSH',
+    );
+    expect(explicit?.scrollY).toBe(420);
+    clearSavedChatPosition('/projects/proj_1/chat/chat_abc');
+  });
+});
+
+describe('ChatResearchView components and inline pointer helpers', () => {
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it('converts inline pointer handles into clickable links and readable speech text', async () => {
+    const user = userEvent.setup();
+    const beforeOpen = vi.fn();
+    const reply =
+      'Compare [pp_111111111111111111111111] with [pp_222222222222222222222222] and [pp_333333333333333333333333].';
+
+    const spoken = readableReplyTextForSpeech(reply, [PTR_LOCAL, PTR_BOOKSHARE, PTR_UNSAFE]);
+    expect(spoken).toBe(
+      'Compare Harbor Ethics, p. 14 with Civic Psalms Commentary, sec. "Psalm 23" and Unsafe Links Source.',
+    );
+
+    render(
+      <MemoryRouter initialEntries={['/chat/chat_1']}>
+        <Routes>
+          <Route
+            path="/chat/:chatId"
+            element={
+              <div>
+                {renderChatReplyParagraphs(reply, [PTR_LOCAL, PTR_BOOKSHARE, PTR_UNSAFE], {
+                  turnId: 'turn_1',
+                  buildReturnState: (focusId) => ({
+                    chatPath: '/chat/chat_1',
+                    chatTitle: 'Research chat',
+                    scrollY: 150,
+                    focusId,
+                    turnId: 'turn_1',
+                    savedAt: 1,
+                  }),
+                  onBeforeOpenPassage: beforeOpen,
+                })}
+              </div>
+            }
+          />
+          <Route path="/read/:passageId" element={<ReturnToChatBanner />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    const localLink = screen.getByRole('link', {
+      name: /Open passage: Harbor Ethics, p\. 14 \(Local only — Passage pointer\)/i,
+    });
+    expect(localLink).toHaveAttribute('href', '/read/pass_local_1');
+
+    const bsLink = screen.getByRole('link', {
+      name: /Open in Bookshare Reader — Civic Psalms Commentary, sec\. "Psalm 23"/i,
+    });
+    expect(bsLink).toHaveAttribute(
+      'href',
+      'https://read.bookshare.org/?bookshareId=9876543&href=psalm23.xhtml',
+    );
+
+    // Unsafe URLs are rendered as inert text, never links.
+    expect(screen.getByText('Unsafe Links Source').closest('a')).toBeNull();
+
+    // Clicking the local passage link records focus id and opens reader with ReturnToChatBanner.
+    await user.click(localLink);
+    expect(beforeOpen).toHaveBeenCalledTimes(1);
+    const returnLink = await screen.findByRole('link', { name: /Return to chat: Research chat/i });
+    expect(returnLink).toHaveAttribute('href', '/chat/chat_1');
+  });
+
+  it('renders tool activity with exact/semantic, policy refusal, and work record badges', () => {
+    const toolCalls: ChatToolCallRecord[] = [
+      {
+        step_number: 1,
+        call_id: 'call_1',
+        tool_name: 'search_library',
+        status: 'completed',
+        status_line: 'Step 1 of 8: Searching your library (exact) for “watchkeeping”',
+        summary: 'Exact search for “watchkeeping”: 2 direct matches.',
+        mode: 'exact',
+        semantic_active: false,
+        direct_count: 2,
+        connections_count: 0,
+        explicit_matches: null,
+        inferred_matches: null,
+        pointer_count: 1,
+        rule: null,
+        policy_source: null,
+        work_record_entry_id: 'wre_11',
+        work_record_seq: 11,
+      },
+      {
+        step_number: 2,
+        call_id: 'call_2',
+        tool_name: 'search_library',
+        status: 'refused',
+        status_line: 'Step 2 of 8: Searching your library (semantic) for “ethics”',
+        summary: 'Refused by project policy (forbid_semantic_search).',
+        mode: 'semantic',
+        semantic_active: false,
+        direct_count: null,
+        connections_count: null,
+        explicit_matches: null,
+        inferred_matches: null,
+        pointer_count: 0,
+        rule: 'forbid_semantic_search',
+        policy_source: 'project',
+        work_record_entry_id: 'wre_12',
+        work_record_seq: 12,
+      },
+      {
+        step_number: 3,
+        call_id: 'call_3',
+        tool_name: 'search_library',
+        status: 'completed',
+        status_line: 'Step 3 of 8: Searching your library (semantic) for “harbor”',
+        summary: 'Semantic search returned 1 possible connection.',
+        mode: 'semantic',
+        semantic_active: true,
+        direct_count: 0,
+        connections_count: 1,
+        explicit_matches: null,
+        inferred_matches: null,
+        pointer_count: 1,
+        rule: null,
+        policy_source: null,
+        work_record_entry_id: 'wre_13',
+        work_record_seq: 13,
+      },
+    ];
+
+    render(<ChatTurnToolActivity toolCalls={toolCalls} />);
+    expect(screen.getByText('Library research steps (3, 1 refused by policy)')).toBeInTheDocument();
+    expect(screen.getByText('Exact search')).toBeInTheDocument();
+    expect(screen.getByText('Policy refusal: forbid_semantic_search')).toBeInTheDocument();
+    expect(screen.getByText('Semantic search')).toBeInTheDocument();
+    expect(screen.getByText('Work record #11')).toBeInTheDocument();
+    expect(screen.getByText('Work record #12')).toBeInTheDocument();
+  });
+
+  it('renders glossary distinctions, Local only pointer badges, and safe fallback for unavailable links', () => {
+    render(
+      <MemoryRouter>
+        <ChatTurnSources
+          turnId="turn_sources"
+          pointers={[PTR_LOCAL, PTR_BOOKSHARE, PTR_UNSAFE]}
+          buildReturnState={() => null}
+          onBeforeOpenPassage={() => {}}
+        />
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByText('Direct match')).toBeInTheDocument();
+    expect(screen.getByText('Possible connection')).toBeInTheDocument();
+    expect(screen.getByText('Explicit Scripture reference')).toBeInTheDocument();
+    expect(screen.getByText('Inferred Scripture reference (from context)')).toBeInTheDocument();
+    expect(screen.getAllByText('Local only — Passage pointer')).toHaveLength(2);
+    expect(
+      screen.getByRole('link', { name: /Open passage: Harbor Ethics, p\. 14/i }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('link', { name: /Open in Bookshare Reader — Civic Psalms Commentary/i }),
+    ).toBeInTheDocument();
+    expect(screen.getByText('Not currently available locally')).toBeInTheDocument();
+  });
+
+  it('renders a single inferred badge without a duplicate direct badge for Scripture lookup pointers', () => {
+    const inferredScripturePtr: ChatPassagePointer = {
+      handle: 'pp_444444444444444444444444',
+      target_kind: 'passage',
+      work_id: 'work_script_1',
+      passage_id: 'pass_script_1',
+      unit_id: null,
+      title: 'Romans Commentary',
+      authors: ['Clara Reed'],
+      heading: 'Chapter 8',
+      locator: { kind: 'section', display: 'sec. "Chapter 8"', value: 'Chapter 8' },
+      ai_permission: 'external_ai_allowed',
+      pointer_only: false,
+      match_kind: 'scripture_inferred',
+      match_label: 'Inferred Scripture reference (from context)',
+      scripture_provenance: 'inferred',
+      scripture_label: 'Inferred Scripture reference (from context)',
+      tool_name: 'lookup_scripture_passage',
+      referenced_in_reply: true,
+      available_locally: true,
+      read_url: '/read/pass_script_1',
+      bookshare_reader_url: null,
+      bookshare_id: null,
+    };
+
+    const { container } = render(
+      <MemoryRouter>
+        <ChatTurnSources
+          turnId="turn_scripture"
+          pointers={[inferredScripturePtr]}
+          buildReturnState={() => null}
+          onBeforeOpenPassage={() => {}}
+        />
+      </MemoryRouter>,
+    );
+
+    const inferredBadges = screen.getAllByText('Inferred Scripture reference (from context)');
+    expect(inferredBadges).toHaveLength(1);
+    expect(inferredBadges[0].className).toContain('chat-research-badge--inferred');
+    expect(container.querySelector('.chat-research-badge--direct')).toBeNull();
+  });
+
+  it('renders ChatStepCapPrompt actions and hides Continue at the hard step limit', async () => {
+    const user = userEvent.setup();
+    const onAction = vi.fn();
+    const headingRef = createRef<HTMLHeadingElement>();
+    const pending: ChatPendingContinuation = {
+      id: 'cont_1',
+      chat_id: 'chat_1',
+      home_kind: 'private',
+      project_id: null,
+      request_id: 'req_1',
+      user_turn_id: 'turn_1',
+      provider: 'openai',
+      requested_model: 'gpt-6.2-sol',
+      reported_model: 'gpt-6.2-sol',
+      level: 'everyday',
+      level_label: 'Everyday',
+      steps_taken: 8,
+      created_at: '2026-12-07T15:00:00+00:00',
+      updated_at: '2026-12-07T15:01:00+00:00',
+      decision: {
+        allowed: false,
+        ask_to_continue: true,
+        can_continue: true,
+        hard_limit_reached: false,
+        next_step_number: 9,
+        steps_taken: 8,
+        step_limit: 8,
+        active_ceiling: 8,
+        continuations_granted: 0,
+        max_total_steps: 24,
+        remaining_in_window: 0,
+        remaining_total: 16,
+        prompt_message: 'Reached 8 tool steps. Choose whether to continue.',
+      },
+      tool_calls: [],
+      passage_pointers: [PTR_LOCAL],
+    };
+
+    const { rerender } = render(
+      <MemoryRouter>
+        <ChatStepCapPrompt
+          pending={pending}
+          busy={false}
+          headingRef={headingRef}
+          onAction={onAction}
+          buildReturnState={() => null}
+          onBeforeOpenPassage={() => {}}
+        />
+      </MemoryRouter>,
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Continue (up to 8 more steps)' }));
+    await user.click(screen.getByRole('button', { name: 'Answer with what you have' }));
+    await user.click(screen.getByRole('button', { name: 'Stop here' }));
+    expect(onAction.mock.calls).toEqual([['continue'], ['finish_now'], ['stop']]);
+
+    rerender(
+      <MemoryRouter>
+        <ChatStepCapPrompt
+          pending={{
+            ...pending,
+            steps_taken: 24,
+            decision: {
+              ...pending.decision,
+              steps_taken: 24,
+              active_ceiling: 24,
+              can_continue: false,
+              hard_limit_reached: true,
+              remaining_total: 0,
+            },
+          }}
+          busy={false}
+          headingRef={headingRef}
+          onAction={onAction}
+          buildReturnState={() => null}
+          onBeforeOpenPassage={() => {}}
+        />
+      </MemoryRouter>,
+    );
+    expect(screen.queryByRole('button', { name: /Continue \(up to/i })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Answer with what you have' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Stop here' })).toBeInTheDocument();
+  });
+});

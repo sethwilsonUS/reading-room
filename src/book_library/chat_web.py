@@ -28,6 +28,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
 
+from .agent_checkpoint import PolicyStateError
 from .ai_policy import PolicyConfigurationError, reject_json_constant, validate_json_depth
 from .assistant.budget import AssistantBudgetExceededError
 from .assistant.chat import (
@@ -37,6 +38,7 @@ from .assistant.chat import (
     PrivateChatStorageError,
     cancel_chat_request,
     chat_workspace_view,
+    continue_private_chat,
     create_private_chat,
     delete_private_chat,
     error_payload_from_exception,
@@ -44,11 +46,15 @@ from .assistant.chat import (
     rename_private_chat,
     send_private_chat_message,
     set_private_chat_level,
+    stream_continue_private_chat,
     stream_private_chat_message,
     validate_chat_id,
+    validate_continuation_id,
+    validate_continue_action,
 )
 from .assistant.keychain import KeychainError
 from .assistant.project_chat import (
+    continue_project_chat,
     create_project_chat,
     delete_project_chat,
     get_project_chat,
@@ -57,6 +63,7 @@ from .assistant.project_chat import (
     rename_project_chat,
     send_project_chat_message,
     set_project_chat_level,
+    stream_continue_project_chat,
     stream_project_chat_message,
     stream_project_chat_regenerate,
     validate_project_id,
@@ -76,6 +83,7 @@ from .outgoing_check import (
 from .ui_models import (
     ChatCancelRequest,
     ChatCancelResponse,
+    ChatContinueRequest,
     ChatCreateRequest,
     ChatDeleteRequest,
     ChatDeleteResponse,
@@ -493,6 +501,7 @@ def register_chat_routes(app: Any, library: Any, page: Any) -> None:
             OutgoingCheckPermissionError,
             OutgoingCheckBypassProhibitedError,
             OutgoingCheckError,
+            PolicyStateError,
             ProviderError,
             PrivateChatNotFoundError,
             PrivateChatConflictError,
@@ -553,6 +562,150 @@ def register_chat_routes(app: Any, library: Any, page: Any) -> None:
                     level=payload.level,
                     outgoing_decision=payload.outgoing_decision,
                     match_decisions=payload.match_decisions,
+                    stream=True,
+                    request_id=payload.request_id,
+                    cancel_event=cancel_evt,
+                ):
+                    _enqueue('event', ev)
+            except Exception as exc:
+                err_ev = error_payload_from_exception(exc, lib=library)
+                _enqueue('event', err_ev)
+            finally:
+                _enqueue('end', None)
+
+        producer_ctx = contextvars.copy_context()
+        worker = threading.Thread(target=producer_ctx.run, args=(_producer,), daemon=True)
+        worker.start()
+
+        async def _ndjson_stream():
+            finished_cleanly = False
+            try:
+                while True:
+                    kind, item = await event_q.get()
+                    if kind == 'end':
+                        finished_cleanly = True
+                        break
+                    yield (json.dumps(item, ensure_ascii=False) + '\n').encode('utf-8')
+            finally:
+                if not finished_cleanly:
+                    cancel_evt.set()
+
+        return StreamingResponse(
+            _ndjson_stream(),
+            media_type='application/x-ndjson',
+            headers={'X-Accel-Buffering': 'no'},
+        )
+
+    @app.post(
+        '/api/chat/{chat_id}/continue',
+        name='api_chat_continue',
+        response_model=ChatSendResponse,
+        openapi_extra=_json_post_openapi(ChatContinueRequest),
+        responses=deepcopy(_CHAT_SEND_RESPONSES),
+    )
+    async def api_chat_continue(request: Request, chat_id: str) -> Any:
+        """Continue, answer with gathered sources, or stop a paused private chat tool-step loop."""
+        parsed = await _parse_chat_json_body(request, label='Continue private chat request')
+        try:
+            payload = ChatContinueRequest.model_validate(parsed)
+        except ValidationError:
+            raise HTTPException(400, 'Invalid continue chat request payload.') from None
+        try:
+            clean_id = validate_chat_id(chat_id)
+            clean_cont_id = validate_continuation_id(payload.continuation_id)
+            clean_action = validate_continue_action(payload.action)
+        except PrivateChatError as exc:
+            raise HTTPException(400, str(exc)) from None
+        cancel_evt = threading.Event()
+        done_flag = False
+
+        async def _watch_disconnect() -> None:
+            while not done_flag:
+                if await request.is_disconnected():
+                    cancel_evt.set()
+                    return
+                await asyncio.sleep(0.05)
+
+        watcher = asyncio.create_task(_watch_disconnect())
+        try:
+            return await run_in_threadpool(
+                continue_private_chat,
+                library,
+                clean_id,
+                clean_cont_id,
+                action=clean_action,
+                request_id=payload.request_id,
+                cancel_event=cancel_evt,
+            )
+        except (
+            AssistantBudgetExceededError,
+            AssistantBudgetRequiredError,
+            AssistantDisabledError,
+            PaidRequestsDisabledError,
+            KeychainError,
+            OutgoingCheckPermissionError,
+            OutgoingCheckBypassProhibitedError,
+            OutgoingCheckError,
+            PolicyStateError,
+            ProviderError,
+            PrivateChatNotFoundError,
+            PrivateChatConflictError,
+            PrivateChatStorageError,
+            PrivateChatError,
+            ValueError,
+        ) as exc:
+            return _json_error_from_exc(exc, library)
+        finally:
+            done_flag = True
+            watcher.cancel()
+            try:
+                await watcher
+            except asyncio.CancelledError:
+                pass
+
+    @app.post(
+        '/api/chat/{chat_id}/continue/stream',
+        name='api_chat_continue_stream',
+        openapi_extra=_json_post_openapi(ChatContinueRequest),
+        responses={
+            200: {
+                'content': {'application/x-ndjson': {'schema': {'type': 'string'}}},
+                'description': 'Newline-delimited JSON events while continuing a paused private chat',
+            },
+            **deepcopy(_CHAT_SEND_RESPONSES),
+        },
+    )
+    async def api_chat_continue_stream(request: Request, chat_id: str) -> Any:
+        """Continue, finish-now, or stop a paused private chat with NDJSON step/reply updates."""
+        parsed = await _parse_chat_json_body(request, label='Streaming continue private chat request')
+        try:
+            payload = ChatContinueRequest.model_validate(parsed)
+        except ValidationError:
+            raise HTTPException(400, 'Invalid continue chat request payload.') from None
+        try:
+            clean_id = validate_chat_id(chat_id)
+            clean_cont_id = validate_continuation_id(payload.continuation_id)
+            clean_action = validate_continue_action(payload.action)
+        except PrivateChatError as exc:
+            raise HTTPException(400, str(exc)) from None
+
+        cancel_evt = threading.Event()
+        loop = asyncio.get_running_loop()
+        event_q: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+
+        def _enqueue(kind: str, item: Any) -> None:
+            try:
+                loop.call_soon_threadsafe(event_q.put_nowait, (kind, item))
+            except RuntimeError:
+                cancel_evt.set()
+
+        def _producer() -> None:
+            try:
+                for ev in stream_continue_private_chat(
+                    library,
+                    clean_id,
+                    clean_cont_id,
+                    action=clean_action,
                     stream=True,
                     request_id=payload.request_id,
                     cancel_event=cancel_evt,
@@ -883,6 +1036,7 @@ def register_chat_routes(app: Any, library: Any, page: Any) -> None:
             OutgoingCheckPermissionError,
             OutgoingCheckBypassProhibitedError,
             OutgoingCheckError,
+            PolicyStateError,
             ProviderError,
             WorkRecordIntegrityError,
             PrivateChatNotFoundError,
@@ -1035,6 +1189,7 @@ def register_chat_routes(app: Any, library: Any, page: Any) -> None:
             OutgoingCheckPermissionError,
             OutgoingCheckBypassProhibitedError,
             OutgoingCheckError,
+            PolicyStateError,
             ProviderError,
             WorkRecordIntegrityError,
             PrivateChatNotFoundError,
@@ -1098,6 +1253,155 @@ def register_chat_routes(app: Any, library: Any, page: Any) -> None:
                     level=payload.level,
                     outgoing_decision=payload.outgoing_decision,
                     match_decisions=payload.match_decisions,
+                    stream=True,
+                    request_id=payload.request_id,
+                    cancel_event=cancel_evt,
+                ):
+                    _enqueue('event', ev)
+            except Exception as exc:
+                err_ev = error_payload_from_exception(exc, lib=library)
+                _enqueue('event', err_ev)
+            finally:
+                _enqueue('end', None)
+
+        producer_ctx = contextvars.copy_context()
+        worker = threading.Thread(target=producer_ctx.run, args=(_producer,), daemon=True)
+        worker.start()
+
+        async def _ndjson_stream():
+            finished_cleanly = False
+            try:
+                while True:
+                    kind, item = await event_q.get()
+                    if kind == 'end':
+                        finished_cleanly = True
+                        break
+                    yield (json.dumps(item, ensure_ascii=False) + '\n').encode('utf-8')
+            finally:
+                if not finished_cleanly:
+                    cancel_evt.set()
+
+        return StreamingResponse(
+            _ndjson_stream(),
+            media_type='application/x-ndjson',
+            headers={'X-Accel-Buffering': 'no'},
+        )
+
+    @app.post(
+        '/api/projects/{project_id}/chats/{chat_id}/continue',
+        name='api_project_chat_continue',
+        response_model=ProjectChatSendResponse,
+        openapi_extra=_json_post_openapi(ChatContinueRequest),
+        responses=deepcopy(_PROJECT_CHAT_SEND_RESPONSES),
+    )
+    async def api_project_chat_continue(request: Request, project_id: str, chat_id: str) -> Any:
+        """Continue, answer with gathered sources, or stop a paused project chat tool-step loop."""
+        parsed = await _parse_chat_json_body(request, label='Continue project chat request')
+        try:
+            payload = ChatContinueRequest.model_validate(parsed)
+        except ValidationError:
+            raise HTTPException(400, 'Invalid continue project chat request payload.') from None
+        try:
+            clean_pid = validate_project_id(project_id)
+            clean_cid = validate_chat_id(chat_id)
+            clean_cont_id = validate_continuation_id(payload.continuation_id)
+            clean_action = validate_continue_action(payload.action)
+        except PrivateChatError as exc:
+            raise HTTPException(400, str(exc)) from None
+        cancel_evt = threading.Event()
+        done_flag = False
+
+        async def _watch_disconnect() -> None:
+            while not done_flag:
+                if await request.is_disconnected():
+                    cancel_evt.set()
+                    return
+                await asyncio.sleep(0.05)
+
+        watcher = asyncio.create_task(_watch_disconnect())
+        try:
+            return await run_in_threadpool(
+                continue_project_chat,
+                library,
+                clean_pid,
+                clean_cid,
+                clean_cont_id,
+                action=clean_action,
+                request_id=payload.request_id,
+                cancel_event=cancel_evt,
+            )
+        except (
+            AssistantBudgetExceededError,
+            AssistantBudgetRequiredError,
+            AssistantDisabledError,
+            PaidRequestsDisabledError,
+            KeychainError,
+            OutgoingCheckPermissionError,
+            OutgoingCheckBypassProhibitedError,
+            OutgoingCheckError,
+            PolicyStateError,
+            ProviderError,
+            WorkRecordIntegrityError,
+            PrivateChatNotFoundError,
+            PrivateChatConflictError,
+            PrivateChatStorageError,
+            PrivateChatError,
+            ValueError,
+        ) as exc:
+            return _json_error_from_exc(exc, library)
+        finally:
+            done_flag = True
+            watcher.cancel()
+            try:
+                await watcher
+            except asyncio.CancelledError:
+                pass
+
+    @app.post(
+        '/api/projects/{project_id}/chats/{chat_id}/continue/stream',
+        name='api_project_chat_continue_stream',
+        openapi_extra=_json_post_openapi(ChatContinueRequest),
+        responses={
+            200: {
+                'content': {'application/x-ndjson': {'schema': {'type': 'string'}}},
+                'description': 'Newline-delimited JSON events while continuing a paused project chat',
+            },
+            **deepcopy(_PROJECT_CHAT_SEND_RESPONSES),
+        },
+    )
+    async def api_project_chat_continue_stream(request: Request, project_id: str, chat_id: str) -> Any:
+        """Continue, finish-now, or stop a paused project chat with NDJSON step/reply updates."""
+        parsed = await _parse_chat_json_body(request, label='Streaming continue project chat request')
+        try:
+            payload = ChatContinueRequest.model_validate(parsed)
+        except ValidationError:
+            raise HTTPException(400, 'Invalid continue project chat request payload.') from None
+        try:
+            clean_pid = validate_project_id(project_id)
+            clean_cid = validate_chat_id(chat_id)
+            clean_cont_id = validate_continuation_id(payload.continuation_id)
+            clean_action = validate_continue_action(payload.action)
+        except PrivateChatError as exc:
+            raise HTTPException(400, str(exc)) from None
+
+        cancel_evt = threading.Event()
+        loop = asyncio.get_running_loop()
+        event_q: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+
+        def _enqueue(kind: str, item: Any) -> None:
+            try:
+                loop.call_soon_threadsafe(event_q.put_nowait, (kind, item))
+            except RuntimeError:
+                cancel_evt.set()
+
+        def _producer() -> None:
+            try:
+                for ev in stream_continue_project_chat(
+                    library,
+                    clean_pid,
+                    clean_cid,
+                    clean_cont_id,
+                    action=clean_action,
                     stream=True,
                     request_id=payload.request_id,
                     cancel_event=cancel_evt,

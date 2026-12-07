@@ -566,6 +566,7 @@ _SUMMARY_DETAIL_KEYS: frozenset[str] = frozenset({
     'title',
     'conversation_id',
     'query',
+    'reference',
     'engine',
     'local_candidate',
     'location',
@@ -882,26 +883,63 @@ def _project_cli_activity_summary(
             direct_count = details.get('direct_count')
             connections_count = details.get('connections_count')
             if is_strict_int(direct_count) and is_strict_int(connections_count):
-                matched = _project_collapsed_template_parts(
-                    summary_text,
-                    [
-                        (None, 'CLI search (', None),
-                        *engine_parts,
-                        *extra_parts,
-                        (None, ') for "', None),
-                        ('query', raw_query, 160),
-                        (None, f'" ({direct_count} direct, {connections_count} connections).', None),
-                    ],
-                    summary_limit=900,
-                    entry_id=entry.entry_id,
-                    entry_map=entry_map,
-                )
-                if matched is not None:
-                    return matched
-            # Fail closed on custom/unmappable CLI search summaries when details.query is redacted.
+                for search_prefix in ('CLI search (', 'Assistant search ('):
+                    matched = _project_collapsed_template_parts(
+                        summary_text,
+                        [
+                            (None, search_prefix, None),
+                            *engine_parts,
+                            *extra_parts,
+                            (None, ') for "', None),
+                            ('query', raw_query, 160),
+                            (None, f'" ({direct_count} direct, {connections_count} connections).', None),
+                        ],
+                        summary_limit=900,
+                        entry_id=entry.entry_id,
+                        entry_map=entry_map,
+                    )
+                    if matched is not None:
+                        return matched
+            # Fail closed on custom/unmappable search summaries when details.query is redacted.
             query_reds = entry_map.get((entry.entry_id, 'details.query'), [])
             if query_reds:
                 return [_project_redaction(item, 0, len(summary_text)) for item in query_reds]
+            return None
+
+        if cli_command == 'scripture passage' and entry.entry_type in ('agent_search', 'author_action'):
+            raw_ref = str(details.get('reference') or '')
+            total_matches = details.get('total_matches')
+            total_books = details.get('total_books')
+            explicit_matches = details.get('explicit_matches')
+            inferred_matches = details.get('inferred_matches')
+            if (
+                is_strict_int(total_matches)
+                and is_strict_int(total_books)
+                and is_strict_int(explicit_matches)
+                and is_strict_int(inferred_matches)
+            ):
+                for sc_prefix in ('Assistant scripture passage lookup for "', 'CLI scripture passage lookup for "'):
+                    matched = _project_collapsed_template_parts(
+                        summary_text,
+                        [
+                            (None, sc_prefix, None),
+                            ('reference', raw_ref, 160),
+                            (
+                                None,
+                                f'" ({total_matches} match(es) across {total_books} book(s); '
+                                f'{explicit_matches} explicit, {inferred_matches} inferred).',
+                                None,
+                            ),
+                        ],
+                        summary_limit=900,
+                        entry_id=entry.entry_id,
+                        entry_map=entry_map,
+                    )
+                    if matched is not None:
+                        return matched
+            ref_reds = entry_map.get((entry.entry_id, 'details.reference'), [])
+            if ref_reds:
+                return [_project_redaction(item, 0, len(summary_text)) for item in ref_reds]
             return None
 
         if cli_command == 'read' and entry.entry_type in ('agent_read', 'author_action'):
@@ -913,55 +951,56 @@ def _project_cli_activity_summary(
             if is_strict_int(offset_val):
                 title_key = 'title' if raw_title else 'work_id'
                 title_raw = raw_title or work_id
-                base_specs: list[tuple[str | tuple[str, ...] | None, str, int | None]] = [
-                    (None, 'CLI read passage ', None),
-                    ('passage_id', passage_id, 160),
-                    (None, ' from "', None),
-                    (title_key, title_raw, 160),
-                ]
-                if raw_location:
-                    matched = _project_collapsed_template_parts(
-                        summary_text,
-                        [
-                            *base_specs,
-                            (None, '" (', None),
-                            ('location', raw_location, 160),
-                            (None, f', offset {offset_val}).', None),
-                        ],
-                        summary_limit=900,
-                        entry_id=entry.entry_id,
-                        entry_map=entry_map,
-                    )
-                    if matched is not None:
-                        return matched
-                else:
-                    matched = _project_collapsed_template_parts(
-                        summary_text,
-                        [*base_specs, (None, f'" (offset {offset_val}).', None)],
-                        summary_limit=900,
-                        entry_id=entry.entry_id,
-                        entry_map=entry_map,
-                    )
-                    if matched is not None:
-                        return matched
-                    # Passage heading fallback when details.location is empty: project verified prefix before heading.
-                    prefix_specs: list[tuple[str | tuple[str, ...] | None, str, int | None]] = [
-                        *base_specs,
-                        (None, '" (', None),
+                for read_prefix in ('CLI read passage ', 'Assistant read passage '):
+                    base_specs: list[tuple[str | tuple[str, ...] | None, str, int | None]] = [
+                        (None, read_prefix, None),
+                        ('passage_id', passage_id, 160),
+                        (None, ' from "', None),
+                        (title_key, title_raw, 160),
                     ]
-                    prefix_str = (
-                        f'CLI read passage {_clip_collapsed_preview(passage_id, 160)} '
-                        f'from "{_clip_collapsed_preview(title_raw, 160)}" ('
-                    )
-                    suffix_str = f', offset {offset_val}).'
-                    if summary_text.startswith(prefix_str) and summary_text.endswith(suffix_str):
-                        return _project_collapsed_template_parts(
-                            prefix_str,
-                            prefix_specs,
+                    if raw_location:
+                        matched = _project_collapsed_template_parts(
+                            summary_text,
+                            [
+                                *base_specs,
+                                (None, '" (', None),
+                                ('location', raw_location, 160),
+                                (None, f', offset {offset_val}).', None),
+                            ],
                             summary_limit=900,
                             entry_id=entry.entry_id,
                             entry_map=entry_map,
                         )
+                        if matched is not None:
+                            return matched
+                    else:
+                        matched = _project_collapsed_template_parts(
+                            summary_text,
+                            [*base_specs, (None, f'" (offset {offset_val}).', None)],
+                            summary_limit=900,
+                            entry_id=entry.entry_id,
+                            entry_map=entry_map,
+                        )
+                        if matched is not None:
+                            return matched
+                        # Passage heading fallback when details.location is empty: project verified prefix before heading.
+                        prefix_specs: list[tuple[str | tuple[str, ...] | None, str, int | None]] = [
+                            *base_specs,
+                            (None, '" (', None),
+                        ]
+                        prefix_str = (
+                            f'{read_prefix}{_clip_collapsed_preview(passage_id, 160)} '
+                            f'from "{_clip_collapsed_preview(title_raw, 160)}" ('
+                        )
+                        suffix_str = f', offset {offset_val}).'
+                        if summary_text.startswith(prefix_str) and summary_text.endswith(suffix_str):
+                            return _project_collapsed_template_parts(
+                                prefix_str,
+                                prefix_specs,
+                                summary_limit=900,
+                                entry_id=entry.entry_id,
+                                entry_map=entry_map,
+                            )
             return None
 
         if cli_command == 'contents' and entry.entry_type in ('agent_read', 'author_action'):
@@ -972,19 +1011,22 @@ def _project_cli_activity_summary(
             if is_strict_int(offset_val) and is_strict_int(total_nodes):
                 title_key = 'title' if raw_title else 'work_id'
                 title_raw = raw_title or work_id
-                return _project_collapsed_template_parts(
-                    summary_text,
-                    [
-                        (None, 'CLI listed contents of "', None),
-                        (title_key, title_raw, 160),
-                        (None, '" (', None),
-                        ('work_id', work_id, 160),
-                        (None, f'; offset {offset_val}, {total_nodes} outline nodes).', None),
-                    ],
-                    summary_limit=900,
-                    entry_id=entry.entry_id,
-                    entry_map=entry_map,
-                )
+                for contents_prefix in ('CLI listed contents of "', 'Assistant listed contents of "'):
+                    matched = _project_collapsed_template_parts(
+                        summary_text,
+                        [
+                            (None, contents_prefix, None),
+                            (title_key, title_raw, 160),
+                            (None, '" (', None),
+                            ('work_id', work_id, 160),
+                            (None, f'; offset {offset_val}, {total_nodes} outline nodes).', None),
+                        ],
+                        summary_limit=900,
+                        entry_id=entry.entry_id,
+                        entry_map=entry_map,
+                    )
+                    if matched is not None:
+                        return matched
             return None
 
         if cli_command == 'read-unit' and entry.entry_type in ('agent_read', 'author_action'):
@@ -999,21 +1041,24 @@ def _project_cli_activity_summary(
                 u_raw = raw_unit_title or unit_id
                 w_key = 'work_title' if raw_work_title else 'work_id'
                 w_raw = raw_work_title or work_id
-                return _project_collapsed_template_parts(
-                    summary_text,
-                    [
-                        (None, 'CLI read unit "', None),
-                        (u_key, u_raw, 160),
-                        (None, '" in "', None),
-                        (w_key, w_raw, 160),
-                        (None, '" (', None),
-                        ('unit_id', unit_id, 160),
-                        (None, f'; cursor {cursor_val}, {block_count} blocks).', None),
-                    ],
-                    summary_limit=900,
-                    entry_id=entry.entry_id,
-                    entry_map=entry_map,
-                )
+                for unit_prefix in ('CLI read unit "', 'Assistant read unit "'):
+                    matched = _project_collapsed_template_parts(
+                        summary_text,
+                        [
+                            (None, unit_prefix, None),
+                            (u_key, u_raw, 160),
+                            (None, '" in "', None),
+                            (w_key, w_raw, 160),
+                            (None, '" (', None),
+                            ('unit_id', unit_id, 160),
+                            (None, f'; cursor {cursor_val}, {block_count} blocks).', None),
+                        ],
+                        summary_limit=900,
+                        entry_id=entry.entry_id,
+                        entry_map=entry_map,
+                    )
+                    if matched is not None:
+                        return matched
             return None
 
         if cli_command in ('cite', 'cite-unit', 'cite-selection') and entry.entry_type in (
@@ -1605,17 +1650,115 @@ def _project_collapsed_line_redactions(
     return projected
 
 
+def _sanitize_assistant_turn_tool_calls_detail(
+    tool_calls: list[Any],
+    *,
+    entry_redactions: dict[tuple[str, str], list[ActiveRedaction]],
+    redacted_entry_ids: Mapping[str, list[str]] | None,
+) -> tuple[list[Any], bool]:
+    """Return a copy of ``details.tool_calls`` with redacted linked-entry fields suppressed."""
+    sanitized: list[Any] = []
+    any_pointer_redacted = False
+    for raw_tc in tool_calls:
+        if not isinstance(raw_tc, Mapping):
+            sanitized.append(raw_tc)
+            continue
+        tc_eid = str(raw_tc.get('work_record_entry_id') or '')
+        whole_red = bool(tc_eid and redacted_entry_ids is not None and tc_eid in redacted_entry_ids)
+        linked_fields = [fld for (eid, fld) in entry_redactions if eid == tc_eid] if tc_eid else []
+        if whole_red or linked_fields:
+            notice, ptr_red = _redacted_tool_call_summary(
+                raw_tc,
+                entry_redactions=entry_redactions,
+                redacted_entry_ids=redacted_entry_ids,
+            )
+            if ptr_red:
+                any_pointer_redacted = True
+            cloned = dict(raw_tc)
+            if 'summary' in cloned:
+                cloned['summary'] = notice
+            if 'status_line' in cloned:
+                cloned['status_line'] = notice
+            sanitized.append(cloned)
+        else:
+            sanitized.append(raw_tc)
+    return sanitized, any_pointer_redacted
+
+
+def _sanitize_pointer_list_for_redaction(raw_ptrs: list[Any]) -> list[Any]:
+    """Return a wording-free, metadata-redacted projection of persisted passage pointers."""
+    return [
+        {
+            'handle': p.get('handle'),
+            'scope': p.get('scope'),
+            'match_kind': p.get('match_kind'),
+            'pointer_only': p.get('pointer_only'),
+            'metadata_redacted': True,
+        }
+        if isinstance(p, Mapping)
+        else p
+        for p in raw_ptrs
+    ]
+
+
 def _entry_detail_segments(
     entry: WorkRecordEntry,
     key: str,
     fallback_text: str,
     entry_map: dict[tuple[str, str], list[ActiveRedaction]],
+    *,
+    redacted_entry_ids: Mapping[str, list[str]] | None = None,
 ) -> list[RedactedSegment]:
     raw_val = entry.details.get(key)
     redactions = entry_map.get((entry.entry_id, f'details.{key}'), [])
     if isinstance(raw_val, str):
         segments, _ = apply_redactions_to_segments(raw_val, redactions)
         return segments
+    if entry.entry_type in ('agent_search', 'agent_read') and key == 'passage_pointers' and isinstance(raw_val, list):
+        whole_red = bool(redacted_entry_ids is not None and entry.entry_id in redacted_entry_ids)
+        sensitive_red = any(
+            (entry.entry_id, fld) in entry_map for fld in _POINTER_SENSITIVE_DETAIL_FIELDS
+        )
+        if whole_red or sensitive_red:
+            text = _format_detail_value(_sanitize_pointer_list_for_redaction(raw_val))
+            return [RedactedSegment(kind='text', text=text)] if text else []
+    if entry.entry_type == 'assistant_chat_assistant_turn' and isinstance(raw_val, list):
+        if key == 'tool_calls':
+            if (entry.entry_id, 'details.tool_calls') in entry_map:
+                sanitized_tcs = [
+                    {
+                        **{k: v for k, v in raw_tc.items() if k not in ('summary', 'status_line')},
+                        'summary': '[Redacted — library research tool details withheld]',
+                    }
+                    if isinstance(raw_tc, Mapping)
+                    else raw_tc
+                    for raw_tc in raw_val
+                ]
+                text = _format_detail_value(sanitized_tcs)
+                return [RedactedSegment(kind='text', text=text)] if text else []
+            sanitized_tcs, _ = _sanitize_assistant_turn_tool_calls_detail(
+                raw_val,
+                entry_redactions=entry_map,
+                redacted_entry_ids=redacted_entry_ids,
+            )
+            text = _format_detail_value(sanitized_tcs)
+            return [RedactedSegment(kind='text', text=text)] if text else []
+        if key == 'passage_pointers':
+            direct_ptr_red = (
+                (entry.entry_id, 'details.passage_pointers') in entry_map
+                or (entry.entry_id, 'details.tool_calls') in entry_map
+            )
+            ptr_red = direct_ptr_red
+            raw_tcs = entry.details.get('tool_calls')
+            if not ptr_red and isinstance(raw_tcs, list):
+                _, ptr_red = _sanitize_assistant_turn_tool_calls_detail(
+                    raw_tcs,
+                    entry_redactions=entry_map,
+                    redacted_entry_ids=redacted_entry_ids,
+                )
+            if ptr_red:
+                text = _format_detail_value(_sanitize_pointer_list_for_redaction(raw_val))
+                return [RedactedSegment(kind='text', text=text)] if text else []
     return [RedactedSegment(kind='text', text=fallback_text)] if fallback_text else []
 
 
@@ -2316,11 +2459,20 @@ def _append_md_entry_details(
     *,
     is_conv_entry: bool = False,
     escape_multiline: bool = False,
+    redacted_entry_ids: Mapping[str, list[str]] | None = None,
 ) -> None:
     """Render redacted, Markdown-escaped entry detail key/value bullets."""
     for key, label, val in _detail_pairs(entry):
         safe_label = _md_inline(label)
-        rendered_val = _segments_to_text(_entry_detail_segments(entry, key, val, entry_redactions))
+        rendered_val = _segments_to_text(
+            _entry_detail_segments(
+                entry,
+                key,
+                val,
+                entry_redactions,
+                redacted_entry_ids=redacted_entry_ids,
+            )
+        )
         if key == 'source_path' and is_conv_entry:
             _append_md_source_path(out, label, rendered_val)
         elif '\n' in rendered_val:
@@ -2877,6 +3029,70 @@ def _policy_source_display_label_stdlib(source: str) -> str:
     }.get(str(source or '').strip(), str(source or 'Project'))
 
 
+_POINTER_SENSITIVE_DETAIL_FIELDS: frozenset[str] = frozenset({
+    'summary',
+    'details.title',
+    'details.location',
+    'details.work_id',
+    'details.passage_id',
+    'details.unit_id',
+    'details.unit_title',
+    'details.work_title',
+    'details.source_title',
+    'details.reference',
+    'details.passage_pointers',
+})
+
+
+def _pointer_export_fields(ptr: Mapping[str, Any]) -> tuple[str, str, list[str]]:
+    """Extract display title, locator, and deduplicated tags from a persisted or enriched pointer."""
+    title = str(ptr.get('source_title') or ptr.get('title') or ptr.get('work_id') or '')
+    raw_loc = ptr.get('locator_display')
+    if not raw_loc:
+        loc_val = ptr.get('locator')
+        if isinstance(loc_val, Mapping):
+            raw_loc = loc_val.get('display')
+        else:
+            raw_loc = loc_val
+    loc = str(raw_loc or '')
+    res_kind = ptr.get('resolution_kind') or ptr.get('scripture_provenance')
+    mk = str(ptr.get('match_kind') or '')
+    tags: list[str] = []
+    if res_kind == 'inferred' or mk == 'scripture_inferred':
+        tags.append('Inferred Scripture reference')
+    elif res_kind == 'explicit' or mk == 'scripture_explicit':
+        tags.append('Explicit Scripture reference')
+    elif mk == 'direct':
+        tags.append('Direct match')
+    elif mk == 'connection':
+        tags.append('Possible connection')
+    if ptr.get('pointer_only'):
+        tags.append('Local only — Passage pointer')
+    return title, loc, tags
+
+
+def _redacted_tool_call_summary(
+    tc: Mapping[str, Any],
+    *,
+    entry_redactions: dict[tuple[str, str], list[ActiveRedaction]],
+    redacted_entry_ids: Mapping[str, list[str]] | None,
+) -> tuple[str, bool]:
+    """Return ``(summary_text, pointer_metadata_redacted)`` respecting linked tool-entry redactions."""
+    tc_eid = str(tc.get('work_record_entry_id') or '')
+    if tc_eid:
+        if redacted_entry_ids is not None and tc_eid in redacted_entry_ids:
+            return '[Withheld — linked research tool entry redacted]', True
+        linked_fields = [field for (entry_id, field) in entry_redactions if entry_id == tc_eid]
+        if linked_fields:
+            pointer_sensitive = any(f in _POINTER_SENSITIVE_DETAIL_FIELDS for f in linked_fields)
+            return '[Redacted — see linked research tool entry]', pointer_sensitive
+    summary_text = str(tc.get('summary') or tc.get('status_line') or '').strip()
+    if summary_text:
+        return summary_text, False
+    ptr_count = int(tc.get('pointer_count') or 0)
+    return f'{ptr_count} pointer(s)', False
+
+
 def _render_markdown_assistant_chat(
     out: list[str],
     chat: dict[str, Any],
@@ -3099,6 +3315,58 @@ def _render_markdown_assistant_chat(
                 f'- **Policy decline recorded (Entry #{dec_seq}):** {_md_inline(r_label_text)} '
                 f'({r_key_md}; source: {_md_inline(src_text)}; {_md_inline(enf_text)}{syl_note}){reason_suffix}'
             )
+
+        tool_calls = turn.get('tool_calls') or []
+        direct_tc_redacted = bool(entry_redactions.get((eid, 'details.tool_calls')))
+        direct_ptr_redacted = bool(entry_redactions.get((eid, 'details.passage_pointers')))
+        pointer_meta_redacted = direct_tc_redacted or direct_ptr_redacted
+        if tool_calls:
+            out.append(f'- **Library research tools ({len(tool_calls)} step(s)):**')
+            for tc in tool_calls:
+                step_num = tc.get('step_number') or ''
+                tname = str(tc.get('tool_name') or '')
+                tstatus = str(tc.get('status') or 'completed')
+                if direct_tc_redacted:
+                    tsum = '[Redacted — library research tool details withheld]'
+                    ptr_red = True
+                else:
+                    tsum, ptr_red = _redacted_tool_call_summary(
+                        tc,
+                        entry_redactions=entry_redactions,
+                        redacted_entry_ids=redacted_entry_ids,
+                    )
+                if ptr_red:
+                    pointer_meta_redacted = True
+                seq_part = f' (Entry #{tc["work_record_seq"]})' if tc.get('work_record_seq') else ''
+                out.append(
+                    f'  - Step {step_num}: {_md_code_span(tname)} [{_md_inline(tstatus)}]{seq_part} — {_md_inline(tsum)}'
+                )
+
+        ptrs = turn.get('passage_pointers') or []
+        if ptrs:
+            out.append(f'- **Passage pointers supplied ({len(ptrs)}, zero restricted wording):**')
+            for ptr in ptrs:
+                handle = str(ptr.get('handle') or '')
+                ptr_src_eid = str(ptr.get('source_work_record_entry_id') or '')
+                ptr_src_redacted = bool(
+                    ptr_src_eid
+                    and (
+                        (redacted_entry_ids is not None and ptr_src_eid in redacted_entry_ids)
+                        or any(
+                            (ptr_src_eid, fld) in entry_redactions
+                            for fld in _POINTER_SENSITIVE_DETAIL_FIELDS
+                        )
+                    )
+                )
+                if pointer_meta_redacted or ptr_src_redacted:
+                    out.append(
+                        f'  - {_md_code_span(handle)}: [Source metadata redacted — see linked research tool entry]'
+                    )
+                    continue
+                title, loc, tags = _pointer_export_fields(ptr)
+                tag_str = f' ({", ".join(tags)})' if tags else ''
+                loc_str = f' — {_md_inline(loc)}' if loc else ''
+                out.append(f'  - {_md_code_span(handle)}: {_md_inline(title)}{loc_str}{_md_inline(tag_str)}')
 
         raw_body = str(turn.get('content') or '')
         if raw_body.strip():
@@ -3390,6 +3658,71 @@ def _render_html_assistant_chat(
                 ),
             ))
 
+        research_blocks: list[str] = []
+        tool_calls = turn.get('tool_calls') or []
+        direct_tc_redacted = bool(entry_redactions.get((eid, 'details.tool_calls')))
+        direct_ptr_redacted = bool(entry_redactions.get((eid, 'details.passage_pointers')))
+        pointer_meta_redacted = direct_tc_redacted or direct_ptr_redacted
+        if tool_calls:
+            tc_lis: list[str] = []
+            for tc in tool_calls:
+                step_num = tc.get('step_number') or ''
+                tname = str(tc.get('tool_name') or '')
+                tstatus = str(tc.get('status') or 'completed')
+                if direct_tc_redacted:
+                    tsum = '[Redacted — library research tool details withheld]'
+                    ptr_red = True
+                else:
+                    tsum, ptr_red = _redacted_tool_call_summary(
+                        tc,
+                        entry_redactions=entry_redactions,
+                        redacted_entry_ids=redacted_entry_ids,
+                    )
+                if ptr_red:
+                    pointer_meta_redacted = True
+                seq_part = f' (Entry #{int(tc["work_record_seq"])})' if tc.get('work_record_seq') else ''
+                tc_lis.append(
+                    f'<li>Step {_esc(str(step_num))}: {_html_code(tname).html} '
+                    f'<span class="badge">{_esc(tstatus)}</span>{_esc(seq_part)} — {_esc(tsum)}</li>'
+                )
+            research_blocks.append(
+                f'<section class="turn-research"><h5>Library research tools ({len(tool_calls)})</h5>'
+                f'<ol>{"".join(tc_lis)}</ol></section>'
+            )
+
+        ptrs = turn.get('passage_pointers') or []
+        if ptrs:
+            ptr_lis: list[str] = []
+            for ptr in ptrs:
+                handle = str(ptr.get('handle') or '')
+                ptr_src_eid = str(ptr.get('source_work_record_entry_id') or '')
+                ptr_src_redacted = bool(
+                    ptr_src_eid
+                    and (
+                        (redacted_entry_ids is not None and ptr_src_eid in redacted_entry_ids)
+                        or any(
+                            (ptr_src_eid, fld) in entry_redactions
+                            for fld in _POINTER_SENSITIVE_DETAIL_FIELDS
+                        )
+                    )
+                )
+                if pointer_meta_redacted or ptr_src_redacted:
+                    ptr_lis.append(
+                        f'<li>{_html_code(handle).html}: [Source metadata redacted — see linked research tool entry]</li>'
+                    )
+                    continue
+                title, loc, tags = _pointer_export_fields(ptr)
+                badges_html = ''.join(f' <span class="badge">{_esc(t)}</span>' for t in tags)
+                loc_html = f' — {_esc(loc)}' if loc else ''
+                ptr_lis.append(
+                    f'<li>{_html_code(handle).html}: {_esc(title)}{loc_html}{badges_html}</li>'
+                )
+            research_blocks.append(
+                f'<section class="turn-pointers"><h5>Passage pointers supplied ({len(ptrs)}, zero restricted wording)</h5>'
+                f'<ul>{"".join(ptr_lis)}</ul></section>'
+            )
+        research_html = ''.join(research_blocks)
+
         raw_body = str(turn.get('content') or '')
         if raw_body.strip():
             body_segs, _ = apply_redactions_to_segments(
@@ -3407,6 +3740,7 @@ def _render_html_assistant_chat(
             f'Turn {turn["turn_index"]} (Entry #{turn["seq"]}) — {speaker_html} [{_esc(branch_tag)}]</{turn_tag}>'
             f'<p>{badges}</p></div>'
             f'{_html_dl(t_pairs)}'
+            f'{research_html}'
             f'{body_block}'
             '</article></li>'
         )
@@ -4767,6 +5101,7 @@ def _render_html_entry(
     entry_redactions: dict[tuple[str, str], list[ActiveRedaction]] | None = None,
     detail_redacted_ids: frozenset[str] | None = None,
     withhold_content: bool = False,
+    redacted_entry_ids: Mapping[str, list[str]] | None = None,
 ) -> str:
     entry_map = entry_redactions or {}
     tag = f'h{heading_level}'
@@ -4859,7 +5194,13 @@ def _render_html_entry(
     time_detail_keys = {'event_date', 'imported_at', 'captured_at', 'snapshot_date'}
     for key, label, val in _detail_pairs(entry):
         raw_val = entry.details.get(key)
-        detail_segs = _entry_detail_segments(entry, key, val, entry_map)
+        detail_segs = _entry_detail_segments(
+            entry,
+            key,
+            val,
+            entry_map,
+            redacted_entry_ids=redacted_entry_ids,
+        )
         if _has_redaction_segment(detail_segs):
             if key in code_detail_keys:
                 pairs.append((label, _html_code_segments(detail_segs)))
@@ -4870,7 +5211,7 @@ def _render_html_entry(
         elif key in code_detail_keys and isinstance(raw_val, str) and raw_val.strip():
             pairs.append((label, _html_code(raw_val if key == 'source_path' else raw_val.strip())))
         else:
-            pairs.append((label, val))
+            pairs.append((label, _segments_to_text(detail_segs) if detail_segs else val))
 
     if include_hashes:
         pairs.append(('Entry ID', _html_code(entry.entry_id)))

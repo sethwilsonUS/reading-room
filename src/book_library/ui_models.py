@@ -956,6 +956,92 @@ class ChatAssistantInfo(Record):
     catalog_version: str = ""
 
 
+class ChatToolCallRecord(Record):
+    step_number: int
+    tool_name: str
+    call_id: str | None = None
+    status: Literal["completed", "refused", "error"] = "completed"
+    status_line: str = ""
+    summary: str = ""
+    mode: str | None = None
+    semantic_active: bool | None = None
+    direct_count: int | None = None
+    connections_count: int | None = None
+    explicit_matches: int | None = None
+    inferred_matches: int | None = None
+    pointer_count: int = 0
+    rule: str | None = None
+    policy_source: str | None = None
+    work_record_entry_id: str | None = None
+    work_record_seq: int | None = None
+
+
+class ChatPassagePointerLocator(Record):
+    kind: str = ""
+    value: str = ""
+    display: str = ""
+
+
+class ChatPassagePointer(Record):
+    handle: str
+    target_kind: str = "passage"
+    work_id: str = ""
+    passage_id: str | None = None
+    unit_id: str | None = None
+    title: str = ""
+    authors: list[str] = Field(default_factory=list)
+    heading: str | None = None
+    locator: ChatPassagePointerLocator | None = None
+    ai_permission: str = "local_only"
+    pointer_only: bool = True
+    match_kind: str | None = None
+    match_label: str | None = None
+    scripture_provenance: str | None = None
+    scripture_label: str | None = None
+    tool_name: str | None = None
+    referenced_in_reply: bool = False
+    available_locally: bool = False
+    read_url: str | None = None
+    bookshare_reader_url: str | None = None
+    bookshare_id: str | None = None
+
+
+class ChatStepCapDecision(Record):
+    allowed: bool
+    ask_to_continue: bool
+    can_continue: bool
+    hard_limit_reached: bool
+    next_step_number: int
+    steps_taken: int
+    step_limit: int
+    active_ceiling: int
+    continuations_granted: int
+    max_total_steps: int
+    remaining_in_window: int
+    remaining_total: int
+    prompt_message: str = ""
+
+
+class ChatPendingContinuation(Record):
+    id: str
+    chat_id: str
+    home_kind: Literal["private", "project"]
+    project_id: str | None = None
+    request_id: str
+    user_turn_id: str | None = None
+    provider: str
+    requested_model: str
+    reported_model: str
+    level: ChatLevelOptionKind
+    level_label: str
+    steps_taken: int
+    decision: ChatStepCapDecision
+    tool_calls: list[ChatToolCallRecord] = Field(default_factory=list)
+    passage_pointers: list[ChatPassagePointer] = Field(default_factory=list)
+    created_at: str
+    updated_at: str
+
+
 class PrivateChatSummary(Record):
     id: str
     home_kind: Literal["private"] = "private"
@@ -990,11 +1076,14 @@ class PrivateChatTurn(Record):
     cost_basis: str | None = None
     outgoing_check: dict[str, JsonValue] | None = None
     has_restored_withheld: bool = False
+    tool_calls: list[ChatToolCallRecord] = Field(default_factory=list)
+    passage_pointers: list[ChatPassagePointer] = Field(default_factory=list)
     created_at: str
 
 
 class PrivateChatDetail(PrivateChatSummary):
     turns: list[PrivateChatTurn] = Field(default_factory=list)
+    pending_continuation: ChatPendingContinuation | None = None
 
 
 class ChatWorkspaceResponse(Record):
@@ -1138,6 +1227,8 @@ class ProjectChatTurn(Record):
     outgoing_check: dict[str, JsonValue] | None = None
     has_restored_withheld: bool = False
     policy_declines: list[ProjectChatPolicyDecline] = Field(default_factory=list)
+    tool_calls: list[ChatToolCallRecord] = Field(default_factory=list)
+    passage_pointers: list[ChatPassagePointer] = Field(default_factory=list)
     created_at: str
     branch_index: int = 1
     branch_count: int = 1
@@ -1150,6 +1241,7 @@ class ProjectChatDetail(ProjectChatSummary):
     turns: list[ProjectChatTurn] = Field(default_factory=list)
     all_turns: list[ProjectChatTurn] = Field(default_factory=list)
     latest_path_turn_ids: list[str] = Field(default_factory=list)
+    pending_continuation: ChatPendingContinuation | None = None
 
 
 class ProjectChatWorkspaceResponse(Record):
@@ -1661,10 +1753,21 @@ class ChatOutgoingPrompt(Record):
     coverage: OutgoingCoverage
 
 
+ChatContinueAction = Literal["continue", "finish_now", "stop"]
+
+
+class ChatContinueRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    continuation_id: str
+    action: ChatContinueAction = "continue"
+    request_id: str | None = None
+
+
 class ChatSendResponse(Record):
-    status: Literal["completed", "stopped", "outgoing_check_required"]
+    status: Literal["completed", "stopped", "outgoing_check_required", "ask_to_continue"]
     allow_send_anyway: Literal[False] = False
     outgoing_check: ChatOutgoingPrompt | None = None
+    pending_continuation: ChatPendingContinuation | None = None
     request_id: str = ""
     chat: PrivateChatDetail | None = None
     user_turn: PrivateChatTurn | None = None
@@ -1695,9 +1798,10 @@ class ProjectChatRegenerateRequest(BaseModel):
 
 
 class ProjectChatSendResponse(Record):
-    status: Literal["completed", "stopped", "failed", "outgoing_check_required"]
+    status: Literal["completed", "stopped", "failed", "outgoing_check_required", "ask_to_continue"]
     allow_send_anyway: Literal[False] = False
     outgoing_check: ChatOutgoingPrompt | None = None
+    pending_continuation: ChatPendingContinuation | None = None
     request_id: str = ""
     chat: ProjectChatDetail | None = None
     user_turn: ProjectChatTurn | None = None

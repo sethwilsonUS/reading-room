@@ -283,8 +283,20 @@ def derive_assistant_chats(entries: Sequence[WorkRecordEntry]) -> dict[str, Any]
     chat_order: list[str] = []
     chat_titles: dict[str, str] = {}
     declines_by_turn: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    tool_entries_by_id: dict[str, WorkRecordEntry] = {}
+    global_pointer_by_handle: dict[str, tuple[str, dict[str, Any]]] = {}
 
     for entry in entries:
+        if entry.entry_type in ('agent_search', 'agent_read', 'agent_policy_refusal'):
+            tool_entries_by_id[entry.entry_id] = entry
+            if entry.entry_type in ('agent_search', 'agent_read') and isinstance(entry.details, dict):
+                raw_linked_ptrs = entry.details.get('passage_pointers')
+                if isinstance(raw_linked_ptrs, list):
+                    for lp in raw_linked_ptrs:
+                        if isinstance(lp, dict):
+                            lh = str(lp.get('handle') or '').strip()
+                            if lh and lh not in global_pointer_by_handle:
+                                global_pointer_by_handle[lh] = (entry.entry_id, dict(lp))
         if entry.entry_type != 'agent_policy_refusal':
             continue
         det = entry.details if isinstance(entry.details, dict) else {}
@@ -338,6 +350,56 @@ def derive_assistant_chats(entries: Sequence[WorkRecordEntry]) -> dict[str, Any]
         status_reason = str(raw_reason).strip() if isinstance(raw_reason, str) and raw_reason.strip() else None
         raw_outgoing = det.get('outgoing_check')
         outgoing_check = dict(raw_outgoing) if isinstance(raw_outgoing, dict) else None
+        raw_tool_calls = det.get('tool_calls')
+        tool_calls = (
+            [dict(item) for item in raw_tool_calls if isinstance(item, dict)]
+            if isinstance(raw_tool_calls, list)
+            else []
+        )
+        turn_pointer_by_handle: dict[str, tuple[str, dict[str, Any]]] = {}
+        for tc in tool_calls:
+            tc_eid = str(tc.get('work_record_entry_id') or '').strip()
+            linked = tool_entries_by_id.get(tc_eid) if tc_eid else None
+            if linked is not None:
+                if not tc.get('summary') and linked.summary:
+                    tc['summary'] = linked.summary
+                if linked.entry_type in ('agent_search', 'agent_read') and isinstance(linked.details, dict):
+                    raw_linked_ptrs = linked.details.get('passage_pointers')
+                    if isinstance(raw_linked_ptrs, list):
+                        for lp in raw_linked_ptrs:
+                            if isinstance(lp, dict):
+                                lh = str(lp.get('handle') or '').strip()
+                                if lh and lh not in turn_pointer_by_handle:
+                                    turn_pointer_by_handle[lh] = (linked.entry_id, dict(lp))
+        raw_pointers = det.get('passage_pointers')
+        passage_pointers = (
+            [dict(item) for item in raw_pointers if isinstance(item, dict)]
+            if isinstance(raw_pointers, list)
+            else []
+        )
+        for ptr in passage_pointers:
+            handle = str(ptr.get('handle') or '').strip()
+            if not handle:
+                continue
+            src_pair = turn_pointer_by_handle.get(handle) or global_pointer_by_handle.get(handle)
+            if src_pair is None:
+                continue
+            src_eid, src_ptr = src_pair
+            ptr.setdefault('source_work_record_entry_id', src_eid)
+            for meta_key in (
+                'work_id',
+                'source_title',
+                'source_creator',
+                'heading',
+                'heading_withheld',
+                'locator_display',
+                'locator_rung',
+                'normalized_ref',
+                'resolution_kind',
+                'match_kind',
+            ):
+                if (meta_key not in ptr or ptr.get(meta_key) in (None, '')) and meta_key in src_ptr:
+                    ptr[meta_key] = src_ptr[meta_key]
 
         grouped[chat_id].append({
             'seq': entry.seq,
@@ -369,6 +431,8 @@ def derive_assistant_chats(entries: Sequence[WorkRecordEntry]) -> dict[str, Any]
             'cost_basis': str(det['cost_basis']) if isinstance(det.get('cost_basis'), str) else None,
             'outgoing_check': outgoing_check,
             'policy_declines': list(declines_by_turn.get((chat_id, turn_id), [])),
+            'tool_calls': tool_calls,
+            'passage_pointers': passage_pointers,
         })
 
     chats: list[dict[str, Any]] = []

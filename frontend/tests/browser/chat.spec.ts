@@ -48,7 +48,7 @@ test('Private chat: sending, all-at-once vs streaming, Stop, Select reply, short
     /^Assistant, Everyday,/,
   );
   await expect(page.locator('.chat-turn--assistant .chat-turn-meta').first()).toContainText(
-    /gpt-6\.2-sol.*reading-room-base-v1/,
+    /gpt-6\.2-sol.*reading-room-base-v2/,
   );
 
   // Select reply programmatically selects the full reply text for Option+Esc Speak Selection.

@@ -706,6 +706,8 @@ class ClaudeAdapter:
                 }
                 for tool in request.tools
             ]
+            if request.tool_choice == 'none':
+                payload['tool_choice'] = {'type': 'none'}
         if request.structured_output is not None:
             payload['output_config'] = {
                 'format': {
@@ -1132,7 +1134,7 @@ class ClaudeAdapter:
                                     prev_s = str(blocks_by_index[raw_idx].get('signature') or '')
                                     blocks_by_index[raw_idx]['signature'] = prev_s + s_chunk
                     elif ev_type == 'content_block_stop':
-                        # Wait until message_delta delivers final stop_reason & usage before parsing buffered tool JSON.
+                        # Defer parsing tool input JSON until message_delta delivers final stop_reason & usage.
                         pass
                     elif ev_type == 'message_delta':
                         delta = obj.get('delta')
@@ -1196,6 +1198,7 @@ class ClaudeAdapter:
 
         usage = _extract_usage(raw_usage)
         is_truncated = stop_reason in ('max_tokens', 'model_context_window_exceeded')
+        is_refusal = stop_reason == 'refusal'
         for idx, chunks in tool_json_buffers.items():
             if idx not in blocks_by_index:
                 continue
@@ -1205,8 +1208,8 @@ class ClaudeAdapter:
             try:
                 parsed_inp = loads_strict_json(raw_buf)
             except ValueError as exc:
-                if is_truncated:
-                    # Tool JSON truncated by max_tokens: drop incomplete tool block so finish_reason='length' returns with final usage.
+                if is_truncated or is_refusal:
+                    # Tool JSON truncated by max_tokens or refused: drop incomplete tool block so final usage returns cleanly.
                     blocks_by_index.pop(idx, None)
                     continue
                 raise ProviderResponseError(

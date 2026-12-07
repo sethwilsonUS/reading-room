@@ -8,7 +8,7 @@ import {
   type FormEvent,
   type KeyboardEvent,
 } from 'react';
-import { Link, useNavigate, useParams } from 'react-router-dom';
+import { Link, useLocation, useNavigate, useNavigationType, useParams } from 'react-router-dom';
 import type { AssistantBudgetMeterData } from '../api';
 import {
   ChatApiError,
@@ -18,9 +18,10 @@ import {
   apiGetChatWorkspace,
   apiGetPrivateChat,
   apiRenamePrivateChat,
-  apiSendChatMessage,
   apiSetPrivateChatLevel,
   apiStreamChatMessage,
+  apiStreamContinueChat,
+  type ChatContinueAction,
   type ChatLevelOptionKind,
   type ChatOutgoingPrompt,
   type ChatStreamEvent,
@@ -32,8 +33,20 @@ import {
 } from '../chatApi';
 import { useChatPreferences } from '../chatPreferences';
 import { useChatReadAloud } from '../chatReadAloud';
+import {
+  consumeChatPositionForPath,
+  saveChatReturnPosition,
+  type ChatReturnSnapshot,
+} from '../chatReturn';
 import { matchChatShortcut } from '../chatShortcuts';
 import { AssistantBudgetMeter } from '../components/AssistantBudgetMeter';
+import {
+  ChatStepCapPrompt,
+  ChatTurnSources,
+  ChatTurnToolActivity,
+  readableReplyTextForSpeech,
+  renderChatReplyParagraphs,
+} from '../components/ChatResearchView';
 import { prefersReducedMotion } from '../readAloud';
 
 function generateChatRequestId(): string {
@@ -180,6 +193,8 @@ interface ModelSuggestion {
 export function ChatPage() {
   const { chatId: routeChatId } = useParams<{ chatId?: string }>();
   const navigate = useNavigate();
+  const location = useLocation();
+  const navigationType = useNavigationType();
   const {
     layout,
     replyDelivery,
@@ -197,6 +212,9 @@ export function ChatPage() {
   const [draftMessage, setDraftMessage] = useState('');
   const [isSending, setIsSending] = useState(false);
   const [progressText, setProgressText] = useState('');
+  const [liveToolSteps, setLiveToolSteps] = useState<
+    Array<{ stepNumber: number; message: string; summary?: string; status?: string }>
+  >([]);
   const [streamingPreview, setStreamingPreview] = useState('');
 
   const [outgoingPrompt, setOutgoingPrompt] = useState<{
@@ -243,6 +261,8 @@ export function ChatPage() {
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const newChatButtonRef = useRef<HTMLButtonElement | null>(null);
   const outgoingHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const stepCapHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const restoredLocationKeyRef = useRef<string | null>(null);
   const turnHeadingRefs = useRef<Map<string, HTMLHeadingElement>>(new Map());
   const replyBodyRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const deleteTriggerRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
@@ -384,6 +404,61 @@ export function ChatPage() {
     !loadingWorkspace && !loadingChat && (!routeChatId || activeChat?.id === routeChatId);
   const currentLevel: ChatLevelOptionKind = activeChat?.level ?? draftLevel;
   const turns = useMemo(() => activeChat?.turns ?? [], [activeChat]);
+  const pendingContinuation = activeChat?.pending_continuation ?? null;
+  const currentChatPath = activeChat ? `/chat/${encodeURIComponent(activeChat.id)}` : '/chat';
+
+  const buildReturnState = useCallback(
+    (turnId: string) =>
+      (focusId: string): ChatReturnSnapshot | null => ({
+        chatPath: currentChatPath,
+        chatTitle: activeChat?.title || 'Private chat',
+        scrollY: typeof window !== 'undefined' ? window.scrollY : 0,
+        focusId,
+        turnId,
+        savedAt: Date.now(),
+      }),
+    [currentChatPath, activeChat?.title],
+  );
+
+  const handleBeforeOpenPassage = useCallback(
+    (turnId: string) => (focusId: string) => {
+      saveChatReturnPosition({
+        chatPath: currentChatPath,
+        chatTitle: activeChat?.title || 'Private chat',
+        scrollY: typeof window !== 'undefined' ? window.scrollY : 0,
+        focusId,
+        turnId,
+      });
+    },
+    [currentChatPath, activeChat?.title],
+  );
+
+  useEffect(() => {
+    if (!isRouteChatReady || !activeChat) return;
+    if (restoredLocationKeyRef.current === location.key) return;
+    const snap = consumeChatPositionForPath(currentChatPath, location.state, navigationType);
+    if (!snap) return;
+    restoredLocationKeyRef.current = location.key;
+    scheduleFocus(() => {
+      window.scrollTo(0, snap.scrollY);
+      const focusEl =
+        (snap.focusId ? document.getElementById(snap.focusId) : null) ??
+        (snap.turnId ? (turnHeadingRefs.current.get(snap.turnId) ?? null) : null);
+      if (focusEl && typeof focusEl.focus === 'function') {
+        focusEl.focus({ preventScroll: true });
+      }
+      announceStatus('Returned to your previous position in chat.');
+    });
+  }, [
+    isRouteChatReady,
+    activeChat,
+    currentChatPath,
+    location.key,
+    location.state,
+    navigationType,
+    scheduleFocus,
+    announceStatus,
+  ]);
 
   const handleStop = useCallback(async () => {
     if (readAloudActiveTurnRef.current !== null) {
@@ -711,6 +786,19 @@ export function ChatPage() {
       if (err.budget) {
         applyMeterUpdate(err.budget);
       }
+      if (err.privateChat) {
+        const hydratedChat =
+          err.privateChat.pending_continuation || !err.pendingContinuation
+            ? err.privateChat
+            : { ...err.privateChat, pending_continuation: err.pendingContinuation };
+        setActiveChat(hydratedChat);
+        setWorkspace((prev) =>
+          prev ? { ...prev, chats: mergeChatIntoList(prev.chats, hydratedChat) } : prev,
+        );
+      } else if (err.pendingContinuation) {
+        const nextPending = err.pendingContinuation;
+        setActiveChat((prev) => (prev ? { ...prev, pending_continuation: nextPending } : prev));
+      }
       if (err.code === 'assistant_budget_exceeded' || err.code === 'assistant_budget_required') {
         setBudgetPanelOpen(true);
       }
@@ -734,6 +822,7 @@ export function ChatPage() {
   function isAmbiguousTransportError(err: unknown): boolean {
     if (err instanceof DOMException && err.name === 'AbortError') return true;
     if (err instanceof ChatApiError) {
+      if (err.privateChat || err.pendingContinuation) return false;
       // Structured backend JSON errors (timeout, network_unavailable, previous_attempt_uncertain,
       // rate_limited, etc.) carry a specific error code confirming no turns were saved;
       // only genuinely unheard transport/proxy failures (status 0 or untyped 502/504) are ambiguous.
@@ -767,6 +856,7 @@ export function ChatPage() {
     setModelSuggestion(null);
     setOutgoingPrompt(null);
     setStreamingPreview('');
+    setLiveToolSteps([]);
     setProgressText('Preparing message…');
 
     let targetChat = activeChat;
@@ -829,143 +919,144 @@ export function ChatPage() {
         routeEpochRef.current === sendRouteEpoch &&
         (!currentRouteChatIdRef.current || currentRouteChatIdRef.current === chatId);
 
-      if (replyDelivery === 'stream') {
-        let receivedReceivingAnnouncement = false;
-        let sawTerminalEvent = false;
-        await apiStreamChatMessage(
-          chatId,
-          {
-            message: messageText,
-            level: targetChat.level,
-            outgoing_decision: effectiveOutgoingDecision,
-            request_id: reqId,
-          },
-          (ev: ChatStreamEvent) => {
-            if (!isCurrentSendTarget()) return;
-            if (ev.type === 'status') {
-              setProgressText(ev.message || `Waiting for Assistant (${levelLabel})…`);
-              if (ev.stage === 'receiving' && !receivedReceivingAnnouncement) {
-                receivedReceivingAnnouncement = true;
-                announceStatus('Receiving reply…');
-              }
-            } else if (ev.type === 'delta') {
-              // Update visual preview only — NEVER announce streaming fragments in role="status"!
-              setStreamingPreview((prev) => prev + ev.text);
-            } else if (ev.type === 'outgoing_check_required') {
-              sawTerminalEvent = true;
-              retryRequestRef.current = null;
-              setOutgoingPrompt({
-                message: messageText,
-                requestId: ev.request_id || reqId,
-                prompt: ev.outgoing_check,
-              });
-              announceStatus(
-                'Message matched a Local only source. Choose to withhold or remove matched text before sending.',
-              );
-              scheduleFocus(() => outgoingHeadingRef.current?.focus());
-            } else if (ev.type === 'done') {
-              sawTerminalEvent = true;
-              retryRequestRef.current = null;
-              setActiveChat(ev.chat);
-              setWorkspace((prev) =>
-                prev ? { ...prev, chats: mergeChatIntoList(prev.chats, ev.chat) } : prev,
-              );
-              applyMeterUpdate(ev.budget);
-              setDraftMessage('');
-              setStreamingPreview('');
-              activeTurnNavIndexRef.current = ev.chat.turns.length - 1;
-              // Exactly ONE announcement per completed reply.
-              announceStatus('Assistant replied.');
-            } else if (ev.type === 'stopped') {
-              sawTerminalEvent = true;
-              retryRequestRef.current = null;
-              setActiveChat(ev.chat);
-              setWorkspace((prev) =>
-                prev ? { ...prev, chats: mergeChatIntoList(prev.chats, ev.chat) } : prev,
-              );
-              applyMeterUpdate(ev.budget);
-              if (ev.dispatched) {
-                setDraftMessage('');
-              }
-              setStreamingPreview('');
-              announceStatus(ev.message);
-            } else if (ev.type === 'error') {
-              sawTerminalEvent = true;
-              setStreamingPreview('');
-              const streamErr = new ChatApiError(
-                ev.error,
-                ev.status_code ?? 500,
-                ev.code,
-                ev.budget,
-                ev.budget_exceeded,
-                ev.suggested_level,
-                ev.suggested_model_id,
-                ev.suggested_model_label,
-                ev.uncertain_cost,
-              );
-              if (!isAmbiguousTransportError(streamErr)) {
-                retryRequestRef.current = null;
-              }
-              applyChatError(streamErr);
+      let receivedReceivingAnnouncement = false;
+      let sawTerminalEvent = false;
+      await apiStreamChatMessage(
+        chatId,
+        {
+          message: messageText,
+          level: targetChat.level,
+          outgoing_decision: effectiveOutgoingDecision,
+          request_id: reqId,
+        },
+        (ev: ChatStreamEvent) => {
+          if (!isCurrentSendTarget()) return;
+          if (ev.type === 'status') {
+            setProgressText(ev.message || `Waiting for Assistant (${levelLabel})…`);
+            if (
+              replyDelivery === 'stream' &&
+              ev.stage === 'receiving' &&
+              !receivedReceivingAnnouncement
+            ) {
+              receivedReceivingAnnouncement = true;
+              announceStatus('Receiving reply…');
             }
-          },
-          controller.signal,
-        );
-        if (!sawTerminalEvent && isCurrentSendTarget()) {
-          // Stream ended early without terminal event; retain request_id for safe retry and refresh only if still on same chat.
-          const refreshed = await apiGetPrivateChat(chatId).catch(() => null);
-          if (refreshed && isCurrentSendTarget()) {
-            setActiveChat(refreshed);
-            setWorkspace((prev) =>
-              prev ? { ...prev, chats: mergeChatIntoList(prev.chats, refreshed) } : prev,
+          } else if (ev.type === 'tool_step') {
+            receivedReceivingAnnouncement = false;
+            setStreamingPreview('');
+            setProgressText(ev.message);
+            setLiveToolSteps((prev) => [
+              ...prev.filter((item) => item.stepNumber !== ev.step_number),
+              { stepNumber: ev.step_number, message: ev.message },
+            ]);
+            announceStatus(ev.message);
+          } else if (ev.type === 'tool_result') {
+            setLiveToolSteps((prev) =>
+              prev.map((item) =>
+                item.stepNumber === ev.step_number
+                  ? { ...item, summary: ev.summary, status: ev.status }
+                  : item,
+              ),
             );
+          } else if (ev.type === 'ask_to_continue') {
+            sawTerminalEvent = true;
+            retryRequestRef.current = null;
+            setActiveChat(ev.chat);
+            setWorkspace((prev) =>
+              prev ? { ...prev, chats: mergeChatIntoList(prev.chats, ev.chat) } : prev,
+            );
+            applyMeterUpdate(ev.budget);
+            setDraftMessage('');
+            setStreamingPreview('');
+            announceStatus(
+              ev.message ||
+                'Tool-step limit reached. Choose Continue, Answer with what you have, or Stop here.',
+            );
+            scheduleFocus(() => stepCapHeadingRef.current?.focus());
+          } else if (ev.type === 'delta') {
+            // Update visual preview ONLY when streaming delivery is selected; NEVER announce per token!
+            if (replyDelivery === 'stream') {
+              setStreamingPreview((prev) => prev + ev.text);
+            }
+          } else if (ev.type === 'outgoing_check_required') {
+            sawTerminalEvent = true;
+            retryRequestRef.current = null;
+            setOutgoingPrompt({
+              message: messageText,
+              requestId: ev.request_id || reqId,
+              prompt: ev.outgoing_check,
+            });
+            announceStatus(
+              'Message matched a Local only source. Choose to withhold or remove matched text before sending.',
+            );
+            scheduleFocus(() => outgoingHeadingRef.current?.focus());
+          } else if (ev.type === 'done') {
+            sawTerminalEvent = true;
+            retryRequestRef.current = null;
+            setActiveChat(ev.chat);
+            setWorkspace((prev) =>
+              prev ? { ...prev, chats: mergeChatIntoList(prev.chats, ev.chat) } : prev,
+            );
+            applyMeterUpdate(ev.budget);
+            setDraftMessage('');
+            setStreamingPreview('');
+            activeTurnNavIndexRef.current = ev.chat.turns.length - 1;
+            // Exactly ONE announcement per completed reply.
+            announceStatus('Assistant replied.');
+          } else if (ev.type === 'stopped') {
+            sawTerminalEvent = true;
+            retryRequestRef.current = null;
+            setActiveChat(ev.chat);
+            setWorkspace((prev) =>
+              prev ? { ...prev, chats: mergeChatIntoList(prev.chats, ev.chat) } : prev,
+            );
+            applyMeterUpdate(ev.budget);
+            if (ev.dispatched) {
+              setDraftMessage('');
+            }
+            setStreamingPreview('');
+            announceStatus(ev.message);
+          } else if (ev.type === 'error') {
+            sawTerminalEvent = true;
+            setStreamingPreview('');
+            const streamErr = new ChatApiError(
+              ev.error,
+              ev.status_code ?? 500,
+              ev.code,
+              ev.budget,
+              ev.budget_exceeded,
+              ev.suggested_level,
+              ev.suggested_model_id,
+              ev.suggested_model_label,
+              ev.uncertain_cost,
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              ev.chat ?? null,
+              ev.user_turn ?? null,
+              ev.assistant_turn ?? null,
+              ev.pending_continuation ?? null,
+            );
+            if (!isAmbiguousTransportError(streamErr)) {
+              retryRequestRef.current = null;
+            }
+            if (ev.chat || ev.pending_continuation) {
+              setDraftMessage('');
+            }
+            applyChatError(streamErr);
           }
-        }
-      } else {
-        const result = await apiSendChatMessage(
-          chatId,
-          {
-            message: messageText,
-            level: targetChat.level,
-            outgoing_decision: effectiveOutgoingDecision,
-            request_id: reqId,
-          },
-          controller.signal,
-        );
-        if (!isCurrentSendTarget()) return;
-        if (result.status === 'outgoing_check_required' && result.outgoing_check) {
-          retryRequestRef.current = null;
-          setOutgoingPrompt({
-            message: messageText,
-            requestId: result.request_id || reqId,
-            prompt: result.outgoing_check,
-          });
-          announceStatus(
-            'Message matched a Local only source. Choose to withhold or remove matched text before sending.',
-          );
-          scheduleFocus(() => outgoingHeadingRef.current?.focus());
-        } else if (result.status === 'completed' && result.chat) {
-          retryRequestRef.current = null;
-          const completedChat = result.chat;
-          setActiveChat(completedChat);
+        },
+        controller.signal,
+      );
+      if (!sawTerminalEvent && isCurrentSendTarget()) {
+        // Stream ended early without terminal event; retain request_id for safe retry and refresh only if still on same chat.
+        const refreshed = await apiGetPrivateChat(chatId).catch(() => null);
+        if (refreshed && isCurrentSendTarget()) {
+          setActiveChat(refreshed);
           setWorkspace((prev) =>
-            prev ? { ...prev, chats: mergeChatIntoList(prev.chats, completedChat) } : prev,
+            prev ? { ...prev, chats: mergeChatIntoList(prev.chats, refreshed) } : prev,
           );
-          if (result.budget) applyMeterUpdate(result.budget);
-          setDraftMessage('');
-          activeTurnNavIndexRef.current = completedChat.turns.length - 1;
-          // Exactly ONE announcement per completed reply.
-          announceStatus('Assistant replied.');
-        } else if (result.status === 'stopped' && result.chat) {
-          retryRequestRef.current = null;
-          const stoppedChat = result.chat;
-          setActiveChat(stoppedChat);
-          setWorkspace((prev) =>
-            prev ? { ...prev, chats: mergeChatIntoList(prev.chats, stoppedChat) } : prev,
-          );
-          if (result.budget) applyMeterUpdate(result.budget);
-          if (result.assistant_turn) setDraftMessage('');
-          announceStatus(result.message || 'Stopped reply.');
         }
       }
     } catch (err) {
@@ -995,6 +1086,9 @@ export function ChatPage() {
         if (!isAmbiguousTransportError(err)) {
           retryRequestRef.current = null;
         }
+        if (err instanceof ChatApiError && (err.privateChat || err.pendingContinuation)) {
+          setDraftMessage('');
+        }
         applyChatError(err);
       }
     } finally {
@@ -1004,6 +1098,178 @@ export function ChatPage() {
         if (mountedRef.current) {
           setIsSending(false);
           setProgressText('');
+          setLiveToolSteps([]);
+          setStreamingPreview('');
+        }
+      }
+    }
+  }
+
+  async function handleContinueAction(action: ChatContinueAction) {
+    if (
+      !activeChat ||
+      !pendingContinuation ||
+      sendingGuardRef.current ||
+      isSending ||
+      meterBusy ||
+      !isRouteChatReady
+    ) {
+      return;
+    }
+    sendingGuardRef.current = true;
+    const mySeq = ++sendSeqRef.current;
+    const sendRouteEpoch = routeEpochRef.current;
+    const chatId = activeChat.id;
+    const reqId = generateChatRequestId();
+    const controller = new AbortController();
+    sendAbortRef.current = controller;
+    activeSendRef.current = { chatId, requestId: reqId };
+
+    setIsSending(true);
+    setErrorMessage('');
+    setStreamingPreview('');
+    setLiveToolSteps([]);
+    const startMsg =
+      action === 'stop'
+        ? 'Stopping paused research…'
+        : action === 'finish_now'
+          ? 'Writing reply from gathered sources…'
+          : 'Continuing library research…';
+    setProgressText(startMsg);
+    announceStatus(startMsg);
+
+    const isCurrentTarget = () =>
+      mountedRef.current &&
+      sendSeqRef.current === mySeq &&
+      routeEpochRef.current === sendRouteEpoch &&
+      (!currentRouteChatIdRef.current || currentRouteChatIdRef.current === chatId);
+
+    try {
+      let receivedReceivingAnnouncement = false;
+      let sawTerminalEvent = false;
+      await apiStreamContinueChat(
+        chatId,
+        {
+          continuation_id: pendingContinuation.id,
+          action,
+          request_id: reqId,
+        },
+        (ev: ChatStreamEvent) => {
+          if (!isCurrentTarget()) return;
+          if (ev.type === 'status') {
+            setProgressText(ev.message || startMsg);
+            if (
+              replyDelivery === 'stream' &&
+              ev.stage === 'receiving' &&
+              !receivedReceivingAnnouncement
+            ) {
+              receivedReceivingAnnouncement = true;
+              announceStatus('Receiving reply…');
+            }
+          } else if (ev.type === 'tool_step') {
+            receivedReceivingAnnouncement = false;
+            setStreamingPreview('');
+            setProgressText(ev.message);
+            setLiveToolSteps((prev) => [
+              ...prev.filter((item) => item.stepNumber !== ev.step_number),
+              { stepNumber: ev.step_number, message: ev.message },
+            ]);
+            announceStatus(ev.message);
+          } else if (ev.type === 'tool_result') {
+            setLiveToolSteps((prev) =>
+              prev.map((item) =>
+                item.stepNumber === ev.step_number
+                  ? { ...item, summary: ev.summary, status: ev.status }
+                  : item,
+              ),
+            );
+          } else if (ev.type === 'ask_to_continue') {
+            sawTerminalEvent = true;
+            setActiveChat(ev.chat);
+            setWorkspace((prev) =>
+              prev ? { ...prev, chats: mergeChatIntoList(prev.chats, ev.chat) } : prev,
+            );
+            applyMeterUpdate(ev.budget);
+            setStreamingPreview('');
+            announceStatus(ev.message || 'Tool-step limit reached again.');
+            scheduleFocus(() => stepCapHeadingRef.current?.focus());
+          } else if (ev.type === 'delta') {
+            if (replyDelivery === 'stream') {
+              setStreamingPreview((prev) => prev + ev.text);
+            }
+          } else if (ev.type === 'done') {
+            sawTerminalEvent = true;
+            setActiveChat(ev.chat);
+            setWorkspace((prev) =>
+              prev ? { ...prev, chats: mergeChatIntoList(prev.chats, ev.chat) } : prev,
+            );
+            applyMeterUpdate(ev.budget);
+            setStreamingPreview('');
+            activeTurnNavIndexRef.current = ev.chat.turns.length - 1;
+            announceStatus('Assistant replied.');
+          } else if (ev.type === 'stopped') {
+            sawTerminalEvent = true;
+            setActiveChat(ev.chat);
+            setWorkspace((prev) =>
+              prev ? { ...prev, chats: mergeChatIntoList(prev.chats, ev.chat) } : prev,
+            );
+            applyMeterUpdate(ev.budget);
+            setStreamingPreview('');
+            announceStatus(ev.message || 'Stopped.');
+          } else if (ev.type === 'error') {
+            sawTerminalEvent = true;
+            setStreamingPreview('');
+            applyChatError(
+              new ChatApiError(
+                ev.error,
+                ev.status_code ?? 500,
+                ev.code,
+                ev.budget,
+                ev.budget_exceeded,
+                ev.suggested_level,
+                ev.suggested_model_id,
+                ev.suggested_model_label,
+                ev.uncertain_cost,
+                undefined,
+                undefined,
+                undefined,
+                undefined,
+                ev.chat ?? null,
+                ev.user_turn ?? null,
+                ev.assistant_turn ?? null,
+                ev.pending_continuation ?? null,
+              ),
+            );
+          }
+        },
+        controller.signal,
+      );
+      if (!sawTerminalEvent && isCurrentTarget()) {
+        const refreshed = await apiGetPrivateChat(chatId).catch(() => null);
+        if (refreshed && isCurrentTarget()) {
+          setActiveChat(refreshed);
+          setWorkspace((prev) =>
+            prev ? { ...prev, chats: mergeChatIntoList(prev.chats, refreshed) } : prev,
+          );
+        }
+      }
+    } catch (err) {
+      if (!isCurrentTarget()) return;
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        const refreshed = await apiGetPrivateChat(chatId).catch(() => null);
+        if (refreshed && isCurrentTarget()) setActiveChat(refreshed);
+        announceStatus('Stopped reply.');
+      } else {
+        applyChatError(err);
+      }
+    } finally {
+      if (sendSeqRef.current === mySeq) {
+        sendingGuardRef.current = false;
+        activeSendRef.current = null;
+        if (mountedRef.current) {
+          setIsSending(false);
+          setProgressText('');
+          setLiveToolSteps([]);
           setStreamingPreview('');
         }
       }
@@ -1023,6 +1289,7 @@ export function ChatPage() {
         !sendingGuardRef.current &&
         !isSending &&
         !meterBusy &&
+        !pendingContinuation &&
         isRouteChatReady &&
         workspace?.assistant.can_chat
       ) {
@@ -1217,7 +1484,8 @@ export function ChatPage() {
         <p className="lede">
           Private conversation with your configured AI assistant, outside any course or project.
           Private chats belong to no project work record and stay deletable after confirmation.
-          Library research tools are not enabled here.
+          Library research tools are available in pointer-only mode: exact search is the default,
+          and Local only sources stay on this computer as Passage pointers.
         </p>
         <p className="hint chat-scope-links">
           {assistant && (
@@ -1480,8 +1748,26 @@ export function ChatPage() {
                               else replyBodyRefs.current.delete(turn.id);
                             }}
                           >
-                            {renderSelectableParagraphs(turn.content)}
+                            {turn.role === 'assistant'
+                              ? renderChatReplyParagraphs(turn.content, turn.passage_pointers, {
+                                  turnId: turn.id,
+                                  buildReturnState: buildReturnState(turn.id),
+                                  onBeforeOpenPassage: handleBeforeOpenPassage(turn.id),
+                                })
+                              : renderSelectableParagraphs(turn.content)}
                           </div>
+
+                          {turn.role === 'assistant' && (
+                            <>
+                              <ChatTurnToolActivity toolCalls={turn.tool_calls} />
+                              <ChatTurnSources
+                                turnId={turn.id}
+                                pointers={turn.passage_pointers}
+                                buildReturnState={buildReturnState(turn.id)}
+                                onBeforeOpenPassage={handleBeforeOpenPassage(turn.id)}
+                              />
+                            </>
+                          )}
 
                           {turn.role === 'assistant' && (
                             <div className="chat-turn-actions">
@@ -1503,9 +1789,13 @@ export function ChatPage() {
                                 }
                                 aria-pressed={isReadingThis}
                                 onClick={() =>
-                                  readAloud.readReply(turn.id, turn.content, {
-                                    isLocalOnly: turn.has_restored_withheld,
-                                  })
+                                  readAloud.readReply(
+                                    turn.id,
+                                    readableReplyTextForSpeech(turn.content, turn.passage_pointers),
+                                    {
+                                      isLocalOnly: turn.has_restored_withheld,
+                                    },
+                                  )
                                 }
                               >
                                 {isReadingThis ? 'Stop reading aloud' : 'Read aloud'}
@@ -1543,13 +1833,35 @@ export function ChatPage() {
 
               {isSending && (
                 <section className="chat-progress-bar" aria-label="Reply progress">
-                  <p className="chat-progress-text">
-                    <strong>In progress:</strong> {progressText || 'Waiting for Assistant…'}
-                  </p>
+                  <div className="chat-progress-main">
+                    <p className="chat-progress-text">
+                      <strong>In progress:</strong> {progressText || 'Waiting for Assistant…'}
+                    </p>
+                    {liveToolSteps.length > 0 && (
+                      <ol className="chat-live-steps">
+                        {liveToolSteps.map((step) => (
+                          <li key={step.stepNumber}>
+                            <span>Step {step.stepNumber}:</span> {step.summary || step.message}
+                          </li>
+                        ))}
+                      </ol>
+                    )}
+                  </div>
                   <button type="button" className="danger-button" onClick={() => void handleStop()}>
                     Stop
                   </button>
                 </section>
+              )}
+
+              {pendingContinuation && !isSending && (
+                <ChatStepCapPrompt
+                  pending={pendingContinuation}
+                  busy={isSending || meterBusy}
+                  headingRef={stepCapHeadingRef}
+                  onAction={(action) => void handleContinueAction(action)}
+                  buildReturnState={buildReturnState(pendingContinuation.id)}
+                  onBeforeOpenPassage={handleBeforeOpenPassage(pendingContinuation.id)}
+                />
               )}
 
               {outgoingPrompt && (
@@ -1638,7 +1950,7 @@ export function ChatPage() {
                     name="message"
                     rows={4}
                     value={draftMessage}
-                    disabled={isSending || !isRouteChatReady}
+                    disabled={isSending || !isRouteChatReady || Boolean(pendingContinuation)}
                     onChange={(event) => {
                       const nextValue = event.target.value;
                       setDraftMessage(nextValue);
@@ -1654,9 +1966,9 @@ export function ChatPage() {
                     placeholder="Type or dictate your message…"
                   />
                   <p className="hint">
-                    Press Return for a new line (dictation-friendly). Choose Send or press
-                    Command+Return to send. Every message passes the local outgoing-text check
-                    before leaving this computer.
+                    {pendingContinuation
+                      ? 'Choose Continue, Answer with what you have, or Stop here above before sending another message.'
+                      : 'Press Return for a new line (dictation-friendly). Choose Send or press Command+Return to send. Every message passes the local outgoing-text check before leaving this computer.'}
                   </p>
                   <div className="chat-composer-actions">
                     <button
@@ -1664,6 +1976,7 @@ export function ChatPage() {
                       disabled={
                         isSending ||
                         meterBusy ||
+                        Boolean(pendingContinuation) ||
                         !isRouteChatReady ||
                         !draftMessage.trim() ||
                         !assistant?.can_chat

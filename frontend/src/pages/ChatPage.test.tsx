@@ -373,19 +373,29 @@ describe('ChatPage', () => {
       if (url === '/api/ui/bootstrap') return jsonResponse({ csrf: 'a'.repeat(64) });
       if (url === '/api/chat') return jsonResponse(ws);
       if (url === `/api/chat/${CHAT_ID_1}`) return jsonResponse(initialDetail);
-      if (url === `/api/chat/${CHAT_ID_1}/messages`) {
-        return jsonResponse({
-          status: 'completed',
-          allow_send_anyway: false,
-          outgoing_check: null,
-          request_id: 'chat_req_test',
-          chat: updatedDetail,
-          user_turn: updatedDetail.turns[2],
-          assistant_turn: updatedDetail.turns[3],
-          budget: makeBudget({ spent_or_reserved_usd: '0.13', spent_display: '$0.13' }),
-          settlement: null,
-          message: 'Assistant replied.',
-        });
+      if (url === `/api/chat/${CHAT_ID_1}/messages/stream`) {
+        return ndjsonResponse([
+          {
+            type: 'tool_step',
+            stage: 'tool_step',
+            step_number: 1,
+            step_limit: 8,
+            active_ceiling: 8,
+            tool_name: 'search_library',
+            message: 'Step 1 of 8: Searching your library (exact) for “seminar”',
+          },
+          { type: 'delta', text: 'Begin with a focused claim.' },
+          {
+            type: 'done',
+            request_id: 'chat_req_test',
+            chat: updatedDetail,
+            user_turn: updatedDetail.turns[2],
+            assistant_turn: updatedDetail.turns[3],
+            budget: makeBudget({ spent_or_reserved_usd: '0.13', spent_display: '$0.13' }),
+            settlement: null,
+            message: 'Assistant replied.',
+          },
+        ]);
       }
       throw new Error(`Unexpected fetch: ${url}`);
     });
@@ -446,7 +456,7 @@ describe('ChatPage', () => {
     const composer = screen.getByLabelText('Message');
     await user.type(composer, 'Explain how to structure a seminar response.{enter}');
     expect(fetchMock).not.toHaveBeenCalledWith(
-      `/api/chat/${CHAT_ID_1}/messages`,
+      `/api/chat/${CHAT_ID_1}/messages/stream`,
       expect.anything(),
     );
 
@@ -655,7 +665,7 @@ describe('ChatPage', () => {
           makeChatDetail({ id: CHAT_ID_2, title: 'Second draft chat', turns: [], turn_count: 0 }),
         );
       }
-      if (url === `/api/chat/${CHAT_ID_1}/messages`) {
+      if (url === `/api/chat/${CHAT_ID_1}/messages/stream`) {
         if (sendMode === 'budget') {
           return jsonResponse(
             {
@@ -795,127 +805,124 @@ describe('ChatPage', () => {
         detailGetCalls += 1;
         return jsonResponse(createdChat);
       }
-      if (url === `/api/chat/${CHAT_ID_1}/messages` && method === 'POST') {
+      if (url === `/api/chat/${CHAT_ID_1}/messages/stream` && method === 'POST') {
         const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
         sentBodies.push(body);
         sendAttempt += 1;
         if (sendAttempt === 1) {
           // Return outgoing prompt with additional_sources to verify #12 & #11 & no navigate reload wipe!
-          return jsonResponse({
-            status: 'outgoing_check_required',
-            allow_send_anyway: false,
-            request_id: body.request_id,
-            outgoing_check: {
-              check_id: 'ogc_multi',
-              match_count: 1,
-              matches: [
-                {
-                  match_id: 'm_1',
-                  number: 1,
-                  placeholder: '[Quotation 1, kept on this computer]',
-                  match_kind: 'exact',
-                  matched_word_count: 10,
-                  similarity: 1.0,
-                  alterations_tolerated: [],
-                  source: {
-                    work_id: 'w_1',
-                    work_title: 'Primary Canal Study',
-                    author: 'Nora Vance',
-                    editors: '',
-                    contributor_role: 'author',
-                    section_id: 'sec_1',
-                    section_title: 'Ch 1',
-                    passage_id: 'p_1',
-                    ai_permission: 'local_only',
-                    permission_origin: 'institutional_license',
-                    permission_reason: 'Licensed',
-                  },
-                  locator: {
-                    rung: 'page',
-                    display: 'p. 14',
-                    value: '14',
-                    origin: 'witness',
-                    origin_label: 'page witness',
-                    uses_page_witness: true,
-                    verified: true,
-                  },
-                  additional_sources: [
-                    {
-                      source: {
-                        work_id: 'w_2',
-                        work_title: 'Second Canal Anthology',
-                        author: 'Clara Reed',
-                        editors: '',
-                        contributor_role: 'author',
-                        section_id: 'sec_2',
-                        section_title: 'Essay 2',
-                        passage_id: 'p_2',
-                        ai_permission: 'local_only',
-                        permission_origin: 'institutional_license',
-                        permission_reason: 'Licensed',
-                      },
-                      locator: {
-                        rung: 'page',
-                        display: 'p. 88',
-                        value: '88',
-                        origin: 'witness',
-                        origin_label: 'page witness',
-                        uses_page_witness: true,
-                        verified: true,
-                      },
-                      span_start: 0,
-                      span_end: 20,
-                    },
-                  ],
-                  span: {
-                    start: 0,
-                    end: 20,
-                    length: 20,
-                    area: 'text',
-                    paragraph_index: 0,
-                    note_id: null,
-                    draft_location: 'Message',
-                    segment_start: 0,
-                    segment_end: 20,
-                    matched_text: 'Velvet lanterns drift',
-                    matched_text_sha256: 'b'.repeat(64),
-                  },
-                },
-              ],
-              allowed_decisions: ['withhold', 'remove'],
+          return ndjsonResponse([
+            {
+              type: 'outgoing_check_required',
               allow_send_anyway: false,
-              scope_note: 'Covers indexed Local only sources only.',
-              coverage: {
-                local_only_work_count: 2,
-                indexed_local_only_work_count: 2,
-                unindexed_local_only_work_count: 0,
-                index_available: true,
+              request_id: body.request_id,
+              outgoing_check: {
+                check_id: 'ogc_multi',
+                match_count: 1,
+                matches: [
+                  {
+                    match_id: 'm_1',
+                    number: 1,
+                    placeholder: '[Quotation 1, kept on this computer]',
+                    match_kind: 'exact',
+                    matched_word_count: 10,
+                    similarity: 1.0,
+                    alterations_tolerated: [],
+                    source: {
+                      work_id: 'w_1',
+                      work_title: 'Primary Canal Study',
+                      author: 'Nora Vance',
+                      editors: '',
+                      contributor_role: 'author',
+                      section_id: 'sec_1',
+                      section_title: 'Ch 1',
+                      passage_id: 'p_1',
+                      ai_permission: 'local_only',
+                      permission_origin: 'institutional_license',
+                      permission_reason: 'Licensed',
+                    },
+                    locator: {
+                      rung: 'page',
+                      display: 'p. 14',
+                      value: '14',
+                      origin: 'witness',
+                      origin_label: 'page witness',
+                      uses_page_witness: true,
+                      verified: true,
+                    },
+                    additional_sources: [
+                      {
+                        source: {
+                          work_id: 'w_2',
+                          work_title: 'Second Canal Anthology',
+                          author: 'Clara Reed',
+                          editors: '',
+                          contributor_role: 'author',
+                          section_id: 'sec_2',
+                          section_title: 'Essay 2',
+                          passage_id: 'p_2',
+                          ai_permission: 'local_only',
+                          permission_origin: 'institutional_license',
+                          permission_reason: 'Licensed',
+                        },
+                        locator: {
+                          rung: 'page',
+                          display: 'p. 88',
+                          value: '88',
+                          origin: 'witness',
+                          origin_label: 'page witness',
+                          uses_page_witness: true,
+                          verified: true,
+                        },
+                        span_start: 0,
+                        span_end: 20,
+                      },
+                    ],
+                    span: {
+                      start: 0,
+                      end: 20,
+                      length: 20,
+                      area: 'text',
+                      paragraph_index: 0,
+                      note_id: null,
+                      draft_location: 'Message',
+                      segment_start: 0,
+                      segment_end: 20,
+                      matched_text: 'Velvet lanterns drift',
+                      matched_text_sha256: 'b'.repeat(64),
+                    },
+                  },
+                ],
+                allowed_decisions: ['withhold', 'remove'],
+                allow_send_anyway: false,
                 scope_note: 'Covers indexed Local only sources only.',
+                coverage: {
+                  local_only_work_count: 2,
+                  indexed_local_only_work_count: 2,
+                  unindexed_local_only_work_count: 0,
+                  index_available: true,
+                  scope_note: 'Covers indexed Local only sources only.',
+                },
               },
+              message: 'Review matched Local only text before sending.',
             },
-            chat: null,
-            user_turn: null,
-            assistant_turn: null,
-            budget: null,
-            settlement: null,
-            message: 'Review matched Local only text before sending.',
-          });
+          ]);
         }
         if (sendAttempt === 2) {
           throw new TypeError('Simulated network drop after server commit');
         }
-        return jsonResponse({
-          status: 'completed',
-          allow_send_anyway: false,
-          outgoing_check: null,
-          request_id: body.request_id,
-          chat: completedChat,
-          user_turn: completedChat.turns[0],
-          assistant_turn: completedChat.turns[1],
-          budget: makeBudget(),
-          settlement: null,
-          message: 'Assistant replied.',
-        });
+        return ndjsonResponse([
+          {
+            type: 'done',
+            request_id: body.request_id,
+            chat: completedChat,
+            user_turn: completedChat.turns[0],
+            assistant_turn: completedChat.turns[1],
+            budget: makeBudget(),
+            settlement: null,
+            message: 'Assistant replied.',
+          },
+        ]);
       }
       throw new Error(`Unexpected fetch: ${method} ${url}`);
     });
@@ -1119,83 +1126,80 @@ describe('ChatPage', () => {
           resolveRenameA = resolve;
         });
       }
-      if (url === `/api/chat/${CHAT_ID_1}/messages` && method === 'POST') {
+      if (url === `/api/chat/${CHAT_ID_1}/messages/stream` && method === 'POST') {
         const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
         sentPayloads.push(body);
         attempt += 1;
         if (attempt === 1) {
-          return jsonResponse({
-            status: 'outgoing_check_required',
-            allow_send_anyway: false,
-            request_id: body.request_id,
-            outgoing_check: {
-              check_id: 'ogc_prot',
-              match_count: 1,
-              matches: [
-                {
-                  match_id: 'm_prot',
-                  number: 1,
-                  placeholder: '[Quotation 1, kept on this computer]',
-                  match_kind: 'exact',
-                  matched_word_count: 8,
-                  similarity: 1.0,
-                  alterations_tolerated: [],
-                  source: {
-                    work_id: 'w_1',
-                    work_title: 'Protected Book',
-                    author: 'Mira Vance',
-                    editors: '',
-                    contributor_role: 'author',
-                    section_id: 's_1',
-                    section_title: 'Ch 1',
-                    passage_id: 'p_1',
-                    ai_permission: 'local_only',
-                    permission_origin: 'institutional_license',
-                    permission_reason: 'Licensed',
-                  },
-                  locator: {
-                    rung: 'page',
-                    display: 'p. 9',
-                    value: '9',
-                    origin: 'witness',
-                    origin_label: 'page witness',
-                    uses_page_witness: true,
-                    verified: true,
-                  },
-                  additional_sources: [],
-                  span: {
-                    start: 0,
-                    end: 15,
-                    length: 15,
-                    area: 'text',
-                    paragraph_index: 0,
-                    note_id: null,
-                    draft_location: 'Message',
-                    segment_start: 0,
-                    segment_end: 15,
-                    matched_text: 'Protected quote',
-                    matched_text_sha256: 'c'.repeat(64),
-                  },
-                },
-              ],
-              allowed_decisions: ['withhold', 'remove'],
+          return ndjsonResponse([
+            {
+              type: 'outgoing_check_required',
               allow_send_anyway: false,
-              scope_note: 'Covers indexed Local only sources.',
-              coverage: {
-                local_only_work_count: 1,
-                indexed_local_only_work_count: 1,
-                unindexed_local_only_work_count: 0,
-                index_available: true,
+              request_id: body.request_id,
+              outgoing_check: {
+                check_id: 'ogc_prot',
+                match_count: 1,
+                matches: [
+                  {
+                    match_id: 'm_prot',
+                    number: 1,
+                    placeholder: '[Quotation 1, kept on this computer]',
+                    match_kind: 'exact',
+                    matched_word_count: 8,
+                    similarity: 1.0,
+                    alterations_tolerated: [],
+                    source: {
+                      work_id: 'w_1',
+                      work_title: 'Protected Book',
+                      author: 'Mira Vance',
+                      editors: '',
+                      contributor_role: 'author',
+                      section_id: 's_1',
+                      section_title: 'Ch 1',
+                      passage_id: 'p_1',
+                      ai_permission: 'local_only',
+                      permission_origin: 'institutional_license',
+                      permission_reason: 'Licensed',
+                    },
+                    locator: {
+                      rung: 'page',
+                      display: 'p. 9',
+                      value: '9',
+                      origin: 'witness',
+                      origin_label: 'page witness',
+                      uses_page_witness: true,
+                      verified: true,
+                    },
+                    additional_sources: [],
+                    span: {
+                      start: 0,
+                      end: 15,
+                      length: 15,
+                      area: 'text',
+                      paragraph_index: 0,
+                      note_id: null,
+                      draft_location: 'Message',
+                      segment_start: 0,
+                      segment_end: 15,
+                      matched_text: 'Protected quote',
+                      matched_text_sha256: 'c'.repeat(64),
+                    },
+                  },
+                ],
+                allowed_decisions: ['withhold', 'remove'],
+                allow_send_anyway: false,
                 scope_note: 'Covers indexed Local only sources.',
+                coverage: {
+                  local_only_work_count: 1,
+                  indexed_local_only_work_count: 1,
+                  unindexed_local_only_work_count: 0,
+                  index_available: true,
+                  scope_note: 'Covers indexed Local only sources.',
+                },
               },
+              message: 'Review matched text.',
             },
-            chat: null,
-            user_turn: null,
-            assistant_turn: null,
-            budget: null,
-            settlement: null,
-            message: 'Review matched text.',
-          });
+          ]);
         }
         if (attempt === 2) {
           // Ambiguous transport drop on Withhold send -> must preserve BOTH request_id & outgoing_decision!
@@ -1212,41 +1216,46 @@ describe('ChatPage', () => {
             502,
           );
         }
-        return jsonResponse({
-          status: 'completed',
-          allow_send_anyway: false,
-          outgoing_check: null,
-          request_id: body.request_id,
-          chat: makeChatDetail({
-            ...chatA,
-            turn_count: 4,
-            turns: [
-              ...chatA.turns,
-              makeTurn({ id: 'turn_a3', turn_index: 3, role: 'user', content: 'Protected quote' }),
-              makeTurn({
-                id: 'turn_a4',
-                turn_index: 4,
-                role: 'assistant',
-                content: 'Succeeded cleanly on fresh retry.',
-              }),
-            ],
-          }),
-          user_turn: makeTurn({
-            id: 'turn_a3',
-            turn_index: 3,
-            role: 'user',
-            content: 'Protected quote',
-          }),
-          assistant_turn: makeTurn({
-            id: 'turn_a4',
-            turn_index: 4,
-            role: 'assistant',
-            content: 'Succeeded cleanly on fresh retry.',
-          }),
-          budget: makeBudget(),
-          settlement: null,
-          message: 'Assistant replied.',
-        });
+        return ndjsonResponse([
+          {
+            type: 'done',
+            request_id: body.request_id,
+            chat: makeChatDetail({
+              ...chatA,
+              turn_count: 4,
+              turns: [
+                ...chatA.turns,
+                makeTurn({
+                  id: 'turn_a3',
+                  turn_index: 3,
+                  role: 'user',
+                  content: 'Protected quote',
+                }),
+                makeTurn({
+                  id: 'turn_a4',
+                  turn_index: 4,
+                  role: 'assistant',
+                  content: 'Succeeded cleanly on fresh retry.',
+                }),
+              ],
+            }),
+            user_turn: makeTurn({
+              id: 'turn_a3',
+              turn_index: 3,
+              role: 'user',
+              content: 'Protected quote',
+            }),
+            assistant_turn: makeTurn({
+              id: 'turn_a4',
+              turn_index: 4,
+              role: 'assistant',
+              content: 'Succeeded cleanly on fresh retry.',
+            }),
+            budget: makeBudget(),
+            settlement: null,
+            message: 'Assistant replied.',
+          },
+        ]);
       }
       throw new Error(`Unexpected fetch: ${method} ${url}`);
     });
@@ -1304,5 +1313,328 @@ describe('ChatPage', () => {
     await screen.findByText('Alpha Renamed Late');
     expect(screen.getByText('Beta answer')).toBeInTheDocument();
     expect(screen.queryByText('Alpha answer')).not.toBeInTheDocument();
+  });
+
+  it('refreshes chat when continue stream closes without a terminal event and resets receiving announcements on tool_step', async () => {
+    const pausedChat = makeChatDetail({
+      id: CHAT_ID_1,
+      title: 'Paused research',
+      turns: [],
+      turn_count: 0,
+      pending_continuation: {
+        id: 'cont_eof_1',
+        chat_id: CHAT_ID_1,
+        home_kind: 'private',
+        project_id: null,
+        request_id: 'req_orig_1',
+        user_turn_id: null,
+        provider: 'openai',
+        requested_model: 'gpt-6.2-sol',
+        reported_model: 'gpt-6.2-sol',
+        level: 'everyday',
+        level_label: 'Everyday',
+        steps_taken: 1,
+        created_at: '2026-12-07T12:00:00Z',
+        updated_at: '2026-12-07T12:00:05Z',
+        decision: {
+          allowed: false,
+          ask_to_continue: true,
+          can_continue: true,
+          hard_limit_reached: false,
+          next_step_number: 2,
+          steps_taken: 1,
+          step_limit: 1,
+          active_ceiling: 1,
+          continuations_granted: 0,
+          max_total_steps: 24,
+          remaining_in_window: 0,
+          remaining_total: 23,
+          prompt_message: 'Reached 1 tool step. Choose whether to continue.',
+        },
+        tool_calls: [],
+        passage_pointers: [],
+      },
+    });
+    const completedChat = makeChatDetail({
+      id: CHAT_ID_1,
+      title: 'Paused research',
+      turn_count: 2,
+      pending_continuation: null,
+      turns: [
+        makeTurn({ id: 'turn_eof_1', turn_index: 1, role: 'user', content: 'Keep researching' }),
+        makeTurn({
+          id: 'turn_eof_2',
+          turn_index: 2,
+          role: 'assistant',
+          content: 'Recovered after premature continue EOF.',
+        }),
+      ],
+    });
+
+    let getChatCount = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url === '/api/ui/bootstrap') return jsonResponse({ csrf: 'a'.repeat(64) });
+      if (url === '/api/chat' && method === 'GET') {
+        return jsonResponse(makeWorkspace({ active_chat: pausedChat }));
+      }
+      if (url === `/api/chat/${CHAT_ID_1}/continue/stream` && method === 'POST') {
+        // Stream emits receiving -> tool_step -> receiving, then ends WITHOUT done/stopped/error!
+        return ndjsonResponse([
+          { type: 'status', stage: 'receiving', message: 'Receiving…' },
+          {
+            type: 'tool_step',
+            step_number: 2,
+            tool_name: 'search_library',
+            message: 'Step 2: Searching library…',
+          },
+          { type: 'status', stage: 'receiving', message: 'Receiving final reply…' },
+        ]);
+      }
+      if (url === `/api/chat/${CHAT_ID_1}` && method === 'GET') {
+        getChatCount += 1;
+        return jsonResponse(getChatCount === 1 ? pausedChat : completedChat);
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const user = userEvent.setup();
+    renderChat(`/chat/${CHAT_ID_1}`);
+    await screen.findByText(/Reached 1 tool step/i);
+    await user.click(screen.getByRole('button', { name: /Continue \(up to 1 more steps?\)/i }));
+
+    await screen.findByText('Recovered after premature continue EOF.');
+    expect(getChatCount).toBe(2);
+  });
+
+  it('shows continuation choices immediately without reload when a private chat pauses for monthly budget mid-research', async () => {
+    const initialChat = makeChatDetail({
+      id: CHAT_ID_1,
+      title: 'Budget-paused research',
+      turn_count: 0,
+      turns: [],
+      pending_continuation: null,
+    });
+    const budgetExceededPending = {
+      id: 'cont_budget000000000001',
+      chat_id: CHAT_ID_1,
+      home_kind: 'private' as const,
+      project_id: null,
+      request_id: 'chat_req_budget_pause',
+      user_message: 'Check my local sources on stewardship.',
+      user_turn_id: null,
+      provider: 'openai',
+      requested_model: 'gpt-6.2-sol',
+      reported_model: 'gpt-6.2-sol',
+      level: 'everyday' as const,
+      level_label: 'Everyday',
+      steps_taken: 1,
+      created_at: '2026-12-07T12:00:00Z',
+      updated_at: '2026-12-07T12:00:05Z',
+      decision: {
+        allowed: false,
+        ask_to_continue: true,
+        can_continue: true,
+        hard_limit_reached: false,
+        next_step_number: 2,
+        steps_taken: 1,
+        step_limit: 8,
+        active_ceiling: 8,
+        continuations_granted: 0,
+        max_total_steps: 24,
+        remaining_in_window: 7,
+        remaining_total: 23,
+        prompt_message:
+          'Earlier library research steps for this question already settled, and the next step would exceed this month’s assistant budget limit. Raise this month’s limit and choose Continue, or choose Answer with what you have or Stop.',
+      },
+      tool_calls: [
+        {
+          step_number: 1,
+          tool_name: 'search_library',
+          call_id: 'call_budget_1',
+          status: 'completed' as const,
+          status_line: 'Searching library for “stewardship”…',
+          summary: 'Exact search for “stewardship” found 1 direct match.',
+          mode: 'exact',
+          semantic_active: false,
+          direct_count: 1,
+          connections_count: 0,
+          explicit_matches: null,
+          inferred_matches: null,
+          pointer_count: 1,
+          rule: null,
+          policy_source: null,
+          work_record_entry_id: null,
+          work_record_seq: null,
+        },
+      ],
+      passage_pointers: [
+        {
+          handle: 'ptr_aaaaaaaaaaaaaaaaaaaa',
+          target_kind: 'passage',
+          work_id: 'work_stewardship',
+          passage_id: 'pas_stewardship_1',
+          unit_id: null,
+          title: 'Harbor Ethics',
+          authors: ['M. Lind'],
+          heading: 'Chapter 1',
+          locator: { kind: 'page', value: '12', display: 'p. 12' },
+          ai_permission: 'local_only',
+          pointer_only: true,
+          match_kind: 'direct',
+          match_label: 'Direct match',
+          scripture_provenance: null,
+          scripture_label: null,
+          tool_name: 'search_library',
+          referenced_in_reply: false,
+          available_locally: true,
+          read_url: '/read/pas_stewardship_1',
+          bookshare_reader_url: null,
+          bookshare_id: null,
+        },
+      ],
+    };
+    const pausedChat = makeChatDetail({
+      id: CHAT_ID_1,
+      title: 'Budget-paused research',
+      turn_count: 0,
+      turns: [],
+      pending_continuation: budgetExceededPending,
+    });
+    const stoppedChat = makeChatDetail({
+      id: CHAT_ID_1,
+      title: 'Budget-paused research',
+      turn_count: 2,
+      pending_continuation: null,
+      turns: [
+        makeTurn({
+          id: 'turn_budget_u1',
+          turn_index: 1,
+          role: 'user',
+          content: 'Check my local sources on stewardship.',
+        }),
+        makeTurn({
+          id: 'turn_budget_a1',
+          turn_index: 2,
+          role: 'assistant',
+          status: 'stopped',
+          content: 'Stopped after gathering 1 source pointer.',
+        }),
+      ],
+    });
+    const atLimitBudget = makeBudget({
+      spent_or_reserved_usd: '10.00',
+      remaining_usd: '0.00',
+      spent_display: '$10.00',
+      remaining_display: '$0.00',
+      percent_used: 100,
+      threshold_level: 'limit_100',
+      at_limit: true,
+      can_spend: false,
+      paused_reason: 'Monthly assistant budget reached.',
+    });
+
+    // Direct unit check on parseChatStreamEvent error hydration.
+    const parsedErr = parseChatStreamEvent({
+      type: 'error',
+      status_code: 402,
+      code: 'assistant_budget_exceeded',
+      error: 'Monthly budget limit reached.',
+      budget: atLimitBudget,
+      chat: pausedChat,
+      pending_continuation: budgetExceededPending,
+    });
+    expect(parsedErr.type).toBe('error');
+    if (parsedErr.type === 'error') {
+      expect(parsedErr.chat?.pending_continuation?.id).toBe(budgetExceededPending.id);
+      expect(parsedErr.pending_continuation?.id).toBe(budgetExceededPending.id);
+    }
+
+    let getChatCount = 0;
+    let capturedContinueBody: Record<string, unknown> | null = null;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url === '/api/ui/bootstrap') return jsonResponse({ csrf: 'a'.repeat(64) });
+      if (url === '/api/chat' && method === 'GET') {
+        return jsonResponse(makeWorkspace({ active_chat: initialChat }));
+      }
+      if (url === `/api/chat/${CHAT_ID_1}` && method === 'GET') {
+        getChatCount += 1;
+        return jsonResponse(initialChat);
+      }
+      if (url === `/api/chat/${CHAT_ID_1}/messages/stream` && method === 'POST') {
+        return ndjsonResponse([
+          {
+            type: 'tool_step',
+            step_number: 1,
+            step_limit: 8,
+            active_ceiling: 8,
+            tool_name: 'search_library',
+            message: 'Searching library for “stewardship”…',
+          },
+          {
+            type: 'tool_result',
+            step_number: 1,
+            tool_name: 'search_library',
+            status: 'completed',
+            summary: 'Exact search for “stewardship” found 1 direct match.',
+            pointer_count: 1,
+            rule: null,
+          },
+          {
+            type: 'error',
+            status_code: 402,
+            code: 'assistant_budget_exceeded',
+            error:
+              'Earlier library research steps for this question already settled, and the next step would exceed this month’s assistant budget limit.',
+            budget: atLimitBudget,
+            chat: pausedChat,
+            pending_continuation: budgetExceededPending,
+          },
+        ]);
+      }
+      if (url === `/api/chat/${CHAT_ID_1}/continue/stream` && method === 'POST') {
+        capturedContinueBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        return ndjsonResponse([
+          {
+            type: 'stopped',
+            dispatched: true,
+            message: 'Stopped paused research.',
+            chat: stoppedChat,
+            user_turn: stoppedChat.turns[0],
+            assistant_turn: stoppedChat.turns[1],
+            budget: atLimitBudget,
+          },
+        ]);
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const user = userEvent.setup();
+    renderChat(`/chat/${CHAT_ID_1}`);
+    const composer = await screen.findByLabelText(/^Message$/i);
+    await user.type(composer, 'Check my local sources on stewardship.');
+    await user.click(screen.getByRole('button', { name: /^Send$/i }));
+
+    // Without reloading the chat, the budget-paused continuation prompt and its choices appear immediately.
+    await screen.findByRole('heading', { name: /Monthly budget limit reached/i });
+    expect(screen.getByRole('button', { name: /Continue \(up to 8 more steps\)/i })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Answer with what you have/i })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Stop here/i })).toBeTruthy();
+    expect(screen.getByText(/Harbor Ethics/i)).toBeTruthy();
+    expect(getChatCount).toBe(1);
+    expect((composer as HTMLTextAreaElement).value).toBe('');
+
+    // Clicking "Stop here" immediately posts to /continue/stream with the persisted continuation_id.
+    await user.click(screen.getByRole('button', { name: /Stop here/i }));
+    await screen.findByText('Stopped after gathering 1 source pointer.');
+    expect(capturedContinueBody).toMatchObject({
+      continuation_id: budgetExceededPending.id,
+      action: 'stop',
+    });
   });
 });

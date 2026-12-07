@@ -71,7 +71,12 @@ function Layout() {
   const location = useLocation();
   const navigationType = useNavigationType();
   useEffect(() => {
-    if (navigationType !== 'POP' && !location.hash && !location.state?.readingRoomSearch) {
+    if (
+      navigationType !== 'POP' &&
+      !location.hash &&
+      !location.state?.readingRoomSearch &&
+      !location.state?.restoreChatPosition
+    ) {
       document.getElementById('main')?.focus({ preventScroll: true });
       window.scrollTo(0, 0);
     }

@@ -636,6 +636,8 @@ class OpenAIAdapter:
                 }
                 for tool in request.tools
             ]
+            if request.tool_choice == 'none':
+                payload['tool_choice'] = 'none'
         if request.structured_output is not None:
             so = request.structured_output
             fmt: dict[str, Any] = {

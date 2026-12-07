@@ -323,6 +323,8 @@ class FakeAssistantProvider:
                 reported_model=request.model,
             )
         response = self.complete(request, api_key=api_key)
+        if response.tool_calls:
+            return response
         text = response.text or ''
         if text:
             midpoint = max(1, len(text) // 2)

@@ -26,6 +26,7 @@ interface VerifierApi {
     },
   ) => Promise<{
     valid: boolean;
+    issues: Array<{ code: string; cause: string; message: string }>;
     report: {
       overall: { verdict: string; headline: string; causes: string[]; files_checked?: boolean };
       chain: { verified_unredacted_count: number };
@@ -466,5 +467,285 @@ describe('standalone HTML verifier shared vectors and parity', () => {
         (i) => i.code === 'unsafe_bundle_html' || i.message.toLowerCase().includes('script'),
       ),
     ).toBe(true);
+  });
+
+  it('accepts opaque assistant turn referencing redacted tool entry and rejects unapproved dependent_on_entry_ids gaps', async () => {
+    const enc = new TextEncoder();
+    const recordId = 'wr_opaque_redaction_test';
+    const genesis = '0'.repeat(64);
+
+    async function hashEntry(body: Record<string, unknown>): Promise<Record<string, unknown>> {
+      const strictBody = verifier.parseStrictJson(JSON.stringify(body));
+      const canonical = verifier.canonicalJson(strictBody);
+      const digest = await verifier.sha256Hex(enc.encode(canonical));
+      return { ...body, content_hash: digest };
+    }
+
+    const e1 = await hashEntry({
+      schema_version: 1,
+      record_id: recordId,
+      seq: 1,
+      entry_id: 'wre_search00000000000001',
+      timestamp: '2026-12-07T12:00:00Z',
+      actor: { kind: 'agent', id: 'assistant', name: 'In-app AI assistant' },
+      producer: 'reading_room_ui',
+      category: 'reading_research',
+      entry_type: 'agent_search',
+      attestation: 'system_recorded',
+      summary: 'Assistant searched library for "secret".',
+      details: { query: 'secret', cli_command: 'search' },
+      prev_hash: genesis,
+    });
+    const e2 = await hashEntry({
+      schema_version: 1,
+      record_id: recordId,
+      seq: 2,
+      entry_id: 'wre_asst0000000000000002',
+      timestamp: '2026-12-07T12:00:05Z',
+      actor: { kind: 'agent', id: 'assistant', name: 'In-app AI assistant' },
+      producer: 'reading_room_ui',
+      category: 'ai_assistance',
+      entry_type: 'assistant_chat_assistant_turn',
+      attestation: 'system_recorded',
+      summary: 'Assistant reply in chat.',
+      details: {
+        chat_id: 'chat_a1b2c3d4e5f6a1b2c3d4',
+        chat_title: 'Research Chat',
+        turn_id: 'turn_a1b2c3d4e5f6a1b2c3d4',
+        parent_turn_id: 'turn_11111111111111111111',
+        turn_index: 2,
+        role: 'assistant',
+        status: 'completed',
+        reply_received: true,
+        content: 'Reviewed.',
+        provider: 'openai',
+        model: 'gpt-6.2-sol',
+        requested_model: 'gpt-6.2-sol',
+        level: 'everyday',
+        instruction_version: 'reading-room-project-v3',
+        request_id: 'chat_req_1',
+        tool_calls: [
+          {
+            step_number: 1,
+            tool_name: 'search_library',
+            status: 'completed',
+            pointer_count: 1,
+            work_record_entry_id: 'wre_search00000000000001',
+            work_record_seq: 1,
+          },
+        ],
+      },
+      prev_hash: e1.content_hash,
+    });
+    const e3Note = await hashEntry({
+      schema_version: 1,
+      record_id: recordId,
+      seq: 3,
+      entry_id: 'wre_note0000000000000003',
+      timestamp: '2026-12-07T12:00:08Z',
+      actor: { kind: 'user', id: 'author', name: 'Author' },
+      producer: 'reading_room_ui',
+      category: 'author_work',
+      entry_type: 'user_note',
+      attestation: 'user_attested',
+      summary: 'Unredacted author note that must never be silently omitted.',
+      details: { note: 'Must remain visible unless directly redacted.' },
+      prev_hash: e2.content_hash,
+    });
+    const redId = 'wre_red00000000000000004';
+    const e4 = await hashEntry({
+      schema_version: 1,
+      record_id: recordId,
+      seq: 4,
+      entry_id: redId,
+      timestamp: '2026-12-07T12:00:10Z',
+      actor: { kind: 'user', id: 'author', name: 'Author' },
+      producer: 'reading_room_ui',
+      category: 'record_event',
+      entry_type: 'redaction',
+      attestation: 'user_attested',
+      summary: 'Redacted details.query on entry wre_search00000000000001.',
+      details: {
+        target_kind: 'entry',
+        entry_id: 'wre_search00000000000001',
+        field: 'details.query',
+        start: 0,
+        end: 6,
+        span_length: 6,
+        span_sha256: await verifier.sha256Hex(enc.encode('secret')),
+        export_scope: 'global',
+        reason: 'Hide private query',
+      },
+      prev_hash: e3Note.content_hash,
+    });
+
+    const headBody = {
+      schema_version: 1,
+      record_id: recordId,
+      entry_count: 4,
+      head_seq: 4,
+      head_hash: e4.content_hash,
+      updated_at: '2026-12-07T12:00:10Z',
+    };
+    const headCheckpoint = await verifier.sha256Hex(
+      enc.encode(verifier.canonicalJson(verifier.parseStrictJson(JSON.stringify(headBody)))),
+    );
+    const headObj = { ...headBody, checkpoint_hash: headCheckpoint };
+
+    const baseManifest = (chainEntries: Array<Record<string, unknown>>) =>
+      verifier.parseStrictJson(
+        JSON.stringify({
+          schema_version: 1,
+          bundle_format_version: 1,
+          record_id: recordId,
+          project_id: 'proj_1',
+          project_title: 'Opaque Redaction Test',
+          parent_label: '',
+          author_label: 'Author',
+          ai_policy: '',
+          generated_at: '2026-12-07T12:01:00Z',
+          export_scope: 'global',
+          redaction_notice_label: verifier.REDACTED_BUNDLE_NOTICE,
+          content_withheld: false,
+          redacted_entry_count: chainEntries.filter((x) => x.redacted === true).length,
+          redacted_attachment_count: 0,
+          chain: {
+            genesis_hash: genesis,
+            entry_count: 4,
+            head_seq: 4,
+            head_hash: e4.content_hash,
+            head: headObj,
+            entries: chainEntries,
+          },
+          submission_seal: null,
+          submission_seals: [],
+          attachments: [],
+          redactions: [],
+          files: [
+            {
+              path: 'index.html',
+              role: 'bundle_html',
+              media_type: 'text/html; charset=utf-8',
+              byte_size: 10,
+              sha256: 'a'.repeat(64),
+            },
+            {
+              path: 'index.md',
+              role: 'bundle_markdown',
+              media_type: 'text/markdown; charset=utf-8',
+              byte_size: 10,
+              sha256: 'b'.repeat(64),
+            },
+          ],
+        }),
+      );
+
+    // 1. Opaque assistant turn remains unredacted and verified when only the tool entry is redacted.
+    const validRes = await verifier.verifyBundleManifest(
+      baseManifest([
+        {
+          seq: 1,
+          entry_id: e1.entry_id,
+          redacted: true,
+          prev_hash: e1.prev_hash,
+          content_hash: e1.content_hash,
+          redaction_notice: verifier.REDACTED_BUNDLE_NOTICE,
+          redaction_ids: [redId],
+        },
+        {
+          seq: 2,
+          entry_id: e2.entry_id,
+          redacted: false,
+          prev_hash: e2.prev_hash,
+          content_hash: e2.content_hash,
+          entry: e2,
+        },
+        {
+          seq: 3,
+          entry_id: e3Note.entry_id,
+          redacted: false,
+          prev_hash: e3Note.prev_hash,
+          content_hash: e3Note.content_hash,
+          entry: e3Note,
+        },
+        {
+          seq: 4,
+          entry_id: e4.entry_id,
+          redacted: false,
+          prev_hash: e4.prev_hash,
+          content_hash: e4.content_hash,
+          entry: e4,
+        },
+      ]),
+    );
+    expect(validRes).toMatchObject({
+      valid: true,
+      issues: [],
+      redacted_gaps: [expect.objectContaining({ entry_id: e1.entry_id })],
+    });
+
+    // 2. Omitting ANY unredacted entry (even referencing a real earlier redacted entry via dependent_on_entry_ids) MUST fail.
+    for (const targetEntry of [e2, e3Note]) {
+      const tamperedEntries = [
+        {
+          seq: 1,
+          entry_id: e1.entry_id,
+          redacted: true,
+          prev_hash: e1.prev_hash,
+          content_hash: e1.content_hash,
+          redaction_notice: verifier.REDACTED_BUNDLE_NOTICE,
+          redaction_ids: [redId],
+        },
+        targetEntry === e2
+          ? {
+              seq: 2,
+              entry_id: e2.entry_id,
+              redacted: true,
+              prev_hash: e2.prev_hash,
+              content_hash: e2.content_hash,
+              redaction_notice: verifier.REDACTED_BUNDLE_NOTICE,
+              redaction_ids: [redId],
+              dependent_on_entry_ids: [e1.entry_id],
+            }
+          : {
+              seq: 2,
+              entry_id: e2.entry_id,
+              redacted: false,
+              prev_hash: e2.prev_hash,
+              content_hash: e2.content_hash,
+              entry: e2,
+            },
+        targetEntry === e3Note
+          ? {
+              seq: 3,
+              entry_id: e3Note.entry_id,
+              redacted: true,
+              prev_hash: e3Note.prev_hash,
+              content_hash: e3Note.content_hash,
+              redaction_notice: verifier.REDACTED_BUNDLE_NOTICE,
+              redaction_ids: [redId],
+              dependent_on_entry_ids: [e1.entry_id],
+            }
+          : {
+              seq: 3,
+              entry_id: e3Note.entry_id,
+              redacted: false,
+              prev_hash: e3Note.prev_hash,
+              content_hash: e3Note.content_hash,
+              entry: e3Note,
+            },
+        {
+          seq: 4,
+          entry_id: e4.entry_id,
+          redacted: false,
+          prev_hash: e4.prev_hash,
+          content_hash: e4.content_hash,
+          entry: e4,
+        },
+      ];
+      const forgedRes = await verifier.verifyBundleManifest(baseManifest(tamperedEntries));
+      expect(forgedRes.valid).toBe(false);
+      expect(forgedRes.issues.some((i) => i.code === 'unjustified_redaction_gap')).toBe(true);
+    }
   });
 });

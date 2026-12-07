@@ -33,6 +33,7 @@ import {
 } from '../components/SourceBlocks';
 import { AiPermissionPanel } from '../components/AiPermissionPanel';
 import { BookshareReaderLink } from '../components/BookshareReaderLink';
+import { ReturnToChatBanner } from '../components/ChatResearchView';
 import { ReadAloudControls, useReadAloud } from '../components/ReadAloudControls';
 import { ReadingDisplayControls } from '../components/ReadingDisplayControls';
 import { fieldsSignature, newRequestId, safeBookshareReaderHref } from '../data';
@@ -866,6 +867,7 @@ function BookContent({ data }: { data: DataRecord }) {
   const outlineOffset = number(record(data.outline).offset);
   return (
     <>
+      <ReturnToChatBanner />
       <p className="breadcrumb">
         <Link to="/books">The shelves</Link> / Book
       </p>
@@ -1090,6 +1092,7 @@ function PassageContent({ data }: { data: DataRecord }) {
   }
   return (
     <>
+      <ReturnToChatBanner />
       <p className="breadcrumb">
         <Link to="/books">The shelves</Link> /{' '}
         <Link to={`/books/${encode(passage.work_id)}`}>{text(passage.title)}</Link>
@@ -1326,6 +1329,7 @@ function UnitContent({ data }: { data: DataRecord }) {
   });
   return (
     <>
+      <ReturnToChatBanner />
       <nav className="breadcrumb" aria-label="Location in the book">
         <Link to="/books">The shelves</Link> / <Link to={returnUrl}>{text(work.title)}</Link>
         {array(reading.ancestors).map((value, i) => {
@@ -1691,6 +1695,7 @@ function SelectionContent({ data }: { data: DataRecord }) {
     : undefined;
   return (
     <>
+      <ReturnToChatBanner />
       <p className="breadcrumb">
         {available ? (
           <Link to={`/units/${encode(selection.unit_id)}?selection=${encode(selection.id)}`}>
