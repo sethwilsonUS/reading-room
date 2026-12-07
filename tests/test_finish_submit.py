@@ -40,6 +40,7 @@ from book_library.work_record import (
     BUNDLE_MARKDOWN_FILENAME,
     DISCLOSURE_REFERENCE_PREFIX,
     FIXED_BUNDLE_LIMITATIONS_STATEMENT,
+    REDACTED_BUNDLE_NOTICE,
     SEAL_UPLOAD_EXACT_FILE_NOTICE,
     STAMP_TIMING_ONE_SENTENCE,
     Actor,
@@ -1253,3 +1254,227 @@ def test_audit_regressions_blocking_findings_proofreading_tamper_agent_check_and
     assert tampered_state['disclosure']['draft_text'] == ''
     assert 'No generative AI assistance' not in tampered_state['disclosure']['template']['text']
     assert tampered_state['steps'][1]['status'] == 'needs_attention'
+
+
+def test_save_a_external_seal_b_resave_a_appends_new_active_disclosure(tmp_path: Path) -> None:
+    """Re-saving earlier wording A after an external seal with wording B must append a fresh entry
+    so A becomes the active disclosure and resealing is recommended."""
+    books = tmp_path / 'books'
+    src = make_docx(books / 'Synthetic' / 'Guide.docx', [('Heading1', 'Ch 1'), 'Synthetic source wording.'])
+    lib = seed(books, [{'title': 'Guide', 'author': 'A. Author', 'paths': [src]}])
+    proj = lib.create_project(title='Disclosure Revert Project', work_record_enabled=True)
+    pid = str(proj['id'])
+
+    save_a1 = finish_submit_save_disclosure(lib, pid, disclosure_text='Wording A.')
+    seq_a1 = int(save_a1['state']['disclosure']['saved_seq'])
+    assert save_a1['state']['disclosure']['final_text'] == 'Wording A.'
+
+    sealed_b = lib.seal_work_record_submission(pid, disclosure_text='Wording B from external seal.')
+    seq_b = int(sealed_b['seal_entry']['seq'])
+    assert seq_b > seq_a1
+    mid_state = finish_submit_page_data(lib, pid)
+    assert mid_state['disclosure']['final_text'] == 'Wording B from external seal.'
+    assert mid_state['seal']['reseal_recommended'] is False
+
+    # Re-saving wording A must NOT reuse seq_a1; it must append a fresh entry after seq_b.
+    save_a2 = finish_submit_save_disclosure(lib, pid, disclosure_text='Wording A.')
+    seq_a2 = int(save_a2['state']['disclosure']['saved_seq'])
+    assert seq_a2 > seq_b
+    assert save_a2['state']['disclosure']['final_text'] == 'Wording A.'
+    assert save_a2['state']['seal']['reseal_recommended'] is True
+
+    reloaded = finish_submit_page_data(Library(lib.root), pid)
+    assert reloaded['disclosure']['final_text'] == 'Wording A.'
+    assert reloaded['seal']['reseal_recommended'] is True
+
+
+def test_reopening_acknowledged_blocking_finding_restores_step1_needs_attention(
+    tmp_path: Path,
+) -> None:
+    """Blocking-capable findings acknowledged at check time must be retained so reopening them later
+    immediately transitions Step 1 back to needs_attention without re-running the check."""
+    from book_library.pre_submission_check import (
+        acknowledge_pre_submission_finding,
+        revoke_pre_submission_acknowledgment,
+    )
+
+    books = tmp_path / 'books'
+    src = make_docx(books / 'Synthetic' / 'Guide.docx', [('Heading1', 'Ch 1'), 'Synthetic source wording.'])
+    lib = seed(books, [{'title': 'Guide', 'author': 'A. Author', 'paths': [src]}])
+    proj = lib.create_project(title='Reopen Finding Project', work_record_enabled=True)
+    pid = str(proj['id'])
+
+    work_records.record_project_activity(
+        lib,
+        pid,
+        actor=Actor.agent('Studio AI Proofreader', 'reading_room_studio_ai'),
+        entry_type='ai_revision',
+        summary='Studio proofreading pass without baseline snapshot.',
+        details={
+            'pass_id': 'prf_reopen_001',
+            'revision_kind': 'clean_pass',
+            'provider': 'openai',
+            'model': 'gpt-5.2',
+            'level': 'everyday',
+        },
+        producer='reading_room_studio_ai',
+        category='ai_assistance',
+        attestation='system_recorded',
+    )
+
+    # First check reveals proofread_missing_snapshot; acknowledge it before running the check again.
+    first_chk = finish_submit_run_check(
+        lib,
+        pid,
+        draft_source='text',
+        text='# Draft\n\nClean synthetic essay.\n',
+        fmt='md',
+        filename='essay.md',
+    )
+    snap_finding = next(
+        f for f in first_chk['report']['findings'] if f['kind'] == 'proofread_missing_snapshot'
+    )
+    ack_res = acknowledge_pre_submission_finding(
+        lib,
+        pid,
+        finding_kind='proofread_missing_snapshot',
+        target_key=str(snap_finding['target']['target_key']),
+        target_sha256=str(snap_finding['target']['target_sha256']),
+        reason='Baseline snapshot verified separately.',
+        finding_label=str(snap_finding['title']),
+    )
+    ack_id = str(ack_res['acknowledgment']['acknowledgment_id'])
+
+    # Run the check WHILE the finding is already acknowledged -> report is ready and Step 1 is done.
+    acked_chk = finish_submit_run_check(
+        lib,
+        pid,
+        draft_source='text',
+        text='# Draft\n\nClean synthetic essay.\n',
+        fmt='md',
+        filename='essay.md',
+    )
+    assert acked_chk['report']['ready'] is True
+    assert acked_chk['state']['steps'][0]['status'] == 'done'
+
+    # Reopen (revoke) the acknowledgment -> Step 1 must immediately flip back to needs_attention!
+    revoke_pre_submission_acknowledgment(lib, pid, ack_id, reason='Reopened for second look.')
+    after_reopen = finish_submit_page_data(lib, pid)
+    assert after_reopen['steps'][0]['status'] == 'needs_attention'
+    assert 'snapshot' in after_reopen['steps'][0]['status_reason'].lower()
+
+
+def test_saved_disclosure_surfaces_in_exports_and_packets_with_redactions_and_tamper_withhold(
+    tmp_path: Path,
+) -> None:
+    """Saved Step 2 AI disclosures surface cleanly in standalone Markdown/HTML exports and Record
+    packets (unsealed and newer-than-seal), while respecting visible redactions and tamper withholding."""
+    books = tmp_path / 'books'
+    src = make_docx(books / 'Synthetic' / 'Guide.docx', [('Heading1', 'Ch 1'), 'Synthetic source wording.'])
+    lib = seed(books, [{'title': 'Guide', 'author': 'A. Author', 'paths': [src]}])
+    proj = lib.create_project(title='Export Disclosure Project', work_record_enabled=True)
+    pid = str(proj['id'])
+
+    # 1. Unsealed Step 2 disclosure (skipped sealing)
+    unsealed_text = 'Author wrote all prose; Step 2 unsealed wording <safe>.'
+    finish_submit_save_disclosure(lib, pid, disclosure_text=unsealed_text)
+
+    md_unsealed = lib.export_work_record(pid, fmt='md')['content']
+    html_unsealed = lib.export_work_record(pid, fmt='html')['content']
+    assert '## Finalized AI disclosure statement' in md_unsealed
+    assert 'Saved AI disclosure statement (unsealed)' in md_unsealed
+    assert 'Step 2 unsealed wording' in md_unsealed
+    assert '<safe>' not in md_unsealed
+    assert 'id="finalized-ai-disclosure"' in html_unsealed
+    assert 'Saved AI disclosure statement (unsealed)' in html_unsealed
+    assert 'Step 2 unsealed wording &lt;safe&gt;.' in html_unsealed
+
+    bundle_unsealed = lib.export_submission_bundle(pid)
+    with zipfile.ZipFile(io.BytesIO(bundle_unsealed['zip_bytes'])) as zf:
+        pkt_md = zf.read('index.md').decode('utf-8')
+        pkt_html = zf.read('index.html').decode('utf-8')
+    assert 'Saved AI disclosure statement (unsealed)' in pkt_md
+    assert 'Step 2 unsealed wording' in pkt_md
+    assert 'Saved AI disclosure statement (unsealed)' in pkt_html
+    assert 'Step 2 unsealed wording &lt;safe&gt;.' in pkt_html
+    assert verify_bundle_zip(bundle_unsealed['zip_bytes'])['valid'] is True
+
+    # 2. Sealed wording V1 followed by newer Step 2 wording V2 (not yet resealed)
+    lib.seal_work_record_submission(pid, disclosure_text='Sealed disclosure V1 wording.')
+    updated_text = 'Updated V2 wording containing PRIVATE-TOKEN-999 after seal.'
+    saved_v2 = finish_submit_save_disclosure(lib, pid, disclosure_text=updated_text)
+    v2_entry_id = str(saved_v2['state']['disclosure']['saved_entry_id'])
+
+    md_newer = lib.export_work_record(pid, fmt='md')['content']
+    html_newer = lib.export_work_record(pid, fmt='html')['content']
+    assert 'Sealed disclosure V1 wording.' in md_newer
+    assert 'Newer saved AI disclosure statement (unsealed — saved after latest Submission seal)' in md_newer
+    assert 'Updated V2 wording containing PRIVATE-TOKEN-999 after seal.' in md_newer
+    assert 'Sealed disclosure V1 wording.' in html_newer
+    assert 'Newer saved AI disclosure statement (unsealed — saved after latest Submission seal)' in html_newer
+    assert 'Updated V2 wording containing PRIVATE-TOKEN-999 after seal.' in html_newer
+
+    bundle_newer = lib.export_submission_bundle(pid)
+    with zipfile.ZipFile(io.BytesIO(bundle_newer['zip_bytes'])) as zf:
+        pkt_md_2 = zf.read('index.md').decode('utf-8')
+        pkt_html_2 = zf.read('index.html').decode('utf-8')
+    assert 'Sealed disclosure V1 wording.' in pkt_md_2
+    assert 'Newer saved AI disclosure statement (saved after latest Submission seal — not yet resealed)' in pkt_md_2
+    assert 'Updated V2 wording containing PRIVATE-TOKEN-999 after seal.' in pkt_md_2
+    assert 'Sealed disclosure V1 wording.' in pkt_html_2
+    assert 'Updated V2 wording containing PRIVATE-TOKEN-999 after seal.' in pkt_html_2
+    assert verify_bundle_zip(bundle_newer['zip_bytes'])['valid'] is True
+
+    # 3. Visible redaction on details.disclosure_text of the Step 2 entry
+    start_idx = updated_text.index('PRIVATE-TOKEN-999')
+    end_idx = start_idx + len('PRIVATE-TOKEN-999')
+    lib.redact_work_record_entry(
+        pid,
+        entry_id=v2_entry_id,
+        field='details.disclosure_text',
+        start=start_idx,
+        end=end_idx,
+        reason='Hide private identifier.',
+    )
+
+    md_red = lib.export_work_record(pid, fmt='md')['content']
+    html_red = lib.export_work_record(pid, fmt='html')['content']
+    assert 'PRIVATE-TOKEN-999' not in md_red
+    assert 'PRIVATE-TOKEN-999' not in html_red
+    assert '[Redacted' in md_red
+    assert 'Redacted' in html_red
+
+    bundle_red = lib.export_submission_bundle(pid)
+    with zipfile.ZipFile(io.BytesIO(bundle_red['zip_bytes'])) as zf:
+        pkt_md_r = zf.read('index.md').decode('utf-8')
+        pkt_html_r = zf.read('index.html').decode('utf-8')
+        pkt_manifest_r = zf.read('manifest.json').decode('utf-8')
+    assert 'PRIVATE-TOKEN-999' not in pkt_md_r
+    assert 'PRIVATE-TOKEN-999' not in pkt_html_r
+    assert 'PRIVATE-TOKEN-999' not in pkt_manifest_r
+    assert REDACTED_BUNDLE_NOTICE in pkt_md_r
+    assert REDACTED_BUNDLE_NOTICE in pkt_html_r
+    assert verify_bundle_zip(bundle_red['zip_bytes'])['valid'] is True
+
+    # 4. Tampered chain (content_withheld=True): zero disclosure text leaked anywhere
+    wr_log = work_records.work_record_store(lib)._record_dir(pid) / 'entries.jsonl'
+    raw_log = wr_log.read_text(encoding='utf-8')
+    assert 'Sealed disclosure V1 wording.' in raw_log
+    wr_log.write_text(raw_log.replace('Sealed disclosure V1 wording.', 'Tampered seal wording!'), encoding='utf-8')
+
+    md_tampered = lib.export_work_record(pid, fmt='md')['content']
+    html_tampered = lib.export_work_record(pid, fmt='html')['content']
+    assert 'Tampered seal wording!' not in md_tampered
+    assert 'Updated V2 wording' not in md_tampered
+    assert 'Tampered seal wording!' not in html_tampered
+    assert 'Updated V2 wording' not in html_tampered
+
+    bundle_tampered = lib.export_submission_bundle(pid)
+    assert bundle_tampered['content_withheld'] is True
+    with zipfile.ZipFile(io.BytesIO(bundle_tampered['zip_bytes'])) as zf:
+        pkt_md_t = zf.read('index.md').decode('utf-8')
+        pkt_html_t = zf.read('index.html').decode('utf-8')
+    assert 'Tampered seal wording!' not in pkt_md_t
+    assert 'Updated V2 wording' not in pkt_md_t
+    assert 'Tampered seal wording!' not in pkt_html_t
+    assert 'Updated V2 wording' not in pkt_html_t

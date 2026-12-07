@@ -45,7 +45,11 @@ from .projects import (
     load_store,
     set_project_assistive_technology_disclosure,
 )
-from .quotation_check import MAX_DOCX_BYTES, MAX_TEXT_DRAFT_BYTES
+from .quotation_check import (
+    MAX_DOCX_BYTES,
+    MAX_TEXT_DRAFT_BYTES,
+    list_quotation_acknowledgments,
+)
 from .storage import now, stable
 from .studio import (
     find_latest_download_draft,
@@ -434,28 +438,47 @@ def _compact_check_summary_from_report(
     counts = report.get('counts') if isinstance(report.get('counts'), Mapping) else {}
     raw_findings = report.get('findings') if isinstance(report.get('findings'), list) else []
     other_blocking: list[dict[str, str]] = []
+    footnote_blocking: list[dict[str, str]] = []
+    quotation_blocking: list[dict[str, str]] = []
     for item in raw_findings:
         if not isinstance(item, Mapping):
             continue
-        if item.get('blocking') is not True or item.get('acknowledged') is True:
+        blocks_when_open = (
+            bool(item['blocks_when_open'])
+            if 'blocks_when_open' in item
+            else bool(item.get('blocking') is True or item.get('acknowledged') is True)
+        )
+        if not blocks_when_open:
             continue
         sec = str(item.get('section') or '')
         kind = str(item.get('kind') or '')
-        if sec in ('quotations', 'footnotes') or kind in (
-            'pending_work_note',
-            'proofread_ambiguous_edit',
-            'proofread_incomplete_batch',
-        ):
-            continue
         target = item.get('target') if isinstance(item.get('target'), Mapping) else {}
-        other_blocking.append({
+        if sec == 'quotations':
+            quotation_blocking.append({
+                'finding_id': str(item.get('finding_id') or ''),
+                'quote_sha256': str(target.get('quote_sha256') or ''),
+                'locator_sha256': str(target.get('locator_sha256') or ''),
+                'issue_status': str(target.get('issue_status') or kind),
+            })
+            continue
+        finding_info = {
             'finding_id': str(item.get('finding_id') or ''),
             'kind': kind,
             'title': str(item.get('title') or ''),
             'summary': str(item.get('summary') or ''),
             'target_key': str(target.get('target_key') or item.get('target_key') or ''),
             'target_sha256': str(target.get('target_sha256') or item.get('target_sha256') or ''),
-        })
+        }
+        if sec == 'footnotes':
+            footnote_blocking.append(finding_info)
+            continue
+        if kind in (
+            'pending_work_note',
+            'proofread_ambiguous_edit',
+            'proofread_incomplete_batch',
+        ):
+            continue
+        other_blocking.append(finding_info)
     wr_entry = report.get('work_record_entry') if isinstance(report.get('work_record_entry'), Mapping) else None
     entry_seq = int(wr_entry['seq']) if wr_entry and isinstance(wr_entry.get('seq'), int) else None
     entry_id = str(wr_entry.get('entry_id') or '') if wr_entry else ''
@@ -479,6 +502,8 @@ def _compact_check_summary_from_report(
         'footnote_uncertain_count': int(counts.get('footnote_uncertain_count', 0)),
         'footnote_not_in_library_count': int(counts.get('footnote_not_in_library_count', 0)),
         'pending_work_note_count': int(counts.get('pending_work_note_count', 0)),
+        'quotation_blocking_findings': quotation_blocking,
+        'footnote_blocking_findings': footnote_blocking,
         'other_blocking_findings': other_blocking,
         'spoken_summary': str(report.get('spoken_summary') or ''),
     }
@@ -958,8 +983,9 @@ def finish_submit_page_data(lib: Any, project_id: str) -> dict[str, Any]:
         elif last_export_head_seq is not None and head_seq > last_export_head_seq:
             packet_outdated = True
 
-    # Active pre-submission acknowledgments for evaluating Step 1 blocking findings
+    # Active pre-submission & quotation acknowledgments for live evaluation of Step 1 blocking findings
     acked_finding_keys: set[tuple[str, str, str]] = set()
+    acked_quotation_keys: set[tuple[str, str, str]] = set()
     if not record_untrusted:
         try:
             for ack in list_pre_submission_acknowledgments(lib, project['id']):
@@ -970,11 +996,54 @@ def finish_submit_page_data(lib: Any, project_id: str) -> dict[str, Any]:
                 ))
         except (OSError, ValueError, PolicyConfigurationError):
             pass
+        try:
+            for qack in list_quotation_acknowledgments(lib, project['id']):
+                acked_quotation_keys.add((
+                    str(qack.get('quote_sha256') or ''),
+                    str(qack.get('locator_sha256') or ''),
+                    str(qack.get('issue_status') or ''),
+                ))
+        except (OSError, ValueError, PolicyConfigurationError):
+            pass
 
     # Compute exact statuses ('done' | 'needs_attention' | 'skipped') for all 5 steps
     # Step 1: Ready-to-submit check
-    open_quotation_issues = int(check_summary.get('quotation_open_discrepancies', 0)) if check_summary['checked'] else 0
-    open_footnote_issues = int(check_summary.get('footnote_open_mismatches', 0)) if check_summary['checked'] else 0
+    open_quotation_issues = 0
+    open_footnote_issues = 0
+    if check_summary['checked']:
+        raw_q_blocking = check_summary.get('quotation_blocking_findings')
+        if isinstance(raw_q_blocking, list):
+            open_quotation_issues = sum(
+                1
+                for qf in raw_q_blocking
+                if isinstance(qf, Mapping)
+                and (
+                    str(qf.get('quote_sha256') or ''),
+                    str(qf.get('locator_sha256') or ''),
+                    str(qf.get('issue_status') or ''),
+                )
+                not in acked_quotation_keys
+            )
+            check_summary['quotation_open_discrepancies'] = open_quotation_issues
+        else:
+            open_quotation_issues = int(check_summary.get('quotation_open_discrepancies', 0))
+
+        raw_fn_blocking = check_summary.get('footnote_blocking_findings')
+        if isinstance(raw_fn_blocking, list):
+            open_footnote_issues = sum(
+                1
+                for fnf in raw_fn_blocking
+                if isinstance(fnf, Mapping)
+                and (
+                    str(fnf.get('kind') or ''),
+                    str(fnf.get('target_key') or ''),
+                    str(fnf.get('target_sha256') or ''),
+                )
+                not in acked_finding_keys
+            )
+            check_summary['footnote_open_mismatches'] = open_footnote_issues
+        else:
+            open_footnote_issues = int(check_summary.get('footnote_open_mismatches', 0))
     undecided_edits = int(proof_summary['undecided'])
     unreviewed_studio_notes = int(proof_summary['studio_notes_unreviewed'])
     incomplete_passes = int(proof_summary['incomplete_passes'])
@@ -1539,8 +1608,26 @@ def finish_submit_save_disclosure(
 
             if wr_enabled:
                 latest_existing = derive_latest_disclosure_entry(entries)
+                latest_seal = derive_submission_seals(entries)['latest_submission']
+                latest_seal_seq = (
+                    int(latest_seal['seq'])
+                    if isinstance(latest_seal, dict) and latest_seal.get('seq')
+                    else 0
+                )
+                latest_seal_disc = (
+                    str(latest_seal.get('disclosure_text') or '').strip()
+                    if isinstance(latest_seal, dict)
+                    else ''
+                )
+                superseded_by_newer_seal = bool(
+                    latest_existing is not None
+                    and latest_seal_seq > int(latest_existing['seq'])
+                    and latest_seal_disc
+                    and latest_seal_disc != cleaned_text
+                )
                 same_as_latest = (
                     latest_existing is not None
+                    and not superseded_by_newer_seal
                     and latest_existing['disclosure_text'] == cleaned_text
                     and latest_existing['include_assistive_technology_disclosure'] == include_pref
                 )

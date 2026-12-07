@@ -894,6 +894,7 @@ def _render_bundle_markdown(
     tallies: dict[str, Any],
     passes: Sequence[dict[str, Any]],
     latest_pre_sub: dict[str, Any] | None,
+    latest_disclosure_entry: WorkRecordEntry | None = None,
     seal_views: Sequence[dict[str, Any]],
     attachment_views: Sequence[dict[str, Any]],
     linked_attachments: Sequence[LinkedAttachmentExport],
@@ -1106,6 +1107,42 @@ def _render_bundle_markdown(
                     f'- **Post-seal Record stamp (work record reference):** {_md_code_span(str(fp.get("fingerprint") or ""))}'
                 )
         lines.extend(['', '**Finalized disclosure statement:**', '', _md_escaped_blockquote(str(latest_seal.get('disclosure_text') or ''))])
+
+    show_saved_disclosure = latest_disclosure_entry is not None and (
+        latest_seal is None or int(latest_disclosure_entry.seq) > int(latest_seal['seal_seq'])
+    )
+    if show_saved_disclosure and latest_disclosure_entry is not None:
+        saved_heading = (
+            'Saved AI disclosure statement (unsealed)'
+            if latest_seal is None
+            else 'Newer saved AI disclosure statement (saved after latest Submission seal — not yet resealed)'
+        )
+        saved_note = (
+            'Saved by the author in Finish and submit; not yet sealed into a Submission seal.'
+            if latest_seal is None
+            else 'Updated by the author after the latest Submission seal above and not yet resealed.'
+        )
+        if withhold_content or latest_disclosure_entry.entry_id in redacted_entry_ids:
+            lines.extend([
+                '',
+                f'- **{saved_heading}:** entry #{latest_disclosure_entry.seq} '
+                f'(hash {_md_code_span(str(latest_disclosure_entry.content_hash))}): {REDACTED_BUNDLE_NOTICE}',
+            ])
+        else:
+            saved_text = str(latest_disclosure_entry.details.get('disclosure_text') or '').strip()
+            lines.extend([
+                '',
+                f'#### {saved_heading}',
+                '',
+                saved_note,
+                '',
+                f'- **Recorded entry:** sequence #{latest_disclosure_entry.seq} ({_md_code_span(latest_disclosure_entry.entry_id)})',
+                f'- **Saved at (UTC):** {_md_inline(latest_disclosure_entry.timestamp)}',
+                '',
+                '**Saved AI disclosure wording (unsealed):**',
+                '',
+                _md_escaped_blockquote(saved_text),
+            ])
 
     # Part 2: Full Evidence Appendix
     lines.extend([
@@ -1561,6 +1598,7 @@ def _render_bundle_html(
     tallies: dict[str, Any],
     passes: Sequence[dict[str, Any]],
     latest_pre_sub: dict[str, Any] | None,
+    latest_disclosure_entry: WorkRecordEntry | None = None,
     seal_views: Sequence[dict[str, Any]],
     attachment_views: Sequence[dict[str, Any]],
     linked_attachments: Sequence[LinkedAttachmentExport],
@@ -1881,6 +1919,52 @@ def _render_bundle_html(
             '</blockquote>'
             f'{fp_html}'
         )
+
+    show_saved_disclosure_html = latest_disclosure_entry is not None and (
+        latest_seal is None or int(latest_disclosure_entry.seq) > int(latest_seal['seal_seq'])
+    )
+    if show_saved_disclosure_html and latest_disclosure_entry is not None:
+        saved_heading = (
+            'Saved AI disclosure statement (unsealed)'
+            if latest_seal is None
+            else 'Newer saved AI disclosure statement (saved after latest Submission seal — not yet resealed)'
+        )
+        saved_note = (
+            'Saved by the author in Finish and submit; not yet sealed into a Submission seal.'
+            if latest_seal is None
+            else 'Updated by the author after the latest Submission seal above and not yet resealed.'
+        )
+        if withhold_content or latest_disclosure_entry.entry_id in redacted_entry_ids:
+            saved_disc_html = (
+                '<div class="withheld-box">'
+                f'<strong>{_esc(saved_heading)}</strong> '
+                f'(entry #{latest_disclosure_entry.seq}, hash {_html_code(str(latest_disclosure_entry.content_hash)).html}): '
+                f'{_esc(REDACTED_BUNDLE_NOTICE)}'
+                '</div>'
+            )
+        else:
+            saved_text = str(latest_disclosure_entry.details.get('disclosure_text') or '').strip()
+            saved_pairs: list[tuple[str, str | _TrustedHtml]] = [
+                (
+                    'Recorded entry',
+                    _html_trusted(
+                        f'seq #{latest_disclosure_entry.seq} ({_html_code(latest_disclosure_entry.entry_id).html})'
+                    ),
+                ),
+                ('Saved at (UTC)', _html_time(latest_disclosure_entry.timestamp)),
+            ]
+            saved_disc_html = (
+                '<div class="saved-disclosure-section">'
+                f'<h4>{_esc(saved_heading)}</h4>'
+                f'<p class="scope-note">{_esc(saved_note)}</p>'
+                f'{_html_dl(saved_pairs)}'
+                '<blockquote class="disclosure-box">'
+                '<p><strong>Saved AI disclosure wording (unsealed):</strong></p>'
+                f'<p class="multiline">{_esc(saved_text)}</p>'
+                '</blockquote>'
+                '</div>'
+            )
+        disclosure_section_html = f'{disclosure_section_html}\n{saved_disc_html}'
 
     # Part 2.1 Seals
     if not seal_views:
@@ -2538,6 +2622,15 @@ def build_bundle_contents(
     )
     passes = derive_proofreading_passes(entries)
     latest_pre_sub = _extract_latest_pre_submission(entries)
+    latest_disclosure_entry: WorkRecordEntry | None = None
+    for entry in entries:
+        if (
+            entry.entry_type == 'ai_disclosure_finalized'
+            and isinstance(entry.details, dict)
+            and isinstance(entry.details.get('disclosure_text'), str)
+            and entry.details['disclosure_text'].strip()
+        ):
+            latest_disclosure_entry = entry
 
     # Pre-build placeholder digest metadata for non-text files so HTML/MD verification table
     # includes them; then finalize index.md and index.html and compute final file_digests.
@@ -2571,6 +2664,7 @@ def build_bundle_contents(
         tallies=tallies,
         passes=passes,
         latest_pre_sub=latest_pre_sub,
+        latest_disclosure_entry=latest_disclosure_entry,
         seal_views=seal_views,
         attachment_views=attachment_views,
         linked_attachments=attachments,
@@ -2597,6 +2691,7 @@ def build_bundle_contents(
         tallies=tallies,
         passes=passes,
         latest_pre_sub=latest_pre_sub,
+        latest_disclosure_entry=latest_disclosure_entry,
         seal_views=seal_views,
         attachment_views=attachment_views,
         linked_attachments=attachments,
