@@ -19,6 +19,7 @@ import re
 import sqlite3
 import stat
 from typing import Any, Literal
+import unicodedata
 from urllib.parse import quote
 
 from .ai_policy import (
@@ -74,9 +75,14 @@ POINTER_ONLY_UNRESOLVED_REASON = (
 
 _NOFOLLOW = getattr(os, 'O_NOFOLLOW', 0)
 
-_WORD_TOKEN_RE = re.compile(
-    r"[0-9a-zA-Z\u00c0-\u024f\u0370-\u03ff\u0590-\u05ff]+(?:'[0-9a-zA-Z\u00c0-\u024f]+)*"
+_WORD_TOKEN_RE = re.compile(r"[^\W_]+(?:['’][^\W_]+)*", re.UNICODE)
+_NON_SPACE_SCRIPT_RE = re.compile(
+    r'[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af\u0e00-\u0e7f]'
 )
+_NON_LATIN_LETTER_RE = re.compile(
+    r'[\u0370-\u03ff\u0400-\u052f\u0590-\u077f\u0900-\u0dff\u10a0-\u10ff\u3040-\u9fff\uac00-\ud7af]'
+)
+_LINE_SPLIT_RE = re.compile(r'[\r\n]+|[.!?。！？]+')
 _STOPWORDS: frozenset[str] = frozenset({
     'a', 'an', 'and', 'are', 'as', 'at', 'be', 'but', 'by', 'for', 'from',
     'has', 'have', 'he', 'her', 'his', 'in', 'into', 'is', 'it', 'its',
@@ -93,19 +99,19 @@ _STRUCTURAL_PREFIX_WORDS: frozenset[str] = frozenset({
 })
 _DANGLING_LEAD_RE = re.compile(
     r'^(?:commentary\s+on|notes?\s+on|excursus\s+on|reflections?\s+on|study\s+of|'
-    r'analysis\s+of|lemma|quote|quotation|excerpt|on|about|regarding)\s*[:—–\-]?\s*$',
+    r'analysis\s+of|lemma|quote|quotation|excerpt|on|about|regarding)\s*[:：—–\-]?\s*$',
     re.IGNORECASE,
 )
 _DOUBLE_QUOTE_SPAN_RE = re.compile(
-    r'"[^"]*"|“[^”]*”|«[^»]*»|„[^“”"]*[“”"]'
+    r'"[^"]*"|“[^”]*”|«[^»]*»|„[^“”"]*[“”"]|「[^」]*」|『[^』]*』'
 )
-_UNCLOSED_DOUBLE_QUOTE_RE = re.compile(r'["“«„].*$')
+_UNCLOSED_DOUBLE_QUOTE_RE = re.compile(r'["“«„「『].*$')
 _SINGLE_QUOTE_SPAN_RE = re.compile(
-    r"(?:(?<=^)|(?<=[\s(\[—–\-:;]))(?:‘[^’]+’|'[^']+')(?=$|[\s)\].,;:!?—–\-])"
+    r"(?:(?<=^)|(?<=[\s(\[—–\-:;：]))(?:‘[^’]+’|'[^']+')(?=$|[\s)\].,;:!?—–\-])"
 )
-_UNCLOSED_CURLY_SINGLE_RE = re.compile(r'(?:(?<=^)|(?<=[\s(\[—–\-:;]))‘.*$')
-_UNCLOSED_ASCII_SINGLE_RE = re.compile(r"(?:(?<=^)|(?<=[\s(\[—–\-:;]))'.*$")
-_CLAUSE_SPLIT_RE = re.compile(r'(\s*(?::|—|–|\s-\s|;|\||·|\s/\s)\s*)')
+_UNCLOSED_CURLY_SINGLE_RE = re.compile(r'(?:(?<=^)|(?<=[\s(\[—–\-:;：]))‘.*$')
+_UNCLOSED_ASCII_SINGLE_RE = re.compile(r"(?:(?<=^)|(?<=[\s(\[—–\-:;：]))'.*$")
+_CLAUSE_SPLIT_RE = re.compile(r'(\s*(?::|：|—|–|\s-\s|;|；|\||｜|·|・|\s/\s)\s*)')
 _MULTI_SENTENCE_RE = re.compile(
     r'(?<!\bch)(?<!\bsec)(?<!\bpt)(?<!\bvol)(?<!\bst)(?<!\bdr)(?<!\bno)'
     r'(?<!\bvv)(?<!\bpp)(?<!\bed)(?<!\bcf)(?<!\bfig)(?<!\bpl)(?<!\bvs)'
@@ -384,20 +390,26 @@ def lookup_pointer_target(
 
 
 def _tokenize_words(text: str) -> list[str]:
-    return _WORD_TOKEN_RE.findall(text.casefold())
+    norm = unicodedata.normalize('NFKC', text).casefold()
+    return _WORD_TOKEN_RE.findall(norm)
 
 
 def _normalize_clause(text: str) -> str:
     return ' '.join(_tokenize_words(text))
 
 
+def _compact_text(text: str) -> str:
+    return ''.join(_tokenize_words(text))
+
+
 class WorkBodyIndex:
-    """Compact shingle index of a work's non-heading body and note text for near-miss heading scrubbing."""
+    """Script-agnostic shingle and verbatim-line index of a work's non-heading body/note text."""
 
     def __init__(self) -> None:
         self.word_5grams: set[tuple[str, ...]] = set()
         self.content_3grams: set[tuple[str, str, str]] = set()
-        self.normalized_blocks: list[str] = []
+        self.normalized_lines: set[str] = set()
+        self.compact_blocks: list[str] = []
 
     def add_text(self, text: str) -> None:
         if not isinstance(text, str) or not text.strip():
@@ -418,11 +430,21 @@ class WorkBodyIndex:
             if len(content_in_win) >= 3:
                 for i in range(len(content_in_win) - 2):
                     self.content_3grams.add((content_in_win[i], content_in_win[i + 1], content_in_win[i + 2]))
-        normalized = ' '.join(tokens)
-        if len(normalized) >= 16:
-            self.normalized_blocks.append(normalized)
+        for seg in _LINE_SPLIT_RE.split(text):
+            seg_norm = _normalize_clause(seg)
+            if seg_norm:
+                self.normalized_lines.add(seg_norm)
+            for sent in re.split(r'[.!?。！？؟]+', seg):
+                sent_tokens = _tokenize_words(sent)
+                if 1 <= len(sent_tokens) <= 6:
+                    self.normalized_lines.add(' '.join(sent_tokens))
+        compact = ''.join(tokens)
+        if compact:
+            self.compact_blocks.append(compact)
 
     def overlaps(self, candidate: str) -> bool:
+        if not isinstance(candidate, str) or not candidate.strip():
+            return False
         tokens = _tokenize_words(candidate)
         if not tokens:
             return False
@@ -441,10 +463,29 @@ class WorkBodyIndex:
                     if (content_in_win[i], content_in_win[i + 1], content_in_win[i + 2]) in self.content_3grams:
                         return True
         normalized = ' '.join(tokens)
-        if len(normalized) >= 24 and sum(1 for tok in tokens if tok not in _STOPWORDS) >= 3:
-            if any(normalized in block_norm for block_norm in self.normalized_blocks):
+        # Exact short-line or sentence match (for example a poem line, short verse, or epigraph repeated verbatim).
+        if normalized in self.normalized_lines and not _is_bare_structural_label(tokens):
+            return True
+        # Script-agnostic compact substring check for CJK / non-space and non-Latin scripts.
+        compact = ''.join(tokens)
+        if _NON_SPACE_SCRIPT_RE.search(compact) is not None and len(compact) >= 4:
+            if any(compact in block_compact for block_compact in self.compact_blocks):
+                return True
+        if _NON_LATIN_LETTER_RE.search(compact) is not None and len(compact) >= 6:
+            if any(compact in block_compact for block_compact in self.compact_blocks):
                 return True
         return False
+
+
+def _is_bare_structural_label(tokens: list[str]) -> bool:
+    """Return True for bare numbering labels like 'chapter 1', 'part ii', 'section 3'."""
+    if not tokens or len(tokens) > 2:
+        return False
+    if len(tokens) == 1:
+        return tokens[0].isdigit() or tokens[0] in _STRUCTURAL_PREFIX_WORDS
+    return tokens[0] in _STRUCTURAL_PREFIX_WORDS and (
+        tokens[1].isdigit() or re.fullmatch(r'[ivxlcdm]+', tokens[1]) is not None
+    )
 
 
 def build_work_body_index(lib: Any, work_id: str, *, db: Any = None) -> WorkBodyIndex | None:
@@ -452,11 +493,14 @@ def build_work_body_index(lib: Any, work_id: str, *, db: Any = None) -> WorkBody
     if not isinstance(work_id, str) or not work_id.strip():
         return None
     from . import block_records
+    from .exact_index import resolve_work_db
 
     index = WorkBodyIndex()
     wid = work_id.strip()
 
-    def _populate(conn: Any) -> None:
+    def _populate(conn: Any) -> bool:
+        if resolve_work_db(conn, wid) is None:
+            return False
         for blk in block_records.iter_blocks_for_work(conn, wid):
             kind = blk.get('kind')
             if kind in ('heading', 'pagebreak') or blk.get('is_boilerplate'):
@@ -464,13 +508,16 @@ def build_work_body_index(lib: Any, work_id: str, *, db: Any = None) -> WorkBody
             text = blk.get('text')
             if isinstance(text, str) and text.strip():
                 index.add_text(text)
+        return True
 
     try:
         if db is not None:
-            _populate(db)
+            if not _populate(db):
+                return None
         else:
             with lib._db() as conn:
-                _populate(conn)
+                if not _populate(conn):
+                    return None
     except (ValueError, sqlite3.Error, OSError):
         return None
     return index
@@ -479,8 +526,8 @@ def build_work_body_index(lib: Any, work_id: str, *, db: Any = None) -> WorkBody
 def _clean_heading_punctuation(text: str) -> str:
     cleaned = re.sub(r'\(\s*\)|\[\s*\]', '', text)
     cleaned = re.sub(r'\s{2,}', ' ', cleaned).strip()
-    cleaned = re.sub(r'^(?:[:;—–\-,|·/]+)\s*', '', cleaned)
-    cleaned = re.sub(r'\s*(?:[:;—–\-,|·/]+)$', '', cleaned)
+    cleaned = re.sub(r'^(?:[:：;；—–\-,|｜·・/]+)\s*', '', cleaned)
+    cleaned = re.sub(r'\s*(?:[:：;；—–\-,|｜·・/]+)$', '', cleaned)
     cleaned = re.sub(r'\s{2,}', ' ', cleaned).strip()
     if _DANGLING_LEAD_RE.fullmatch(cleaned):
         return ''
@@ -499,9 +546,12 @@ def sanitize_pointer_heading(
     *,
     body_index: WorkBodyIndex | None = None,
     max_chars: int = IN_APP_POINTER_MAX_HEADING_CHARS,
+    require_body_index: bool = False,
 ) -> tuple[str, bool]:
     """Sanitize a heading for pointer-only mode so it never leaks quoted or duplicated body/note text.
 
+    When ``require_body_index=True`` and ``body_index is None``, fails closed and
+    withholds any non-empty source-derived heading rather than passing it unchecked.
     Returns ``(safe_heading, was_redacted_or_withheld)``.
     """
     if not isinstance(raw_heading, str):
@@ -509,10 +559,20 @@ def sanitize_pointer_heading(
     stripped = raw_heading.strip()
     if not stripped:
         return '', False
+    if require_body_index and body_index is None:
+        return '', True
     if '\n' in stripped or '\r' in stripped:
         first_line = stripped.splitlines()[0].strip()
-        if _is_structural_prefix(first_line) and not (body_index is not None and body_index.overlaps(first_line)):
-            return first_line, True
+        if not first_line:
+            return '', True
+        safe_first, _ = sanitize_pointer_heading(
+            first_line,
+            body_index=body_index,
+            max_chars=max_chars,
+            require_body_index=require_body_index,
+        )
+        if safe_first and _is_structural_prefix(safe_first):
+            return safe_first, True
         return '', True
     if _has_control_or_surrogate(stripped):
         stripped = ''.join(ch for ch in stripped if ord(ch) >= 32 and ord(ch) != 127)
@@ -527,7 +587,7 @@ def sanitize_pointer_heading(
     changed = False
     working = stripped
 
-    # Step 1: Strip explicit quoted spans (double quotes, curly quotes, guillemets, single-quoted phrases).
+    # Step 1: Strip explicit quoted spans (double quotes, curly quotes, guillemets, CJK quotes, single-quoted phrases).
     after_double = _DOUBLE_QUOTE_SPAN_RE.sub('', working)
     if after_double != working:
         working = after_double
@@ -553,26 +613,30 @@ def sanitize_pointer_heading(
     if not working:
         return '', True
 
-    # Step 2: Check clause-by-clause and whole-heading overlap against non-heading body & note text.
-    if body_index is not None and body_index.overlaps(working):
+    # Step 2: Check each clause individually and the full heading against non-heading body & note text.
+    if body_index is not None:
         parts = _CLAUSE_SPLIT_RE.split(working)
         if len(parts) >= 3:
             kept_clauses: list[str] = []
+            clause_removed = False
             for idx in range(0, len(parts), 2):
                 clause = _clean_heading_punctuation(parts[idx])
                 if not clause:
                     continue
                 if body_index.overlaps(clause):
+                    clause_removed = True
                     changed = True
                     continue
                 kept_clauses.append(clause)
-            candidate = _clean_heading_punctuation(' — '.join(kept_clauses)) if kept_clauses else ''
-            if candidate and not body_index.overlaps(candidate):
-                working = candidate
-                changed = True
-            else:
+            if clause_removed:
+                candidate = _clean_heading_punctuation(' — '.join(kept_clauses)) if kept_clauses else ''
+                if candidate and not body_index.overlaps(candidate):
+                    working = candidate
+                else:
+                    return '', True
+            elif body_index.overlaps(working):
                 return '', True
-        else:
+        elif body_index.overlaps(working):
             return '', True
 
     # Step 3: Guard against multi-sentence or overlong prose masquerading as a heading.
@@ -591,11 +655,17 @@ def sanitize_pointer_attribution(
     *,
     body_index: WorkBodyIndex | None = None,
     max_chars: int = 240,
+    require_body_index: bool = False,
 ) -> str:
     """Keep creator/contributor credit strings while stripping any quoted prose or body overlap."""
     if not isinstance(raw_attribution, str) or not raw_attribution.strip():
         return ''
-    cleaned, _ = sanitize_pointer_heading(raw_attribution, body_index=body_index, max_chars=max_chars)
+    cleaned, _ = sanitize_pointer_heading(
+        raw_attribution,
+        body_index=body_index,
+        max_chars=max_chars,
+        require_body_index=require_body_index,
+    )
     return cleaned
 
 
@@ -615,6 +685,7 @@ def sanitize_pointer_locator(
     locator: Any,
     *,
     body_index: WorkBodyIndex | None = None,
+    require_body_index: bool = False,
 ) -> dict[str, Any]:
     """Return a wording-free citation locator following the locator ladder (no evidence or witness notes)."""
     if not isinstance(locator, Mapping):
@@ -640,10 +711,12 @@ def sanitize_pointer_locator(
     if rung in ('printed_page', 'standard_reference'):
         val_str = str(raw_value).strip()
         disp_str = str(raw_display).strip() if isinstance(raw_display, str) else val_str
+        max_val_len = 40 if (require_body_index and body_index is None) else 120
+        max_disp_len = 60 if (require_body_index and body_index is None) else 160
         if (
             not val_str
-            or len(val_str) > 120
-            or len(disp_str) > 160
+            or len(val_str) > max_val_len
+            or len(disp_str) > max_disp_len
             or '\n' in val_str
             or '\r' in val_str
             or '\n' in disp_str
@@ -676,9 +749,14 @@ def sanitize_pointer_locator(
                 clean['pages'] = safe_pages
         return clean
 
-    # Rung 3 (chapter_or_section) or any fallback heading locator: strictly sanitize heading text.
+    # Rung 3 (chapter_or_section) or any fallback heading locator: strictly sanitize heading text
+    # and fail closed whenever require_body_index=True and body_index is unavailable.
     val_str = str(raw_value).strip()
-    safe_heading, _ = sanitize_pointer_heading(val_str, body_index=body_index)
+    safe_heading, _ = sanitize_pointer_heading(
+        val_str,
+        body_index=body_index,
+        require_body_index=require_body_index,
+    )
     if not safe_heading:
         return unavailable_pointer_locator()
     if loc_type == 'chapter':
@@ -700,6 +778,29 @@ def sanitize_pointer_locator(
     }
 
 
+def _extract_name_list(raw: Any) -> list[str]:
+    names: list[str] = []
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        if cleaned:
+            names.append(cleaned)
+    elif isinstance(raw, list):
+        for entry in raw:
+            if isinstance(entry, str) and entry.strip():
+                if entry.strip() not in names:
+                    names.append(entry.strip())
+            elif isinstance(entry, Mapping):
+                name = entry.get('name') or entry.get('display')
+                if not isinstance(name, str) or not name.strip():
+                    given = str(entry.get('given') or '').strip()
+                    family = str(entry.get('family') or '').strip()
+                    literal = str(entry.get('literal') or '').strip()
+                    name = literal or ' '.join(part for part in (given, family) if part)
+                if isinstance(name, str) and name.strip() and name.strip() not in names:
+                    names.append(name.strip())
+    return names
+
+
 def extract_source_bibliographic_summary(
     work: Mapping[str, Any] | None,
     *,
@@ -707,24 +808,79 @@ def extract_source_bibliographic_summary(
     fallback_creator: str = '',
     fallback_edition: Any = None,
 ) -> dict[str, Any]:
-    """Return clean bibliographic metadata (title, creators, publication basics) with zero file paths or prose."""
+    """Return clean bibliographic metadata preserving distinct author/editor/translator roles."""
     w = work if isinstance(work, Mapping) else {}
     meta = w.get('metadata') if isinstance(w.get('metadata'), Mapping) else {}
     title = str(w.get('title') or fallback_title or '').strip()
-    creators: list[str] = []
-    raw_author = w.get('author')
-    if isinstance(raw_author, str) and raw_author.strip():
-        creators.append(raw_author.strip())
+
+    authors: list[str] = []
+    editors: list[str] = []
+    translators: list[str] = []
+    role_contributors: list[dict[str, str]] = []
+    seen_role_pairs: set[tuple[str, str]] = set()
+
+    def _add_role(name: str, role: str) -> None:
+        clean_name = name.strip()
+        clean_role = role.strip().lower() or 'contributor'
+        if not clean_name:
+            return
+        if clean_role == 'author':
+            if clean_name not in authors:
+                authors.append(clean_name)
+        elif clean_role == 'editor':
+            if clean_name not in editors:
+                editors.append(clean_name)
+        elif clean_role == 'translator':
+            if clean_name not in translators:
+                translators.append(clean_name)
+        pair = (clean_name, clean_role)
+        if pair not in seen_role_pairs:
+            seen_role_pairs.add(pair)
+            role_contributors.append({'name': clean_name, 'role': clean_role})
+
+    for a in _extract_name_list(w.get('author')):
+        _add_role(a, 'author')
+    for a in _extract_name_list(w.get('authors')) + _extract_name_list(meta.get('authors')):
+        _add_role(a, 'author')
+    for e in _extract_name_list(w.get('editors')) + _extract_name_list(meta.get('editors')):
+        _add_role(e, 'editor')
+    for t in _extract_name_list(w.get('translators')) + _extract_name_list(meta.get('translators')):
+        _add_role(t, 'translator')
+
     raw_contribs = w.get('contributors')
     if isinstance(raw_contribs, list):
         for contrib in raw_contribs:
-            if isinstance(contrib, str) and contrib.strip():
-                if contrib.strip() not in creators:
-                    creators.append(contrib.strip())
-            elif isinstance(contrib, Mapping):
+            if isinstance(contrib, Mapping):
                 name = contrib.get('name') or contrib.get('display')
-                if isinstance(name, str) and name.strip() and name.strip() not in creators:
-                    creators.append(name.strip())
+                if not isinstance(name, str) or not name.strip():
+                    given = str(contrib.get('given') or '').strip()
+                    family = str(contrib.get('family') or '').strip()
+                    name = ' '.join(part for part in (given, family) if part)
+                role = str(contrib.get('role') or 'contributor').strip().lower()
+                if isinstance(name, str) and name.strip():
+                    _add_role(name, role)
+            elif isinstance(contrib, str) and contrib.strip():
+                _add_role(contrib, 'contributor')
+
+    # Build display creators with explicit role labels so editors/translators are never silently presented as authors.
+    creators: list[str] = []
+    for a in authors:
+        if a not in creators:
+            creators.append(a)
+    for e in editors:
+        label = f'{e} (ed.)'
+        if e not in authors and label not in creators:
+            creators.append(label)
+    for t in translators:
+        label = f'{t} (trans.)'
+        if t not in authors and label not in creators:
+            creators.append(label)
+    for rc in role_contributors:
+        if rc['role'] not in ('author', 'editor', 'translator'):
+            label = rc['name'] if rc['role'] == 'contributor' else f"{rc['name']} ({rc['role']})"
+            if rc['name'] not in authors and label not in creators:
+                creators.append(label)
+
     if not creators and isinstance(fallback_creator, str) and fallback_creator.strip():
         creators.append(fallback_creator.strip())
 
@@ -732,6 +888,10 @@ def extract_source_bibliographic_summary(
         'title': title,
         'creator': '; '.join(creators),
         'creators': creators,
+        'authors': authors,
+        'editors': editors,
+        'translators': translators,
+        'contributors': role_contributors,
     }
     edition = meta.get('edition') if meta.get('edition') is not None else fallback_edition
     if isinstance(edition, str) and edition.strip():
@@ -743,6 +903,44 @@ def extract_source_bibliographic_summary(
     if isinstance(publisher, str) and publisher.strip():
         summary['publisher'] = publisher.strip()
     return summary
+
+
+def work_source_hashes(
+    lib: Any,
+    work_id: str,
+    *,
+    catalog: Mapping[str, Any] | None = None,
+    file_ids: Iterable[str] | None = None,
+) -> dict[str, str]:
+    """Return ``{file_id: sha256}`` for verified files of ``work_id`` (for same-edition page witness resolution)."""
+    if not isinstance(work_id, str) or not work_id.strip():
+        return {}
+    wid = work_id.strip()
+    cat: Mapping[str, Any] | None = catalog
+    if cat is None:
+        try:
+            loaded = lib._catalog()
+            cat = loaded if isinstance(loaded, Mapping) else None
+        except (ValueError, KeyError, sqlite3.Error, OSError, PolicyConfigurationError):
+            cat = None
+    if not isinstance(cat, Mapping):
+        return {}
+    files_map = cat.get('files')
+    if not isinstance(files_map, Mapping):
+        return {}
+    allowed_ids = {str(fid).strip() for fid in file_ids if isinstance(fid, str) and fid.strip()} if file_ids is not None else None
+    hashes: dict[str, str] = {}
+    for fid, fobj in files_map.items():
+        if not isinstance(fid, str) or not isinstance(fobj, Mapping):
+            continue
+        if fobj.get('work_id') != wid:
+            continue
+        if allowed_ids is not None and fid not in allowed_ids:
+            continue
+        sha = fobj.get('sha256')
+        if isinstance(sha, str) and sha.strip():
+            hashes[fid] = sha.strip()
+    return hashes
 
 
 def build_passage_pointer(
@@ -843,6 +1041,7 @@ def resolve_passage_pointer(
             'source_title': '',
             'source_creator': '',
             'heading': '',
+            'heading_withheld': False,
             'locator': unavailable_pointer_locator(),
             'source_permission': 'local_only',
         }
@@ -925,6 +1124,18 @@ def resolve_passage_pointer(
                 if not blk_rows and not sec_dict:
                     return unavailable_pointer_locator()
                 try:
+                    blk_file_ids = [
+                        str(b['file_id'])
+                        for b in blk_rows
+                        if isinstance(b, Mapping) and isinstance(b.get('file_id'), str) and b['file_id'].strip()
+                    ]
+                    src_hashes = work_source_hashes(
+                        lib,
+                        work_id,
+                        file_ids=blk_file_ids or None,
+                    )
+                    if not src_hashes:
+                        src_hashes = work_source_hashes(lib, work_id)
                     raw_loc = citations.resolve_locator_ladder(
                         lib,
                         blk_rows[:2000],
@@ -932,10 +1143,15 @@ def resolve_passage_pointer(
                         warnings=[],
                         work_id=work_id,
                         edition_id=work.get('edition_id') if isinstance(work, Mapping) else None,
+                        source_hashes=src_hashes or None,
                         witness_targets=list(witness_targets),
                         work=work,
                     )
-                    return sanitize_pointer_locator(raw_loc, body_index=work_body_index)
+                    return sanitize_pointer_locator(
+                        raw_loc,
+                        body_index=work_body_index,
+                        require_body_index=(source_permission == 'local_only'),
+                    )
                 except (ValueError, sqlite3.Error, OSError, PolicyConfigurationError):
                     return unavailable_pointer_locator()
 
@@ -1059,18 +1275,25 @@ def resolve_passage_pointer(
             elif scope == 'selection':
                 sid = selection_id or target_id
                 selection_id = sid
-                from .agent_checkpoint import _lookup_selection_record
+                from . import unit_citations
 
-                rec = _lookup_selection_record(lib, sid)
-                if isinstance(rec, Mapping) and rec.get('work_id') == work_id:
+                sel_res: dict[str, Any] | None = None
+                try:
+                    loaded_sel = unit_citations.selection(lib, sid)
+                    if isinstance(loaded_sel, Mapping):
+                        sel_res = dict(loaded_sel)
+                except (ValueError, sqlite3.Error, OSError, PolicyConfigurationError):
+                    sel_res = None
+
+                if sel_res is not None and sel_res.get('work_id') == work_id and sel_res.get('available') is True:
                     available = True
-                    sel_unit = str(rec.get('unit_id') or unit_id or '').strip()
+                    sel_unit = str(sel_res.get('unit_id') or unit_id or '').strip()
                     unit_id = sel_unit or unit_id
                     if sel_unit:
                         read_url = f"/units/{quote(sel_unit, safe='')}?selection={quote(sid, safe='')}"
                     else:
                         read_url = f"/selections/{quote(sid, safe='')}"
-                    ranges = rec.get('source_ranges') if isinstance(rec.get('source_ranges'), list) else []
+                    ranges = sel_res.get('source_ranges') if isinstance(sel_res.get('source_ranges'), list) else []
                     first_bid = (
                         str(ranges[0]['block_id'])
                         if ranges and isinstance(ranges[0], Mapping) and isinstance(ranges[0].get('block_id'), str)
@@ -1088,21 +1311,38 @@ def resolve_passage_pointer(
                         urow = target_db.execute('SELECT title FROM reading_units WHERE id=?', (sel_unit,)).fetchone()
                         if urow is not None:
                             heading = str(urow['title'] or '').strip()
-                    sel_blocks = (
-                        [
-                            blk
-                            for r in ranges
-                            if isinstance(r, Mapping) and isinstance(r.get('block_id'), str)
-                            for blk in (block_records.block_by_id(target_db, work_id, r['block_id']),)
-                            if blk is not None
-                        ]
-                        if target_db is not None
-                        else []
+                    raw_sel_loc = (
+                        sel_res.get('citation_locator')
+                        if isinstance(sel_res.get('citation_locator'), Mapping)
+                        else (sel_res.get('locator') if isinstance(sel_res.get('locator'), Mapping) else None)
                     )
-                    locator = _resolve_locator_for_blocks(
-                        sel_blocks,
-                        {'title': heading},
-                        witness_targets=[('selection', sid)],
+                    if raw_sel_loc is not None:
+                        locator = sanitize_pointer_locator(
+                            raw_sel_loc,
+                            body_index=work_body_index,
+                            require_body_index=(source_permission == 'local_only'),
+                        )
+                    else:
+                        sel_blocks = (
+                            [
+                                blk
+                                for r in ranges
+                                if isinstance(r, Mapping) and isinstance(r.get('block_id'), str)
+                                for blk in (block_records.block_by_id(target_db, work_id, r['block_id']),)
+                                if blk is not None
+                            ]
+                            if target_db is not None
+                            else []
+                        )
+                        locator = _resolve_locator_for_blocks(
+                            sel_blocks,
+                            {'title': heading},
+                            witness_targets=[('selection', sid)],
+                        )
+                elif sel_res is not None and sel_res.get('work_id') == work_id:
+                    available = False
+                    unavailable_reason = str(
+                        sel_res.get('error') or 'This saved selection no longer matches its source coordinates.'
                     )
                 else:
                     unavailable_reason = 'This saved selection is no longer available.'
@@ -1171,7 +1411,14 @@ def resolve_passage_pointer(
             unavailable_reason = 'The local library index is currently unavailable for resolving this passage pointer.'
 
     bib = extract_source_bibliographic_summary(work)
-    sanitized_heading = sanitize_pointer_heading(heading, body_index=work_body_index)
+    source_creator = bib['creator']
+    if source_permission == 'local_only':
+        source_creator = sanitize_pointer_attribution(source_creator, body_index=work_body_index)
+    sanitized_heading, heading_withheld = sanitize_pointer_heading(
+        heading,
+        body_index=work_body_index,
+        require_body_index=(source_permission == 'local_only'),
+    )
     return {
         'handle': clean_handle,
         'resolved': True,
@@ -1189,8 +1436,9 @@ def resolve_passage_pointer(
         'bookshare_reader_url': bookshare_url,
         'handoff': 'bookshare' if bookshare_url else ('reader' if read_url else None),
         'source_title': bib['title'],
-        'source_creator': bib['creator'],
+        'source_creator': source_creator,
         'heading': sanitized_heading,
+        'heading_withheld': heading_withheld,
         'locator': locator,
         'source_permission': source_permission,
     }

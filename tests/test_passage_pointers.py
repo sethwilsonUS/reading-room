@@ -1263,3 +1263,545 @@ def test_checkpoint_constructor_rejects_invalid_mode_and_broadening_limits(point
     assert res['pointer_only'] is False
     assert len(res['passage']['text']) <= 400
     assert len(res['blocks']) <= 3
+
+
+def test_reused_checkpoint_refreshes_permissions_and_keeps_dispatch_mode_immutable(pointer_library):
+    """Findings #1 & #3: Reused checkpoint sees live permission flips and dispatch_mode cannot be mutated."""
+    lib: Library = pointer_library['lib']
+    ext_work = pointer_library['ext_work']
+    ext_p = pointer_library['ext_passages'][0]
+    ext_unit = pointer_library['ext_units'][0]
+
+    cp = resolve_in_app_checkpoint(lib)
+    # dispatch_mode is read-only.
+    with pytest.raises(AttributeError):
+        cp.dispatch_mode = DISPATCH_MODE_AGENT_CLI  # type: ignore[misc]
+
+    # Before flip: External AI allowed returns wording.
+    first = cp.dispatch('read', passage_id=ext_p['id'])
+    assert first['pointer_only'] is False
+    assert pointer_library['external_phrase'] in first['passage']['text'].casefold()
+
+    # Exercise External AI cite, zotero, and selection paths while proving dispatch_mode stays immutable.
+    ext_raw_unit = lib.read_unit(ext_unit)
+    ext_blk = next(b for b in ext_raw_unit['blocks'] if pointer_library['external_phrase'] in str(b.get('text') or ''))
+    ext_sel = lib.create_selection(ext_unit, [{'block_id': ext_blk['id'], 'start': 0, 'end': 30}])
+    assert cp.dispatch('cite', passage_id=ext_p['id'])['pointer_only'] is False
+    assert cp.dispatch('zotero_export', target_id=ext_p['id'], scope='passage')['pointer_only'] is False
+    assert cp.dispatch('selection', selection_id=ext_sel['id'])['pointer_only'] is False
+    assert cp.dispatch_mode == DISPATCH_MODE_IN_APP_POINTER
+
+    # Flip the same work to Local only and reuse the SAME checkpoint instance.
+    lib.set_ai_permission(
+        ext_work['id'],
+        LOCAL_ONLY,
+        origin='user_choice',
+        reason='Private shelf note /Users/private/secret-copy.epub',
+    )
+    second = cp.dispatch('read', passage_id=ext_p['id'])
+    assert second['pointer_only'] is True
+    assert second['passage']['text'] == ''
+    assert second['blocks'] == []
+    assert pointer_library['external_phrase'] not in json.dumps(second).casefold()
+    # Finding #6: Free-text source_reason stays out of outward bound_reason & warnings.
+    assert 'Private shelf note' not in json.dumps(second)
+    assert '/Users/private/secret-copy.epub' not in json.dumps(second)
+
+
+def test_dispatch_enforces_target_project_policy_and_strict_search_booleans(pointer_library):
+    """Findings #2 & #11: Target project_id kwargs enforce that project's policy; search flags require strict bools."""
+    lib: Library = pointer_library['lib']
+    project = pointer_library['project']
+    ext_work = pointer_library['ext_work']
+    ext_p = pointer_library['ext_passages'][0]
+
+    forbid_proj = lib.create_project(
+        title='No AI Project',
+        ai_policy_restrictions={'forbid_all_ai': True},
+        work_record_enabled=True,
+    )
+    local_req_proj = lib.create_project(
+        title='Require Local Project',
+        ai_policy_restrictions={'require_local_only': True},
+        work_record_enabled=True,
+    )
+    lib.record_usage(
+        {
+            'kind': 'used',
+            'work_id': ext_work['id'],
+            'passage_id': ext_p['id'],
+            'project_id': local_req_proj['id'],
+            'quotation': pointer_library['external_phrase'],
+            'evidence': 'External usage remark',
+        }
+    )
+
+    # Unbound checkpoint targeting a forbid_all_ai project must refuse on work_record, usage_list, quotation_check.
+    unbound_cp = resolve_in_app_checkpoint(lib)
+    for tool, extra in (
+        ('work_record', {'project_id': forbid_proj['id']}),
+        ('usage_list', {'project_id': forbid_proj['id']}),
+        ('quotation_check', {'project_id': forbid_proj['id'], 'text': '"Test quote" (Vance, 5).', 'fmt': 'md'}),
+    ):
+        with pytest.raises(PolicyRefusalError) as exc:
+            unbound_cp.dispatch(tool, **extra)
+        assert exc.value.refusal['rule'] == 'forbid_all_ai'
+
+    # Unbound checkpoint targeting a require_local_only project narrows External AI usage events to pointer-only.
+    narrowed_usage = unbound_cp.dispatch('usage_list', project_id=local_req_proj['id'])
+    assert narrowed_usage
+    assert narrowed_usage[0]['pointer_only'] is True
+    assert pointer_library['external_phrase'] not in json.dumps(narrowed_usage).casefold()
+
+    # Bound checkpoint rejects mismatched project_id kwargs.
+    bound_cp = resolve_in_app_checkpoint(lib, project_id=project['id'])
+    for tool, extra in (
+        ('work_record', {'project_id': forbid_proj['id']}),
+        ('usage_list', {'project_id': forbid_proj['id']}),
+        ('quotation_check', {'project_id': forbid_proj['id'], 'text': '"Test quote"', 'fmt': 'md'}),
+    ):
+        with pytest.raises(ValueError, match='does not match'):
+            bound_cp.dispatch(tool, **extra)
+
+    # Finding #11: Non-bool search flags raise ValueError (never coerce 'false' to True).
+    for bad_kwargs in (
+        {'semantic': 'false'},
+        {'exact': 'true'},
+        {'with_context': '1'},
+        {'semantic': 1},
+    ):
+        with pytest.raises(ValueError, match='must be a boolean'):
+            unbound_cp.dispatch('search', query='Harbor', **bad_kwargs)
+
+
+def test_contextual_search_citation_and_usage_headings_scrubbed_and_fail_closed_without_body_index(
+    pointer_library,
+    monkeypatch,
+):
+    """Findings #4, #5, #6, #7: Full citation sanitized before search projection, usage headings scrubbed, and fail-closed on missing body index."""
+    lib: Library = pointer_library['lib']
+    canaries = pointer_library['canaries']
+    local_work = pointer_library['local_work']
+    ch1_p = pointer_library['ch1_passage']
+
+    # Annotate Chapter 1 section with a contribution title quoting body text (even though Ch1 has printed page '11').
+    lib.annotate(
+        ch1_p['section_id'],
+        {
+            'field': 'bibliography',
+            'value': {
+                'type': 'chapter',
+                'title': f'Essay on {canaries["body_ch1"]}',
+                'authors': [{'family': 'Mercer', 'given': 'Alden'}],
+            },
+            'evidence': 'Synthetic contribution title repeating body wording.',
+            'origin': 'user',
+            'status': 'confirmed',
+        },
+    )
+    lib.sync(semantic=False)
+
+    cp = resolve_in_app_checkpoint(lib)
+    ctx_search = cp.dispatch('search', query='Harbor telemetry', with_context=True)
+    local_hits = [h for h in ctx_search['direct'] if h['work_id'] == local_work['id']]
+    assert local_hits
+    for h in local_hits:
+        assert h['pointer_only'] is True
+        assert h['citation'] is not None
+        assert canaries['body_ch1'].casefold() not in json.dumps(h['citation']).casefold()
+        assert 'cobalt meridian' not in json.dumps(h['citation']).casefold()
+
+    # Finding #5: Usage events carrying unit_title / heading / title quoting body text are scrubbed.
+    usage_res = cp.apply_usage_record_bounds(
+        {
+            'id': 'use_heading_leak',
+            'kind': 'used',
+            'work_id': local_work['id'],
+            'passage_id': ch1_p['id'],
+            'work_title': 'Northern Beacon Monograph',
+            'title': 'Chapter 1: "cobalt meridian lantern"',
+            'unit_title': 'Chapter 1: "cobalt meridian lantern"',
+            'heading': f'Commentary on {canaries["body_ch3"]}',
+            'section_title': f'Commentary on {canaries["body_ch3"]}',
+            'quotation': canaries['body_ch1'],
+            'evidence': canaries['usage_note'],
+        },
+        strict_missing_work=False,
+    )
+    usage_wire = json.dumps(usage_res).casefold()
+    assert 'cobalt meridian' not in usage_wire
+    assert 'pewter barometer' not in usage_wire
+    assert usage_res['unit_title'] == 'Chapter 1'
+    assert usage_res['title'] == 'Chapter 1'
+
+    # Unresolved usage event fails closed on heading fields too.
+    unresolved_usage = cp.apply_usage_record_bounds(
+        {
+            'id': 'use_missing_heading',
+            'work_id': 'work_missing_999',
+            'unit_title': 'Chapter 2: Harbor Chronicles',
+            'heading': 'Chapter 2: Harbor Chronicles',
+        },
+        strict_missing_work=False,
+    )
+    assert unresolved_usage['unit_title'] == ''
+    assert unresolved_usage['heading'] == ''
+
+    # Finding #7: When build_work_body_index fails (returns None), pointer-only mode fails closed on ALL source headings & heading locators.
+    import book_library.agent_checkpoint as ac_mod
+
+    monkeypatch.setattr(ac_mod, 'build_work_body_index', lambda *_a, **_kw: None)
+    cp_fail_closed = resolve_in_app_checkpoint(lib)
+    ch2_p = pointer_library['ch2_passage']
+    ch3_p = pointer_library['ch3_passage']
+    read_fc = cp_fail_closed.dispatch('read', passage_id=ch2_p['id'])
+    assert read_fc['pointer_only'] is True
+    assert read_fc['passage']['heading'] == ''
+    assert read_fc['passage']['heading_withheld'] is True
+    assert read_fc['section']['title'] == ''
+    assert read_fc['section']['heading_withheld'] is True
+    # Heading locator on rung 3 fails closed to unavailable when body_index is None.
+    assert sanitize_pointer_locator(
+        {'type': 'section', 'value': 'Chapter 2: Harbor Chronicles', 'rung': 'chapter_or_section'},
+        body_index=None,
+        require_body_index=True,
+    )['rung'] == 'unavailable'
+    assert sanitize_pointer_heading('Chapter 2: Harbor Chronicles', body_index=None, require_body_index=True) == ('', True)
+    contents_fc = cp_fail_closed.dispatch('contents', work_id=local_work['id'])
+    assert all(n['title'] == '' and n['heading_withheld'] is True for n in contents_fc['nodes'])
+    cite_fc = cp_fail_closed.dispatch('cite', passage_id=ch3_p['id'])
+    assert canaries['body_ch3'].casefold() not in json.dumps(cite_fc).casefold()
+
+
+def test_unicode_short_line_and_multiline_heading_sanitization():
+    """Finding #8: Script-agnostic overlap (Cyrillic, Arabic, CJK), short poem lines, and multiline quote stripping."""
+    idx = WorkBodyIndex()
+    idx.add_text('Silent harbor\nCold mist along the stone jetty.')
+    idx.add_text('Этот верный маяк светит ночью над заливом.')
+    idx.add_text('تضيء منارة الميناء كل ليلة فوق الرصيف.')
+    idx.add_text('静かな港の灯台が夜を照らす。')
+
+    # Short 2-word poem line withheld.
+    assert sanitize_pointer_heading('Silent harbor', body_index=idx) == ('', True)
+    # Cyrillic body-overlapping clause stripped while clean prefix preserved.
+    cyr, cyr_changed = sanitize_pointer_heading('Chapter 1: Верный маяк', body_index=idx)
+    assert cyr == 'Chapter 1' and cyr_changed is True
+    # Arabic body-overlapping clause stripped.
+    ar, ar_changed = sanitize_pointer_heading('Section 2: منارة الميناء', body_index=idx)
+    assert ar == 'Section 2' and ar_changed is True
+    # CJK body-overlapping clause stripped (including fullwidth colon).
+    cjk, cjk_changed = sanitize_pointer_heading('第一章：静かな港の灯台', body_index=idx)
+    assert '静かな港の灯台' not in cjk and cjk_changed is True
+    # Multiline heading with quoted word in first line strips the quoted word instead of returning raw first_line.
+    ml, ml_changed = sanitize_pointer_heading('Chapter 2: “Stay”\nLong body continuation line.', body_index=idx)
+    assert ml == 'Chapter 2' and ml_changed is True
+    assert 'Stay' not in ml
+    ml2, ml2_changed = sanitize_pointer_heading('“Stay”\nSecond line', body_index=idx)
+    assert ml2 == '' and ml2_changed is True
+
+
+def test_status_freshness_paths_stripped_and_external_read_separates_context(pointer_library, tmp_path):
+    """Findings #9 & #10: status strips freshness path arrays; External AI read keeps passage.text separate from preceding context."""
+    lib: Library = pointer_library['lib']
+    root: Path = pointer_library['root']
+
+    # Finding #9: Add an untracked book file so freshness.added has a raw path before syncing.
+    untracked = root / 'Untracked Author - Untracked Draft' / 'untracked-secret.epub'
+    _make_rich_epub(
+        untracked,
+        title='Untracked Draft',
+        author='Untracked Author',
+        chapters=[{'heading': 'Ch 1', 'paragraphs': ['Untracked content.']}],
+    )
+    raw_status = lib.status()
+    assert raw_status['freshness']['fresh'] is False
+    assert any('untracked-secret.epub' in p for p in raw_status['freshness']['added'])
+
+    cp = resolve_in_app_checkpoint(lib)
+    ptr_status = cp.dispatch('status')
+    assert ptr_status['freshness']['fresh'] is False
+    assert ptr_status['freshness']['counts']['added'] >= 1
+    assert 'added' not in ptr_status['freshness']
+    assert 'changed' not in ptr_status['freshness']
+    assert 'removed' not in ptr_status['freshness']
+    assert 'untracked-secret.epub' not in json.dumps(ptr_status)
+    assert str(root) not in json.dumps(ptr_status)
+
+    # Finding #10: Multi-passage External AI book — reading passage #2 with context=2 must NOT leak passage #1 into passage.text or corrupt next_offset.
+    multi_root = tmp_path / 'multi_books'
+    multi_epub = multi_root / 'Robin Frost - Multi Passage Atlas' / 'multi-passage.epub'
+    p1_marker = 'ALPHA_PRECEDING_PASSAGE_MARKER'
+    p2_head = 'BETA_TARGET_HEAD_MARKER ' + ('Middle passage steady prose content here. ' * 8)
+    p2_tail = 'BETA_TARGET_TAIL_MARKER closing sentence.'
+    p3_marker = 'GAMMA_FOLLOWING_PASSAGE_MARKER'
+    _make_rich_epub(
+        multi_epub,
+        title='Multi Passage Atlas',
+        author='Robin Frost',
+        chapters=[
+            {'heading': 'Chapter 1: Preceding', 'paragraphs': [f'{p1_marker} ' + ('Preceding prose. ' * 15)]},
+            {'heading': 'Chapter 2: Target', 'paragraphs': [p2_head, p2_tail]},
+            {'heading': 'Chapter 3: Following', 'paragraphs': [f'{p3_marker} Following prose.']},
+        ],
+    )
+    (multi_root / '.catalog').mkdir(parents=True, exist_ok=True)
+    (multi_root / '.catalog' / 'library.json').write_text(
+        json.dumps(
+            {
+                'books': [
+                    {
+                        'title': 'Multi Passage Atlas',
+                        'author': 'Robin Frost',
+                        'folder': str(multi_epub.parent),
+                        'files': [{'path': str(multi_epub), 'name': multi_epub.name, 'format': 'epub'}],
+                    }
+                ]
+            }
+        ),
+        encoding='utf-8',
+    )
+    multi_lib = Library(multi_root)
+    multi_lib.sync(semantic=False)
+    multi_wid = multi_lib.books()[0]['id']
+    with multi_lib._db() as db:
+        rows = db.execute(
+            'SELECT id, text FROM passages WHERE work_id=? AND boilerplate=0 ORDER BY ordinal',
+            (multi_wid,),
+        ).fetchall()
+    p2_id = next(r['id'] for r in rows if 'BETA_TARGET_HEAD_MARKER' in r['text'])
+
+    cp_multi = AgentCheckpoint(
+        multi_lib,
+        actor=Actor.agent('assistant'),
+        dispatch_mode=DISPATCH_MODE_IN_APP_POINTER,
+        external_allowed_max_chars=260,
+        external_allowed_max_blocks=10,
+    )
+    page1 = cp_multi.dispatch('read', passage_id=p2_id, context=2, offset=0)
+    assert page1['pointer_only'] is False
+    assert p1_marker not in page1['passage']['text']
+    assert 'BETA_TARGET_HEAD_MARKER' in page1['passage']['text']
+    assert page1['next_offset'] is not None and page1['next_offset'] > 0
+    page2 = cp_multi.dispatch('read', passage_id=p2_id, context=2, offset=page1['next_offset'])
+    assert p1_marker not in page2['passage']['text']
+    # Following continuation reaches the target passage tail without skipping it.
+    combined_target = page1['passage']['text'] + page2['passage']['text']
+    if page2.get('next_offset') is not None:
+        page3 = cp_multi.dispatch('read', passage_id=p2_id, context=2, offset=page2['next_offset'])
+        combined_target += page3['passage']['text']
+    assert 'BETA_TARGET_TAIL_MARKER' in combined_target
+
+
+def test_quotation_check_block_cap_contextual_search_and_book_classification_budgets(pointer_library):
+    """Findings #12 & #13: max_excerpt_blocks on External AI quotation_check, complete contextual search budgeting, and book classification caps."""
+    lib: Library = pointer_library['lib']
+    ext_work = pointer_library['ext_work']
+    ext_p = pointer_library['ext_passages'][0]
+
+    # Finding #12: Project with max_excerpt_blocks=1 clips multi-block External AI quotation_check match & diffs.
+    blk_proj = lib.create_project(
+        title='One Block Project',
+        ai_policy_restrictions={'max_excerpt_blocks': 1},
+        work_record_enabled=True,
+    )
+    ext_read = lib.read(ext_p['id'], context=0)
+    ext_sel_blks = [
+        b
+        for b in ext_read['blocks']
+        if b.get('selected')
+        and b.get('kind') not in ('heading', 'pagebreak')
+        and str(b.get('text') or '').strip()
+    ]
+    assert len(ext_sel_blks) >= 2
+    b1_text = ext_sel_blks[0]['text']
+    b2_text = ext_sel_blks[1]['text']
+    b2_unique = 'Paragraph 2:'
+    assert b2_unique in b2_text and b2_unique not in b1_text
+
+    cp_blk = resolve_in_app_checkpoint(lib, project_id=blk_proj['id'])
+    qc_out = cp_blk.apply_quotation_check_bounds(
+        {
+            'items': [
+                {
+                    'item_id': 'qc_ext_2blk',
+                    'quote_text': 'short quote',
+                    'source_match': {
+                        'work_id': ext_work['id'],
+                        'passage_id': ext_p['id'],
+                        'block_ids': [ext_sel_blks[0]['id'], ext_sel_blks[1]['id']],
+                    },
+                    'wording_check': {
+                        'matched': True,
+                        'exact': False,
+                        'matched_source_text': f'{b1_text}\n\n{b2_text}',
+                        'differences': [
+                            {'kind': 'replace', 'source': b2_unique, 'draft': 'Para Two:'},
+                        ],
+                        'diff_summary': f'Replaced “{b2_unique}” with “Para Two:”.',
+                    },
+                }
+            ]
+        }
+    )
+    qc_item = qc_out['items'][0]
+    assert qc_item['pointer_only'] is False
+    assert b2_unique not in qc_item['wording_check']['matched_source_text']
+    assert qc_item['wording_check']['differences'][0]['source'] == ''
+    assert b2_unique not in qc_item['wording_check']['diff_summary']
+
+    # Finding #13a: Contextual search accounts for context + snippet + notes + citation within total budget.
+    cp_tight_search = AgentCheckpoint(
+        lib,
+        actor=Actor.agent('assistant'),
+        dispatch_mode=DISPATCH_MODE_IN_APP_POINTER,
+        external_allowed_search_hit_max_chars=300,
+        external_allowed_search_total_chars=300,
+    )
+    s_res = cp_tight_search.dispatch('search', query='Harbor telemetry', with_context=True, hit_max_chars=300, total_chars=300)
+    ext_hits = [h for h in s_res['direct'] if h['work_id'] == ext_work['id']]
+    assert ext_hits
+    h0 = ext_hits[0]
+    ctx_len = h0['context']['chars'] if isinstance(h0.get('context'), dict) else 0
+    assert ctx_len + len(h0.get('text') or '') <= 300
+    assert s_res['in_app_budget']['used_chars'] <= 300
+
+    # Finding #13b: External AI book bounds classifications evidence and note values.
+    long_cls_evidence = 'LONG_CLASSIFICATION_EVIDENCE ' * 20
+    long_cls_note = 'LONG_CLASSIFICATION_NOTE ' * 20
+    cp_tight_book = AgentCheckpoint(
+        lib,
+        actor=Actor.agent('assistant'),
+        dispatch_mode=DISPATCH_MODE_IN_APP_POINTER,
+        external_allowed_max_chars=120,
+    )
+    raw_ext_book = lib.book(ext_work['id'])
+    raw_ext_book['classifications'] = [
+        {'field': 'notes', 'value': long_cls_note, 'evidence': long_cls_evidence},
+    ]
+    bounded_book = cp_tight_book.apply_book_structure_bounds(raw_ext_book)
+    cls0 = bounded_book['classifications'][0]
+    assert len(cls0['evidence']) + len(cls0['value']) <= 120
+
+
+def test_curated_metadata_contributor_roles_witness_locator_and_selection_verification(pointer_library, tmp_path):
+    """Findings #14 & #15: Curated metadata precedence, distinct editor/translator roles, page witness in pointers, selection verification, and string heading."""
+    lib: Library = pointer_library['lib']
+    local_work = pointer_library['local_work']
+    local_sel = pointer_library['local_selection']
+
+    # Finding #15a & #15c: Genuinely unpaged Local only book with verified same-edition page witness '91' ->
+    # resolves identically as printed_page '91' in cite, dispatch('read'), and resolve_passage_pointer, with string heading!
+    unpaged_root = tmp_path / 'unpaged_books'
+    unpaged_epub = unpaged_root / 'Soren Hale - Unpaged Beacon Monograph' / 'unpaged-beacon.epub'
+    witness_secret = 'indigo private witness evidence note'
+    _make_rich_epub(
+        unpaged_epub,
+        title='Unpaged Beacon Monograph',
+        author='Soren Hale',
+        chapters=[
+            {
+                'heading': 'Chapter 1: Coastal Towers',
+                'paragraphs': ['Stone towers overlook the breakwater with steady signals.'],
+            }
+        ],
+    )
+    (unpaged_root / '.catalog').mkdir(parents=True, exist_ok=True)
+    (unpaged_root / '.catalog' / 'library.json').write_text(
+        json.dumps(
+            {
+                'books': [
+                    {
+                        'title': 'Unpaged Beacon Monograph',
+                        'author': 'Soren Hale',
+                        'folder': str(unpaged_epub.parent),
+                        'files': [{'path': str(unpaged_epub), 'name': unpaged_epub.name, 'format': 'epub'}],
+                    }
+                ]
+            }
+        ),
+        encoding='utf-8',
+    )
+    unpaged_lib = Library(unpaged_root)
+    unpaged_lib.sync(semantic=False)
+    unpaged_wid = unpaged_lib.books()[0]['id']
+    unpaged_lib.set_ai_permission(unpaged_wid, LOCAL_ONLY, origin='institutional_license', reason='Licensed')
+    with unpaged_lib._db() as db:
+        unpaged_pid = db.execute(
+            'SELECT id FROM passages WHERE work_id=? AND boilerplate=0 ORDER BY ordinal LIMIT 1',
+            (unpaged_wid,),
+        ).fetchone()['id']
+    unpaged_lib.record_page_witness(
+        {
+            'target_scope': 'passage',
+            'target_id': unpaged_pid,
+            'page': '91',
+            'witness_kind': 'print_copy',
+            'witness_identity': 'Harbor Press Print Hardcover (2024)',
+            'edition_evidence': witness_secret,
+            'same_edition': True,
+            'notes': witness_secret,
+            'checked_by': 'Research Author',
+            'checked_at': '2026-12-01',
+        }
+    )
+
+    cp_unpaged = resolve_in_app_checkpoint(unpaged_lib)
+    u_read = cp_unpaged.dispatch('read', passage_id=unpaged_pid)
+    assert u_read['pointer_only'] is True
+    assert u_read['passage_pointer']['locator']['rung'] == 'printed_page'
+    assert u_read['passage_pointer']['locator']['type'] == 'page'
+    assert u_read['passage_pointer']['locator']['value'] == '91'
+    assert witness_secret not in json.dumps(u_read)
+
+    resolved_u = resolve_passage_pointer(unpaged_lib, u_read['handle'])
+    assert resolved_u['resolved'] is True and resolved_u['available'] is True
+    assert isinstance(resolved_u['heading'], str)
+    assert isinstance(resolved_u['heading_withheld'], bool)
+    assert resolved_u['locator']['rung'] == 'printed_page'
+    assert resolved_u['locator']['value'] == '91'
+    assert witness_secret not in json.dumps(resolved_u)
+
+    cp = resolve_in_app_checkpoint(lib)
+
+    # Finding #14a & #14b: Curated work_dict title wins over intake catalog; editor-only Local only book keeps distinct roles without relabeling editors as authors.
+    editor_book = {
+        'id': local_work['id'],
+        'title': 'Curated Beacon Anthology',
+        'author': '',
+        'editors': ['Maren Lind'],
+        'translators': ['Tomas Berg'],
+        'contributors': [
+            {'name': 'Maren Lind', 'role': 'editor'},
+            {'name': 'Tomas Berg', 'role': 'translator'},
+        ],
+        'metadata': {'publisher': 'Curated Press', 'publication_year': '2025'},
+    }
+    clean_editor_book = cp.apply_book_structure_bounds(editor_book)
+    assert clean_editor_book['pointer_only'] is True
+    assert clean_editor_book['title'] == 'Curated Beacon Anthology'
+    assert clean_editor_book['author'] == ''
+    assert clean_editor_book['editors'] == ['Maren Lind']
+    assert clean_editor_book['translators'] == ['Tomas Berg']
+    assert clean_editor_book['passage_pointer']['source']['title'] == 'Curated Beacon Anthology'
+    assert 'Maren Lind (ed.)' in clean_editor_book['passage_pointer']['source']['creator']
+    assert 'Tomas Berg (trans.)' in clean_editor_book['passage_pointer']['source']['creator']
+
+    # Finding #15b: Tampered/stale selection fails verification in resolve_passage_pointer (available=False).
+    sel_out = cp.dispatch('selection', selection_id=local_sel['id'])
+    sel_handle = sel_out['handle']
+    ok_sel = resolve_passage_pointer(lib, sel_handle)
+    assert ok_sel['available'] is True and isinstance(ok_sel['heading'], str)
+
+    sel_path = lib.state / 'selections.jsonl'
+    lines = [json.loads(line) for line in sel_path.read_text(encoding='utf-8').splitlines() if line.strip()]
+    for rec in lines:
+        if rec.get('id') == local_sel['id']:
+            rec['source_anchors'][0]['text_sha256'] = '0' * 64
+    sel_path.write_text('\n'.join(json.dumps(r) for r in lines) + '\n', encoding='utf-8')
+
+    stale_sel = resolve_passage_pointer(lib, sel_handle)
+    assert stale_sel['resolved'] is True
+    assert stale_sel['available'] is False
+    assert stale_sel['unavailable_reason']
+    assert stale_sel['read_url'] is None
+    assert pointer_library['canaries']['body_ch1'].casefold() not in json.dumps(stale_sel).casefold()
