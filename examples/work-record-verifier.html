@@ -1530,6 +1530,34 @@ const WorkRecordVerifier = (() => {
           }
         }
       }
+    } else if (entryType === 'selection_suggested') {
+      if (actor.kind !== 'agent') {
+        throw new Error("A 'selection_suggested' entry must be attributed to actor.kind 'agent'.");
+      }
+      if (category !== 'ai_assistance') {
+        throw new Error("A 'selection_suggested' entry must belong to category 'ai_assistance'.");
+      }
+      if (attestation !== 'system_recorded') {
+        throw new Error("A 'selection_suggested' entry must use attestation 'system_recorded'.");
+      }
+      const payload = isPlainObject(details) ? details : {};
+      validateIdentifier(payload.suggestion_id, 'suggestion');
+      validateIdentifier(payload.work_id, 'work');
+      validateIdentifier(payload.unit_id, 'unit');
+      assertNoForbiddenOutgoingTextKeys(payload, 'Selection suggestion details');
+    } else if (entryType === 'selection_suggestion_dismissed') {
+      if (actor.kind !== 'user') {
+        throw new Error("A 'selection_suggestion_dismissed' entry must be attributed to actor.kind 'user'.");
+      }
+      if (category !== 'record_event') {
+        throw new Error("A 'selection_suggestion_dismissed' entry must belong to category 'record_event'.");
+      }
+      if (attestation !== 'user_attested') {
+        throw new Error("A 'selection_suggestion_dismissed' entry must use attestation 'user_attested'.");
+      }
+      const payload = isPlainObject(details) ? details : {};
+      validateIdentifier(payload.suggestion_id, 'suggestion');
+      assertNoForbiddenOutgoingTextKeys(payload, 'Selection suggestion dismissal details');
     }
   }
 

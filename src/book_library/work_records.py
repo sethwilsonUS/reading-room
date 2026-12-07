@@ -545,9 +545,21 @@ def selection_activity_entry_id(
     project_id: str,
     selection_id: str,
     actor: Actor | dict[str, Any] | None = None,
+    *,
+    suggestion_id: str | None = None,
 ) -> str:
     """Deterministic actor-scoped work-record entry ID for a project-linked selection."""
     resolved = _resolve_actor_for_activity(actor)
+    if isinstance(suggestion_id, str) and suggestion_id.strip():
+        return stable(
+            'wre_sel',
+            project_id,
+            selection_id,
+            resolved.kind,
+            resolved.id,
+            resolved.name,
+            suggestion_id.strip(),
+        )
     return stable('wre_sel', project_id, selection_id, resolved.kind, resolved.id, resolved.name)
 
 
@@ -1233,6 +1245,7 @@ def recover_pending_selection_activity_locked(
     *,
     actor: Actor | dict[str, Any] | None = None,
     existing_operation_id: str | None = None,
+    suggestion_id: str | None = None,
 ) -> dict[str, Any] | None:
     """Complete a missing project work-record entry for one actor on retried selection creation (caller holds writer)."""
     if not _has_project_id(project_id):
@@ -1244,7 +1257,9 @@ def recover_pending_selection_activity_locked(
     except ValueError:
         return None
     expected_actor_key = selection_actor_key(actor)
-    expected_entry_id = selection_activity_entry_id(cleaned_project_id, selection_id, actor)
+    expected_entry_id = selection_activity_entry_id(
+        cleaned_project_id, selection_id, actor, suggestion_id=suggestion_id
+    )
     items = _read_pending_activities_locked(lib, cleaned_project_id)
     match = next(
         (
@@ -2795,6 +2810,7 @@ def prepare_selection_activity(
     citation: dict[str, Any] | None = None,
     actor: Actor | dict[str, Any] | None = None,
     producer: str = 'reading_room',
+    provenance: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Build and validate a project-linked selection work-record payload before disk mutation."""
     del lib  # Signature matches sibling prepare_* helpers.
@@ -2837,11 +2853,31 @@ def prepare_selection_activity(
         details['work_id'] = work_id
     if unresolved_target:
         details['unresolved_target'] = True
+    prov_info = provenance if isinstance(provenance, dict) else (
+        selection_record.get('provenance') if isinstance(selection_record.get('provenance'), dict) else None
+    )
+    prov_label = ''
+    if isinstance(prov_info, dict) and isinstance(prov_info.get('label'), str) and prov_info['label'].strip():
+        prov_label = _clip_line(prov_info['label'], 240)
+        details['provenance'] = prov_label
+        for pkey, limit in (
+            ('origin', 120),
+            ('suggestion_id', 160),
+            ('chat_id', 160),
+            ('turn_id', 160),
+            ('suggested_by_provider', 80),
+            ('suggested_by_model', 160),
+        ):
+            pval = prov_info.get(pkey)
+            if isinstance(pval, str) and pval.strip():
+                dkey = 'provenance_origin' if pkey == 'origin' else pkey
+                details[dkey] = _clip_line(pval, limit)
     _attach_locator_details(details, citation, locator_display, loc_type, loc_origin, printed_page)
     entry_type = 'selection_created' if resolved_actor.kind == 'user' else 'agent_selection'
+    prov_suffix = f' — {prov_label}' if prov_label else ''
     summary = _clip_line(
         f'Created exact source selection in “{unit_title}” ({work_title})'
-        f'{_locator_suffix(locator_display, printed_page, loc_origin)}.'
+        f'{_locator_suffix(locator_display, printed_page, loc_origin)}{prov_suffix}.'
     )
     return _validated_activity_payload(
         actor=resolved_actor,

@@ -6487,6 +6487,135 @@
   .chat-return-banner .hint {
     margin: 0;
   }
+  .chat-suggested-selections,
+  .chat-citation-drafts {
+    margin-top: 0.85rem;
+    padding: 0.75rem 0.9rem;
+    border: 1px solid var(--line);
+    background: var(--paper);
+  }
+  .chat-suggestion-list,
+  .chat-citation-list {
+    display: grid;
+    gap: 0.75rem;
+  }
+  .chat-suggestion-card,
+  .chat-citation-card {
+    padding: 0.75rem 0.85rem;
+    border: 1px solid var(--soft-line);
+    border-left: 4px solid var(--binding);
+    background: var(--paper-light);
+    min-width: 0;
+  }
+  .chat-suggestion-card--confirmed {
+    border-left-color: var(--accent);
+  }
+  .chat-suggestion-card--dismissed {
+    border-left-style: dashed;
+  }
+  .chat-suggestion-card-heading,
+  .chat-citation-card-heading {
+    margin: 0 0 0.35rem;
+    font-size: 1rem;
+    overflow-wrap: anywhere;
+  }
+  .chat-suggestion-card-heading:focus-visible {
+    outline: 3px solid var(--focus);
+    outline-offset: 3px;
+  }
+  .chat-suggestion-reason,
+  .chat-suggestion-provenance-note,
+  .chat-suggestion-confirmed-note,
+  .chat-citation-review-line,
+  .chat-citation-warnings-label {
+    margin: 0.5rem 0 0;
+    overflow-wrap: anywhere;
+  }
+  .chat-suggestion-preview-box {
+    margin-top: 0.55rem;
+  }
+  .chat-suggestion-preview-meta {
+    margin: 0 0 0.3rem;
+  }
+  .chat-suggestion-preview {
+    margin: 0;
+    padding: 0.55rem 0.75rem;
+    border-left: 3px solid var(--accent);
+    background: var(--paper);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .chat-warning-list {
+    margin: 0.45rem 0 0;
+    padding-left: 1.25rem;
+    font-size: 0.92rem;
+  }
+  .chat-warning-list li + li {
+    margin-top: 0.2rem;
+  }
+  .chat-citation-fields {
+    margin: 0.55rem 0 0;
+    display: grid;
+    gap: 0.35rem;
+  }
+  .chat-citation-fields dt {
+    font-weight: 700;
+    font-size: 0.9rem;
+    color: var(--muted);
+  }
+  .chat-citation-fields dd {
+    margin: 0 0 0.35rem;
+    overflow-wrap: anywhere;
+  }
+  .chat-citation-components {
+    margin-top: 0.5rem;
+  }
+  .chat-citation-component-list {
+    list-style: none;
+    padding-left: 0;
+    margin: 0.5rem 0 0;
+    display: grid;
+    gap: 0.65rem;
+  }
+  .chat-citation-component-item {
+    padding-top: 0.55rem;
+    border-top: 1px solid var(--border);
+  }
+  .chat-citation-component-item:first-child {
+    padding-top: 0;
+    border-top: 0;
+  }
+  .chat-suggestion-actions,
+  .chat-citation-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.45rem;
+    align-items: flex-start;
+    margin-top: 0.65rem;
+  }
+  .chat-zotero-action {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0.3rem;
+    max-width: 100%;
+  }
+  .chat-zotero-buttons {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+    align-items: center;
+  }
+  .chat-zotero-feedback {
+    margin: 0;
+    font-size: 0.88rem;
+    color: var(--muted);
+    overflow-wrap: anywhere;
+  }
+  .chat-zotero-feedback--error {
+    color: var(--ink);
+    font-weight: 600;
+  }
   @media (max-width: 960px) {
     .chat-workspace-grid--split {
       display: block;
@@ -6502,6 +6631,10 @@
     .chat-outgoing-prompt,
     .chat-step-cap-prompt,
     .chat-turn-sources,
+    .chat-suggested-selections,
+    .chat-citation-drafts,
+    .chat-suggestion-card,
+    .chat-citation-card,
     .chat-sidebar,
     .chat-policy-header {
       padding: 0.85rem 0.75rem;
@@ -6523,6 +6656,11 @@
     :root[data-theme='high-contrast'] .chat-step-cap-prompt,
     :root[data-theme='high-contrast'] .chat-tool-activity,
     :root[data-theme='high-contrast'] .chat-turn-sources,
+    :root[data-theme='high-contrast'] .chat-suggested-selections,
+    :root[data-theme='high-contrast'] .chat-suggestion-card,
+    :root[data-theme='high-contrast'] .chat-suggestion-preview,
+    :root[data-theme='high-contrast'] .chat-citation-drafts,
+    :root[data-theme='high-contrast'] .chat-citation-card,
     :root[data-theme='high-contrast'] .chat-pointer-item,
     :root[data-theme='high-contrast'] .chat-research-badge,
     :root[data-theme='high-contrast'] .chat-return-banner,
@@ -6564,6 +6702,11 @@
     .chat-step-cap-prompt,
     .chat-tool-activity,
     .chat-turn-sources,
+    .chat-suggested-selections,
+    .chat-suggestion-card,
+    .chat-suggestion-preview,
+    .chat-citation-drafts,
+    .chat-citation-card,
     .chat-pointer-item,
     .chat-research-badge,
     .chat-return-banner,
@@ -6603,6 +6746,9 @@
     .chat-return-banner,
     .chat-turn-actions,
     .chat-pointer-actions,
+    .chat-suggestion-actions,
+    .chat-citation-actions,
+    .chat-zotero-action,
     .chat-branch-nav,
     .chat-branch-banner,
     .chat-edit-branch-form,
@@ -6615,10 +6761,14 @@
     .chat-turns-list,
     .chat-tool-activity-list,
     .chat-pointer-list,
-    .chat-pointer-item {
+    .chat-pointer-item,
+    .chat-suggestion-list,
+    .chat-citation-list {
       display: block;
     }
-    .chat-pointer-item {
+    .chat-pointer-item,
+    .chat-suggestion-card,
+    .chat-citation-card {
       margin-bottom: 0.5rem;
       break-inside: avoid;
     }

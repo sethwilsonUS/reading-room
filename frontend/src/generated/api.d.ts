@@ -2847,6 +2847,86 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/chat/{chat_id}/suggestions/{suggestion_id}/confirm": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Api Chat Suggestion Confirm
+         * @description Confirm one assistant-suggested selection in a private chat as the author's Selection.
+         */
+        post: operations["api_chat_suggestion_confirm_api_chat__chat_id__suggestions__suggestion_id__confirm_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/chat/{chat_id}/suggestions/{suggestion_id}/dismiss": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Api Chat Suggestion Dismiss
+         * @description Dismiss one assistant-suggested selection in a private chat without creating a Selection.
+         */
+        post: operations["api_chat_suggestion_dismiss_api_chat__chat_id__suggestions__suggestion_id__dismiss_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{project_id}/chats/{chat_id}/suggestions/{suggestion_id}/confirm": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Api Project Chat Suggestion Confirm
+         * @description Confirm one assistant-suggested selection in a project chat as the author's Selection.
+         */
+        post: operations["api_project_chat_suggestion_confirm_api_projects__project_id__chats__chat_id__suggestions__suggestion_id__confirm_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{project_id}/chats/{chat_id}/suggestions/{suggestion_id}/dismiss": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Api Project Chat Suggestion Dismiss
+         * @description Dismiss one assistant-suggested selection in a project chat (recorded in project work record).
+         */
+        post: operations["api_project_chat_suggestion_dismiss_api_projects__project_id__chats__chat_id__suggestions__suggestion_id__dismiss_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/projects/{project_id}/finish/verifier": {
         parameters: {
             query?: never;
@@ -5906,6 +5986,162 @@ export interface components {
         } & {
             [key: string]: components["schemas"]["JsonValue"];
         };
+        /** ChatCitationDraft */
+        ChatCitationDraft: {
+            /**
+             * Citation Id
+             * @default
+             */
+            citation_id: string;
+            /**
+             * Style
+             * @default chicago-18-notes-bibliography
+             */
+            style: string;
+            /**
+             * Style Name
+             * @default Chicago 18th edition (Notes and Bibliography)
+             */
+            style_name: string;
+            /**
+             * Target Scope
+             * @default passage
+             */
+            target_scope: string;
+            /**
+             * Target Id
+             * @default
+             */
+            target_id: string;
+            /**
+             * Segment Id
+             * @default null
+             */
+            segment_id: string | null;
+            /**
+             * Work Id
+             * @default
+             */
+            work_id: string;
+            /**
+             * Work Title
+             * @default
+             */
+            work_title: string;
+            /**
+             * Pointer Handle
+             * @default null
+             */
+            pointer_handle: string | null;
+            /**
+             * Pointer Only
+             * @default false
+             */
+            pointer_only: boolean;
+            /**
+             * Full Note
+             * @default
+             */
+            full_note: string;
+            /**
+             * Short Note
+             * @default
+             */
+            short_note: string;
+            /**
+             * Bibliography
+             * @default
+             */
+            bibliography: string;
+            /**
+             * Ready
+             * @default false
+             */
+            ready: boolean;
+            /**
+             * Needs Review
+             * @default true
+             */
+            needs_review: boolean;
+            /** Missing Fields */
+            missing_fields?: string[];
+            /** Review Fields */
+            review_fields?: string[];
+            /** Warnings */
+            warnings?: string[];
+            /** @default null */
+            locator: components["schemas"]["ChatPassagePointerLocator"] | null;
+            /**
+             * Supplied Locator
+             * @default null
+             */
+            supplied_locator: string | null;
+            /**
+             * Local Citation Url
+             * @default
+             */
+            local_citation_url: string;
+            /**
+             * Total Component Count
+             * @default 0
+             */
+            total_component_count: number;
+            /**
+             * Components Truncated
+             * @default false
+             */
+            components_truncated: boolean;
+            /** Components */
+            components?: components["schemas"]["ChatCitationDraftComponent"][];
+        } & {
+            [key: string]: components["schemas"]["JsonValue"];
+        };
+        /** ChatCitationDraftComponent */
+        ChatCitationDraftComponent: {
+            /**
+             * Citation Id
+             * @default
+             */
+            citation_id: string;
+            /**
+             * Segment Id
+             * @default null
+             */
+            segment_id: string | null;
+            /**
+             * Full Note
+             * @default
+             */
+            full_note: string;
+            /**
+             * Short Note
+             * @default
+             */
+            short_note: string;
+            /**
+             * Bibliography
+             * @default
+             */
+            bibliography: string;
+            /**
+             * Ready
+             * @default false
+             */
+            ready: boolean;
+            /**
+             * Needs Review
+             * @default true
+             */
+            needs_review: boolean;
+            /** Missing Fields */
+            missing_fields?: string[];
+            /** Review Fields */
+            review_fields?: string[];
+            /** Warnings */
+            warnings?: string[];
+        } & {
+            [key: string]: components["schemas"]["JsonValue"];
+        };
         /** ChatDeleteResponse */
         ChatDeleteResponse: {
             /**
@@ -6049,6 +6285,16 @@ export interface components {
              */
             unit_id: string | null;
             /**
+             * Selection Id
+             * @default null
+             */
+            selection_id: string | null;
+            /**
+             * Section Id
+             * @default null
+             */
+            section_id: string | null;
+            /**
              * Title
              * @default
              */
@@ -6188,10 +6434,209 @@ export interface components {
             tool_calls?: components["schemas"]["ChatToolCallRecord"][];
             /** Passage Pointers */
             passage_pointers?: components["schemas"]["ChatPassagePointer"][];
+            /** Suggested Selections */
+            suggested_selections?: components["schemas"]["ChatSelectionSuggestion"][];
+            /** Citation Drafts */
+            citation_drafts?: components["schemas"]["ChatCitationDraft"][];
             /** Created At */
             created_at: string;
             /** Updated At */
             updated_at: string;
+        } & {
+            [key: string]: components["schemas"]["JsonValue"];
+        };
+        /** ChatSelectionSuggestion */
+        ChatSelectionSuggestion: {
+            /** Id */
+            id: string;
+            /** Chat Id */
+            chat_id: string;
+            /**
+             * Turn Id
+             * @default
+             */
+            turn_id: string;
+            /**
+             * Home Kind
+             * @default private
+             * @enum {string}
+             */
+            home_kind: "private" | "project";
+            /**
+             * Project Id
+             * @default null
+             */
+            project_id: string | null;
+            /**
+             * Status
+             * @default pending
+             * @enum {string}
+             */
+            status: "pending" | "confirmed" | "dismissed";
+            /**
+             * Work Id
+             * @default
+             */
+            work_id: string;
+            /**
+             * Work Title
+             * @default
+             */
+            work_title: string;
+            /**
+             * Unit Id
+             * @default
+             */
+            unit_id: string;
+            /**
+             * Unit Title
+             * @default
+             */
+            unit_title: string;
+            /**
+             * Passage Id
+             * @default null
+             */
+            passage_id: string | null;
+            /**
+             * Pointer Handle
+             * @default null
+             */
+            pointer_handle: string | null;
+            /**
+             * Ai Permission
+             * @default local_only
+             */
+            ai_permission: string;
+            /**
+             * Pointer Only
+             * @default true
+             */
+            pointer_only: boolean;
+            /**
+             * Reason
+             * @default
+             */
+            reason: string;
+            /**
+             * Available Locally
+             * @default false
+             */
+            available_locally: boolean;
+            /**
+             * Unavailable Reason
+             * @default null
+             */
+            unavailable_reason: string | null;
+            /**
+             * Preview Text
+             * @default
+             */
+            preview_text: string;
+            /**
+             * Char Count
+             * @default 0
+             */
+            char_count: number;
+            /**
+             * Block Count
+             * @default 0
+             */
+            block_count: number;
+            /** @default null */
+            locator: components["schemas"]["ChatPassagePointerLocator"] | null;
+            /**
+             * Attribution
+             * @default
+             */
+            attribution: string;
+            /** Warnings */
+            warnings?: string[];
+            /**
+             * Read Url
+             * @default null
+             */
+            read_url: string | null;
+            /**
+             * Bookshare Reader Url
+             * @default null
+             */
+            bookshare_reader_url: string | null;
+            /**
+             * Bookshare Id
+             * @default null
+             */
+            bookshare_id: string | null;
+            /**
+             * Selection Id
+             * @default null
+             */
+            selection_id: string | null;
+            /**
+             * Receipt Id
+             * @default null
+             */
+            receipt_id: string | null;
+            /**
+             * Selection Url
+             * @default null
+             */
+            selection_url: string | null;
+            /**
+             * Citation Url
+             * @default null
+             */
+            citation_url: string | null;
+            /**
+             * Provenance
+             * @default null
+             */
+            provenance: string | null;
+            /**
+             * Dismiss Reason
+             * @default null
+             */
+            dismiss_reason: string | null;
+            /**
+             * Suggestion Work Record Entry Id
+             * @default null
+             */
+            suggestion_work_record_entry_id: string | null;
+            /**
+             * Suggestion Work Record Seq
+             * @default null
+             */
+            suggestion_work_record_seq: number | null;
+            /**
+             * Decision Work Record Entry Id
+             * @default null
+             */
+            decision_work_record_entry_id: string | null;
+            /**
+             * Decision Work Record Seq
+             * @default null
+             */
+            decision_work_record_seq: number | null;
+            /**
+             * Work Record Entry Id
+             * @default null
+             */
+            work_record_entry_id: string | null;
+            /**
+             * Work Record Seq
+             * @default null
+             */
+            work_record_seq: number | null;
+            /**
+             * Created At
+             * @default
+             */
+            created_at: string;
+            /**
+             * Decided At
+             * @default null
+             */
+            decided_at: string | null;
         } & {
             [key: string]: components["schemas"]["JsonValue"];
         };
@@ -7697,6 +8142,37 @@ export interface components {
         } & {
             [key: string]: components["schemas"]["JsonValue"];
         };
+        /** PrivateChatSuggestionDecisionResponse */
+        PrivateChatSuggestionDecisionResponse: {
+            /**
+             * Ok
+             * @default true
+             */
+            ok: boolean;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "confirmed" | "dismissed";
+            /**
+             * Already Decided
+             * @default false
+             */
+            already_decided: boolean;
+            suggestion: components["schemas"]["ChatSelectionSuggestion"];
+            /** Selection */
+            selection?: {
+                [key: string]: components["schemas"]["JsonValue"];
+            } | null;
+            chat: components["schemas"]["PrivateChatDetail"];
+            /**
+             * Message
+             * @default
+             */
+            message: string;
+        } & {
+            [key: string]: components["schemas"]["JsonValue"];
+        };
         /** PrivateChatSummary */
         PrivateChatSummary: {
             /** Id */
@@ -7828,6 +8304,10 @@ export interface components {
             tool_calls?: components["schemas"]["ChatToolCallRecord"][];
             /** Passage Pointers */
             passage_pointers?: components["schemas"]["ChatPassagePointer"][];
+            /** Suggested Selections */
+            suggested_selections?: components["schemas"]["ChatSelectionSuggestion"][];
+            /** Citation Drafts */
+            citation_drafts?: components["schemas"]["ChatCitationDraft"][];
             /** Created At */
             created_at: string;
         } & {
@@ -8266,6 +8746,37 @@ export interface components {
         } & {
             [key: string]: components["schemas"]["JsonValue"];
         };
+        /** ProjectChatSuggestionDecisionResponse */
+        ProjectChatSuggestionDecisionResponse: {
+            /**
+             * Ok
+             * @default true
+             */
+            ok: boolean;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "confirmed" | "dismissed";
+            /**
+             * Already Decided
+             * @default false
+             */
+            already_decided: boolean;
+            suggestion: components["schemas"]["ChatSelectionSuggestion"];
+            /** Selection */
+            selection?: {
+                [key: string]: components["schemas"]["JsonValue"];
+            } | null;
+            chat: components["schemas"]["ProjectChatDetail"];
+            /**
+             * Message
+             * @default
+             */
+            message: string;
+        } & {
+            [key: string]: components["schemas"]["JsonValue"];
+        };
         /** ProjectChatSummary */
         ProjectChatSummary: {
             /** Id */
@@ -8464,6 +8975,10 @@ export interface components {
             tool_calls?: components["schemas"]["ChatToolCallRecord"][];
             /** Passage Pointers */
             passage_pointers?: components["schemas"]["ChatPassagePointer"][];
+            /** Suggested Selections */
+            suggested_selections?: components["schemas"]["ChatSelectionSuggestion"][];
+            /** Citation Drafts */
+            citation_drafts?: components["schemas"]["ChatCitationDraft"][];
             /** Created At */
             created_at: string;
             /**
@@ -20182,6 +20697,428 @@ export interface operations {
             };
             /** @description macOS Keychain unavailable or locked */
             503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+        };
+    };
+    api_chat_suggestion_confirm_api_chat__chat_id__suggestions__suggestion_id__confirm_post: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-CSRF-Token": string;
+            };
+            path: {
+                chat_id: string;
+                suggestion_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** Request Id */
+                    request_id?: string | null;
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PrivateChatSuggestionDecisionResponse"];
+                };
+            };
+            /** @description Invalid private chat request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description CSRF or origin check failed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Private chat not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Chat conflict, assistant disabled, budget paused, or permission check failed */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Request body too large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Unsupported request content type */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Private chat storage error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+        };
+    };
+    api_chat_suggestion_dismiss_api_chat__chat_id__suggestions__suggestion_id__dismiss_post: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-CSRF-Token": string;
+            };
+            path: {
+                chat_id: string;
+                suggestion_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** Reason */
+                    reason?: string | null;
+                    /** Request Id */
+                    request_id?: string | null;
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PrivateChatSuggestionDecisionResponse"];
+                };
+            };
+            /** @description Invalid private chat request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description CSRF or origin check failed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Private chat not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Chat conflict, assistant disabled, budget paused, or permission check failed */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Request body too large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Unsupported request content type */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Private chat storage error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+        };
+    };
+    api_project_chat_suggestion_confirm_api_projects__project_id__chats__chat_id__suggestions__suggestion_id__confirm_post: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-CSRF-Token": string;
+            };
+            path: {
+                project_id: string;
+                chat_id: string;
+                suggestion_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** Request Id */
+                    request_id?: string | null;
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectChatSuggestionDecisionResponse"];
+                };
+            };
+            /** @description Invalid project chat request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description CSRF or origin check failed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Project or project chat not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Project chat conflict, archived project, policy restriction, assistant disabled, budget paused, or work-record check failed */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Request body too large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Unsupported request content type */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Project chat storage error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+        };
+    };
+    api_project_chat_suggestion_dismiss_api_projects__project_id__chats__chat_id__suggestions__suggestion_id__dismiss_post: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-CSRF-Token": string;
+            };
+            path: {
+                project_id: string;
+                chat_id: string;
+                suggestion_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** Reason */
+                    reason?: string | null;
+                    /** Request Id */
+                    request_id?: string | null;
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectChatSuggestionDecisionResponse"];
+                };
+            };
+            /** @description Invalid project chat request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description CSRF or origin check failed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Project or project chat not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Project chat conflict, archived project, policy restriction, assistant disabled, budget paused, or work-record check failed */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Request body too large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Unsupported request content type */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UiError"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Project chat storage error */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };

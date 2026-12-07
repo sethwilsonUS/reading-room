@@ -96,8 +96,10 @@ from .chat import (
     _db_exists_for_update,
     _default_level_for_new_chat,
     _finalize_reservation_once,
+    _insert_turn_suggestions_in_conn,
     _inspect_prior_ledger_request,
     _level_label,
+    _load_chat_suggestions_by_turn_ro,
     _load_pending_continuation_ro,
     _lookup_continue_receipt_ro,
     _merge_placeholder_entries,
@@ -112,8 +114,11 @@ from .chat import (
     _restore_conversation_placeholders,
     _retry_ledger_prefix,
     _save_pending_continuation,
+    _serialize_suggestion_row,
     _summarize_outgoing_for_turn,
     _unregister_active_request,
+    confirm_chat_selection_suggestion,
+    dismiss_chat_selection_suggestion,
     has_active_chat_request,
     validate_chat_id,
     validate_chat_level,
@@ -152,7 +157,7 @@ from .provider import (
     ToolDefinition,
 )
 from .research_tools import (
-    LIBRARY_RESEARCH_TOOL_DEFINITIONS,
+    PROJECT_CHAT_TOOL_DEFINITIONS,
     _combine_cost_basis,
     assert_wording_sources_still_allowed,
     deserialize_chat_messages,
@@ -380,8 +385,9 @@ def _upsert_chat_turn_sqlite(conn: sqlite3.Connection, rec: Mapping[str, Any]) -
             'request_fingerprint, usage_json, cost_usd, cost_basis, outgoing_check_json, '
             'restore_map_json, parent_turn_id, replaces_turn_id, regenerates_turn_id, '
             'reply_received, status_reason, work_record_entry_id, work_record_seq, '
-            'work_record_recorded, policy_declines_json, tool_calls_json, passage_pointers_json, created_at'
-            ') VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            'work_record_recorded, policy_declines_json, tool_calls_json, passage_pointers_json, '
+            'citation_drafts_json, created_at'
+            ') VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
             (
                 turn_id,
                 chat_id,
@@ -414,8 +420,19 @@ def _upsert_chat_turn_sqlite(conn: sqlite3.Connection, rec: Mapping[str, Any]) -
                 policy_declines_json,
                 rec.get('tool_calls_json'),
                 rec.get('passage_pointers_json'),
+                rec.get('citation_drafts_json'),
                 created_at,
             ),
+        )
+    if role == 'assistant' and isinstance(rec.get('suggested_selections'), list) and rec['suggested_selections']:
+        _insert_turn_suggestions_in_conn(
+            conn,
+            chat_id=chat_id,
+            turn_id=turn_id,
+            home_kind='project',
+            project_id=str(rec.get('project_id') or '') or None,
+            suggestions=rec['suggested_selections'],
+            created_at=created_at,
         )
 
     clear_cont_id = rec.get('clear_continuation_id')
@@ -786,6 +803,7 @@ def _select_project_turn_rows_ro(conn: sqlite3.Connection, chat_id: str) -> list
         'policy_declines_json',
         'tool_calls_json',
         'passage_pointers_json',
+        'citation_drafts_json',
         'created_at',
     ]
     select_exprs = [c if c in cols else f'NULL AS {c}' for c in wanted]
@@ -800,6 +818,8 @@ def _serialize_project_turn_row(
     *,
     lib: Any = None,
     resolved_cache: dict[str, dict[str, Any]] | None = None,
+    preview_cache: dict[str, Any] | None = None,
+    suggestion_rows: list[sqlite3.Row] | None = None,
 ) -> dict[str, Any]:
     usage = _parse_optional_json_dict(row['usage_json'], 'turn usage')
     outgoing = _parse_optional_json_dict(row['outgoing_check_json'], 'turn outgoing check')
@@ -814,6 +834,20 @@ def _serialize_project_turn_row(
         if 'passage_pointers_json' in row_keys
         else None
     )
+    citation_drafts = (
+        _parse_optional_json_list(row['citation_drafts_json'], 'turn citation drafts')
+        if 'citation_drafts_json' in row_keys
+        else []
+    )
+    suggested_selections = [
+        _serialize_suggestion_row(
+            lib,
+            srow,
+            resolved_cache=resolved_cache,
+            preview_cache=preview_cache,
+        )
+        for srow in (suggestion_rows or [])
+    ]
     content = str(row['content'])
     is_assistant = str(row['role']) == 'assistant'
     resolved_pointers = (
@@ -867,6 +901,8 @@ def _serialize_project_turn_row(
         'policy_declines': _parse_policy_declines_json(row['policy_declines_json']),
         'tool_calls': raw_tool_calls or [],
         'passage_pointers': resolved_pointers,
+        'suggested_selections': suggested_selections,
+        'citation_drafts': citation_drafts,
         'created_at': str(row['created_at']),
     }
 
@@ -1013,7 +1049,9 @@ def get_project_chat(lib: Any, project_id: str, chat_id: str) -> dict[str, Any]:
             if chat_row is None:
                 raise PrivateChatNotFoundError('That project chat was not found.')
             turn_rows = _select_project_turn_rows_ro(conn, clean_chat_id)
+            suggestions_by_turn = _load_chat_suggestions_by_turn_ro(conn, clean_chat_id)
             shared_ptr_cache: dict[str, dict[str, Any]] = {}
+            shared_preview_cache: dict[str, Any] = {}
             pending_cont, _ = _load_pending_continuation_ro(
                 lib,
                 conn,
@@ -1021,13 +1059,23 @@ def get_project_chat(lib: Any, project_id: str, chat_id: str) -> dict[str, Any]:
                 home_kind='project',
                 project_id=str(project['id']),
                 resolved_cache=shared_ptr_cache,
+                preview_cache=shared_preview_cache,
             )
     except PrivateChatNotFoundError:
         raise
     except sqlite3.Error as exc:
         raise PrivateChatStorageError(f'Project chat could not be read: {exc}') from None
 
-    raw_turns = [_serialize_project_turn_row(r, lib=lib, resolved_cache=shared_ptr_cache) for r in turn_rows]
+    raw_turns = [
+        _serialize_project_turn_row(
+            r,
+            lib=lib,
+            resolved_cache=shared_ptr_cache,
+            preview_cache=shared_preview_cache,
+            suggestion_rows=suggestions_by_turn.get(str(r['id'])),
+        )
+        for r in turn_rows
+    ]
     latest_path, all_turns, latest_ids, branch_count, recorded_count = _annotate_project_turns(raw_turns)
     summary = _serialize_project_chat_summary(
         chat_row,
@@ -1541,13 +1589,14 @@ def _lookup_project_request_turns(
                 'restore_map_json', 'parent_turn_id', 'replaces_turn_id',
                 'regenerates_turn_id', 'reply_received', 'status_reason',
                 'work_record_entry_id', 'work_record_seq', 'work_record_recorded',
-                'policy_declines_json', 'tool_calls_json', 'passage_pointers_json', 'created_at',
+                'policy_declines_json', 'tool_calls_json', 'passage_pointers_json', 'citation_drafts_json', 'created_at',
             ]
             select_exprs = [c if c in cols else f'NULL AS {c}' for c in wanted]
             rows = conn.execute(
                 f'SELECT {", ".join(select_exprs)} FROM chat_turns WHERE request_id = ? ORDER BY turn_index ASC',
                 (request_id,),
             ).fetchall()
+            suggestions_by_turn = _load_chat_suggestions_by_turn_ro(conn, chat_id)
     except sqlite3.Error as exc:
         raise PrivateChatStorageError(f'Project chat replay lookup failed: {exc}') from None
     if not rows:
@@ -1561,7 +1610,15 @@ def _lookup_project_request_turns(
     asst_row = next((r for r in rows if str(r['role']) == 'assistant'), None)
     return (
         _serialize_project_turn_row(user_row, lib=lib) if user_row is not None else None,
-        _serialize_project_turn_row(asst_row, lib=lib) if asst_row is not None else None,
+        (
+            _serialize_project_turn_row(
+                asst_row,
+                lib=lib,
+                suggestion_rows=suggestions_by_turn.get(str(asst_row['id'])),
+            )
+            if asst_row is not None
+            else None
+        ),
     )
 
 
@@ -2155,6 +2212,8 @@ def _append_assistant_turn_under_writer_locked(
     fallback_wr_chat_title: str | None = None,
     tool_calls: list[dict[str, Any]] | None = None,
     passage_pointers: list[dict[str, Any]] | None = None,
+    suggested_selections: list[dict[str, Any]] | None = None,
+    citation_drafts: list[dict[str, Any]] | None = None,
     cost_usd_override: str | None = None,
     cost_basis_override: str | None = None,
     clear_continuation_id: str | None = None,
@@ -2258,6 +2317,7 @@ def _append_assistant_turn_under_writer_locked(
     policy_declines_json = json.dumps(declines_to_save, ensure_ascii=False) if declines_to_save else None
     tool_calls_json = json.dumps(tool_calls, ensure_ascii=False) if tool_calls else None
     passage_pointers_json = json.dumps(passage_pointers, ensure_ascii=False) if passage_pointers else None
+    citation_drafts_json = json.dumps(citation_drafts, ensure_ascii=False) if citation_drafts else None
     expected_wr_entry_id = f'wre_chat_{asst_turn_id[5:]}' if should_record else None
 
     turn_journal_path = _journal_turn_path(state_dir, project_id, asst_turn_id)
@@ -2303,6 +2363,8 @@ def _append_assistant_turn_under_writer_locked(
         'history_provider_updates': dict(history_provider_updates) if history_provider_updates else None,
         'tool_calls_json': tool_calls_json,
         'passage_pointers_json': passage_pointers_json,
+        'citation_drafts_json': citation_drafts_json,
+        'suggested_selections': list(suggested_selections) if suggested_selections else None,
         'clear_continuation_id': clear_continuation_id,
         'continue_request_id': continue_request_id,
         'continue_action': continue_action,
@@ -2543,6 +2605,8 @@ def _append_assistant_turn_live(
     attempt_journal_path: Path | None = None,
     tool_calls: list[dict[str, Any]] | None = None,
     passage_pointers: list[dict[str, Any]] | None = None,
+    suggested_selections: list[dict[str, Any]] | None = None,
+    citation_drafts: list[dict[str, Any]] | None = None,
     cost_usd_override: str | None = None,
     cost_basis_override: str | None = None,
     clear_continuation_id: str | None = None,
@@ -2587,6 +2651,8 @@ def _append_assistant_turn_live(
             attempt_journal_path=attempt_journal_path,
             tool_calls=tool_calls,
             passage_pointers=passage_pointers,
+            suggested_selections=suggested_selections,
+            citation_drafts=citation_drafts,
             cost_usd_override=cost_usd_override,
             cost_basis_override=cost_basis_override,
             clear_continuation_id=clear_continuation_id,
@@ -2597,7 +2663,9 @@ def _append_assistant_turn_live(
         )
 
     chat_full = get_project_chat(lib, project_id, chat_id)
-    return chat_full, _serialize_project_turn_row(saved_asst, lib=lib)
+    turns_by_id = {str(t['id']): t for t in chat_full.get('all_turns') or [] if isinstance(t, Mapping)}
+    out_asst = turns_by_id.get(str(saved_asst['id'])) or _serialize_project_turn_row(saved_asst, lib=lib)
+    return chat_full, out_asst
 
 
 def _reconcile_project_chat_journal_locked(
@@ -4199,7 +4267,7 @@ def stream_project_chat_message(
             model=requested_model_id,
             messages=completion_messages,
             system_prompt=scoped_system_prompt,
-            tools=(*LIBRARY_RESEARCH_TOOL_DEFINITIONS, *((decline_tool,) if decline_tool is not None else ())),
+            tools=(*PROJECT_CHAT_TOOL_DEFINITIONS, *((decline_tool,) if decline_tool is not None else ())),
             structured_output=None,
             max_output_tokens=int(model_info['default_max_output_tokens']),
         )
@@ -4566,6 +4634,8 @@ def stream_project_chat_message(
             attempt_journal_path=attempt_journal_path if attempt_written else None,
             tool_calls=list(loop_outcome.get('tool_calls') or []) or None,
             passage_pointers=list(loop_outcome.get('passage_pointers') or []) or None,
+            suggested_selections=list(loop_outcome.get('suggested_selections') or []) or None,
+            citation_drafts=list(loop_outcome.get('citation_drafts') or []) or None,
             cost_usd_override=loop_outcome.get('cost_usd'),
             cost_basis_override=loop_outcome.get('cost_basis'),
         )
@@ -4655,6 +4725,8 @@ def stream_project_chat_message(
                 reason_text = 'Stopped by user before a reply arrived.'
             acc_tools = getattr(exc, 'accumulated_tool_calls', None)
             acc_ptrs = getattr(exc, 'accumulated_pointers', None)
+            acc_suggs = getattr(exc, 'accumulated_suggested_selections', None)
+            acc_drafts = getattr(exc, 'accumulated_citation_drafts', None)
             acc_usage = getattr(exc, 'accumulated_usage', None)
             usage_dict = (
                 acc_usage.to_dict()
@@ -4700,6 +4772,8 @@ def stream_project_chat_message(
                 attempt_journal_path=attempt_journal_path if attempt_written else None,
                 tool_calls=list(acc_tools) if acc_tools else None,
                 passage_pointers=list(acc_ptrs) if acc_ptrs else None,
+                suggested_selections=list(acc_suggs) if acc_suggs else None,
+                citation_drafts=list(acc_drafts) if acc_drafts else None,
                 cost_usd_override=getattr(exc, 'accumulated_cost_usd', None),
                 cost_basis_override=getattr(exc, 'accumulated_cost_basis', None),
             )
@@ -4764,6 +4838,8 @@ def stream_project_chat_message(
             )
             acc_tools = getattr(exc, 'accumulated_tool_calls', None)
             acc_ptrs = getattr(exc, 'accumulated_pointers', None)
+            acc_suggs = getattr(exc, 'accumulated_suggested_selections', None)
+            acc_drafts = getattr(exc, 'accumulated_citation_drafts', None)
             acc_usage = getattr(exc, 'accumulated_usage', None)
             usage_dict = (
                 acc_usage.to_dict()
@@ -4805,6 +4881,8 @@ def stream_project_chat_message(
                 attempt_journal_path=attempt_journal_path if attempt_written else None,
                 tool_calls=list(acc_tools) if acc_tools else None,
                 passage_pointers=list(acc_ptrs) if acc_ptrs else None,
+                suggested_selections=list(acc_suggs) if acc_suggs else None,
+                citation_drafts=list(acc_drafts) if acc_drafts else None,
                 cost_usd_override=getattr(exc, 'accumulated_cost_usd', None),
                 cost_basis_override=getattr(exc, 'accumulated_cost_basis', None),
             )
@@ -4892,6 +4970,8 @@ def stream_project_chat_message(
             )
             acc_tools = getattr(exc, 'accumulated_tool_calls', None)
             acc_ptrs = getattr(exc, 'accumulated_pointers', None)
+            acc_suggs = getattr(exc, 'accumulated_suggested_selections', None)
+            acc_drafts = getattr(exc, 'accumulated_citation_drafts', None)
             acc_usage = getattr(exc, 'accumulated_usage', None)
             usage_dict = (
                 acc_usage.to_dict()
@@ -4935,6 +5015,8 @@ def stream_project_chat_message(
                 attempt_journal_path=attempt_journal_path if attempt_written else None,
                 tool_calls=list(acc_tools) if acc_tools else None,
                 passage_pointers=list(acc_ptrs) if acc_ptrs else None,
+                suggested_selections=list(acc_suggs) if acc_suggs else None,
+                citation_drafts=list(acc_drafts) if acc_drafts else None,
                 cost_usd_override=getattr(exc, 'accumulated_cost_usd', None),
                 cost_basis_override=getattr(exc, 'accumulated_cost_basis', None),
             )
@@ -5014,6 +5096,8 @@ def stream_project_chat_message(
                     asst_og_meta = {'restored_withheld_count': restored_count}
             acc_tools = getattr(exc, 'accumulated_tool_calls', None)
             acc_ptrs = getattr(exc, 'accumulated_pointers', None)
+            acc_suggs = getattr(exc, 'accumulated_suggested_selections', None)
+            acc_drafts = getattr(exc, 'accumulated_citation_drafts', None)
             acc_usage = getattr(exc, 'accumulated_usage', None)
             usage_dict = (
                 acc_usage.to_dict()
@@ -5059,6 +5143,8 @@ def stream_project_chat_message(
                 attempt_journal_path=attempt_journal_path if attempt_written else None,
                 tool_calls=list(acc_tools) if acc_tools else None,
                 passage_pointers=list(acc_ptrs) if acc_ptrs else None,
+                suggested_selections=list(acc_suggs) if acc_suggs else None,
+                citation_drafts=list(acc_drafts) if acc_drafts else None,
                 cost_usd_override=getattr(exc, 'accumulated_cost_usd', None),
                 cost_basis_override=getattr(exc, 'accumulated_cost_basis', None),
             )
@@ -5137,6 +5223,8 @@ def stream_project_chat_message(
             )
             acc_tools = getattr(exc, 'accumulated_tool_calls', None)
             acc_ptrs = getattr(exc, 'accumulated_pointers', None)
+            acc_suggs = getattr(exc, 'accumulated_suggested_selections', None)
+            acc_drafts = getattr(exc, 'accumulated_citation_drafts', None)
             acc_usage = getattr(exc, 'accumulated_usage', None)
             usage_dict = (
                 acc_usage.to_dict()
@@ -5179,6 +5267,8 @@ def stream_project_chat_message(
                     attempt_journal_path=attempt_journal_path if attempt_written else None,
                     tool_calls=list(acc_tools) if acc_tools else None,
                     passage_pointers=list(acc_ptrs) if acc_ptrs else None,
+                    suggested_selections=list(acc_suggs) if acc_suggs else None,
+                    citation_drafts=list(acc_drafts) if acc_drafts else None,
                     cost_usd_override=getattr(exc, 'accumulated_cost_usd', None),
                     cost_basis_override=getattr(exc, 'accumulated_cost_basis', None),
                 )
@@ -5312,6 +5402,7 @@ def send_project_chat_message(
         'settlement': final_event['settlement'],
         'message': 'Assistant replied.',
     }
+
 
 
 def stream_project_chat_regenerate(
@@ -5928,7 +6019,7 @@ def stream_project_chat_regenerate(
             model=requested_model_id,
             messages=tuple(outbound_msgs),
             system_prompt=scoped_system_prompt,
-            tools=(*LIBRARY_RESEARCH_TOOL_DEFINITIONS, *((decline_tool,) if decline_tool is not None else ())),
+            tools=(*PROJECT_CHAT_TOOL_DEFINITIONS, *((decline_tool,) if decline_tool is not None else ())),
             structured_output=None,
             max_output_tokens=int(model_info['default_max_output_tokens']),
         )
@@ -6293,6 +6384,8 @@ def stream_project_chat_regenerate(
             attempt_journal_path=attempt_journal_path if attempt_written else None,
             tool_calls=list(loop_outcome.get('tool_calls') or []) or None,
             passage_pointers=list(loop_outcome.get('passage_pointers') or []) or None,
+            suggested_selections=list(loop_outcome.get('suggested_selections') or []) or None,
+            citation_drafts=list(loop_outcome.get('citation_drafts') or []) or None,
             cost_usd_override=loop_outcome.get('cost_usd'),
             cost_basis_override=loop_outcome.get('cost_basis'),
         )
@@ -6384,6 +6477,8 @@ def stream_project_chat_regenerate(
             )
             acc_tools = getattr(exc, 'accumulated_tool_calls', None)
             acc_ptrs = getattr(exc, 'accumulated_pointers', None)
+            acc_suggs = getattr(exc, 'accumulated_suggested_selections', None)
+            acc_drafts = getattr(exc, 'accumulated_citation_drafts', None)
             acc_usage = getattr(exc, 'accumulated_usage', None)
             usage_dict = (
                 acc_usage.to_dict()
@@ -6429,6 +6524,8 @@ def stream_project_chat_regenerate(
                 attempt_journal_path=attempt_journal_path if attempt_written else None,
                 tool_calls=list(acc_tools) if acc_tools else None,
                 passage_pointers=list(acc_ptrs) if acc_ptrs else None,
+                suggested_selections=list(acc_suggs) if acc_suggs else None,
+                citation_drafts=list(acc_drafts) if acc_drafts else None,
                 cost_usd_override=getattr(exc, 'accumulated_cost_usd', None),
                 cost_basis_override=getattr(exc, 'accumulated_cost_basis', None),
             )
@@ -6492,6 +6589,8 @@ def stream_project_chat_regenerate(
             )
             acc_tools = getattr(exc, 'accumulated_tool_calls', None)
             acc_ptrs = getattr(exc, 'accumulated_pointers', None)
+            acc_suggs = getattr(exc, 'accumulated_suggested_selections', None)
+            acc_drafts = getattr(exc, 'accumulated_citation_drafts', None)
             acc_usage = getattr(exc, 'accumulated_usage', None)
             usage_dict = (
                 acc_usage.to_dict()
@@ -6533,6 +6632,8 @@ def stream_project_chat_regenerate(
                 attempt_journal_path=attempt_journal_path if attempt_written else None,
                 tool_calls=list(acc_tools) if acc_tools else None,
                 passage_pointers=list(acc_ptrs) if acc_ptrs else None,
+                suggested_selections=list(acc_suggs) if acc_suggs else None,
+                citation_drafts=list(acc_drafts) if acc_drafts else None,
                 cost_usd_override=getattr(exc, 'accumulated_cost_usd', None),
                 cost_basis_override=getattr(exc, 'accumulated_cost_basis', None),
             )
@@ -6622,6 +6723,8 @@ def stream_project_chat_regenerate(
             )
             acc_tools = getattr(exc, 'accumulated_tool_calls', None)
             acc_ptrs = getattr(exc, 'accumulated_pointers', None)
+            acc_suggs = getattr(exc, 'accumulated_suggested_selections', None)
+            acc_drafts = getattr(exc, 'accumulated_citation_drafts', None)
             acc_usage = getattr(exc, 'accumulated_usage', None)
             usage_dict = (
                 acc_usage.to_dict()
@@ -6665,6 +6768,8 @@ def stream_project_chat_regenerate(
                 attempt_journal_path=attempt_journal_path if attempt_written else None,
                 tool_calls=list(acc_tools) if acc_tools else None,
                 passage_pointers=list(acc_ptrs) if acc_ptrs else None,
+                suggested_selections=list(acc_suggs) if acc_suggs else None,
+                citation_drafts=list(acc_drafts) if acc_drafts else None,
                 cost_usd_override=getattr(exc, 'accumulated_cost_usd', None),
                 cost_basis_override=getattr(exc, 'accumulated_cost_basis', None),
             )
@@ -6747,6 +6852,8 @@ def stream_project_chat_regenerate(
                         asst_og_meta['restored_withheld_count'] = restored_count
             acc_tools = getattr(exc, 'accumulated_tool_calls', None)
             acc_ptrs = getattr(exc, 'accumulated_pointers', None)
+            acc_suggs = getattr(exc, 'accumulated_suggested_selections', None)
+            acc_drafts = getattr(exc, 'accumulated_citation_drafts', None)
             acc_usage = getattr(exc, 'accumulated_usage', None)
             usage_dict = (
                 acc_usage.to_dict()
@@ -6792,6 +6899,8 @@ def stream_project_chat_regenerate(
                 attempt_journal_path=attempt_journal_path if attempt_written else None,
                 tool_calls=list(acc_tools) if acc_tools else None,
                 passage_pointers=list(acc_ptrs) if acc_ptrs else None,
+                suggested_selections=list(acc_suggs) if acc_suggs else None,
+                citation_drafts=list(acc_drafts) if acc_drafts else None,
                 cost_usd_override=getattr(exc, 'accumulated_cost_usd', None),
                 cost_basis_override=getattr(exc, 'accumulated_cost_basis', None),
             )
@@ -6873,6 +6982,8 @@ def stream_project_chat_regenerate(
             )
             acc_tools = getattr(exc, 'accumulated_tool_calls', None)
             acc_ptrs = getattr(exc, 'accumulated_pointers', None)
+            acc_suggs = getattr(exc, 'accumulated_suggested_selections', None)
+            acc_drafts = getattr(exc, 'accumulated_citation_drafts', None)
             acc_usage = getattr(exc, 'accumulated_usage', None)
             usage_dict = (
                 acc_usage.to_dict()
@@ -6915,6 +7026,8 @@ def stream_project_chat_regenerate(
                     attempt_journal_path=attempt_journal_path if attempt_written else None,
                     tool_calls=list(acc_tools) if acc_tools else None,
                     passage_pointers=list(acc_ptrs) if acc_ptrs else None,
+                    suggested_selections=list(acc_suggs) if acc_suggs else None,
+                    citation_drafts=list(acc_drafts) if acc_drafts else None,
                     cost_usd_override=getattr(exc, 'accumulated_cost_usd', None),
                     cost_basis_override=getattr(exc, 'accumulated_cost_basis', None),
                 )
@@ -7046,6 +7159,7 @@ def regenerate_project_chat_reply(
     }
 
 
+
 def stream_continue_project_chat(
     lib: Any,
     project_id: str,
@@ -7117,6 +7231,8 @@ def stream_continue_project_chat(
     cont_row: sqlite3.Row | None = None
     prior_tools: list[dict[str, Any]] = []
     prior_ptrs: list[dict[str, Any]] = []
+    prior_suggs: list[dict[str, Any]] = []
+    prior_drafts: list[dict[str, Any]] = []
     prior_declines: list[dict[str, Any]] = []
     outbound_policy: dict[str, Any] = dict(initial_policy)
     scoped_system_prompt = build_scoped_chat_instructions(outbound_policy)
@@ -7260,6 +7376,8 @@ def stream_continue_project_chat(
         pending_calls = deserialize_tool_calls(state_obj.get('pending_tool_calls'))
         prior_tools = list(state_obj.get('tool_calls') or [])
         prior_ptrs = list(state_obj.get('passage_pointers') or [])
+        prior_suggs = list(state_obj.get('suggested_selections') or [])
+        prior_drafts = list(state_obj.get('citation_drafts') or [])
         prior_declines = [dict(d) for d in (state_obj.get('policy_declines') or []) if isinstance(d, Mapping)]
         saved_pol = state_obj.get('outbound_policy')
         if isinstance(saved_pol, Mapping):
@@ -7373,6 +7491,8 @@ def stream_continue_project_chat(
                 pinned_work_record_generation=pinned_wr_generation,
                 tool_calls=prior_tools or None,
                 passage_pointers=prior_ptrs or None,
+                suggested_selections=prior_suggs or None,
+                citation_drafts=prior_drafts or None,
                 cost_usd_override=format(prior_cost_usd, 'f') if prior_cost_bases else None,
                 cost_basis_override=_combine_cost_basis(prior_cost_bases),
                 clear_continuation_id=clean_cont_id,
@@ -7604,6 +7724,8 @@ def stream_continue_project_chat(
             finish_without_more_tools=(clean_action == 'finish_now'),
             prior_tool_calls=prior_tools,
             prior_pointers=prior_ptrs,
+            prior_suggested_selections=prior_suggs,
+            prior_citation_drafts=prior_drafts,
             prior_wording_work_ids=prior_wording_work_ids,
             prior_usage=prior_usage,
             prior_cost_usd=prior_cost_usd,
@@ -7738,6 +7860,8 @@ def stream_continue_project_chat(
             attempt_journal_path=attempt_journal_path if attempt_written else None,
             tool_calls=list(loop_outcome.get('tool_calls') or []) or None,
             passage_pointers=list(loop_outcome.get('passage_pointers') or []) or None,
+            suggested_selections=list(loop_outcome.get('suggested_selections') or []) or None,
+            citation_drafts=list(loop_outcome.get('citation_drafts') or []) or None,
             cost_usd_override=loop_outcome.get('cost_usd'),
             cost_basis_override=loop_outcome.get('cost_basis'),
             clear_continuation_id=clean_cont_id,
@@ -7789,6 +7913,8 @@ def stream_continue_project_chat(
                     asst_og_meta['restored_withheld_count'] = restored_count
         acc_tools = getattr(exc, 'accumulated_tool_calls', None) or prior_tools
         acc_ptrs = getattr(exc, 'accumulated_pointers', None) or prior_ptrs
+        acc_suggs = getattr(exc, 'accumulated_suggested_selections', None) or prior_suggs
+        acc_drafts = getattr(exc, 'accumulated_citation_drafts', None) or prior_drafts
         acc_declines = getattr(exc, 'accumulated_declines', None) or prior_declines
         acc_usage = getattr(exc, 'accumulated_usage', None) or prior_usage
         acc_cost_usd = getattr(exc, 'accumulated_cost_usd', None) or (
@@ -7835,6 +7961,8 @@ def stream_continue_project_chat(
             attempt_journal_path=attempt_journal_path if attempt_written else None,
             tool_calls=list(acc_tools) if acc_tools else None,
             passage_pointers=list(acc_ptrs) if acc_ptrs else None,
+            suggested_selections=list(acc_suggs) if acc_suggs else None,
+            citation_drafts=list(acc_drafts) if acc_drafts else None,
             cost_usd_override=acc_cost_usd,
             cost_basis_override=acc_cost_basis,
             clear_continuation_id=clean_cont_id,
@@ -7976,6 +8104,8 @@ def stream_continue_project_chat(
                         asst_og_meta['restored_withheld_count'] = restored_count
             acc_tools = getattr(exc, 'accumulated_tool_calls', None) or prior_tools
             acc_ptrs = getattr(exc, 'accumulated_pointers', None) or prior_ptrs
+            acc_suggs = getattr(exc, 'accumulated_suggested_selections', None) or prior_suggs
+            acc_drafts = getattr(exc, 'accumulated_citation_drafts', None) or prior_drafts
             acc_declines = getattr(exc, 'accumulated_declines', None) or prior_declines
             acc_usage = getattr(exc, 'accumulated_usage', None) or prior_usage
             acc_cost_usd = getattr(exc, 'accumulated_cost_usd', None) or (
@@ -8018,6 +8148,8 @@ def stream_continue_project_chat(
                 attempt_journal_path=attempt_journal_path if attempt_written else None,
                 tool_calls=list(acc_tools) if acc_tools else None,
                 passage_pointers=list(acc_ptrs) if acc_ptrs else None,
+                suggested_selections=list(acc_suggs) if acc_suggs else None,
+                citation_drafts=list(acc_drafts) if acc_drafts else None,
                 cost_usd_override=acc_cost_usd,
                 cost_basis_override=acc_cost_basis,
                 clear_continuation_id=clean_cont_id,
@@ -8057,6 +8189,8 @@ def stream_continue_project_chat(
         if should_commit_failed:
             acc_tools = getattr(exc, 'accumulated_tool_calls', None) or prior_tools
             acc_ptrs = getattr(exc, 'accumulated_pointers', None) or prior_ptrs
+            acc_suggs = getattr(exc, 'accumulated_suggested_selections', None) or prior_suggs
+            acc_drafts = getattr(exc, 'accumulated_citation_drafts', None) or prior_drafts
             acc_declines = getattr(exc, 'accumulated_declines', None) or prior_declines
             acc_usage = getattr(exc, 'accumulated_usage', None) or prior_usage
             acc_cost_usd = getattr(exc, 'accumulated_cost_usd', None) or (
@@ -8100,6 +8234,8 @@ def stream_continue_project_chat(
                 attempt_journal_path=attempt_journal_path if attempt_written else None,
                 tool_calls=list(acc_tools) if acc_tools else None,
                 passage_pointers=list(acc_ptrs) if acc_ptrs else None,
+                suggested_selections=list(acc_suggs) if acc_suggs else None,
+                citation_drafts=list(acc_drafts) if acc_drafts else None,
                 cost_usd_override=acc_cost_usd,
                 cost_basis_override=acc_cost_basis,
                 clear_continuation_id=clean_cont_id,
@@ -8203,6 +8339,8 @@ def stream_continue_project_chat(
                     attempt_journal_path=attempt_journal_path if attempt_written else None,
                     tool_calls=list(acc_tools) if acc_tools else None,
                     passage_pointers=list(acc_ptrs) if acc_ptrs else None,
+                    suggested_selections=list(acc_suggs) if acc_suggs else None,
+                    citation_drafts=list(acc_drafts) if acc_drafts else None,
                     cost_usd_override=acc_cost_usd,
                     cost_basis_override=acc_cost_basis,
                     clear_continuation_id=clean_cont_id,
@@ -8323,3 +8461,38 @@ def continue_project_chat(
         'settlement': final_event['settlement'],
         'message': 'Assistant replied.',
     }
+
+
+def confirm_project_chat_selection_suggestion(
+    lib: Any,
+    project_id: str,
+    chat_id: str,
+    suggestion_id: str,
+) -> dict[str, Any]:
+    """Confirm one assistant-suggested selection in a Project chat as the author's Selection."""
+    project = _resolve_project(lib, project_id)
+    return confirm_chat_selection_suggestion(
+        lib,
+        chat_id,
+        suggestion_id,
+        project_id=str(project['id']),
+    )
+
+
+def dismiss_project_chat_selection_suggestion(
+    lib: Any,
+    project_id: str,
+    chat_id: str,
+    suggestion_id: str,
+    *,
+    reason: str | None = None,
+) -> dict[str, Any]:
+    """Dismiss one assistant-suggested selection in a Project chat (recorded in project work record)."""
+    project = _resolve_project(lib, project_id)
+    return dismiss_chat_selection_suggestion(
+        lib,
+        chat_id,
+        suggestion_id,
+        project_id=str(project['id']),
+        reason=reason,
+    )

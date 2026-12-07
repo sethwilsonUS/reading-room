@@ -304,13 +304,20 @@ def test_all_four_tools_pointer_only_zero_local_wording_and_local_link_resolutio
     observed_handles: dict[str, str] = {}
 
     def step_1(req: CompletionRequest) -> CompletionResponse:
-        # Tool definitions must include all 4 read-only library tools.
+        # Tool definitions must include all library research, suggestion, and citation tools.
+        from book_library.assistant.research_tools import (
+            TOOL_DRAFT_CITATION,
+            TOOL_SUGGEST_SELECTION,
+        )
+
         names = {t.name for t in req.tools}
         assert names == {
             TOOL_SEARCH_LIBRARY,
             TOOL_READ_PASSAGE,
             TOOL_GET_BOOK_CONTENTS,
             TOOL_LOOKUP_SCRIPTURE_PASSAGE,
+            TOOL_SUGGEST_SELECTION,
+            TOOL_DRAFT_CITATION,
         }
         return CompletionResponse(
             provider='openai',
@@ -1122,7 +1129,9 @@ def test_step_cap_continue_finish_now_stop_hard_limit_and_per_step_events(
     assert p_fin['status'] == 'completed'
     assert p_fin['assistant_turn']['content'] == 'Answered with evidence gathered across 3 steps.'
     assert len(p_fin['assistant_turn']['tool_calls']) == 3
-    assert len(provider_b.received_requests[-1].tools) == len(LIBRARY_RESEARCH_TOOL_DEFINITIONS)
+    from book_library.assistant.research_tools import PROJECT_CHAT_TOOL_DEFINITIONS
+
+    assert len(provider_b.received_requests[-1].tools) == len(PROJECT_CHAT_TOOL_DEFINITIONS)
 
     # --- Case C: action="stop" records honest stopped turn & clears continuation ---
     provider_c = _ScriptedToolProvider(
@@ -3069,10 +3078,12 @@ def test_project_chat_combines_library_research_tools_and_activity_rule_declines
     from book_library.assistant.instructions import (
         PROJECT_BASE_INSTRUCTIONS_V1_VERSION,
         PROJECT_BASE_INSTRUCTIONS_V2_VERSION,
+        PROJECT_BASE_INSTRUCTIONS_V3_VERSION,
         get_base_instructions,
     )
 
-    assert PROJECT_BASE_INSTRUCTIONS_VERSION == 'reading-room-project-v3'
+    assert PROJECT_BASE_INSTRUCTIONS_VERSION == 'reading-room-project-v4'
+    assert get_base_instructions(PROJECT_BASE_INSTRUCTIONS_V3_VERSION)[0] == 'reading-room-project-v3'
     assert get_base_instructions(PROJECT_BASE_INSTRUCTIONS_V2_VERSION)[0] == 'reading-room-project-v2'
     assert get_base_instructions(PROJECT_BASE_INSTRUCTIONS_V1_VERSION)[0] == 'reading-room-project-v1'
 
@@ -3161,7 +3172,7 @@ def test_project_chat_combines_library_research_tools_and_activity_rule_declines
     )
     assert result['status'] == 'completed'
     asst = result['assistant_turn']
-    assert asst['instruction_version'] == 'reading-room-project-v3'
+    assert asst['instruction_version'] == 'reading-room-project-v4'
     assert len(asst['tool_calls']) == 1
     assert asst['tool_calls'][0]['tool_name'] == TOOL_SEARCH_LIBRARY
     assert any(p['handle'] == captured_handle[0] and p['pointer_only'] is True for p in asst['passage_pointers'])

@@ -48,7 +48,7 @@ from ..ai_policy import (
     validate_json_depth,
 )
 from ..budget import PaidRequestsDisabledError, require_paid_requests_allowed
-from ..storage import fsync_dir, now, open_sqlite, uid, writer
+from ..storage import fsync_dir, now, open_sqlite, stable, uid, writer
 from .budget import (
     AssistantBudget,
     AssistantBudgetExceededError,
@@ -111,6 +111,7 @@ MAX_HISTORY_TURNS_FOR_PROVIDER = 60
 
 _CHAT_ID_RE = re.compile(r'^chat_[0-9a-f]{20}$')
 _CONTINUATION_ID_RE = re.compile(r'^cont_[0-9a-f]{20}$')
+_SUGGESTION_ID_RE = re.compile(r'^sugs_[0-9a-f]{20}$')
 _SAFE_REQUEST_ID_RE = re.compile(r'^[A-Za-z0-9_.:-]{1,160}$')
 _NOFOLLOW = getattr(os, 'O_NOFOLLOW', 0)
 
@@ -168,6 +169,7 @@ CREATE TABLE IF NOT EXISTS chat_turns(
     policy_declines_json TEXT,
     tool_calls_json TEXT,
     passage_pointers_json TEXT,
+    citation_drafts_json TEXT,
     created_at TEXT NOT NULL,
     UNIQUE(chat_id, turn_index)
 );
@@ -212,6 +214,37 @@ CREATE TABLE IF NOT EXISTS chat_continue_receipts(
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS chat_continue_receipts_chat_req_idx ON chat_continue_receipts(chat_id, request_id);
+CREATE TABLE IF NOT EXISTS chat_selection_suggestions(
+    id TEXT PRIMARY KEY,
+    chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+    turn_id TEXT NOT NULL REFERENCES chat_turns(id) ON DELETE CASCADE,
+    home_kind TEXT NOT NULL,
+    project_id TEXT,
+    work_id TEXT NOT NULL,
+    unit_id TEXT NOT NULL,
+    passage_id TEXT,
+    source_ranges_json TEXT NOT NULL,
+    block_count INTEGER NOT NULL DEFAULT 1,
+    char_count INTEGER NOT NULL DEFAULT 0,
+    pointer_handle TEXT,
+    pointer_only INTEGER NOT NULL DEFAULT 1,
+    source_permission TEXT NOT NULL DEFAULT 'local_only',
+    reason TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    selection_id TEXT,
+    receipt_id TEXT,
+    dismiss_reason TEXT,
+    suggested_by_provider TEXT NOT NULL DEFAULT '',
+    suggested_by_model TEXT NOT NULL DEFAULT '',
+    suggestion_work_record_entry_id TEXT,
+    suggestion_work_record_seq INTEGER,
+    decision_work_record_entry_id TEXT,
+    decision_work_record_seq INTEGER,
+    created_at TEXT NOT NULL,
+    decided_at TEXT
+);
+CREATE INDEX IF NOT EXISTS chat_selection_suggestions_turn_idx ON chat_selection_suggestions(chat_id, turn_id, created_at);
+CREATE INDEX IF NOT EXISTS chat_selection_suggestions_project_idx ON chat_selection_suggestions(project_id, status);
 '''
 
 
@@ -554,6 +587,12 @@ def validate_continuation_id(raw: Any) -> str:
     return raw
 
 
+def validate_suggestion_id(raw: Any) -> str:
+    if not isinstance(raw, str) or _SUGGESTION_ID_RE.fullmatch(raw) is None:
+        raise PrivateChatError('Invalid suggested selection identifier.')
+    return raw
+
+
 def validate_continue_action(raw: Any) -> ContinueAction:
     if not isinstance(raw, str) or raw.strip() not in ('continue', 'finish_now', 'stop'):
         raise PrivateChatError('Continue action must be "continue", "finish_now", or "stop".')
@@ -813,6 +852,7 @@ def _open_chat_db_rw(state_dir: Path):
             ('policy_declines_json', 'TEXT'),
             ('tool_calls_json', 'TEXT'),
             ('passage_pointers_json', 'TEXT'),
+            ('citation_drafts_json', 'TEXT'),
         ):
             if col_name not in cols:
                 conn.execute(f'ALTER TABLE chat_turns ADD COLUMN {col_name} {col_def}')
@@ -899,6 +939,7 @@ def _select_private_turn_rows_ro(conn: sqlite3.Connection, chat_id: str) -> list
         'outgoing_check_json',
         'tool_calls_json',
         'passage_pointers_json',
+        'citation_drafts_json',
         'created_at',
     ]
     select_exprs = [c if c in cols else f'NULL AS {c}' for c in wanted]
@@ -913,6 +954,7 @@ def _serialize_continuation_row(
     row: sqlite3.Row,
     *,
     resolved_cache: dict[str, dict[str, Any]] | None = None,
+    preview_cache: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     from .research_tools import format_step_cap_decision, resolve_turn_passage_pointers
     from .step_cap import ToolStepCap
@@ -943,6 +985,50 @@ def _serialize_continuation_row(
         raw_ptrs if isinstance(raw_ptrs, list) else [],
         resolved_cache=resolved_cache,
     )
+    raw_drafts = state_obj.get('citation_drafts')
+    citation_drafts = [dict(c) for c in raw_drafts if isinstance(c, dict)] if isinstance(raw_drafts, list) else []
+    raw_suggs = state_obj.get('suggested_selections')
+    pending_suggs: list[dict[str, Any]] = []
+    if isinstance(raw_suggs, list):
+        for raw_s in raw_suggs:
+            if not isinstance(raw_s, Mapping) or not raw_s.get('id'):
+                continue
+            pending_suggs.append(
+                _serialize_suggestion_mapping(
+                    lib,
+                    {
+                        'id': str(raw_s['id']),
+                        'chat_id': str(row['chat_id']),
+                        'turn_id': '',
+                        'home_kind': str(row['home_kind']),
+                        'project_id': str(row['project_id']) if row['project_id'] is not None else None,
+                        'work_id': str(raw_s.get('work_id') or ''),
+                        'unit_id': str(raw_s.get('unit_id') or ''),
+                        'passage_id': str(raw_s['passage_id']) if raw_s.get('passage_id') else None,
+                        'source_ranges': raw_s.get('source_ranges') or [],
+                        'block_count': int(raw_s.get('block_count') or 0),
+                        'char_count': int(raw_s.get('char_count') or 0),
+                        'pointer_handle': raw_s.get('pointer_handle'),
+                        'pointer_only': bool(raw_s.get('pointer_only', True)),
+                        'source_permission': str(raw_s.get('source_permission') or 'local_only'),
+                        'reason': str(raw_s.get('reason') or ''),
+                        'status': 'pending',
+                        'selection_id': None,
+                        'receipt_id': None,
+                        'dismiss_reason': None,
+                        'suggested_by_provider': str(raw_s.get('suggested_by_provider') or row['provider']),
+                        'suggested_by_model': str(raw_s.get('suggested_by_model') or row['reported_model']),
+                        'suggestion_work_record_entry_id': raw_s.get('work_record_entry_id'),
+                        'suggestion_work_record_seq': raw_s.get('work_record_seq'),
+                        'decision_work_record_entry_id': None,
+                        'decision_work_record_seq': None,
+                        'created_at': str(row['created_at']),
+                        'decided_at': None,
+                    },
+                    resolved_cache=resolved_cache,
+                    preview_cache=preview_cache,
+                )
+            )
     level = str(row['level'])
     return {
         'id': str(row['id']),
@@ -961,6 +1047,8 @@ def _serialize_continuation_row(
         'decision': decision,
         'tool_calls': tool_calls,
         'passage_pointers': resolved_ptrs,
+        'suggested_selections': pending_suggs,
+        'citation_drafts': citation_drafts,
         'created_at': str(row['created_at']),
         'updated_at': str(row['updated_at']),
     }
@@ -974,6 +1062,7 @@ def _load_pending_continuation_ro(
     home_kind: str,
     project_id: str | None = None,
     resolved_cache: dict[str, dict[str, Any]] | None = None,
+    preview_cache: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any] | None, sqlite3.Row | None]:
     has_table = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chat_continuations'"
@@ -992,7 +1081,15 @@ def _load_pending_continuation_ro(
         ).fetchone()
     if row is None:
         return None, None
-    return _serialize_continuation_row(lib, row, resolved_cache=resolved_cache), row
+    return (
+        _serialize_continuation_row(
+            lib,
+            row,
+            resolved_cache=resolved_cache,
+            preview_cache=preview_cache,
+        ),
+        row,
+    )
 
 
 def _lookup_continue_receipt_ro(
@@ -1221,11 +1318,334 @@ def _serialize_chat_row(row: sqlite3.Row, *, turn_count: int = 0) -> dict[str, A
     }
 
 
+def _insert_turn_suggestions_in_conn(
+    conn: sqlite3.Connection,
+    *,
+    chat_id: str,
+    turn_id: str,
+    home_kind: Literal['private', 'project'],
+    project_id: str | None,
+    suggestions: list[dict[str, Any]] | None,
+    created_at: str,
+) -> None:
+    """Persist wording-free suggested-selection records attached to an assistant turn."""
+    if not suggestions:
+        return
+    for item in suggestions:
+        if not isinstance(item, Mapping):
+            continue
+        raw_id = item.get('id')
+        if not isinstance(raw_id, str) or _SUGGESTION_ID_RE.fullmatch(raw_id) is None:
+            continue
+        work_id = str(item.get('work_id') or '').strip()
+        unit_id = str(item.get('unit_id') or '').strip()
+        raw_ranges = item.get('source_ranges')
+        if not work_id or not unit_id or not isinstance(raw_ranges, list) or not raw_ranges:
+            continue
+        conn.execute(
+            'INSERT OR IGNORE INTO chat_selection_suggestions('
+            'id, chat_id, turn_id, home_kind, project_id, work_id, unit_id, passage_id, '
+            'source_ranges_json, block_count, char_count, pointer_handle, pointer_only, '
+            'source_permission, reason, status, suggested_by_provider, suggested_by_model, '
+            'suggestion_work_record_entry_id, suggestion_work_record_seq, created_at'
+            ') VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            (
+                raw_id,
+                chat_id,
+                turn_id,
+                home_kind,
+                project_id,
+                work_id,
+                unit_id,
+                str(item['passage_id']) if item.get('passage_id') else None,
+                json.dumps(raw_ranges, ensure_ascii=False),
+                int(item.get('block_count') or len(raw_ranges)),
+                int(item.get('char_count') or 0),
+                str(item['pointer_handle']) if item.get('pointer_handle') else None,
+                1 if bool(item.get('pointer_only', True)) else 0,
+                str(item.get('source_permission') or 'local_only'),
+                str(item.get('reason') or ''),
+                'pending',
+                str(item.get('suggested_by_provider') or ''),
+                str(item.get('suggested_by_model') or ''),
+                str(item['work_record_entry_id']) if item.get('work_record_entry_id') else None,
+                int(item['work_record_seq']) if isinstance(item.get('work_record_seq'), int) else None,
+                created_at,
+            ),
+        )
+
+
+def _load_chat_suggestions_by_turn_ro(
+    conn: sqlite3.Connection,
+    chat_id: str,
+) -> dict[str, list[sqlite3.Row]]:
+    """Load persisted suggested-selection rows for ``chat_id`` grouped by ``turn_id``."""
+    has_table = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chat_selection_suggestions'"
+    ).fetchone()
+    if has_table is None:
+        return {}
+    rows = conn.execute(
+        'SELECT * FROM chat_selection_suggestions WHERE chat_id = ? ORDER BY created_at ASC, rowid ASC',
+        (chat_id,),
+    ).fetchall()
+    grouped: dict[str, list[sqlite3.Row]] = {}
+    for row in rows:
+        tid = str(row['turn_id'])
+        grouped.setdefault(tid, []).append(row)
+    return grouped
+
+
+def _serialize_suggestion_mapping(
+    lib: Any,
+    raw: Mapping[str, Any],
+    *,
+    resolved_cache: dict[str, dict[str, Any]] | None = None,
+    preview_cache: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Serialize one suggested-selection record with live local preview (localhost UI only)."""
+    from urllib.parse import quote
+
+    from .. import unit_citations
+    from ..passage_pointers import POINTER_HANDLE_RE, resolve_passage_pointer
+    from ..work_record.models import SELECTION_SUGGESTED_ACCEPTED_PROVENANCE
+
+    work_id = str(raw.get('work_id') or '')
+    unit_id = str(raw.get('unit_id') or '')
+    passage_id = str(raw['passage_id']) if raw.get('passage_id') else None
+    source_ranges = raw.get('source_ranges') if isinstance(raw.get('source_ranges'), list) else []
+    pointer_handle = str(raw['pointer_handle']) if raw.get('pointer_handle') else None
+    status = str(raw.get('status') or 'pending')
+    if status not in ('pending', 'confirmed', 'dismissed'):
+        status = 'pending'
+
+    preview: dict[str, Any] = {
+        'available': False,
+        'error': 'Source passage preview is unavailable.',
+        'work_title': '',
+        'unit_title': '',
+        'preview_text': '',
+        'char_count': int(raw.get('char_count') or 0),
+        'block_count': int(raw.get('block_count') or len(source_ranges)),
+        'locator': None,
+        'attribution': '',
+        'warnings': [],
+    }
+    if lib is not None and unit_id and source_ranges:
+        try:
+            preview = unit_citations.preview_selection_ranges(
+                lib,
+                unit_id,
+                list(source_ranges),
+                preview_cache=preview_cache,
+            )
+        except Exception as exc:
+            preview = {**preview, 'available': False, 'error': str(exc)}
+
+    live_perm = str(raw.get('source_permission') or 'local_only')
+    if lib is not None and work_id:
+        perm_cache = preview_cache.setdefault('permissions', {}) if preview_cache is not None else None
+        cached_perm = perm_cache.get(work_id) if perm_cache is not None else None
+        if cached_perm in ('local_only', 'external_allowed'):
+            live_perm = cached_perm
+        else:
+            try:
+                perm_info = lib.ai_permission(work_id)
+                cand_perm = (
+                    str(perm_info.get('permission') or '')
+                    if isinstance(perm_info, Mapping)
+                    else str(perm_info or '')
+                )
+                if cand_perm in ('local_only', 'external_allowed'):
+                    live_perm = cand_perm
+                    if perm_cache is not None:
+                        perm_cache[work_id] = cand_perm
+            except Exception:
+                pass
+    if live_perm not in ('local_only', 'external_allowed'):
+        live_perm = 'local_only'
+
+    read_url: str | None = None
+    bookshare_reader_url: str | None = None
+    bookshare_id: str | None = None
+    ptr_title = ''
+    ptr_loc = None
+    if lib is not None and pointer_handle and POINTER_HANDLE_RE.fullmatch(pointer_handle):
+        cache = resolved_cache if resolved_cache is not None else {}
+        live_ptr = cache.get(pointer_handle)
+        if live_ptr is None:
+            try:
+                live_ptr = resolve_passage_pointer(lib, pointer_handle)
+                cache[pointer_handle] = live_ptr
+            except Exception:
+                live_ptr = None
+        if isinstance(live_ptr, Mapping):
+            read_url = str(live_ptr['read_url']) if live_ptr.get('read_url') else None
+            bookshare_reader_url = (
+                str(live_ptr['bookshare_reader_url']) if live_ptr.get('bookshare_reader_url') else None
+            )
+            bookshare_id = str(live_ptr['bookshare_id']) if live_ptr.get('bookshare_id') else None
+            ptr_title = str(live_ptr.get('source_title') or '')
+            ptr_loc = live_ptr.get('locator') if isinstance(live_ptr.get('locator'), Mapping) else None
+
+    if not read_url and passage_id:
+        read_url = f'/read/{quote(passage_id, safe="")}'
+    elif not read_url and unit_id:
+        read_url = f'/units/{quote(unit_id, safe="")}'
+
+    raw_loc = preview.get('locator') if isinstance(preview.get('locator'), Mapping) else ptr_loc
+    wire_locator = (
+        {
+            'kind': str(raw_loc.get('rung') or raw_loc.get('type') or ''),
+            'value': str(raw_loc.get('value') or ''),
+            'display': str(raw_loc.get('display') or raw_loc.get('value') or ''),
+        }
+        if isinstance(raw_loc, Mapping)
+        and str(raw_loc.get('rung') or raw_loc.get('type') or '') not in ('', 'unavailable')
+        else None
+    )
+
+    sel_id = str(raw['selection_id']) if raw.get('selection_id') else None
+    receipt_id = str(raw['receipt_id']) if raw.get('receipt_id') else None
+    selection_url = f'/selections/{quote(sel_id, safe="")}' if sel_id else None
+    citation_url = f'/cite/selection/{quote(sel_id, safe="")}' if sel_id else None
+    provenance_label = SELECTION_SUGGESTED_ACCEPTED_PROVENANCE if status == 'confirmed' else None
+    sugg_wr_entry_id = (
+        str(raw['suggestion_work_record_entry_id'])
+        if raw.get('suggestion_work_record_entry_id')
+        else None
+    )
+    sugg_wr_seq = (
+        int(raw['suggestion_work_record_seq'])
+        if raw.get('suggestion_work_record_seq') is not None
+        else None
+    )
+    dec_wr_entry_id = (
+        str(raw['decision_work_record_entry_id'])
+        if raw.get('decision_work_record_entry_id')
+        else None
+    )
+    dec_wr_seq = (
+        int(raw['decision_work_record_seq'])
+        if raw.get('decision_work_record_seq') is not None
+        else None
+    )
+    # Keep decision-time vs suggestion-time work-record metadata distinct: once decided,
+    # work_record_entry_id/work_record_seq reflect ONLY whether a decision entry was written.
+    if status == 'pending':
+        wr_entry_id = sugg_wr_entry_id
+        wr_seq = sugg_wr_seq
+    else:
+        wr_entry_id = dec_wr_entry_id
+        wr_seq = dec_wr_seq
+
+    return {
+        'id': str(raw['id']),
+        'chat_id': str(raw['chat_id']),
+        'turn_id': str(raw['turn_id']),
+        'home_kind': str(raw.get('home_kind') or 'private'),
+        'project_id': str(raw['project_id']) if raw.get('project_id') else None,
+        'status': status,
+        'work_id': work_id,
+        'work_title': str(preview.get('work_title') or ptr_title or 'Untitled source'),
+        'unit_id': unit_id,
+        'unit_title': str(preview.get('unit_title') or ''),
+        'passage_id': passage_id,
+        'pointer_handle': pointer_handle,
+        'ai_permission': live_perm,
+        'pointer_only': bool(raw.get('pointer_only', True) or live_perm == 'local_only'),
+        'reason': str(raw.get('reason') or ''),
+        'available_locally': bool(preview.get('available', False)),
+        'unavailable_reason': str(preview['error']) if preview.get('error') else None,
+        'preview_text': str(preview.get('preview_text') or ''),
+        'char_count': int(preview.get('char_count') or raw.get('char_count') or 0),
+        'block_count': int(preview.get('block_count') or raw.get('block_count') or 0),
+        'locator': wire_locator,
+        'attribution': str(preview.get('attribution') or ''),
+        'warnings': [str(w) for w in (preview.get('warnings') or []) if isinstance(w, str) and w.strip()],
+        'read_url': read_url,
+        'bookshare_reader_url': bookshare_reader_url,
+        'bookshare_id': bookshare_id,
+        'selection_id': sel_id,
+        'receipt_id': receipt_id,
+        'selection_url': selection_url,
+        'citation_url': citation_url,
+        'provenance': provenance_label,
+        'dismiss_reason': str(raw['dismiss_reason']) if raw.get('dismiss_reason') else None,
+        'suggestion_work_record_entry_id': sugg_wr_entry_id,
+        'suggestion_work_record_seq': sugg_wr_seq,
+        'decision_work_record_entry_id': dec_wr_entry_id,
+        'decision_work_record_seq': dec_wr_seq,
+        'work_record_entry_id': wr_entry_id,
+        'work_record_seq': wr_seq,
+        'created_at': str(raw.get('created_at') or ''),
+        'decided_at': str(raw['decided_at']) if raw.get('decided_at') else None,
+    }
+
+
+def _serialize_suggestion_row(
+    lib: Any,
+    row: sqlite3.Row,
+    *,
+    resolved_cache: dict[str, dict[str, Any]] | None = None,
+    preview_cache: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    raw_ranges = _parse_optional_json_list(row['source_ranges_json'], 'suggested selection source_ranges')
+    return _serialize_suggestion_mapping(
+        lib,
+        {
+            'id': str(row['id']),
+            'chat_id': str(row['chat_id']),
+            'turn_id': str(row['turn_id']),
+            'home_kind': str(row['home_kind']),
+            'project_id': str(row['project_id']) if row['project_id'] is not None else None,
+            'work_id': str(row['work_id']),
+            'unit_id': str(row['unit_id']),
+            'passage_id': str(row['passage_id']) if row['passage_id'] is not None else None,
+            'source_ranges': raw_ranges,
+            'block_count': int(row['block_count']),
+            'char_count': int(row['char_count']),
+            'pointer_handle': str(row['pointer_handle']) if row['pointer_handle'] is not None else None,
+            'pointer_only': bool(row['pointer_only']),
+            'source_permission': str(row['source_permission']),
+            'reason': str(row['reason'] or ''),
+            'status': str(row['status']),
+            'selection_id': str(row['selection_id']) if row['selection_id'] is not None else None,
+            'receipt_id': str(row['receipt_id']) if row['receipt_id'] is not None else None,
+            'dismiss_reason': str(row['dismiss_reason']) if row['dismiss_reason'] is not None else None,
+            'suggested_by_provider': str(row['suggested_by_provider'] or ''),
+            'suggested_by_model': str(row['suggested_by_model'] or ''),
+            'suggestion_work_record_entry_id': (
+                str(row['suggestion_work_record_entry_id'])
+                if row['suggestion_work_record_entry_id'] is not None
+                else None
+            ),
+            'suggestion_work_record_seq': (
+                int(row['suggestion_work_record_seq']) if row['suggestion_work_record_seq'] is not None else None
+            ),
+            'decision_work_record_entry_id': (
+                str(row['decision_work_record_entry_id'])
+                if row['decision_work_record_entry_id'] is not None
+                else None
+            ),
+            'decision_work_record_seq': (
+                int(row['decision_work_record_seq']) if row['decision_work_record_seq'] is not None else None
+            ),
+            'created_at': str(row['created_at']),
+            'decided_at': str(row['decided_at']) if row['decided_at'] is not None else None,
+        },
+        resolved_cache=resolved_cache,
+        preview_cache=preview_cache,
+    )
+
+
 def _serialize_turn_row(
     row: sqlite3.Row,
     *,
     lib: Any = None,
     resolved_cache: dict[str, dict[str, Any]] | None = None,
+    preview_cache: dict[str, Any] | None = None,
+    suggestion_rows: list[sqlite3.Row] | None = None,
 ) -> dict[str, Any]:
     from .research_tools import resolve_turn_passage_pointers
 
@@ -1242,6 +1662,20 @@ def _serialize_turn_row(
         if 'passage_pointers_json' in keys
         else []
     )
+    citation_drafts = (
+        _parse_optional_json_list(row['citation_drafts_json'], 'turn citation drafts')
+        if 'citation_drafts_json' in keys
+        else []
+    )
+    suggested_selections = [
+        _serialize_suggestion_row(
+            lib,
+            srow,
+            resolved_cache=resolved_cache,
+            preview_cache=preview_cache,
+        )
+        for srow in (suggestion_rows or [])
+    ]
     content = str(row['content'])
     resolved_pointers = (
         resolve_turn_passage_pointers(
@@ -1277,6 +1711,8 @@ def _serialize_turn_row(
         'has_restored_withheld': has_restored_withheld,
         'tool_calls': tool_calls,
         'passage_pointers': resolved_pointers,
+        'suggested_selections': suggested_selections,
+        'citation_drafts': citation_drafts,
         'created_at': str(row['created_at']),
     }
 
@@ -1321,15 +1757,31 @@ def get_private_chat(lib: Any, chat_id: str) -> dict[str, Any]:
             if chat_row is None:
                 raise PrivateChatNotFoundError('That private chat was not found.')
             turn_rows = _select_private_turn_rows_ro(conn, clean_id)
+            suggestions_by_turn = _load_chat_suggestions_by_turn_ro(conn, clean_id)
             shared_ptr_cache: dict[str, dict[str, Any]] = {}
+            shared_preview_cache: dict[str, Any] = {}
             pending_cont, _ = _load_pending_continuation_ro(
-                lib, conn, clean_id, home_kind='private', resolved_cache=shared_ptr_cache
+                lib,
+                conn,
+                clean_id,
+                home_kind='private',
+                resolved_cache=shared_ptr_cache,
+                preview_cache=shared_preview_cache,
             )
     except PrivateChatNotFoundError:
         raise
     except sqlite3.Error as exc:
         raise PrivateChatStorageError(f'Private chat could not be read: {exc}') from None
-    turns = [_serialize_turn_row(row, lib=lib, resolved_cache=shared_ptr_cache) for row in turn_rows]
+    turns = [
+        _serialize_turn_row(
+            row,
+            lib=lib,
+            resolved_cache=shared_ptr_cache,
+            preview_cache=shared_preview_cache,
+            suggestion_rows=suggestions_by_turn.get(str(row['id'])),
+        )
+        for row in turn_rows
+    ]
     return {
         **_serialize_chat_row(chat_row, turn_count=len(turns)),
         'turns': turns,
@@ -1852,13 +2304,14 @@ def _lookup_existing_request_turns(
                 'id', 'chat_id', 'turn_index', 'role', 'content', 'provider_content', 'provider',
                 'model', 'requested_model', 'level', 'instruction_version', 'status', 'finish_reason',
                 'request_id', 'request_fingerprint', 'usage_json', 'cost_usd', 'cost_basis',
-                'outgoing_check_json', 'tool_calls_json', 'passage_pointers_json', 'created_at',
+                'outgoing_check_json', 'tool_calls_json', 'passage_pointers_json', 'citation_drafts_json', 'created_at',
             ]
             exprs = [c if c in cols else f'NULL AS {c}' for c in wanted]
             rows = conn.execute(
                 f'SELECT {", ".join(exprs)} FROM chat_turns WHERE request_id = ? ORDER BY turn_index ASC',
                 (request_id,),
             ).fetchall()
+            suggestions_by_turn = _load_chat_suggestions_by_turn_ro(conn, chat_id)
     except sqlite3.Error as exc:
         raise PrivateChatStorageError(f'Private chat replay lookup failed: {exc}') from None
     if not rows:
@@ -1871,7 +2324,10 @@ def _lookup_existing_request_turns(
     user_row = next((r for r in rows if str(r['role']) == 'user'), None)
     asst_row = next((r for r in rows if str(r['role']) == 'assistant'), None)
     if user_row is not None and asst_row is not None:
-        return _serialize_turn_row(user_row, lib=lib), _serialize_turn_row(asst_row, lib=lib)
+        return (
+            _serialize_turn_row(user_row, lib=lib),
+            _serialize_turn_row(asst_row, lib=lib, suggestion_rows=suggestions_by_turn.get(str(asst_row['id']))),
+        )
     return None
 
 
@@ -2055,6 +2511,8 @@ def _persist_exchange_in_conn(
     history_provider_updates: Mapping[str, str] | None = None,
     tool_calls: list[dict[str, Any]] | None = None,
     passage_pointers: list[dict[str, Any]] | None = None,
+    suggested_selections: list[dict[str, Any]] | None = None,
+    citation_drafts: list[dict[str, Any]] | None = None,
     cost_usd_override: str | None = None,
     cost_basis_override: str | None = None,
     clear_continuation_id: str | None = None,
@@ -2072,6 +2530,7 @@ def _persist_exchange_in_conn(
     user_rm_json = json.dumps(dict(user_restore_map), ensure_ascii=False) if user_restore_map else None
     tool_calls_json = json.dumps(tool_calls, ensure_ascii=False) if tool_calls else None
     pointers_json = json.dumps(passage_pointers, ensure_ascii=False) if passage_pointers else None
+    citation_drafts_json = json.dumps(citation_drafts, ensure_ascii=False) if citation_drafts else None
     cost_usd = (
         cost_usd_override
         if cost_usd_override is not None
@@ -2106,8 +2565,8 @@ def _persist_exchange_in_conn(
         'id, chat_id, turn_index, role, content, provider_content, provider, model, '
         'requested_model, level, instruction_version, status, finish_reason, request_id, '
         'request_fingerprint, usage_json, cost_usd, cost_basis, outgoing_check_json, '
-        'restore_map_json, tool_calls_json, passage_pointers_json, created_at'
-        ') VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+        'restore_map_json, tool_calls_json, passage_pointers_json, citation_drafts_json, created_at'
+        ') VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
         (
             user_turn_id,
             chat_id,
@@ -2131,6 +2590,7 @@ def _persist_exchange_in_conn(
             user_rm_json,
             None,
             None,
+            None,
             user_created_at,
         ),
     )
@@ -2139,8 +2599,8 @@ def _persist_exchange_in_conn(
         'id, chat_id, turn_index, role, content, provider_content, provider, model, '
         'requested_model, level, instruction_version, status, finish_reason, request_id, '
         'request_fingerprint, usage_json, cost_usd, cost_basis, outgoing_check_json, '
-        'restore_map_json, tool_calls_json, passage_pointers_json, created_at'
-        ') VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+        'restore_map_json, tool_calls_json, passage_pointers_json, citation_drafts_json, created_at'
+        ') VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
         (
             asst_turn_id,
             chat_id,
@@ -2164,8 +2624,18 @@ def _persist_exchange_in_conn(
             None,
             tool_calls_json,
             pointers_json,
+            citation_drafts_json,
             assistant_created_at,
         ),
+    )
+    _insert_turn_suggestions_in_conn(
+        conn,
+        chat_id=chat_id,
+        turn_id=asst_turn_id,
+        home_kind='private',
+        project_id=None,
+        suggestions=suggested_selections,
+        created_at=assistant_created_at,
     )
 
     if clear_continuation_id is not None:
@@ -2415,6 +2885,8 @@ def _persist_exchange(
     history_provider_updates: Mapping[str, str] | None = None,
     tool_calls: list[dict[str, Any]] | None = None,
     passage_pointers: list[dict[str, Any]] | None = None,
+    suggested_selections: list[dict[str, Any]] | None = None,
+    citation_drafts: list[dict[str, Any]] | None = None,
     cost_usd_override: str | None = None,
     cost_basis_override: str | None = None,
     clear_continuation_id: str | None = None,
@@ -2456,6 +2928,8 @@ def _persist_exchange(
                 history_provider_updates=history_provider_updates,
                 tool_calls=tool_calls,
                 passage_pointers=passage_pointers,
+                suggested_selections=suggested_selections,
+                citation_drafts=citation_drafts,
                 cost_usd_override=cost_usd_override,
                 cost_basis_override=cost_basis_override,
                 clear_continuation_id=clear_continuation_id,
@@ -2466,7 +2940,10 @@ def _persist_exchange(
             )
 
     chat_full = get_private_chat(lib, chat_id)
-    return chat_full, _serialize_turn_row(saved_user, lib=lib), _serialize_turn_row(saved_asst, lib=lib)
+    turns_by_id = {str(t['id']): t for t in chat_full.get('turns') or [] if isinstance(t, Mapping)}
+    out_user = turns_by_id.get(str(saved_user['id'])) or _serialize_turn_row(saved_user, lib=lib)
+    out_asst = turns_by_id.get(str(saved_asst['id'])) or _serialize_turn_row(saved_asst, lib=lib)
+    return chat_full, out_user, out_asst
 
 
 def _collect_match_source_pointers(matches: Any) -> list[dict[str, str]]:
@@ -3563,6 +4040,8 @@ def stream_private_chat_message(
         provider_reply_text = str(loop_outcome['provider_reply_text'])
         tool_calls_saved = list(loop_outcome.get('tool_calls') or [])
         pointers_saved = list(loop_outcome.get('passage_pointers') or [])
+        suggestions_saved = list(loop_outcome.get('suggested_selections') or [])
+        citation_drafts_saved = list(loop_outcome.get('citation_drafts') or [])
 
         # Locally restore unambiguous conversation-wide withheld quotation placeholders
         # ONLY in display text, keeping ``provider_content`` sanitized across turns.
@@ -3605,6 +4084,8 @@ def stream_private_chat_message(
             history_provider_updates=history_provider_updates or None,
             tool_calls=tool_calls_saved or None,
             passage_pointers=pointers_saved or None,
+            suggested_selections=suggestions_saved or None,
+            citation_drafts=citation_drafts_saved or None,
             cost_usd_override=loop_outcome.get('cost_usd'),
             cost_basis_override=loop_outcome.get('cost_basis'),
         )
@@ -3669,6 +4150,8 @@ def stream_private_chat_message(
                 display_partial = 'Stopped before a reply arrived.'
             acc_tools = getattr(exc, 'accumulated_tool_calls', None)
             acc_ptrs = getattr(exc, 'accumulated_pointers', None)
+            acc_suggs = getattr(exc, 'accumulated_suggested_selections', None)
+            acc_drafts = getattr(exc, 'accumulated_citation_drafts', None)
             acc_usage = getattr(exc, 'accumulated_usage', None)
             usage_dict = (
                 acc_usage.to_dict()
@@ -3700,6 +4183,8 @@ def stream_private_chat_message(
                 history_provider_updates=history_provider_updates or None,
                 tool_calls=list(acc_tools) if acc_tools else None,
                 passage_pointers=list(acc_ptrs) if acc_ptrs else None,
+                suggested_selections=list(acc_suggs) if acc_suggs else None,
+                citation_drafts=list(acc_drafts) if acc_drafts else None,
                 cost_usd_override=getattr(exc, 'accumulated_cost_usd', None),
                 cost_basis_override=getattr(exc, 'accumulated_cost_basis', None),
             )
@@ -3933,7 +4418,6 @@ def send_private_chat_message(
         'message': 'Assistant replied.',
     }
 
-
 def stream_continue_private_chat(
     lib: Any,
     chat_id: str,
@@ -3987,6 +4471,8 @@ def stream_continue_private_chat(
     # Placeholders initialized before try so error handlers can safely read them after cont_loaded=True.
     prior_tools: list[dict[str, Any]] = []
     prior_ptrs: list[dict[str, Any]] = []
+    prior_suggs: list[dict[str, Any]] = []
+    prior_drafts: list[dict[str, Any]] = []
     prior_usage = TokenUsage(input_tokens=0, output_tokens=0, total_tokens=0, complete=True)
     prior_cost_usd = Decimal('0')
     prior_cost_bases: list[str] = []
@@ -4100,6 +4586,8 @@ def stream_continue_private_chat(
         pending_calls = deserialize_tool_calls(state_obj.get('pending_tool_calls'))
         prior_tools = list(state_obj.get('tool_calls') or [])
         prior_ptrs = list(state_obj.get('passage_pointers') or [])
+        prior_suggs = list(state_obj.get('suggested_selections') or [])
+        prior_drafts = list(state_obj.get('citation_drafts') or [])
         prior_wording_work_ids = [
             str(w).strip()
             for w in (state_obj.get('wording_source_work_ids') or [])
@@ -4174,6 +4662,8 @@ def stream_continue_private_chat(
                 history_provider_updates=history_provider_updates,
                 tool_calls=prior_tools or None,
                 passage_pointers=prior_ptrs or None,
+                suggested_selections=prior_suggs or None,
+                citation_drafts=prior_drafts or None,
                 cost_usd_override=format(prior_cost_usd, 'f') if prior_cost_bases else None,
                 cost_basis_override=_combine_cost_basis(prior_cost_bases),
                 clear_continuation_id=clean_cont_id,
@@ -4319,6 +4809,8 @@ def stream_continue_private_chat(
             finish_without_more_tools=(clean_action == 'finish_now'),
             prior_tool_calls=prior_tools,
             prior_pointers=prior_ptrs,
+            prior_suggested_selections=prior_suggs,
+            prior_citation_drafts=prior_drafts,
             prior_wording_work_ids=prior_wording_work_ids,
             prior_usage=prior_usage,
             prior_cost_usd=prior_cost_usd,
@@ -4422,6 +4914,8 @@ def stream_continue_private_chat(
             history_provider_updates=history_provider_updates,
             tool_calls=list(loop_outcome.get('tool_calls') or []) or None,
             passage_pointers=list(loop_outcome.get('passage_pointers') or []) or None,
+            suggested_selections=list(loop_outcome.get('suggested_selections') or []) or None,
+            citation_drafts=list(loop_outcome.get('citation_drafts') or []) or None,
             cost_usd_override=loop_outcome.get('cost_usd'),
             cost_basis_override=loop_outcome.get('cost_basis'),
             clear_continuation_id=clean_cont_id,
@@ -4471,6 +4965,8 @@ def stream_continue_private_chat(
             display_partial = 'Stopped during continued research.'
         acc_tools = getattr(exc, 'accumulated_tool_calls', None) or prior_tools
         acc_ptrs = getattr(exc, 'accumulated_pointers', None) or prior_ptrs
+        acc_suggs = getattr(exc, 'accumulated_suggested_selections', None) or prior_suggs
+        acc_drafts = getattr(exc, 'accumulated_citation_drafts', None) or prior_drafts
         acc_usage = getattr(exc, 'accumulated_usage', None) or prior_usage
         acc_cost_usd = getattr(exc, 'accumulated_cost_usd', None) or (
             format(prior_cost_usd, 'f') if prior_cost_bases else None
@@ -4501,6 +4997,8 @@ def stream_continue_private_chat(
             history_provider_updates=history_provider_updates,
             tool_calls=list(acc_tools) if acc_tools else None,
             passage_pointers=list(acc_ptrs) if acc_ptrs else None,
+            suggested_selections=list(acc_suggs) if acc_suggs else None,
+            citation_drafts=list(acc_drafts) if acc_drafts else None,
             cost_usd_override=acc_cost_usd,
             cost_basis_override=acc_cost_basis,
             clear_continuation_id=clean_cont_id,
@@ -4625,6 +5123,8 @@ def stream_continue_private_chat(
                 display_partial = exc.user_message
             acc_tools = getattr(exc, 'accumulated_tool_calls', None) or prior_tools
             acc_ptrs = getattr(exc, 'accumulated_pointers', None) or prior_ptrs
+            acc_suggs = getattr(exc, 'accumulated_suggested_selections', None) or prior_suggs
+            acc_drafts = getattr(exc, 'accumulated_citation_drafts', None) or prior_drafts
             acc_usage = getattr(exc, 'accumulated_usage', None) or prior_usage
             acc_cost_usd = getattr(exc, 'accumulated_cost_usd', None) or (
                 format(prior_cost_usd, 'f') if prior_cost_bases else None
@@ -4655,6 +5155,8 @@ def stream_continue_private_chat(
                 history_provider_updates=history_provider_updates,
                 tool_calls=list(acc_tools) if acc_tools else None,
                 passage_pointers=list(acc_ptrs) if acc_ptrs else None,
+                suggested_selections=list(acc_suggs) if acc_suggs else None,
+                citation_drafts=list(acc_drafts) if acc_drafts else None,
                 cost_usd_override=acc_cost_usd,
                 cost_basis_override=acc_cost_basis,
                 clear_continuation_id=clean_cont_id,
@@ -4686,6 +5188,8 @@ def stream_continue_private_chat(
         if cont_loaded and (resumed_progress or active_req.dispatched):
             acc_tools = getattr(exc, 'accumulated_tool_calls', None) or prior_tools
             acc_ptrs = getattr(exc, 'accumulated_pointers', None) or prior_ptrs
+            acc_suggs = getattr(exc, 'accumulated_suggested_selections', None) or prior_suggs
+            acc_drafts = getattr(exc, 'accumulated_citation_drafts', None) or prior_drafts
             acc_usage = getattr(exc, 'accumulated_usage', None) or prior_usage
             acc_cost_usd = getattr(exc, 'accumulated_cost_usd', None) or (
                 format(prior_cost_usd, 'f') if prior_cost_bases else None
@@ -4717,6 +5221,8 @@ def stream_continue_private_chat(
                 history_provider_updates=history_provider_updates,
                 tool_calls=list(acc_tools) if acc_tools else None,
                 passage_pointers=list(acc_ptrs) if acc_ptrs else None,
+                suggested_selections=list(acc_suggs) if acc_suggs else None,
+                citation_drafts=list(acc_drafts) if acc_drafts else None,
                 cost_usd_override=acc_cost_usd,
                 cost_basis_override=acc_cost_basis,
                 clear_continuation_id=clean_cont_id,
@@ -4770,6 +5276,8 @@ def stream_continue_private_chat(
                 display_partial = 'Continued research was interrupted before the reply finished.'
             acc_tools = getattr(exc, 'accumulated_tool_calls', None) or prior_tools
             acc_ptrs = getattr(exc, 'accumulated_pointers', None) or prior_ptrs
+            acc_suggs = getattr(exc, 'accumulated_suggested_selections', None) or prior_suggs
+            acc_drafts = getattr(exc, 'accumulated_citation_drafts', None) or prior_drafts
             acc_usage = getattr(exc, 'accumulated_usage', None) or prior_usage
             acc_cost_usd = getattr(exc, 'accumulated_cost_usd', None) or (
                 format(prior_cost_usd, 'f') if prior_cost_bases else None
@@ -4801,6 +5309,8 @@ def stream_continue_private_chat(
                     history_provider_updates=history_provider_updates,
                     tool_calls=list(acc_tools) if acc_tools else None,
                     passage_pointers=list(acc_ptrs) if acc_ptrs else None,
+                    suggested_selections=list(acc_suggs) if acc_suggs else None,
+                    citation_drafts=list(acc_drafts) if acc_drafts else None,
                     cost_usd_override=acc_cost_usd,
                     cost_basis_override=acc_cost_basis,
                     clear_continuation_id=clean_cont_id,
@@ -4900,4 +5410,399 @@ def continue_private_chat(
         'budget': final_event['budget'],
         'settlement': final_event['settlement'],
         'message': 'Assistant replied.',
+    }
+
+
+def _find_suggestion_in_chat(chat_full: Mapping[str, Any], suggestion_id: str) -> dict[str, Any] | None:
+    for turn in chat_full.get('turns') or []:
+        if not isinstance(turn, Mapping):
+            continue
+        for sugg in turn.get('suggested_selections') or []:
+            if isinstance(sugg, Mapping) and str(sugg.get('id') or '') == suggestion_id:
+                return dict(sugg)
+    return None
+
+
+def confirm_chat_selection_suggestion(
+    lib: Any,
+    chat_id: str,
+    suggestion_id: str,
+    *,
+    project_id: str | None = None,
+) -> dict[str, Any]:
+    """Confirm one assistant-suggested selection as the author's Selection (one action, idempotent).
+
+    Creates the Selection as ``Actor.user()`` with explicit provenance
+    ``"suggested by the assistant, accepted by the author"``.
+    Strict lock order: ``writer(lib.state)`` -> ``_chat_store_lock(state_dir)``.
+    """
+    from .. import unit_citations
+    from ..projects import get_project
+    from ..work_record.models import SELECTION_SUGGESTED_ACCEPTED_PROVENANCE, Actor
+
+    clean_chat_id = validate_chat_id(chat_id)
+    clean_sugg_id = validate_suggestion_id(suggestion_id)
+    cleaned_pid: str | None = None
+    if project_id is not None:
+        cleaned_pid = str(project_id).strip()
+        if not cleaned_pid:
+            raise PrivateChatError('Provide a valid project identifier.')
+        proj = get_project(lib, cleaned_pid)
+        if proj.get('archived'):
+            raise PrivateChatConflictError(
+                'This project is archived. Restore the project before confirming suggested selections.',
+                code='project_archived',
+            )
+
+    state_dir = Path(lib.state)
+    already_decided = False
+    created_selection: dict[str, Any] | None = None
+
+    with writer(lib.state):
+        if cleaned_pid is not None:
+            from ..work_records import _preflight_project_activity_locked, work_record_store
+
+            proj_live = get_project(lib, cleaned_pid)
+            if proj_live.get('archived'):
+                raise PrivateChatConflictError(
+                    'This project is archived. Restore the project before confirming suggested selections.',
+                    code='project_archived',
+                )
+            # Flush pending governance (including work_record_pending_delete, which acquires
+            # _chat_store_lock to delete recorded chats) BEFORE acquiring _chat_store_lock here.
+            wr_store = work_record_store(lib)
+            _preflight_project_activity_locked(
+                lib,
+                cleaned_pid,
+                wr_store,
+                require_enabled=False,
+                return_disabled=True,
+            )
+        with _chat_store_lock(state_dir):
+            with _open_chat_db_rw(state_dir) as conn:
+                if cleaned_pid is not None:
+                    chat_row = conn.execute(
+                        "SELECT id FROM chats WHERE id = ? AND home_kind = 'project' AND project_id = ?",
+                        (clean_chat_id, cleaned_pid),
+                    ).fetchone()
+                else:
+                    chat_row = conn.execute(
+                        "SELECT id FROM chats WHERE id = ? AND home_kind = 'private'",
+                        (clean_chat_id,),
+                    ).fetchone()
+                if chat_row is None:
+                    raise PrivateChatNotFoundError('That chat was not found.')
+
+                sugg_row = conn.execute(
+                    'SELECT * FROM chat_selection_suggestions WHERE id = ? AND chat_id = ?',
+                    (clean_sugg_id, clean_chat_id),
+                ).fetchone()
+                if sugg_row is None:
+                    raise PrivateChatNotFoundError('That suggested selection was not found.')
+
+                status = str(sugg_row['status'])
+                if status == 'confirmed':
+                    already_decided = True
+                    existing_sel_id = str(sugg_row['selection_id'] or '')
+                    if existing_sel_id:
+                        try:
+                            created_selection = unit_citations.selection(lib, existing_sel_id)
+                        except ValueError:
+                            created_selection = None
+                elif status == 'dismissed':
+                    raise PrivateChatConflictError(
+                        'This suggested selection was already dismissed and cannot be confirmed.',
+                        code='suggestion_already_dismissed',
+                    )
+                else:
+                    raw_ranges = _parse_optional_json_list(
+                        sugg_row['source_ranges_json'],
+                        'suggested selection source_ranges',
+                    )
+                    if not raw_ranges:
+                        raise PrivateChatError('Suggested selection has no valid source ranges.')
+                    provenance = {
+                        'label': SELECTION_SUGGESTED_ACCEPTED_PROVENANCE,
+                        'origin': 'assistant_suggested_author_accepted',
+                        'suggestion_id': clean_sugg_id,
+                        'chat_id': clean_chat_id,
+                        'turn_id': str(sugg_row['turn_id']),
+                        'suggested_by_provider': str(sugg_row['suggested_by_provider'] or ''),
+                        'suggested_by_model': str(sugg_row['suggested_by_model'] or ''),
+                    }
+                    created_selection = unit_citations.create_selection(
+                        lib,
+                        str(sugg_row['unit_id']),
+                        raw_ranges,
+                        project_id=cleaned_pid,
+                        actor=Actor.user(),
+                        producer='reading_room',
+                        provenance=provenance,
+                        _writer_held=True,
+                    )
+                    decided_at = now()
+                    sel_id = str(created_selection['id'])
+                    rcpt = created_selection.get('quotation_receipt')
+                    receipt_id = str(rcpt['receipt_id']) if isinstance(rcpt, Mapping) and rcpt.get('receipt_id') else None
+                    wr_entry = created_selection.get('work_record_entry')
+                    dec_wr_id = (
+                        str(wr_entry['entry_id'])
+                        if isinstance(wr_entry, Mapping) and wr_entry.get('entry_id')
+                        else None
+                    )
+                    dec_wr_seq = (
+                        int(wr_entry['seq'])
+                        if isinstance(wr_entry, Mapping) and isinstance(wr_entry.get('seq'), int)
+                        else None
+                    )
+                    conn.execute(
+                        'UPDATE chat_selection_suggestions '
+                        "SET status = 'confirmed', selection_id = ?, receipt_id = ?, "
+                        'decision_work_record_entry_id = ?, decision_work_record_seq = ?, decided_at = ? '
+                        'WHERE id = ? AND chat_id = ?',
+                        (sel_id, receipt_id, dec_wr_id, dec_wr_seq, decided_at, clean_sugg_id, clean_chat_id),
+                    )
+                    conn.execute(
+                        'UPDATE chats SET updated_at = ? WHERE id = ?',
+                        (decided_at, clean_chat_id),
+                    )
+
+    if cleaned_pid is not None:
+        from .project_chat import get_project_chat
+
+        chat_full = get_project_chat(lib, cleaned_pid, clean_chat_id)
+    else:
+        chat_full = get_private_chat(lib, clean_chat_id)
+    serialized_sugg = _find_suggestion_in_chat(chat_full, clean_sugg_id)
+    if serialized_sugg is None:
+        raise PrivateChatNotFoundError('Confirmed suggested selection could not be reloaded.')
+    sel_id_display = serialized_sugg.get('selection_id') or (created_selection['id'] if created_selection else '')
+    return {
+        'ok': True,
+        'status': 'confirmed',
+        'already_decided': already_decided,
+        'suggestion': serialized_sugg,
+        'selection': created_selection,
+        'chat': chat_full,
+        'message': (
+            f'Selection ({sel_id_display}) was already confirmed.'
+            if already_decided
+            else f'Saved Selection ({sel_id_display}) as yours ({SELECTION_SUGGESTED_ACCEPTED_PROVENANCE}).'
+        ),
+    }
+
+
+def dismiss_chat_selection_suggestion(
+    lib: Any,
+    chat_id: str,
+    suggestion_id: str,
+    *,
+    project_id: str | None = None,
+    reason: str | None = None,
+) -> dict[str, Any]:
+    """Dismiss an assistant-suggested selection without creating a Selection (idempotent).
+
+    In project chats with work record enabled, records a wording-free
+    ``selection_suggestion_dismissed`` entry attributed to ``Actor.user()``.
+    Strict lock order: ``writer(lib.state)`` -> ``_chat_store_lock(state_dir)``.
+    """
+    from ..passage_pointers import POINTER_HANDLE_RE, resolve_passage_pointer
+    from ..projects import get_project
+    from ..work_record.models import MAX_SUMMARY, Actor
+    from ..work_records import _preflight_project_activity_locked, work_record_store
+
+    clean_chat_id = validate_chat_id(chat_id)
+    clean_sugg_id = validate_suggestion_id(suggestion_id)
+    clean_reason = ''
+    if reason is not None and str(reason).strip():
+        clean_reason = ' '.join(
+            _validate_utf8_no_controls(
+                str(reason),
+                label='Dismissal reason',
+                max_len=1000,
+                allow_newlines=False,
+            ).split()
+        ).strip()
+
+    cleaned_pid: str | None = None
+    if project_id is not None:
+        cleaned_pid = str(project_id).strip()
+        if not cleaned_pid:
+            raise PrivateChatError('Provide a valid project identifier.')
+        proj = get_project(lib, cleaned_pid)
+        if proj.get('archived'):
+            raise PrivateChatConflictError(
+                'This project is archived. Restore the project before dismissing suggested selections.',
+                code='project_archived',
+            )
+
+    state_dir = Path(lib.state)
+    already_decided = False
+
+    with writer(lib.state):
+        wr_store_preflight = None
+        decorated_project: dict[str, Any] | None = None
+        if cleaned_pid is not None:
+            proj_live = get_project(lib, cleaned_pid)
+            if proj_live.get('archived'):
+                raise PrivateChatConflictError(
+                    'This project is archived. Restore the project before dismissing suggested selections.',
+                    code='project_archived',
+                )
+            # Flush pending governance (including work_record_pending_delete, which acquires
+            # _chat_store_lock to delete recorded chats) BEFORE acquiring _chat_store_lock here.
+            wr_store_preflight = work_record_store(lib)
+            decorated_project = _preflight_project_activity_locked(
+                lib,
+                cleaned_pid,
+                wr_store_preflight,
+                require_enabled=False,
+                return_disabled=True,
+            )
+        with _chat_store_lock(state_dir):
+            with _open_chat_db_rw(state_dir) as conn:
+                if cleaned_pid is not None:
+                    chat_row = conn.execute(
+                        "SELECT id FROM chats WHERE id = ? AND home_kind = 'project' AND project_id = ?",
+                        (clean_chat_id, cleaned_pid),
+                    ).fetchone()
+                else:
+                    chat_row = conn.execute(
+                        "SELECT id FROM chats WHERE id = ? AND home_kind = 'private'",
+                        (clean_chat_id,),
+                    ).fetchone()
+                if chat_row is None:
+                    raise PrivateChatNotFoundError('That chat was not found.')
+
+                sugg_row = conn.execute(
+                    'SELECT * FROM chat_selection_suggestions WHERE id = ? AND chat_id = ?',
+                    (clean_sugg_id, clean_chat_id),
+                ).fetchone()
+                if sugg_row is None:
+                    raise PrivateChatNotFoundError('That suggested selection was not found.')
+
+                status = str(sugg_row['status'])
+                if status == 'dismissed':
+                    already_decided = True
+                elif status == 'confirmed':
+                    raise PrivateChatConflictError(
+                        'This suggested selection was already confirmed and saved.',
+                        code='suggestion_already_confirmed',
+                    )
+                else:
+                    decided_at = now()
+                    dec_wr_id: str | None = None
+                    dec_wr_seq: int | None = None
+                    if cleaned_pid is not None:
+                        wr_store = wr_store_preflight or work_record_store(lib)
+                        decorated = decorated_project
+                        if decorated is not None and decorated.get('work_record_enabled'):
+                            det_entry_id = stable('wre_sugs_dis', cleaned_pid, clean_sugg_id)
+                            existing_entry = next(
+                                (e for e in wr_store.entries(cleaned_pid) if e.entry_id == det_entry_id),
+                                None,
+                            )
+                            if existing_entry is not None:
+                                dec_wr_id = existing_entry.entry_id
+                                dec_wr_seq = existing_entry.seq
+                            else:
+                                ptr_handle = str(sugg_row['pointer_handle'] or '')
+                                safe_unit_title = str(sugg_row['unit_id'])
+                                safe_work_title = str(sugg_row['work_id'])
+                                safe_loc_display = ''
+                                if ptr_handle and POINTER_HANDLE_RE.fullmatch(ptr_handle):
+                                    try:
+                                        live_ptr = resolve_passage_pointer(lib, ptr_handle)
+                                        if live_ptr.get('source_title'):
+                                            safe_work_title = str(live_ptr['source_title'])[:240]
+                                        if live_ptr.get('heading') and not live_ptr.get('heading_withheld'):
+                                            safe_unit_title = str(live_ptr['heading'])[:240]
+                                        loc_obj = live_ptr.get('locator')
+                                        if (
+                                            isinstance(loc_obj, Mapping)
+                                            and str(loc_obj.get('rung') or '') not in ('', 'unavailable')
+                                            and loc_obj.get('display')
+                                        ):
+                                            safe_loc_display = str(loc_obj['display'])[:160]
+                                    except Exception:
+                                        pass
+                                loc_part = f' at {safe_loc_display}' if safe_loc_display else ''
+                                summary = (
+                                    f'Dismissed assistant selection suggestion for “{safe_unit_title}” '
+                                    f'({safe_work_title}){loc_part}.'
+                                )[:MAX_SUMMARY]
+                                details: dict[str, Any] = {
+                                    'suggestion_id': clean_sugg_id,
+                                    'chat_id': clean_chat_id,
+                                    'turn_id': str(sugg_row['turn_id']),
+                                    'work_id': str(sugg_row['work_id']),
+                                    'unit_id': str(sugg_row['unit_id']),
+                                    'passage_id': str(sugg_row['passage_id']) if sugg_row['passage_id'] else None,
+                                    'unit_title': safe_unit_title,
+                                    'work_title': safe_work_title,
+                                    'locator_display': safe_loc_display,
+                                    'pointer_handle': ptr_handle or None,
+                                    'suggested_by_provider': str(sugg_row['suggested_by_provider'] or ''),
+                                    'suggested_by_model': str(sugg_row['suggested_by_model'] or ''),
+                                    'dismissed_reason': clean_reason,
+                                }
+                                entry = wr_store.append(
+                                    cleaned_pid,
+                                    actor=Actor.user(),
+                                    entry_type='selection_suggestion_dismissed',
+                                    category='record_event',
+                                    attestation='user_attested',
+                                    summary=summary,
+                                    details=details,
+                                    producer='reading_room',
+                                    timestamp=decided_at,
+                                    entry_id=det_entry_id,
+                                )
+                                dec_wr_id = entry.entry_id
+                                dec_wr_seq = entry.seq
+
+                    conn.execute(
+                        'UPDATE chat_selection_suggestions '
+                        "SET status = 'dismissed', dismiss_reason = ?, "
+                        'decision_work_record_entry_id = ?, decision_work_record_seq = ?, decided_at = ? '
+                        'WHERE id = ? AND chat_id = ?',
+                        (
+                            clean_reason or None,
+                            dec_wr_id,
+                            dec_wr_seq,
+                            decided_at,
+                            clean_sugg_id,
+                            clean_chat_id,
+                        ),
+                    )
+                    conn.execute(
+                        'UPDATE chats SET updated_at = ? WHERE id = ?',
+                        (decided_at, clean_chat_id),
+                    )
+
+    if cleaned_pid is not None:
+        from .project_chat import get_project_chat
+
+        chat_full = get_project_chat(lib, cleaned_pid, clean_chat_id)
+    else:
+        chat_full = get_private_chat(lib, clean_chat_id)
+    serialized_sugg = _find_suggestion_in_chat(chat_full, clean_sugg_id)
+    if serialized_sugg is None:
+        raise PrivateChatNotFoundError('Dismissed suggested selection could not be reloaded.')
+    return {
+        'ok': True,
+        'status': 'dismissed',
+        'already_decided': already_decided,
+        'suggestion': serialized_sugg,
+        'selection': None,
+        'chat': chat_full,
+        'message': (
+            'Suggested selection was already dismissed.'
+            if already_decided
+            else (
+                'Dismissed suggested selection and recorded the dismissal in the project work record.'
+                if serialized_sugg.get('decision_work_record_entry_id') and cleaned_pid is not None
+                else 'Dismissed suggested selection without creating a Selection.'
+            )
+        ),
     }

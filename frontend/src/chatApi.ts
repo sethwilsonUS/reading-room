@@ -81,6 +81,8 @@ export type ChatPassagePointer = {
   work_id: string;
   passage_id: string | null;
   unit_id: string | null;
+  selection_id?: string | null;
+  section_id?: string | null;
   title: string;
   authors: string[];
   heading: string | null;
@@ -97,6 +99,111 @@ export type ChatPassagePointer = {
   read_url: string | null;
   bookshare_reader_url: string | null;
   bookshare_id: string | null;
+};
+
+export type ChatSelectionSuggestionStatus = 'pending' | 'confirmed' | 'dismissed';
+
+export type ChatSelectionSuggestion = {
+  id: string;
+  chat_id: string;
+  turn_id: string;
+  home_kind: 'private' | 'project';
+  project_id: string | null;
+  status: ChatSelectionSuggestionStatus;
+  work_id: string;
+  work_title: string;
+  unit_id: string;
+  unit_title: string;
+  passage_id: string | null;
+  pointer_handle: string | null;
+  ai_permission: string;
+  pointer_only: boolean;
+  reason: string;
+  available_locally: boolean;
+  unavailable_reason: string | null;
+  preview_text: string;
+  char_count: number;
+  block_count: number;
+  locator: ChatPassagePointerLocator | null;
+  attribution: string;
+  warnings: string[];
+  read_url: string | null;
+  bookshare_reader_url: string | null;
+  bookshare_id: string | null;
+  selection_id: string | null;
+  receipt_id: string | null;
+  selection_url: string | null;
+  citation_url: string | null;
+  provenance: string | null;
+  dismiss_reason: string | null;
+  suggestion_work_record_entry_id: string | null;
+  suggestion_work_record_seq: number | null;
+  decision_work_record_entry_id: string | null;
+  decision_work_record_seq: number | null;
+  work_record_entry_id: string | null;
+  work_record_seq: number | null;
+  created_at: string;
+  decided_at: string | null;
+};
+
+export type ChatCitationDraftComponent = {
+  citation_id: string;
+  segment_id: string | null;
+  full_note: string;
+  short_note: string;
+  bibliography: string;
+  ready: boolean;
+  needs_review: boolean;
+  missing_fields: string[];
+  review_fields: string[];
+  warnings: string[];
+};
+
+export type ChatCitationDraft = {
+  citation_id: string;
+  style: string;
+  style_name: string;
+  target_scope: string;
+  target_id: string;
+  segment_id: string | null;
+  work_id: string;
+  work_title: string;
+  pointer_handle: string | null;
+  pointer_only: boolean;
+  full_note: string;
+  short_note: string;
+  bibliography: string;
+  ready: boolean;
+  needs_review: boolean;
+  missing_fields: string[];
+  review_fields: string[];
+  warnings: string[];
+  locator: ChatPassagePointerLocator | null;
+  supplied_locator: string | null;
+  local_citation_url: string;
+  total_component_count: number;
+  components_truncated: boolean;
+  components: ChatCitationDraftComponent[];
+};
+
+export type PrivateChatSuggestionDecisionResult = {
+  ok: boolean;
+  status: 'confirmed' | 'dismissed';
+  already_decided: boolean;
+  suggestion: ChatSelectionSuggestion;
+  selection: Record<string, JsonValue> | null;
+  chat: PrivateChatDetail;
+  message: string;
+};
+
+export type ProjectChatSuggestionDecisionResult = {
+  ok: boolean;
+  status: 'confirmed' | 'dismissed';
+  already_decided: boolean;
+  suggestion: ChatSelectionSuggestion;
+  selection: Record<string, JsonValue> | null;
+  chat: ProjectChatDetail;
+  message: string;
 };
 
 export type ChatStepCapDecision = {
@@ -131,6 +238,8 @@ export type ChatPendingContinuation = {
   decision: ChatStepCapDecision;
   tool_calls: ChatToolCallRecord[];
   passage_pointers: ChatPassagePointer[];
+  suggested_selections?: ChatSelectionSuggestion[];
+  citation_drafts?: ChatCitationDraft[];
   created_at: string;
   updated_at: string;
 };
@@ -139,12 +248,19 @@ export type ChatContinueAction = 'continue' | 'finish_now' | 'stop';
 
 export type PrivateChatTurn = Omit<
   components['schemas']['PrivateChatTurn'],
-  'status' | 'has_restored_withheld' | 'tool_calls' | 'passage_pointers'
+  | 'status'
+  | 'has_restored_withheld'
+  | 'tool_calls'
+  | 'passage_pointers'
+  | 'suggested_selections'
+  | 'citation_drafts'
 > & {
   status: 'completed' | 'stopped' | 'error';
   has_restored_withheld: boolean;
   tool_calls?: ChatToolCallRecord[];
   passage_pointers?: ChatPassagePointer[];
+  suggested_selections?: ChatSelectionSuggestion[];
+  citation_drafts?: ChatCitationDraft[];
 };
 export type PrivateChatDetail = PrivateChatSummary & {
   turns: PrivateChatTurn[];
@@ -389,6 +505,8 @@ export function parseChatPassagePointer(raw: unknown): ChatPassagePointer | null
     work_id: typeof raw.work_id === 'string' ? raw.work_id : '',
     passage_id: parseOptionalString(raw.passage_id),
     unit_id: parseOptionalString(raw.unit_id),
+    selection_id: parseOptionalString(raw.selection_id),
+    section_id: parseOptionalString(raw.section_id),
     title: typeof raw.title === 'string' ? raw.title : '',
     authors: Array.isArray(raw.authors)
       ? raw.authors.filter((a): a is string => typeof a === 'string')
@@ -416,6 +534,246 @@ export function parseChatPassagePointers(raw: unknown): ChatPassagePointer[] {
   const out: ChatPassagePointer[] = [];
   for (const item of raw) {
     const parsed = parseChatPassagePointer(item);
+    if (parsed) out.push(parsed);
+  }
+  return out;
+}
+
+function parseStringList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((item): item is string => typeof item === 'string');
+}
+
+function parseOptionalLocator(raw: unknown): ChatPassagePointerLocator | null {
+  if (!isRecord(raw)) return null;
+  return {
+    kind: typeof raw.kind === 'string' ? raw.kind : '',
+    value: typeof raw.value === 'string' ? raw.value : '',
+    display: typeof raw.display === 'string' ? raw.display : '',
+  };
+}
+
+function parseSuggestionStatus(value: unknown): ChatSelectionSuggestionStatus {
+  if (value === 'confirmed' || value === 'dismissed') return value;
+  return 'pending';
+}
+
+export function parseChatSelectionSuggestion(raw: unknown): ChatSelectionSuggestion | null {
+  if (!isRecord(raw) || typeof raw.id !== 'string' || !raw.id) return null;
+  const homeKind: 'private' | 'project' = raw.home_kind === 'project' ? 'project' : 'private';
+  return {
+    id: raw.id,
+    chat_id: typeof raw.chat_id === 'string' ? raw.chat_id : '',
+    turn_id: typeof raw.turn_id === 'string' ? raw.turn_id : '',
+    home_kind: homeKind,
+    project_id: parseOptionalString(raw.project_id),
+    status: parseSuggestionStatus(raw.status),
+    work_id: typeof raw.work_id === 'string' ? raw.work_id : '',
+    work_title: typeof raw.work_title === 'string' ? raw.work_title : '',
+    unit_id: typeof raw.unit_id === 'string' ? raw.unit_id : '',
+    unit_title: typeof raw.unit_title === 'string' ? raw.unit_title : '',
+    passage_id: parseOptionalString(raw.passage_id),
+    pointer_handle: parseOptionalString(raw.pointer_handle),
+    ai_permission: typeof raw.ai_permission === 'string' ? raw.ai_permission : 'local_only',
+    pointer_only: typeof raw.pointer_only === 'boolean' ? raw.pointer_only : true,
+    reason: typeof raw.reason === 'string' ? raw.reason : '',
+    available_locally: typeof raw.available_locally === 'boolean' ? raw.available_locally : false,
+    unavailable_reason: parseOptionalString(raw.unavailable_reason),
+    preview_text: typeof raw.preview_text === 'string' ? raw.preview_text : '',
+    char_count: typeof raw.char_count === 'number' ? raw.char_count : 0,
+    block_count: typeof raw.block_count === 'number' ? raw.block_count : 0,
+    locator: parseOptionalLocator(raw.locator),
+    attribution: typeof raw.attribution === 'string' ? raw.attribution : '',
+    warnings: parseStringList(raw.warnings),
+    read_url: parseOptionalString(raw.read_url),
+    bookshare_reader_url: parseOptionalString(raw.bookshare_reader_url),
+    bookshare_id: parseOptionalString(raw.bookshare_id),
+    selection_id: parseOptionalString(raw.selection_id),
+    receipt_id: parseOptionalString(raw.receipt_id),
+    selection_url: parseOptionalString(raw.selection_url),
+    citation_url: parseOptionalString(raw.citation_url),
+    provenance: parseOptionalString(raw.provenance),
+    dismiss_reason: parseOptionalString(raw.dismiss_reason),
+    suggestion_work_record_entry_id: parseOptionalString(raw.suggestion_work_record_entry_id),
+    suggestion_work_record_seq: parseOptionalNumber(raw.suggestion_work_record_seq),
+    decision_work_record_entry_id: parseOptionalString(raw.decision_work_record_entry_id),
+    decision_work_record_seq: parseOptionalNumber(raw.decision_work_record_seq),
+    work_record_entry_id: parseOptionalString(raw.work_record_entry_id),
+    work_record_seq: parseOptionalNumber(raw.work_record_seq),
+    created_at: typeof raw.created_at === 'string' ? raw.created_at : '',
+    decided_at: parseOptionalString(raw.decided_at),
+  };
+}
+
+export function parseChatSelectionSuggestions(raw: unknown): ChatSelectionSuggestion[] {
+  if (!Array.isArray(raw)) return [];
+  const out: ChatSelectionSuggestion[] = [];
+  for (const item of raw) {
+    const parsed = parseChatSelectionSuggestion(item);
+    if (parsed) out.push(parsed);
+  }
+  return out;
+}
+
+function replaceSuggestionInList(
+  suggestions: ChatSelectionSuggestion[] | undefined,
+  updated: ChatSelectionSuggestion,
+): ChatSelectionSuggestion[] | undefined {
+  if (!suggestions || suggestions.length === 0) return suggestions;
+  let changed = false;
+  const next = suggestions.map((item) => {
+    if (item.id !== updated.id) return item;
+    if (item.status !== 'pending' && updated.status === 'pending') return item;
+    changed = true;
+    return updated;
+  });
+  return changed ? next : suggestions;
+}
+
+export function mergeSuggestionDecisionIntoPrivateChat(
+  prev: PrivateChatDetail,
+  updatedSuggestion: ChatSelectionSuggestion,
+  incomingChat: PrivateChatDetail,
+): PrivateChatDetail {
+  if (prev.id !== incomingChat.id) return prev;
+  const nextTurns = prev.turns.map((turn) => {
+    const nextSuggs = replaceSuggestionInList(turn.suggested_selections, updatedSuggestion);
+    return nextSuggs === turn.suggested_selections
+      ? turn
+      : { ...turn, suggested_selections: nextSuggs };
+  });
+  const nextPending = prev.pending_continuation
+    ? (() => {
+        const nextSuggs = replaceSuggestionInList(
+          prev.pending_continuation.suggested_selections,
+          updatedSuggestion,
+        );
+        return nextSuggs === prev.pending_continuation.suggested_selections
+          ? prev.pending_continuation
+          : { ...prev.pending_continuation, suggested_selections: nextSuggs };
+      })()
+    : prev.pending_continuation;
+  const nextUpdatedAt =
+    incomingChat.updated_at > prev.updated_at ? incomingChat.updated_at : prev.updated_at;
+  return {
+    ...prev,
+    updated_at: nextUpdatedAt,
+    turns: nextTurns,
+    pending_continuation: nextPending,
+  };
+}
+
+export function mergeSuggestionDecisionIntoProjectChat(
+  prev: ProjectChatDetail,
+  updatedSuggestion: ChatSelectionSuggestion,
+  incomingChat: ProjectChatDetail,
+): ProjectChatDetail {
+  if (prev.id !== incomingChat.id) return prev;
+  const updateTurnList = (turns: ProjectChatTurn[]) =>
+    turns.map((turn) => {
+      const nextSuggs = replaceSuggestionInList(turn.suggested_selections, updatedSuggestion);
+      return nextSuggs === turn.suggested_selections
+        ? turn
+        : { ...turn, suggested_selections: nextSuggs };
+    });
+  const nextTurns = updateTurnList(prev.turns);
+  const nextAllTurns = updateTurnList(prev.all_turns);
+  const nextPending = prev.pending_continuation
+    ? (() => {
+        const nextSuggs = replaceSuggestionInList(
+          prev.pending_continuation.suggested_selections,
+          updatedSuggestion,
+        );
+        return nextSuggs === prev.pending_continuation.suggested_selections
+          ? prev.pending_continuation
+          : { ...prev.pending_continuation, suggested_selections: nextSuggs };
+      })()
+    : prev.pending_continuation;
+  const nextUpdatedAt =
+    incomingChat.updated_at > prev.updated_at ? incomingChat.updated_at : prev.updated_at;
+  const nextBelongsToWorkRecord =
+    prev.belongs_to_work_record || incomingChat.belongs_to_work_record;
+  const nextDeletable = prev.deletable && incomingChat.deletable;
+  const nextDeleteBlockedReason = nextDeletable
+    ? ''
+    : prev.delete_blocked_reason || incomingChat.delete_blocked_reason;
+  return {
+    ...prev,
+    updated_at: nextUpdatedAt,
+    belongs_to_work_record: nextBelongsToWorkRecord,
+    deletable: nextDeletable,
+    delete_blocked_reason: nextDeleteBlockedReason,
+    turns: nextTurns,
+    all_turns: nextAllTurns,
+    pending_continuation: nextPending,
+  };
+}
+
+function parseChatCitationDraftComponent(raw: unknown): ChatCitationDraftComponent | null {
+  if (!isRecord(raw)) return null;
+  return {
+    citation_id: typeof raw.citation_id === 'string' ? raw.citation_id : '',
+    segment_id: parseOptionalString(raw.segment_id),
+    full_note: typeof raw.full_note === 'string' ? raw.full_note : '',
+    short_note: typeof raw.short_note === 'string' ? raw.short_note : '',
+    bibliography: typeof raw.bibliography === 'string' ? raw.bibliography : '',
+    ready: typeof raw.ready === 'boolean' ? raw.ready : false,
+    needs_review: typeof raw.needs_review === 'boolean' ? raw.needs_review : true,
+    missing_fields: parseStringList(raw.missing_fields),
+    review_fields: parseStringList(raw.review_fields),
+    warnings: parseStringList(raw.warnings),
+  };
+}
+
+export function parseChatCitationDraft(raw: unknown): ChatCitationDraft | null {
+  if (!isRecord(raw) || typeof raw.target_id !== 'string' || !raw.target_id) return null;
+  const comps: ChatCitationDraftComponent[] = [];
+  if (Array.isArray(raw.components)) {
+    for (const item of raw.components) {
+      const parsed = parseChatCitationDraftComponent(item);
+      if (parsed) comps.push(parsed);
+    }
+  }
+  return {
+    citation_id: typeof raw.citation_id === 'string' ? raw.citation_id : '',
+    style: typeof raw.style === 'string' ? raw.style : 'chicago-18-notes-bibliography',
+    style_name:
+      typeof raw.style_name === 'string'
+        ? raw.style_name
+        : 'Chicago 18th edition (Notes and Bibliography)',
+    target_scope: typeof raw.target_scope === 'string' ? raw.target_scope : 'passage',
+    target_id: raw.target_id,
+    segment_id: parseOptionalString(raw.segment_id),
+    work_id: typeof raw.work_id === 'string' ? raw.work_id : '',
+    work_title: typeof raw.work_title === 'string' ? raw.work_title : '',
+    pointer_handle: parseOptionalString(raw.pointer_handle),
+    pointer_only: typeof raw.pointer_only === 'boolean' ? raw.pointer_only : false,
+    full_note: typeof raw.full_note === 'string' ? raw.full_note : '',
+    short_note: typeof raw.short_note === 'string' ? raw.short_note : '',
+    bibliography: typeof raw.bibliography === 'string' ? raw.bibliography : '',
+    ready: typeof raw.ready === 'boolean' ? raw.ready : false,
+    needs_review: typeof raw.needs_review === 'boolean' ? raw.needs_review : true,
+    missing_fields: parseStringList(raw.missing_fields),
+    review_fields: parseStringList(raw.review_fields),
+    warnings: parseStringList(raw.warnings),
+    locator: parseOptionalLocator(raw.locator),
+    supplied_locator: parseOptionalString(raw.supplied_locator),
+    local_citation_url: typeof raw.local_citation_url === 'string' ? raw.local_citation_url : '',
+    total_component_count:
+      typeof raw.total_component_count === 'number' && Number.isFinite(raw.total_component_count)
+        ? raw.total_component_count
+        : comps.length,
+    components_truncated:
+      typeof raw.components_truncated === 'boolean' ? raw.components_truncated : false,
+    components: comps,
+  };
+}
+
+export function parseChatCitationDrafts(raw: unknown): ChatCitationDraft[] {
+  if (!Array.isArray(raw)) return [];
+  const out: ChatCitationDraft[] = [];
+  for (const item of raw) {
+    const parsed = parseChatCitationDraft(item);
     if (parsed) out.push(parsed);
   }
   return out;
@@ -489,6 +847,8 @@ export function parseChatPendingContinuation(
     decision: parseChatStepCapDecision(raw.decision, status),
     tool_calls: parseChatToolCalls(raw.tool_calls),
     passage_pointers: parseChatPassagePointers(raw.passage_pointers),
+    suggested_selections: parseChatSelectionSuggestions(raw.suggested_selections),
+    citation_drafts: parseChatCitationDrafts(raw.citation_drafts),
     created_at: raw.created_at,
     updated_at: raw.updated_at,
   };
@@ -683,6 +1043,8 @@ export function parsePrivateChatTurn(raw: unknown, status = 500): PrivateChatTur
       typeof raw.has_restored_withheld === 'boolean' ? raw.has_restored_withheld : false,
     tool_calls: parseChatToolCalls(raw.tool_calls),
     passage_pointers: parseChatPassagePointers(raw.passage_pointers),
+    suggested_selections: parseChatSelectionSuggestions(raw.suggested_selections),
+    citation_drafts: parseChatCitationDrafts(raw.citation_drafts),
     created_at: raw.created_at,
   };
 }
@@ -1670,6 +2032,8 @@ export type ProjectChatTurn = {
   policy_declines: ProjectChatPolicyDecline[];
   tool_calls?: ChatToolCallRecord[];
   passage_pointers?: ChatPassagePointer[];
+  suggested_selections?: ChatSelectionSuggestion[];
+  citation_drafts?: ChatCitationDraft[];
   created_at: string;
   branch_index: number;
   branch_count: number;
@@ -2172,6 +2536,8 @@ export function parseProjectChatTurn(raw: unknown, status = 500): ProjectChatTur
       : [],
     tool_calls: parseChatToolCalls(raw.tool_calls),
     passage_pointers: parseChatPassagePointers(raw.passage_pointers),
+    suggested_selections: parseChatSelectionSuggestions(raw.suggested_selections),
+    citation_drafts: parseChatCitationDrafts(raw.citation_drafts),
     created_at: raw.created_at,
     branch_index: typeof raw.branch_index === 'number' ? raw.branch_index : 1,
     branch_count: typeof raw.branch_count === 'number' ? raw.branch_count : siblingIds.length || 1,
@@ -2750,4 +3116,120 @@ export async function apiStreamContinueProjectChat(
     { isProject: true },
   );
   await readNdjsonStream(response, parseProjectChatStreamEvent, onEvent);
+}
+
+function parsePrivateSuggestionDecisionResult(
+  raw: unknown,
+  status: number,
+): PrivateChatSuggestionDecisionResult {
+  if (
+    !isRecord(raw) ||
+    (raw.status !== 'confirmed' && raw.status !== 'dismissed') ||
+    !raw.suggestion ||
+    !raw.chat
+  ) {
+    throw new ChatApiError('Incomplete suggested-selection decision from the library.', status);
+  }
+  const suggestion = parseChatSelectionSuggestion(raw.suggestion);
+  if (!suggestion) {
+    throw new ChatApiError('Invalid suggested-selection payload from the library.', status);
+  }
+  return {
+    ok: raw.ok !== false,
+    status: raw.status,
+    already_decided: raw.already_decided === true,
+    suggestion,
+    selection: isJsonRecord(raw.selection) ? raw.selection : null,
+    chat: parsePrivateChatDetail(raw.chat, status),
+    message: typeof raw.message === 'string' ? raw.message : '',
+  };
+}
+
+function parseProjectSuggestionDecisionResult(
+  raw: unknown,
+  status: number,
+): ProjectChatSuggestionDecisionResult {
+  if (
+    !isRecord(raw) ||
+    (raw.status !== 'confirmed' && raw.status !== 'dismissed') ||
+    !raw.suggestion ||
+    !raw.chat
+  ) {
+    throw new ChatApiError('Incomplete suggested-selection decision from the library.', status);
+  }
+  const suggestion = parseChatSelectionSuggestion(raw.suggestion);
+  if (!suggestion) {
+    throw new ChatApiError('Invalid suggested-selection payload from the library.', status);
+  }
+  return {
+    ok: raw.ok !== false,
+    status: raw.status,
+    already_decided: raw.already_decided === true,
+    suggestion,
+    selection: isJsonRecord(raw.selection) ? raw.selection : null,
+    chat: parseProjectChatDetail(raw.chat, status),
+    message: typeof raw.message === 'string' ? raw.message : '',
+  };
+}
+
+export async function apiConfirmPrivateChatSuggestion(
+  chatId: string,
+  suggestionId: string,
+  signal?: AbortSignal,
+): Promise<PrivateChatSuggestionDecisionResult> {
+  const response = await chatPostJson(
+    `/api/chat/${encodeURIComponent(chatId)}/suggestions/${encodeURIComponent(suggestionId)}/confirm`,
+    {},
+    signal,
+  );
+  const raw: unknown = await response.json().catch(() => null);
+  return parsePrivateSuggestionDecisionResult(raw, response.status);
+}
+
+export async function apiDismissPrivateChatSuggestion(
+  chatId: string,
+  suggestionId: string,
+  reason?: string,
+  signal?: AbortSignal,
+): Promise<PrivateChatSuggestionDecisionResult> {
+  const response = await chatPostJson(
+    `/api/chat/${encodeURIComponent(chatId)}/suggestions/${encodeURIComponent(suggestionId)}/dismiss`,
+    reason ? { reason } : {},
+    signal,
+  );
+  const raw: unknown = await response.json().catch(() => null);
+  return parsePrivateSuggestionDecisionResult(raw, response.status);
+}
+
+export async function apiConfirmProjectChatSuggestion(
+  projectId: string,
+  chatId: string,
+  suggestionId: string,
+  signal?: AbortSignal,
+): Promise<ProjectChatSuggestionDecisionResult> {
+  const response = await chatPostJson(
+    `/api/projects/${encodeURIComponent(projectId)}/chats/${encodeURIComponent(chatId)}/suggestions/${encodeURIComponent(suggestionId)}/confirm`,
+    {},
+    signal,
+    { isProject: true },
+  );
+  const raw: unknown = await response.json().catch(() => null);
+  return parseProjectSuggestionDecisionResult(raw, response.status);
+}
+
+export async function apiDismissProjectChatSuggestion(
+  projectId: string,
+  chatId: string,
+  suggestionId: string,
+  reason?: string,
+  signal?: AbortSignal,
+): Promise<ProjectChatSuggestionDecisionResult> {
+  const response = await chatPostJson(
+    `/api/projects/${encodeURIComponent(projectId)}/chats/${encodeURIComponent(chatId)}/suggestions/${encodeURIComponent(suggestionId)}/dismiss`,
+    reason ? { reason } : {},
+    signal,
+    { isProject: true },
+  );
+  const raw: unknown = await response.json().catch(() => null);
+  return parseProjectSuggestionDecisionResult(raw, response.status);
 }

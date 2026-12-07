@@ -2837,8 +2837,14 @@ def check_outgoing_text(
     record_events: bool = False,
     request_id: str | None = None,
     producer: str = 'reading_room',
+    include_all_works: bool = False,
 ) -> dict[str, Any]:
-    """Compare outgoing text or draft locally against indexed Local only source text."""
+    """Compare outgoing text or draft locally against indexed Local only source text.
+
+    When ``include_all_works=True`` (for example, under a Project AI policy enforcing
+    ``require_local_only``), every work in the library is treated as restricted for
+    this outgoing check so verbatim quotations from any library work are withheld.
+    """
     doc = extract_outgoing_document(
         file_path=file_path,
         raw_bytes=raw_bytes,
@@ -2864,6 +2870,11 @@ def check_outgoing_text(
         raise OutgoingCheckPermissionError(
             f'Cannot verify Local only source permissions before sending: {_safe_error_detail(exc)}'
         ) from None
+    if include_all_works:
+        all_catalog_wids = {str(wid) for wid in works} | {
+            str(wid) for wid in (catalog.get('works') or {}) if isinstance(wid, str) and wid.strip()
+        }
+        restricted_work_ids = set(restricted_work_ids) | all_catalog_wids
 
     checked_text = doc.extracted_text
     checked_text_sha256 = _sha256_text(checked_text)
@@ -3445,6 +3456,7 @@ def prepare_outgoing_text(
     request_id: str | None = None,
     producer: str = 'reading_room',
     min_placeholder_number: int = 1,
+    include_all_works: bool = False,
 ) -> dict[str, Any]:
     """Check outgoing text and apply explicit `withhold` / `remove` choices (never send anyway)."""
     if decision is not None:
@@ -3468,6 +3480,7 @@ def prepare_outgoing_text(
         project_id=project_id,
         record_events=False,
         producer=producer,
+        include_all_works=include_all_works,
     )
 
     if check_result['coverage'].get('incomplete') or check_result['truncated']:

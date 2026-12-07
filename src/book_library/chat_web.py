@@ -38,9 +38,11 @@ from .assistant.chat import (
     PrivateChatStorageError,
     cancel_chat_request,
     chat_workspace_view,
+    confirm_chat_selection_suggestion,
     continue_private_chat,
     create_private_chat,
     delete_private_chat,
+    dismiss_chat_selection_suggestion,
     error_payload_from_exception,
     get_private_chat,
     rename_private_chat,
@@ -51,12 +53,15 @@ from .assistant.chat import (
     validate_chat_id,
     validate_continuation_id,
     validate_continue_action,
+    validate_suggestion_id,
 )
 from .assistant.keychain import KeychainError
 from .assistant.project_chat import (
+    confirm_project_chat_selection_suggestion,
     continue_project_chat,
     create_project_chat,
     delete_project_chat,
+    dismiss_project_chat_selection_suggestion,
     get_project_chat,
     project_chat_workspace_view,
     regenerate_project_chat_reply,
@@ -91,12 +96,16 @@ from .ui_models import (
     ChatRenameRequest,
     ChatSendRequest,
     ChatSendResponse,
+    ChatSuggestionConfirmRequest,
+    ChatSuggestionDismissRequest,
     ChatWorkspaceResponse,
     PrivateChatDetail,
+    PrivateChatSuggestionDecisionResponse,
     ProjectChatDetail,
     ProjectChatRegenerateRequest,
     ProjectChatSendRequest,
     ProjectChatSendResponse,
+    ProjectChatSuggestionDecisionResponse,
     ProjectChatWorkspaceResponse,
     UiError,
 )
@@ -1435,3 +1444,161 @@ def register_chat_routes(app: Any, library: Any, page: Any) -> None:
             media_type='application/x-ndjson',
             headers={'X-Accel-Buffering': 'no'},
         )
+
+    @app.post(
+        '/api/chat/{chat_id}/suggestions/{suggestion_id}/confirm',
+        name='api_chat_suggestion_confirm',
+        response_model=PrivateChatSuggestionDecisionResponse,
+        openapi_extra=_json_post_openapi(ChatSuggestionConfirmRequest),
+        responses=deepcopy(_CHAT_MUTATION_RESPONSES),
+    )
+    async def api_chat_suggestion_confirm(request: Request, chat_id: str, suggestion_id: str) -> Any:
+        """Confirm one assistant-suggested selection in a private chat as the author's Selection."""
+        parsed = await _parse_chat_json_body(request, max_bytes=16 * 1024, label='Confirm suggested selection request')
+        try:
+            ChatSuggestionConfirmRequest.model_validate(parsed)
+        except ValidationError:
+            raise HTTPException(400, 'Invalid confirm suggested selection payload.') from None
+        try:
+            clean_cid = validate_chat_id(chat_id)
+            clean_sid = validate_suggestion_id(suggestion_id)
+            result = await run_in_threadpool(
+                confirm_chat_selection_suggestion,
+                library,
+                clean_cid,
+                clean_sid,
+            )
+        except (
+            PrivateChatNotFoundError,
+            PrivateChatConflictError,
+            PrivateChatStorageError,
+            PrivateChatError,
+            PolicyConfigurationError,
+            WorkRecordIntegrityError,
+            ValueError,
+        ) as exc:
+            return _json_error_from_exc(exc, library)
+        return JSONResponse(result)
+
+    @app.post(
+        '/api/chat/{chat_id}/suggestions/{suggestion_id}/dismiss',
+        name='api_chat_suggestion_dismiss',
+        response_model=PrivateChatSuggestionDecisionResponse,
+        openapi_extra=_json_post_openapi(ChatSuggestionDismissRequest),
+        responses=deepcopy(_CHAT_MUTATION_RESPONSES),
+    )
+    async def api_chat_suggestion_dismiss(request: Request, chat_id: str, suggestion_id: str) -> Any:
+        """Dismiss one assistant-suggested selection in a private chat without creating a Selection."""
+        parsed = await _parse_chat_json_body(request, max_bytes=16 * 1024, label='Dismiss suggested selection request')
+        try:
+            payload = ChatSuggestionDismissRequest.model_validate(parsed)
+        except ValidationError:
+            raise HTTPException(400, 'Invalid dismiss suggested selection payload.') from None
+        try:
+            clean_cid = validate_chat_id(chat_id)
+            clean_sid = validate_suggestion_id(suggestion_id)
+            result = await run_in_threadpool(
+                dismiss_chat_selection_suggestion,
+                library,
+                clean_cid,
+                clean_sid,
+                reason=payload.reason,
+            )
+        except (
+            PrivateChatNotFoundError,
+            PrivateChatConflictError,
+            PrivateChatStorageError,
+            PrivateChatError,
+            PolicyConfigurationError,
+            WorkRecordIntegrityError,
+            ValueError,
+        ) as exc:
+            return _json_error_from_exc(exc, library)
+        return JSONResponse(result)
+
+    @app.post(
+        '/api/projects/{project_id}/chats/{chat_id}/suggestions/{suggestion_id}/confirm',
+        name='api_project_chat_suggestion_confirm',
+        response_model=ProjectChatSuggestionDecisionResponse,
+        openapi_extra=_json_post_openapi(ChatSuggestionConfirmRequest),
+        responses=deepcopy(_PROJECT_CHAT_MUTATION_RESPONSES),
+    )
+    async def api_project_chat_suggestion_confirm(
+        request: Request,
+        project_id: str,
+        chat_id: str,
+        suggestion_id: str,
+    ) -> Any:
+        """Confirm one assistant-suggested selection in a project chat as the author's Selection."""
+        parsed = await _parse_chat_json_body(request, max_bytes=16 * 1024, label='Confirm suggested selection request')
+        try:
+            ChatSuggestionConfirmRequest.model_validate(parsed)
+        except ValidationError:
+            raise HTTPException(400, 'Invalid confirm suggested selection payload.') from None
+        try:
+            clean_pid = validate_project_id(project_id)
+            clean_cid = validate_chat_id(chat_id)
+            clean_sid = validate_suggestion_id(suggestion_id)
+            result = await run_in_threadpool(
+                confirm_project_chat_selection_suggestion,
+                library,
+                clean_pid,
+                clean_cid,
+                clean_sid,
+            )
+        except (
+            PrivateChatNotFoundError,
+            PrivateChatConflictError,
+            PrivateChatStorageError,
+            PrivateChatError,
+            PolicyConfigurationError,
+            WorkRecordIntegrityError,
+            KeyError,
+            ValueError,
+        ) as exc:
+            return _json_error_from_exc(exc, library)
+        return JSONResponse(result)
+
+    @app.post(
+        '/api/projects/{project_id}/chats/{chat_id}/suggestions/{suggestion_id}/dismiss',
+        name='api_project_chat_suggestion_dismiss',
+        response_model=ProjectChatSuggestionDecisionResponse,
+        openapi_extra=_json_post_openapi(ChatSuggestionDismissRequest),
+        responses=deepcopy(_PROJECT_CHAT_MUTATION_RESPONSES),
+    )
+    async def api_project_chat_suggestion_dismiss(
+        request: Request,
+        project_id: str,
+        chat_id: str,
+        suggestion_id: str,
+    ) -> Any:
+        """Dismiss one assistant-suggested selection in a project chat (recorded in project work record)."""
+        parsed = await _parse_chat_json_body(request, max_bytes=16 * 1024, label='Dismiss suggested selection request')
+        try:
+            payload = ChatSuggestionDismissRequest.model_validate(parsed)
+        except ValidationError:
+            raise HTTPException(400, 'Invalid dismiss suggested selection payload.') from None
+        try:
+            clean_pid = validate_project_id(project_id)
+            clean_cid = validate_chat_id(chat_id)
+            clean_sid = validate_suggestion_id(suggestion_id)
+            result = await run_in_threadpool(
+                dismiss_project_chat_selection_suggestion,
+                library,
+                clean_pid,
+                clean_cid,
+                clean_sid,
+                reason=payload.reason,
+            )
+        except (
+            PrivateChatNotFoundError,
+            PrivateChatConflictError,
+            PrivateChatStorageError,
+            PrivateChatError,
+            PolicyConfigurationError,
+            WorkRecordIntegrityError,
+            KeyError,
+            ValueError,
+        ) as exc:
+            return _json_error_from_exc(exc, library)
+        return JSONResponse(result)

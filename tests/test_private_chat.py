@@ -306,7 +306,7 @@ def test_durable_storage_permissions_rebuild_compaction_and_zero_work_records(tm
     assert Decimal(asst_turn['cost_usd']) > 0
     assert outcome['chat']['title'] == 'Help me brainstorm outline questions.'
 
-    # Verify provider received the four read-only library research tool definitions + exact base instructions.
+    # Verify provider received the library research, suggestion, and citation tool definitions + exact base instructions.
     assert len(provider.received_requests) == 1
     sent_req = provider.received_requests[0]
     assert [t.name for t in sent_req.tools] == [
@@ -314,6 +314,8 @@ def test_durable_storage_permissions_rebuild_compaction_and_zero_work_records(tm
         'read_passage',
         'get_book_contents',
         'lookup_scripture_passage',
+        'suggest_selection',
+        'draft_citation',
     ]
     assert sent_req.system_prompt == BASE_INSTRUCTIONS_TEXT
 

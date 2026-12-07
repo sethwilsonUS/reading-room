@@ -1637,4 +1637,391 @@ describe('ChatPage', () => {
       action: 'stop',
     });
   });
+
+  it('guards in-flight private chat suggestion confirm/dismiss against stale chat switches', async () => {
+    const user = userEvent.setup();
+    const pendingSugg1 = {
+      id: 'sugg_priv_sw_1',
+      chat_id: CHAT_ID_1,
+      turn_id: 'turn_priv_asst_1',
+      home_kind: 'private' as const,
+      project_id: null,
+      status: 'pending' as const,
+      work_id: 'work_local_1',
+      work_title: 'Harbor Ethics',
+      unit_id: 'unit_local_1',
+      unit_title: 'Chapter 1',
+      passage_id: 'pass_local_1',
+      pointer_handle: 'pp_111111111111111111111111',
+      ai_permission: 'local_only',
+      pointer_only: true,
+      reason: 'Key passage.',
+      available_locally: true,
+      unavailable_reason: null,
+      preview_text: 'Private chat A local preview.',
+      char_count: 29,
+      block_count: 1,
+      locator: { kind: 'page', value: '14', display: 'p. 14' },
+      attribution: 'Mira Vance',
+      warnings: [],
+      read_url: '/read/pass_local_1',
+      bookshare_reader_url: null,
+      bookshare_id: null,
+      selection_id: null,
+      receipt_id: null,
+      selection_url: null,
+      citation_url: null,
+      provenance: null,
+      dismiss_reason: null,
+      suggestion_work_record_entry_id: null,
+      suggestion_work_record_seq: null,
+      decision_work_record_entry_id: null,
+      decision_work_record_seq: null,
+      work_record_entry_id: null,
+      work_record_seq: null,
+      created_at: '2026-12-07T15:00:00Z',
+      decided_at: null,
+    };
+    const pendingSugg2 = {
+      ...pendingSugg1,
+      id: 'sugg_priv_sw_2',
+      work_title: 'Cedar Bridge',
+      preview_text: 'Second private preview.',
+    };
+    const confirmedSugg1 = {
+      ...pendingSugg1,
+      status: 'confirmed' as const,
+      selection_id: 'sel_priv_01',
+      provenance: 'suggested by the assistant, accepted by the author',
+      decided_at: '2026-12-07T15:01:00Z',
+    };
+
+    const chatATurn = makeTurn({
+      id: 'turn_priv_asst_1',
+      chat_id: CHAT_ID_1,
+      turn_index: 1,
+      role: 'assistant',
+      content: 'Private Chat A reply content.',
+      suggested_selections: [pendingSugg1, pendingSugg2],
+    });
+    const chatA = makeChatDetail({
+      id: CHAT_ID_1,
+      title: 'Private Chat A',
+      turn_count: 1,
+      turns: [chatATurn],
+    });
+    const chatAConfirmed = makeChatDetail({
+      ...chatA,
+      turns: [{ ...chatATurn, suggested_selections: [confirmedSugg1, pendingSugg2] }],
+    });
+    const chatB = makeChatDetail({
+      id: CHAT_ID_2,
+      title: 'Private Chat B',
+      turn_count: 1,
+      turns: [
+        makeTurn({
+          id: 'turn_priv_b_1',
+          chat_id: CHAT_ID_2,
+          turn_index: 1,
+          role: 'assistant',
+          content: 'Private Chat B distinct transcript.',
+        }),
+      ],
+    });
+
+    let resolveConfirmFetch!: (resp: Response) => void;
+    const deferredConfirmFetch = new Promise<Response>((res) => {
+      resolveConfirmFetch = res;
+    });
+    let resolveDismissFetch!: (resp: Response) => void;
+    const deferredDismissFetch = new Promise<Response>((res) => {
+      resolveDismissFetch = res;
+    });
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url === '/api/ui/bootstrap') return jsonResponse({ csrf: 'a'.repeat(64) });
+      if (url === '/api/chat' && method === 'GET') {
+        return jsonResponse(makeWorkspace({ active_chat: chatA, chats: [chatA, chatB] }));
+      }
+      if (url === `/api/chat/${CHAT_ID_1}` && method === 'GET') return jsonResponse(chatA);
+      if (url === `/api/chat/${CHAT_ID_2}` && method === 'GET') return jsonResponse(chatB);
+      if (
+        url === `/api/chat/${CHAT_ID_1}/suggestions/${pendingSugg1.id}/confirm` &&
+        method === 'POST'
+      ) {
+        return deferredConfirmFetch;
+      }
+      if (
+        url === `/api/chat/${CHAT_ID_1}/suggestions/${pendingSugg2.id}/dismiss` &&
+        method === 'POST'
+      ) {
+        return deferredDismissFetch;
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    renderChat(`/chat/${CHAT_ID_1}`);
+    await screen.findByText('Private Chat A reply content.');
+
+    // Trigger confirm on Chat A, switch immediately to Chat B, then resolve Chat A's confirm.
+    await user.click(screen.getByRole('button', { name: /Confirm selection: Harbor Ethics/i }));
+    await user.click(screen.getByRole('link', { name: /Private Chat B/i }));
+    await screen.findByText('Private Chat B distinct transcript.');
+
+    resolveConfirmFetch(
+      jsonResponse({
+        ok: true,
+        status: 'confirmed',
+        already_decided: false,
+        message: 'Saved Selection as yours.',
+        suggestion: confirmedSugg1,
+        selection: { id: 'sel_priv_01' },
+        chat: chatAConfirmed,
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    expect(screen.getByText('Private Chat B distinct transcript.')).toBeInTheDocument();
+    expect(screen.queryByText('Private Chat A reply content.')).not.toBeInTheDocument();
+
+    // Switch back to Chat A, trigger dismiss, switch to Chat B, and fail Chat A's dismiss.
+    await user.click(screen.getByRole('link', { name: /Private Chat A/i }));
+    await screen.findByText('Private Chat A reply content.');
+    await user.click(
+      screen.getByRole('button', { name: /Dismiss suggested selection: Cedar Bridge/i }),
+    );
+    await user.click(screen.getByRole('link', { name: /Private Chat B/i }));
+    await screen.findByText('Private Chat B distinct transcript.');
+
+    resolveDismissFetch(
+      new Response(JSON.stringify({ detail: 'Private Chat A dismiss failure' }), {
+        status: 500,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    expect(screen.queryByText(/Private Chat A dismiss failure/i)).not.toBeInTheDocument();
+    expect(screen.getByText('Private Chat B distinct transcript.')).toBeInTheDocument();
+  });
+
+  it('merges out-of-order concurrent suggestion decisions and preserves concurrent new replies', async () => {
+    const user = userEvent.setup();
+    const pendingSugg1 = {
+      id: 'sugg_priv_conc_1',
+      chat_id: CHAT_ID_1,
+      turn_id: 'turn_priv_conc_asst_1',
+      home_kind: 'private' as const,
+      project_id: null,
+      status: 'pending' as const,
+      work_id: 'work_local_1',
+      work_title: 'Harbor Ethics',
+      unit_id: 'unit_local_1',
+      unit_title: 'Chapter 1',
+      passage_id: 'pass_local_1',
+      pointer_handle: 'pp_111111111111111111111111',
+      ai_permission: 'local_only',
+      pointer_only: true,
+      reason: 'First passage.',
+      available_locally: true,
+      unavailable_reason: null,
+      preview_text: 'First local preview.',
+      char_count: 20,
+      block_count: 1,
+      locator: { kind: 'page', value: '14', display: 'p. 14' },
+      attribution: 'Mira Vance',
+      warnings: [],
+      read_url: '/read/pass_local_1',
+      bookshare_reader_url: null,
+      bookshare_id: null,
+      selection_id: null,
+      receipt_id: null,
+      selection_url: null,
+      citation_url: null,
+      provenance: null,
+      dismiss_reason: null,
+      suggestion_work_record_entry_id: null,
+      suggestion_work_record_seq: null,
+      decision_work_record_entry_id: null,
+      decision_work_record_seq: null,
+      work_record_entry_id: null,
+      work_record_seq: null,
+      created_at: '2026-12-07T15:00:00Z',
+      decided_at: null,
+    };
+    const pendingSugg2 = {
+      ...pendingSugg1,
+      id: 'sugg_priv_conc_2',
+      work_id: 'work_cedar_1',
+      work_title: 'Cedar Bridge',
+      preview_text: 'Second local preview.',
+    };
+    const confirmedSugg1 = {
+      ...pendingSugg1,
+      status: 'confirmed' as const,
+      selection_id: 'sel_priv_conc_01',
+      selection_url: '/selections/sel_priv_conc_01',
+      provenance: 'suggested by the assistant, accepted by the author',
+      decided_at: '2026-12-07T15:01:00Z',
+    };
+    const dismissedSugg2 = {
+      ...pendingSugg2,
+      status: 'dismissed' as const,
+      decided_at: '2026-12-07T15:01:30Z',
+    };
+
+    const turnUser1 = makeTurn({
+      id: 'turn_priv_conc_user_1',
+      chat_id: CHAT_ID_1,
+      turn_index: 1,
+      role: 'user',
+      content: 'Initial question.',
+    });
+    const turnAsst1 = makeTurn({
+      id: 'turn_priv_conc_asst_1',
+      chat_id: CHAT_ID_1,
+      turn_index: 2,
+      role: 'assistant',
+      content: 'Two suggestions ready.',
+      suggested_selections: [pendingSugg1, pendingSugg2],
+    });
+    const initialChat = makeChatDetail({
+      id: CHAT_ID_1,
+      title: 'Concurrent Private Chat',
+      turn_count: 2,
+      turns: [turnUser1, turnAsst1],
+      updated_at: '2026-12-07T15:00:00+00:00',
+    });
+
+    // Deliberately stale chat snapshot for Card 1 confirm: Card 2 is STILL pending and Turns 3-4 are absent!
+    const staleConfirmChat = makeChatDetail({
+      ...initialChat,
+      turns: [turnUser1, { ...turnAsst1, suggested_selections: [confirmedSugg1, pendingSugg2] }],
+      updated_at: '2026-12-07T15:01:00+00:00',
+    });
+    const dismissChat = makeChatDetail({
+      ...initialChat,
+      turns: [turnUser1, { ...turnAsst1, suggested_selections: [pendingSugg1, dismissedSugg2] }],
+      updated_at: '2026-12-07T15:01:30+00:00',
+    });
+
+    const turnUser2 = makeTurn({
+      id: 'turn_priv_conc_user_2',
+      chat_id: CHAT_ID_1,
+      turn_index: 3,
+      role: 'user',
+      content: 'Follow-up sent during confirm.',
+    });
+    const turnAsst2 = makeTurn({
+      id: 'turn_priv_conc_asst_2',
+      chat_id: CHAT_ID_1,
+      turn_index: 4,
+      role: 'assistant',
+      content: 'Brand new follow-up answer that must stay visible.',
+    });
+    const chatAfterFollowUp = makeChatDetail({
+      ...initialChat,
+      turn_count: 4,
+      turns: [
+        turnUser1,
+        { ...turnAsst1, suggested_selections: [pendingSugg1, dismissedSugg2] },
+        turnUser2,
+        turnAsst2,
+      ],
+      updated_at: '2026-12-07T15:02:00+00:00',
+    });
+
+    let resolveConfirmFetch!: (resp: Response) => void;
+    const deferredConfirmFetch = new Promise<Response>((res) => {
+      resolveConfirmFetch = res;
+    });
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url === '/api/ui/bootstrap') return jsonResponse({ csrf: 'a'.repeat(64) });
+      if (url === '/api/chat' && method === 'GET') {
+        return jsonResponse(makeWorkspace({ active_chat: initialChat, chats: [initialChat] }));
+      }
+      if (url === `/api/chat/${CHAT_ID_1}` && method === 'GET') return jsonResponse(initialChat);
+      if (
+        url === `/api/chat/${CHAT_ID_1}/suggestions/${pendingSugg1.id}/confirm` &&
+        method === 'POST'
+      ) {
+        return deferredConfirmFetch;
+      }
+      if (
+        url === `/api/chat/${CHAT_ID_1}/suggestions/${pendingSugg2.id}/dismiss` &&
+        method === 'POST'
+      ) {
+        return jsonResponse({
+          ok: true,
+          status: 'dismissed',
+          already_decided: false,
+          message: 'Dismissed suggested selection.',
+          suggestion: dismissedSugg2,
+          selection: null,
+          chat: dismissChat,
+        });
+      }
+      if (url === `/api/chat/${CHAT_ID_1}/messages/stream` && method === 'POST') {
+        return ndjsonResponse([
+          {
+            type: 'done',
+            request_id: 'req_conc_followup',
+            chat: chatAfterFollowUp,
+            user_turn: turnUser2,
+            assistant_turn: turnAsst2,
+            budget: makeBudget(),
+          },
+        ]);
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    renderChat(`/chat/${CHAT_ID_1}`);
+    await screen.findByText('Two suggestions ready.');
+
+    // 1. Start confirming Card 1 (stays in flight).
+    await user.click(screen.getByRole('button', { name: /Confirm selection: Harbor Ethics/i }));
+
+    // 2. Dismiss Card 2 — resolves immediately BEFORE Card 1!
+    await user.click(
+      screen.getByRole('button', { name: /Dismiss suggested selection: Cedar Bridge/i }),
+    );
+    await screen.findByText(/Dismissed by author — no Selection was created\./i);
+
+    // 3. Send a follow-up message — completes BEFORE Card 1's delayed response arrives!
+    const composer = screen.getByLabelText(/^Message$/i);
+    await user.type(composer, 'Follow-up sent during confirm.');
+    await user.click(screen.getByRole('button', { name: /^Send$/i }));
+    await screen.findByText('Brand new follow-up answer that must stay visible.');
+
+    // 4. Now resolve Card 1's older snapshot (which still had Card 2 pending and only 2 turns).
+    resolveConfirmFetch(
+      jsonResponse({
+        ok: true,
+        status: 'confirmed',
+        already_decided: false,
+        message: 'Saved Selection as yours.',
+        suggestion: confirmedSugg1,
+        selection: { id: 'sel_priv_conc_01' },
+        chat: staleConfirmChat,
+      }),
+    );
+
+    // Card 1 updates to confirmed, Card 2 STAYS dismissed, AND Turns 3-4 STAY visible!
+    await screen.findByRole('link', { name: /Open saved selection: Harbor Ethics/i });
+    expect(
+      screen.getByText(/Dismissed by author — no Selection was created\./i),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: /Dismiss suggested selection: Cedar Bridge/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByText('Brand new follow-up answer that must stay visible.'),
+    ).toBeInTheDocument();
+  });
 });

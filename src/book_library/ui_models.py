@@ -988,6 +988,8 @@ class ChatPassagePointer(Record):
     work_id: str = ""
     passage_id: str | None = None
     unit_id: str | None = None
+    selection_id: str | None = None
+    section_id: str | None = None
     title: str = ""
     authors: list[str] = Field(default_factory=list)
     heading: str | None = None
@@ -1004,6 +1006,89 @@ class ChatPassagePointer(Record):
     read_url: str | None = None
     bookshare_reader_url: str | None = None
     bookshare_id: str | None = None
+
+
+class ChatSelectionSuggestion(Record):
+    id: str
+    chat_id: str
+    turn_id: str = ""
+    home_kind: Literal["private", "project"] = "private"
+    project_id: str | None = None
+    status: Literal["pending", "confirmed", "dismissed"] = "pending"
+    work_id: str = ""
+    work_title: str = ""
+    unit_id: str = ""
+    unit_title: str = ""
+    passage_id: str | None = None
+    pointer_handle: str | None = None
+    ai_permission: str = "local_only"
+    pointer_only: bool = True
+    reason: str = ""
+    available_locally: bool = False
+    unavailable_reason: str | None = None
+    preview_text: str = ""
+    char_count: int = 0
+    block_count: int = 0
+    locator: ChatPassagePointerLocator | None = None
+    attribution: str = ""
+    warnings: list[str] = Field(default_factory=list)
+    read_url: str | None = None
+    bookshare_reader_url: str | None = None
+    bookshare_id: str | None = None
+    selection_id: str | None = None
+    receipt_id: str | None = None
+    selection_url: str | None = None
+    citation_url: str | None = None
+    provenance: str | None = None
+    dismiss_reason: str | None = None
+    suggestion_work_record_entry_id: str | None = None
+    suggestion_work_record_seq: int | None = None
+    decision_work_record_entry_id: str | None = None
+    decision_work_record_seq: int | None = None
+    work_record_entry_id: str | None = None
+    work_record_seq: int | None = None
+    created_at: str = ""
+    decided_at: str | None = None
+
+
+class ChatCitationDraftComponent(Record):
+    citation_id: str = ""
+    segment_id: str | None = None
+    full_note: str = ""
+    short_note: str = ""
+    bibliography: str = ""
+    ready: bool = False
+    needs_review: bool = True
+    missing_fields: list[str] = Field(default_factory=list)
+    review_fields: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+
+class ChatCitationDraft(Record):
+    citation_id: str = ""
+    style: str = "chicago-18-notes-bibliography"
+    style_name: str = "Chicago 18th edition (Notes and Bibliography)"
+    target_scope: str = "passage"
+    target_id: str = ""
+    segment_id: str | None = None
+    work_id: str = ""
+    work_title: str = ""
+    pointer_handle: str | None = None
+    pointer_only: bool = False
+    full_note: str = ""
+    short_note: str = ""
+    bibliography: str = ""
+    ready: bool = False
+    needs_review: bool = True
+    missing_fields: list[str] = Field(default_factory=list)
+    review_fields: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    locator: ChatPassagePointerLocator | None = None
+    supplied_locator: str | None = None
+    local_citation_url: str = ""
+    total_component_count: int = 0
+    components_truncated: bool = False
+    components: list[ChatCitationDraftComponent] = Field(default_factory=list)
 
 
 class ChatStepCapDecision(Record):
@@ -1038,6 +1123,8 @@ class ChatPendingContinuation(Record):
     decision: ChatStepCapDecision
     tool_calls: list[ChatToolCallRecord] = Field(default_factory=list)
     passage_pointers: list[ChatPassagePointer] = Field(default_factory=list)
+    suggested_selections: list[ChatSelectionSuggestion] = Field(default_factory=list)
+    citation_drafts: list[ChatCitationDraft] = Field(default_factory=list)
     created_at: str
     updated_at: str
 
@@ -1078,6 +1165,8 @@ class PrivateChatTurn(Record):
     has_restored_withheld: bool = False
     tool_calls: list[ChatToolCallRecord] = Field(default_factory=list)
     passage_pointers: list[ChatPassagePointer] = Field(default_factory=list)
+    suggested_selections: list[ChatSelectionSuggestion] = Field(default_factory=list)
+    citation_drafts: list[ChatCitationDraft] = Field(default_factory=list)
     created_at: str
 
 
@@ -1229,6 +1318,8 @@ class ProjectChatTurn(Record):
     policy_declines: list[ProjectChatPolicyDecline] = Field(default_factory=list)
     tool_calls: list[ChatToolCallRecord] = Field(default_factory=list)
     passage_pointers: list[ChatPassagePointer] = Field(default_factory=list)
+    suggested_selections: list[ChatSelectionSuggestion] = Field(default_factory=list)
+    citation_drafts: list[ChatCitationDraft] = Field(default_factory=list)
     created_at: str
     branch_index: int = 1
     branch_count: int = 1
@@ -1809,6 +1900,37 @@ class ProjectChatSendResponse(Record):
     budget: AssistantBudgetMeter | None = None
     policy: ProjectChatPolicyInfo | None = None
     settlement: dict[str, JsonValue] | None = None
+    message: str = ""
+
+
+class ChatSuggestionConfirmRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    request_id: str | None = None
+
+
+class ChatSuggestionDismissRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    reason: str | None = None
+    request_id: str | None = None
+
+
+class PrivateChatSuggestionDecisionResponse(Record):
+    ok: bool = True
+    status: Literal["confirmed", "dismissed"]
+    already_decided: bool = False
+    suggestion: ChatSelectionSuggestion
+    selection: dict[str, JsonValue] | None = None
+    chat: PrivateChatDetail
+    message: str = ""
+
+
+class ProjectChatSuggestionDecisionResponse(Record):
+    ok: bool = True
+    status: Literal["confirmed", "dismissed"]
+    already_decided: bool = False
+    suggestion: ChatSelectionSuggestion
+    selection: dict[str, JsonValue] | None = None
+    chat: ProjectChatDetail
     message: str = ""
 
 

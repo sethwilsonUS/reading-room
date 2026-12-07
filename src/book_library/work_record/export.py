@@ -104,7 +104,7 @@ def summarize_entries(entries: list[WorkRecordEntry]) -> dict[str, Any]:
         e
         for e in ai_entries
         if e.entry_type
-        in ('agent_search', 'agent_read', 'agent_selection', 'agent_citation', 'agent_action')
+        in ('agent_search', 'agent_read', 'agent_selection', 'agent_citation', 'agent_action', 'selection_suggested')
     ]
     proofread_pass_ids = {
         str(e.details.get('pass_id')).strip()
@@ -1714,7 +1714,7 @@ def _entry_detail_segments(
     if isinstance(raw_val, str):
         segments, _ = apply_redactions_to_segments(raw_val, redactions)
         return segments
-    if entry.entry_type in ('agent_search', 'agent_read') and key == 'passage_pointers' and isinstance(raw_val, list):
+    if entry.entry_type in ('agent_search', 'agent_read', 'agent_citation', 'selection_suggested') and key == 'passage_pointers' and isinstance(raw_val, list):
         whole_red = bool(redacted_entry_ids is not None and entry.entry_id in redacted_entry_ids)
         sensitive_red = any(
             (entry.entry_id, fld) in entry_map for fld in _POINTER_SENSITIVE_DETAIL_FIELDS
@@ -2037,6 +2037,8 @@ def _entry_summary_segments(
         'quotation_check_acknowledgment_revoked',
         'agent_quotation',
         'selection_created',
+        'selection_suggested',
+        'selection_suggestion_dismissed',
         'agent_selection',
         'citation_verified',
         'agent_citation',
@@ -2189,10 +2191,30 @@ def _entry_summary_segments(
                         entry_map,
                     )
             elif entry.entry_type in ('selection_created', 'agent_selection'):
+                prov_label = normalize_redactable_text(str(details.get('provenance') or ''))
+                prov_parts: list[tuple[str | None, str]] = (
+                    [(None, ' — '), ('provenance', prov_label)] if prov_label else []
+                )
                 matched_proj = _project_template_parts(
                     summary_text,
                     [
                         (None, 'Created exact source selection in “'),
+                        ('unit_title', unit_title),
+                        (None, '” ('),
+                        ('work_title', work_title),
+                        (None, ')'),
+                        *loc_parts,
+                        *prov_parts,
+                        (None, '.'),
+                    ],
+                    entry.entry_id,
+                    entry_map,
+                )
+            elif entry.entry_type == 'selection_suggestion_dismissed':
+                matched_proj = _project_template_parts(
+                    summary_text,
+                    [
+                        (None, 'Dismissed assistant selection suggestion for “'),
                         ('unit_title', unit_title),
                         (None, '” ('),
                         ('work_title', work_title),
@@ -3832,7 +3854,7 @@ def render_markdown(
         e
         for e in ai_entries
         if e.entry_type
-        in ('agent_search', 'agent_read', 'agent_selection', 'agent_citation', 'agent_action')
+        in ('agent_search', 'agent_read', 'agent_selection', 'agent_citation', 'agent_action', 'selection_suggested')
     ]
     redacted_manual_tools = (
         []
@@ -5749,7 +5771,7 @@ def render_html(
         e
         for e in ai_entries
         if e.entry_type
-        in ('agent_search', 'agent_read', 'agent_selection', 'agent_citation', 'agent_action')
+        in ('agent_search', 'agent_read', 'agent_selection', 'agent_citation', 'agent_action', 'selection_suggested')
     ]
     redacted_manual_tools = (
         []

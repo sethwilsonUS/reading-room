@@ -11,17 +11,58 @@ import contextlib
 import copy
 import hashlib
 import json
+import os
 import re
 import sqlite3
+import tempfile
 from pathlib import Path
+from typing import Any
 
 from . import block_records, citations
 from .ai_policy import reject_json_constant, validate_json_depth
 from .local_server import local_base_url
-from .storage import append_jsonl, digest, jsonl, now, open_sqlite, stable, uid, writer
+from .storage import append_jsonl, digest, fsync_dir, jsonl, now, open_sqlite, stable, uid, writer
+
+from .work_record.models import SELECTION_SUGGESTED_ACCEPTED_PROVENANCE
 
 MAX_SELECTION_BLOCKS = 2000
 MAX_SELECTION_CHARS = 200000
+
+
+def _clean_selection_provenance(provenance: dict | None) -> dict | None:
+    """Validate optional structured provenance metadata attached to a confirmed selection."""
+    if provenance is None:
+        return None
+    if not isinstance(provenance, dict):
+        raise ValueError('Selection provenance must be an object.')
+    raw_label = provenance.get('label')
+    if not isinstance(raw_label, str) or not raw_label.strip() or len(raw_label.strip()) > 300:
+        raise ValueError('Selection provenance requires a non-empty label (max 300 chars).')
+    label = ' '.join(raw_label.split()).strip()
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_label):
+        raise ValueError('Selection provenance label cannot contain control characters.')
+    cleaned: dict = {'label': label}
+    for key, limit in (
+        ('origin', 120),
+        ('suggestion_id', 160),
+        ('chat_id', 160),
+        ('turn_id', 160),
+        ('suggested_by_provider', 80),
+        ('suggested_by_model', 160),
+    ):
+        val = provenance.get(key)
+        if val is None or val == '':
+            continue
+        if not isinstance(val, str) or len(val.strip()) > limit:
+            raise ValueError(f'Selection provenance {key} must be text of at most {limit} characters.')
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in val):
+            raise ValueError(f'Selection provenance {key} cannot contain control characters.')
+        try:
+            val.encode('utf-8')
+        except UnicodeEncodeError as exc:
+            raise ValueError(f'Selection provenance {key} contains invalid Unicode.') from exc
+        cleaned[key] = val.strip()
+    return cleaned
 
 
 class _SelectionResolutionError(ValueError):
@@ -194,6 +235,8 @@ def _build_quotation_receipt(
     }
     if meta['component_locators']:
         receipt['component_locators'] = meta['component_locators']
+    if isinstance(record.get('provenance'), dict) and isinstance(record['provenance'].get('label'), str):
+        receipt['provenance'] = copy.deepcopy(record['provenance'])
     if diagnostics is not None:
         receipt['diagnostics'] = copy.deepcopy(diagnostics)
     return receipt
@@ -377,6 +420,60 @@ def _selection_links(lib, unit_id, selection_id):
             'local_citation': base + '/cite/selection/' + selection_id}
 
 
+def _persist_selection_provenance_locked(
+    lib,
+    selection_id: str,
+    provenance: dict[str, Any],
+) -> bool:
+    """Persist ``provenance`` onto an existing selection row in ``selections.jsonl`` atomically.
+
+    Caller must hold ``writer(lib.state)``. Existing fields on the matching row and all other
+    rows in ``selections.jsonl`` are preserved intact; if the matching row already carries a
+    recorded ``provenance`` mapping, it is left unchanged and ``False`` is returned.
+    """
+    sel_path = lib.state / 'selections.jsonl'
+    if sel_path.is_symlink() or not sel_path.is_file():
+        return False
+    # Split strictly on physical LF boundaries so valid JSON strings containing
+    # Unicode line separators (U+2028, U+2029, U+0085) are never fractured.
+    raw_lines = sel_path.read_text(encoding='utf-8').split('\n')
+    out_lines: list[str] = []
+    updated = False
+    for raw_line in raw_lines:
+        line = raw_line[:-1] if raw_line.endswith('\r') else raw_line
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            row = json.loads(stripped)
+        except json.JSONDecodeError:
+            out_lines.append(line)
+            continue
+        if isinstance(row, dict) and row.get('id') == selection_id:
+            if isinstance(row.get('provenance'), dict):
+                return False
+            patched = {**row, 'provenance': copy.deepcopy(provenance)}
+            out_lines.append(json.dumps(patched, ensure_ascii=False))
+            updated = True
+        else:
+            out_lines.append(line)
+    if not updated:
+        return False
+    sel_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix='.' + sel_path.name, dir=sel_path.parent)
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            f.write(('\n'.join(out_lines) + '\n').encode('utf-8'))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, sel_path)
+        fsync_dir(sel_path.parent)
+    finally:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+    return True
+
+
 def create_selection(
     lib,
     unit_id,
@@ -385,6 +482,8 @@ def create_selection(
     project_id=None,
     actor=None,
     producer='reading_room',
+    provenance=None,
+    _writer_held: bool = False,
 ):
     """Persist an explicitly selected, validated source extent; no usage event."""
     from . import work_records
@@ -393,8 +492,15 @@ def create_selection(
     if actor is not None:
         Actor.from_dict(actor)
     validate_producer(producer)
+    cleaned_provenance = _clean_selection_provenance(provenance)
+    suggestion_id = (
+        cleaned_provenance.get('suggestion_id')
+        if isinstance(cleaned_provenance, dict)
+        else None
+    )
 
-    with writer(lib.state):
+    lock_cm = contextlib.nullcontext() if _writer_held else writer(lib.state)
+    with lock_cm:
         from .usage_migration import recover_pending_migrations_if_needed_locked
         recover_pending_migrations_if_needed_locked(lib)
         unit, work, blocks, _ = _load_unit(lib, unit_id)
@@ -409,12 +515,23 @@ def create_selection(
             result = selection(lib, selection_id)
             if not result['available']:
                 raise ValueError(result['error'])
+            if cleaned_provenance is not None and not isinstance(result.get('provenance'), dict):
+                if _persist_selection_provenance_locked(lib, selection_id, cleaned_provenance):
+                    result = selection(lib, selection_id)
+                else:
+                    result = {**result, 'provenance': copy.deepcopy(cleaned_provenance)}
+                    if isinstance(result.get('quotation_receipt'), dict):
+                        result['quotation_receipt'] = {
+                            **result['quotation_receipt'],
+                            'provenance': copy.deepcopy(cleaned_provenance),
+                        }
             recovered = work_records.recover_pending_selection_activity_locked(
                 lib,
                 project_id,
                 selection_id,
                 actor=actor,
                 existing_operation_id=existing.get('selection_operation_id'),
+                suggestion_id=suggestion_id,
             )
             if recovered is not None:
                 return {**result, 'work_record_entry': recovered}
@@ -430,9 +547,12 @@ def create_selection(
                     citation=citation,
                     actor=actor,
                     producer=producer,
+                    provenance=cleaned_provenance,
                 )
                 if prepared is not None:
-                    entry_id = work_records.selection_activity_entry_id(project['id'], selection_id, actor)
+                    entry_id = work_records.selection_activity_entry_id(
+                        project['id'], selection_id, actor, suggestion_id=suggestion_id
+                    )
                     work_entry = work_records.record_project_activity(
                         lib,
                         project['id'],
@@ -458,6 +578,10 @@ def create_selection(
                   'source_anchors': [{'block_id': r['block_id'], 'locator': lookup[r['block_id']]['locator'],
                                       'text_sha256': _hash(lookup[r['block_id']]['text'])} for r in ranges],
                   'created_at': now(), 'offset_unit': 'unicode_code_points'}
+        if isinstance(project_id, str) and project_id.strip():
+            record['project_id'] = project_id.strip()
+        if cleaned_provenance is not None:
+            record['provenance'] = copy.deepcopy(cleaned_provenance)
         citation, citation_warnings = _safe_selection_citation(lib, record)
         receipt_meta = _extract_receipt_citation_fields(citation)
         if citation_warnings:
@@ -528,9 +652,12 @@ def create_selection(
                 citation=citation,
                 actor=actor,
                 producer=producer,
+                provenance=cleaned_provenance,
             )
             if prepared is not None:
-                entry_id = work_records.selection_activity_entry_id(project['id'], selection_id, actor)
+                entry_id = work_records.selection_activity_entry_id(
+                    project['id'], selection_id, actor, suggestion_id=suggestion_id
+                )
                 actor_key = work_records.selection_actor_key(actor)
                 operation_id = uid('selop')
                 pending_id = work_records.stage_pending_activity_locked(
@@ -1627,3 +1754,450 @@ def record_target_usage(lib, scope, target_id, event, *, actor=None, producer='r
         producer=producer,
         _citation=citation,
     )
+
+
+def resolve_passage_selection_coordinates(
+    lib,
+    *,
+    passage_id: str | None = None,
+    unit_id: str | None = None,
+    block_ids: list[str] | None = None,
+    max_blocks: int = 20,
+    max_chars: int = 8_000,
+) -> dict:
+    """Resolve validated, non-mutating selection coordinates for a passage or reading unit.
+
+    Used by the assistant's ``suggest_selection`` tool so a proposed selection can be
+    previewed locally and later confirmed by the author without ever creating a selection
+    during the assistant turn.
+    """
+    resolved_unit_id = unit_id.strip() if isinstance(unit_id, str) and unit_id.strip() else None
+    resolved_passage_id = passage_id.strip() if isinstance(passage_id, str) and passage_id.strip() else None
+    passage_block_ids: list[str] | None = None
+    work_id_hint: str | None = None
+
+    if resolved_passage_id:
+        with lib._db() as db:
+            prow = db.execute(
+                'SELECT id, work_id, section_id, first_ordinal, last_ordinal FROM passages WHERE id=?',
+                (resolved_passage_id,),
+            ).fetchone()
+            if prow is None:
+                raise ValueError('Unknown passage identifier.')
+            work_id_hint = str(prow['work_id'])
+            raw_pblocks = block_records.blocks_in_range(
+                db,
+                prow['work_id'],
+                int(prow['first_ordinal']),
+                int(prow['last_ordinal']),
+                limit=min(MAX_SELECTION_BLOCKS, max(1, max_blocks)) + 20,
+            )
+            selectable_pblocks = [
+                b for b in raw_pblocks
+                if not b.get('is_boilerplate')
+                and b.get('kind') != 'pagebreak'
+                and isinstance(b.get('text'), str)
+                and b['text'].strip()
+            ]
+            if not selectable_pblocks:
+                raise ValueError('This passage has no selectable source text.')
+            passage_block_ids = [str(b['id']) for b in selectable_pblocks]
+            if not resolved_unit_id:
+                target_db = db.shard_for_work(prow['work_id']) if hasattr(db, 'shard_for_work') else db
+                has_units = bool(
+                    target_db.execute("SELECT 1 FROM sqlite_master WHERE name='reading_units'").fetchone()
+                )
+                if has_units:
+                    owner = target_db.execute(
+                        'SELECT ru.id FROM unit_blocks ub '
+                        'JOIN reading_units ru ON ru.id=ub.unit_id '
+                        'WHERE ub.block_id=? ORDER BY ru.ordinal LIMIT 1',
+                        (passage_block_ids[0],),
+                    ).fetchone()
+                    if owner is not None:
+                        resolved_unit_id = str(owner['id'])
+                    else:
+                        sec_owner = target_db.execute(
+                            'SELECT id FROM reading_units WHERE work_id=? AND root_section_id=? '
+                            'ORDER BY ordinal LIMIT 1',
+                            (prow['work_id'], prow['section_id']),
+                        ).fetchone()
+                        if sec_owner is not None:
+                            resolved_unit_id = str(sec_owner['id'])
+
+    if not resolved_unit_id:
+        raise ValueError('Could not resolve a reading unit for this passage.')
+
+    unit, work, blocks, _ = _load_unit(lib, resolved_unit_id)
+    if work_id_hint and work['id'] != work_id_hint:
+        raise ValueError('The specified passage does not belong to that reading unit.')
+
+    pos_by_id = {str(b['id']): idx for idx, b in enumerate(blocks)}
+    chosen_indices: list[int] = []
+
+    if block_ids:
+        cleaned_bids = [b.strip() for b in block_ids if isinstance(b, str) and b.strip()]
+        if not cleaned_bids:
+            raise ValueError('block_ids must contain at least one valid block identifier.')
+        if len(cleaned_bids) > min(MAX_SELECTION_BLOCKS, max_blocks):
+            raise ValueError(f'Select at most {min(MAX_SELECTION_BLOCKS, max_blocks)} blocks in one suggestion.')
+        for bid in cleaned_bids:
+            if bid not in pos_by_id:
+                raise ValueError(f'Block {bid!r} does not belong to reading unit {resolved_unit_id!r}.')
+            if passage_block_ids is not None and bid not in passage_block_ids:
+                raise ValueError(f'Block {bid!r} does not belong to passage {resolved_passage_id!r}.')
+            chosen_indices.append(pos_by_id[bid])
+        chosen_indices = sorted(dict.fromkeys(chosen_indices))
+        if chosen_indices != list(range(chosen_indices[0], chosen_indices[-1] + 1)):
+            raise ValueError('Suggested selection block_ids must form one contiguous span.')
+    elif passage_block_ids is not None:
+        matched = sorted({pos_by_id[bid] for bid in passage_block_ids if bid in pos_by_id})
+        if not matched:
+            raise ValueError('No selectable blocks from this passage could be mapped to its reading unit.')
+        # Keep the first contiguous run within the unit so _ranges always validates cleanly.
+        run = [matched[0]]
+        for idx in matched[1:]:
+            if idx == run[-1] + 1:
+                run.append(idx)
+            else:
+                break
+        chosen_indices = run
+    else:
+        chosen_indices = list(range(min(len(blocks), max(1, max_blocks))))
+
+    # Enforce character and block ceilings cleanly while keeping at least the first block.
+    capped_ranges: list[dict] = []
+    total_chars = 0
+    char_limit = min(MAX_SELECTION_CHARS, max(1, max_chars))
+    block_limit = min(MAX_SELECTION_BLOCKS, max(1, max_blocks))
+    for idx in chosen_indices[:block_limit]:
+        blk = blocks[idx]
+        text = str(blk['text'])
+        if not text:
+            continue
+        if capped_ranges and total_chars + len(text) > char_limit:
+            break
+        end_pos = len(text) if len(text) <= char_limit else char_limit
+        capped_ranges.append({'block_id': str(blk['id']), 'start': 0, 'end': end_pos})
+        total_chars += end_pos
+        if total_chars >= char_limit:
+            break
+
+    if not capped_ranges:
+        raise ValueError('No selectable text was found for this suggested selection.')
+
+    validated_ranges, chosen_blocks = _ranges(blocks, capped_ranges)
+    _verify_files(lib, work, chosen_blocks)
+    return {
+        'work_id': str(work['id']),
+        'work_title': str(work.get('title') or ''),
+        'unit_id': str(unit['id']),
+        'unit_title': str(unit.get('title') or ''),
+        'passage_id': resolved_passage_id,
+        'source_ranges': validated_ranges,
+        'block_count': len(validated_ranges),
+        'char_count': sum(len(str(b['text'])) for b in chosen_blocks),
+    }
+
+
+def _verify_files_with_cache(
+    lib,
+    work: dict,
+    blocks: list[dict],
+    preview_cache: dict[str, Any] | None = None,
+) -> list[dict]:
+    """Verify source files for local previews, reusing per-request file hashes when cached."""
+    if preview_cache is None:
+        return _verify_files(lib, work, blocks)
+    cat = preview_cache.get('catalog')
+    if cat is None:
+        cat = lib._catalog()
+        preview_cache['catalog'] = cat
+    verified_map: dict[tuple[str, str], dict] = preview_cache.setdefault('verified_files', {})
+    indexed = {f['id']: f for f in work.get('files', [])}
+    file_ids = list(dict.fromkeys(b['file_id'] for b in blocks))
+    work_id = str(work.get('id') or '')
+    versions: list[dict] = []
+    for fid in file_ids:
+        key = (work_id, str(fid))
+        cached_ver = verified_map.get(key)
+        if cached_ver is not None:
+            versions.append(dict(cached_ver))
+            continue
+        file_rec = cat.get('files', {}).get(fid)
+        old = indexed.get(fid)
+        if (
+            not file_rec
+            or not old
+            or not file_rec.get('available')
+            or file_rec.get('state') != 'ready'
+            or file_rec.get('sha256') != old.get('sha256')
+        ):
+            raise _SelectionResolutionError(
+                'Source version is unavailable or changed; synchronize and review the selection.',
+                reason='source_changed',
+            )
+        try:
+            unchanged = digest(Path(file_rec['path'])) == file_rec.get('sha256')
+        except OSError:
+            unchanged = False
+        if not unchanged:
+            raise _SelectionResolutionError(
+                'Source file changed or disappeared; synchronize before using this text.',
+                reason='source_changed',
+            )
+        ver = {
+            'file_id': fid,
+            'name': file_rec.get('name', ''),
+            'format': file_rec.get('format', ''),
+            'sha256': file_rec.get('sha256', ''),
+        }
+        verified_map[key] = ver
+        versions.append(dict(ver))
+    return versions
+
+
+def preview_selection_ranges(
+    lib,
+    unit_id: str,
+    source_ranges: list[dict],
+    *,
+    preview_cache: dict[str, Any] | None = None,
+) -> dict:
+    """Resolve exact local preview text, locator, and OCR warnings without creating a selection.
+
+    Localhost UI use ONLY: never send the returned ``preview_text`` to any external AI provider
+    when the source is Local only. When ``preview_cache`` is supplied by a caller loading
+    multiple suggestions in one request, loaded units and verified file hashes are reused
+    across cards in that request (while ``create_selection`` always re-verifies freshly).
+    """
+    try:
+        if preview_cache is not None:
+            units_cache: dict[str, tuple] = preview_cache.setdefault('units', {})
+            loaded = units_cache.get(unit_id)
+            if loaded is None:
+                loaded = _load_unit(lib, unit_id)
+                units_cache[unit_id] = loaded
+            unit, work, blocks, sections = loaded
+        else:
+            unit, work, blocks, sections = _load_unit(lib, unit_id)
+        ranges, chosen = _ranges(blocks, source_ranges)
+        files = _verify_files_with_cache(lib, work, chosen, preview_cache=preview_cache)
+    except ValueError as exc:
+        return {
+            'available': False,
+            'error': str(exc),
+            'work_id': None,
+            'work_title': '',
+            'unit_id': unit_id,
+            'unit_title': '',
+            'preview_text': '',
+            'char_count': 0,
+            'block_count': 0,
+            'locator': None,
+            'warnings': [],
+        }
+
+    quotation_text = '\n\n'.join(str(b['text']) for b in chosen)
+    synthetic_saved = {
+        'id': 'preview_selection',
+        'unit_id': unit_id,
+        'work_id': work['id'],
+        'title': unit['title'],
+        'work_title': work['title'],
+        'source_ranges': ranges,
+        'quotation': quotation_text,
+        'quotation_sha256': _hash(quotation_text),
+        'source_files': files,
+        'source_identity': {
+            'work_id': work['id'],
+            'unit_id': unit_id,
+            'source_ranges': ranges,
+            'source_hashes': {f['file_id']: f['sha256'] for f in files},
+        },
+        'created_at': '',
+        'offset_unit': 'unicode_code_points',
+    }
+    citation, citation_warnings = _safe_selection_citation(lib, synthetic_saved)
+    receipt_meta = _extract_receipt_citation_fields(citation)
+    warnings: list[str] = list(citation_warnings)
+    if receipt_meta.get('locator_warnings'):
+        warnings = _merge_warnings(warnings, receipt_meta['locator_warnings'])
+    from .pdf_ocr import summarize_blocks_ocr
+
+    sel_ocr = summarize_blocks_ocr(chosen)
+    if sel_ocr and sel_ocr.get('low_confidence'):
+        if sel_ocr.get('low_confidence_text', bool(sel_ocr.get('low_confidence_block_count'))):
+            warnings = _merge_warnings(
+                warnings,
+                [
+                    'This passage includes low-confidence OCR text; verify exact wording against '
+                    'the original scanned PDF before quoting or citing.'
+                ],
+            )
+        if sel_ocr.get('low_confidence_folio'):
+            warnings = _merge_warnings(
+                warnings,
+                [
+                    'A printed page folio on this passage came from low-confidence OCR; verify '
+                    'the printed page against the original scanned PDF.'
+                ],
+            )
+    return {
+        'available': True,
+        'error': None,
+        'work_id': str(work['id']),
+        'work_title': str(work.get('title') or ''),
+        'unit_id': str(unit['id']),
+        'unit_title': str(unit.get('title') or ''),
+        'preview_text': quotation_text,
+        'char_count': len(quotation_text),
+        'block_count': len(ranges),
+        'locator': receipt_meta.get('citation_locator'),
+        'attribution': receipt_meta.get('attribution') or '',
+        'warnings': warnings[:12],
+    }
+
+
+def list_project_selections(
+    lib,
+    project_id: str,
+    *,
+    limit: int = 50,
+    selection_id: str | None = None,
+) -> list[dict]:
+    """Return resolved selections associated with ``project_id`` (newest first, deduplicated).
+
+    Discovers project-linked selection IDs across:
+    1. Project work-record ``selection_created`` / ``agent_selection`` entries (when valid),
+    2. Confirmed chat selection suggestions in ``assistant-chats.sqlite3``,
+    3. ``usage.jsonl`` rows linked to ``project_id``, and
+    4. ``selections.jsonl`` rows recording ``project_id``.
+    """
+    from .ai_policy import PolicyConfigurationError, assert_ordinary_path
+    from .assistant.chat import PRIVATE_CHAT_DB_FILENAME
+    from .projects import get_project
+    from .work_record.models import WorkRecordIntegrityError
+    from .work_records import work_record_store
+
+    cleaned_pid = str(project_id).strip()
+    if not cleaned_pid:
+        raise ValueError('Provide a project ID.')
+    get_project(lib, cleaned_pid)
+    cap = max(1, min(int(limit), 100))
+
+    # Map selection_id -> latest provenance metadata (preserving discovery order).
+    ordered_ids: list[str] = []
+    seen: set[str] = set()
+    prov_by_id: dict[str, dict] = {}
+
+    def _add(sel_id: Any, prov: dict | None = None) -> None:
+        if not isinstance(sel_id, str) or not sel_id.strip():
+            return
+        sid = sel_id.strip()
+        if sid not in seen:
+            seen.add(sid)
+            ordered_ids.append(sid)
+        if isinstance(prov, dict) and prov.get('label') and sid not in prov_by_id:
+            prov_by_id[sid] = dict(prov)
+
+    # 1. Project work-record entries (fail closed if a non-empty work record is tampered).
+    wr_store = work_record_store(lib)
+    ver = wr_store.verify(cleaned_pid)
+    if ver.entry_count > 0:
+        if not ver.valid:
+            first_msg = ver.issues[0].message if ver.issues else 'Hash-chain verification failed.'
+            raise WorkRecordIntegrityError(
+                f'Project work record failed integrity verification: {first_msg}',
+                verification=ver,
+            )
+        for entry in reversed(wr_store.entries(cleaned_pid)):
+            if entry.entry_type not in ('selection_created', 'agent_selection'):
+                continue
+            det = entry.details if isinstance(entry.details, dict) else {}
+            sid = det.get('selection_id')
+            prov = (
+                {
+                    'label': str(det['provenance']),
+                    **({'origin': str(det['provenance_origin'])} if det.get('provenance_origin') else {}),
+                    **({'suggestion_id': str(det['suggestion_id'])} if det.get('suggestion_id') else {}),
+                }
+                if isinstance(det.get('provenance'), str) and det['provenance'].strip()
+                else None
+            )
+            _add(sid, prov)
+
+    # 2. Confirmed chat selection suggestions linked to this project.
+    chat_db_path = Path(lib.state) / PRIVATE_CHAT_DB_FILENAME
+    try:
+        if assert_ordinary_path(chat_db_path, 'Assistant chat database', expect_dir=False):
+            uri = chat_db_path.resolve().as_uri() + '?mode=ro'
+            with open_sqlite(uri, uri=True) as conn:
+                conn.row_factory = sqlite3.Row
+                has_tbl = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chat_selection_suggestions'"
+                ).fetchone()
+                if has_tbl is not None:
+                    rows = conn.execute(
+                        "SELECT selection_id, id, chat_id, turn_id, suggested_by_provider, suggested_by_model "
+                        "FROM chat_selection_suggestions "
+                        "WHERE project_id = ? AND status = 'confirmed' AND selection_id IS NOT NULL "
+                        "ORDER BY decided_at DESC, created_at DESC",
+                        (cleaned_pid,),
+                    ).fetchall()
+                    for r in rows:
+                        _add(
+                            r['selection_id'],
+                            {
+                                'label': SELECTION_SUGGESTED_ACCEPTED_PROVENANCE,
+                                'origin': 'assistant_suggested_author_accepted',
+                                'suggestion_id': str(r['id']),
+                                'chat_id': str(r['chat_id']),
+                                'turn_id': str(r['turn_id']),
+                                'suggested_by_provider': str(r['suggested_by_provider']),
+                                'suggested_by_model': str(r['suggested_by_model']),
+                            },
+                        )
+    except PolicyConfigurationError:
+        raise
+    except (OSError, sqlite3.Error, ValueError):
+        pass
+
+    # 3. usage.jsonl entries referencing a selection for this project (newest first).
+    usage_rows = [
+        r for r in jsonl(lib.state / 'usage.jsonl')
+        if isinstance(r, dict) and r.get('project_id') == cleaned_pid
+    ]
+    for urow in reversed(usage_rows):
+        sid = urow.get('selection_id')
+        if not sid and urow.get('target_scope') == 'selection':
+            sid = urow.get('target_id')
+        _add(sid)
+
+    # 4. selections.jsonl rows tagged with project_id (newest first).
+    sel_rows = [
+        r for r in jsonl(lib.state / 'selections.jsonl')
+        if isinstance(r, dict) and r.get('project_id') == cleaned_pid
+    ]
+    for srow in reversed(sel_rows):
+        _add(
+            srow.get('id'),
+            srow.get('provenance') if isinstance(srow.get('provenance'), dict) else None,
+        )
+
+    cleaned_sel_id = str(selection_id).strip() if isinstance(selection_id, str) and selection_id.strip() else None
+    if cleaned_sel_id is not None:
+        target_ids = [sid for sid in ordered_ids if sid == cleaned_sel_id]
+    else:
+        target_ids = ordered_ids[:cap]
+
+    results: list[dict] = []
+    for sid in target_ids:
+        try:
+            resolved = selection(lib, sid)
+        except ValueError:
+            continue
+        if sid in prov_by_id and not isinstance(resolved.get('provenance'), dict):
+            resolved = {**resolved, 'provenance': dict(prov_by_id[sid])}
+        results.append(resolved)
+    return results

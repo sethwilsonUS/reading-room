@@ -226,13 +226,24 @@ def _reply_response(text: str, *, model: str = 'gpt-6.2-sol') -> CompletionRespo
 
 
 def test_instruction_versions_preserved_and_v2_matches_doc_verbatim():
+    from book_library.assistant.instructions import (
+        BASE_INSTRUCTIONS_V2_TEXT,
+        BASE_INSTRUCTIONS_V2_VERSION,
+        PROJECT_BASE_INSTRUCTIONS_V3_TEXT,
+        PROJECT_BASE_INSTRUCTIONS_V3_VERSION,
+    )
+
     doc_path = Path(__file__).resolve().parents[1] / 'docs' / 'assistant-instructions.md'
     doc_text = doc_path.read_text(encoding='utf-8')
 
-    assert PROJECT_BASE_INSTRUCTIONS_VERSION == 'reading-room-project-v3'
+    assert PROJECT_BASE_INSTRUCTIONS_VERSION == 'reading-room-project-v4'
     assert get_base_instructions(PROJECT_BASE_INSTRUCTIONS_VERSION) == (
-        'reading-room-project-v3',
+        'reading-room-project-v4',
         PROJECT_BASE_INSTRUCTIONS_TEXT,
+    )
+    assert get_base_instructions(PROJECT_BASE_INSTRUCTIONS_V3_VERSION) == (
+        'reading-room-project-v3',
+        PROJECT_BASE_INSTRUCTIONS_V3_TEXT,
     )
     assert get_base_instructions(PROJECT_BASE_INSTRUCTIONS_V2_VERSION) == (
         'reading-room-project-v2',
@@ -242,7 +253,11 @@ def test_instruction_versions_preserved_and_v2_matches_doc_verbatim():
         'reading-room-project-v1',
         PROJECT_BASE_INSTRUCTIONS_V1_TEXT,
     )
-    assert get_base_instructions(BASE_INSTRUCTIONS_VERSION)[0] == 'reading-room-base-v2'
+    assert get_base_instructions(BASE_INSTRUCTIONS_VERSION)[0] == 'reading-room-base-v3'
+    assert get_base_instructions(BASE_INSTRUCTIONS_V2_VERSION) == (
+        'reading-room-base-v2',
+        BASE_INSTRUCTIONS_V2_TEXT,
+    )
     assert get_base_instructions(BASE_INSTRUCTIONS_V1_VERSION)[0] == 'reading-room-base-v1'
 
     marker_current = f'## Current project-chat version: `{PROJECT_BASE_INSTRUCTIONS_VERSION}`'
@@ -251,6 +266,13 @@ def test_instruction_versions_preserved_and_v2_matches_doc_verbatim():
     start = after_current.index('```text\n') + len('```text\n')
     end = after_current.index('\n```', start)
     assert after_current[start:end] == PROJECT_BASE_INSTRUCTIONS_TEXT
+
+    marker_v3 = f'### `{PROJECT_BASE_INSTRUCTIONS_V3_VERSION}`'
+    assert marker_v3 in doc_text
+    after_v3 = doc_text.split(marker_v3, 1)[1]
+    v3_start = after_v3.index('```text\n') + len('```text\n')
+    v3_end = after_v3.index('\n```', v3_start)
+    assert after_v3[v3_start:v3_end] == PROJECT_BASE_INSTRUCTIONS_V3_TEXT
 
     marker_v2 = f'### `{PROJECT_BASE_INSTRUCTIONS_V2_VERSION}`'
     assert marker_v2 in doc_text
