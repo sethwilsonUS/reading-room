@@ -5350,13 +5350,187 @@
     margin: 0.65rem 0 0.4rem;
     font-size: 0.98rem;
   }
+  .studio-resume-banner {
+    margin: 1rem 0;
+    border-left: 5px solid var(--teal);
+  }
+  .studio-proofread-form,
+  .studio-reconcile-form,
+  .studio-confirm-form {
+    padding-top: 0.9rem;
+    margin-top: 0.85rem;
+    border-top: 1px solid var(--soft-line);
+    display: grid;
+    gap: 0.6rem;
+    min-width: 0;
+  }
+  .studio-proofread-form h4,
+  .studio-reconcile-form h4,
+  .studio-confirm-form h4 {
+    margin: 0;
+    font-size: 1.05rem;
+  }
+  .studio-style-profile-box {
+    padding: 0.7rem 0.85rem;
+    border: 1px solid var(--line);
+    border-left: 4px solid var(--teal);
+    background: var(--paper);
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .studio-style-profile-box p {
+    margin: 0.2rem 0;
+  }
+  .studio-proofread-field {
+    display: grid;
+    gap: 0.3rem;
+    min-width: 0;
+  }
+  .studio-proofread-field input[type='text'],
+  .studio-proofread-field select,
+  .studio-confirm-form select,
+  .studio-confirm-form input[type='text'] {
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
+  }
+  .studio-pass-actions {
+    margin: 0.75rem 0 0.5rem;
+  }
+  .studio-review-section {
+    padding: 1.15rem 1.25rem;
+    border: 2px solid var(--teal);
+    background: var(--paper-light);
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .studio-review-header {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 0.75rem 1rem;
+    margin-bottom: 0.75rem;
+  }
+  .studio-review-header h2 {
+    margin: 0 0 0.25rem;
+  }
+  .studio-review-header h2:focus-visible,
+  .studio-review-card-header h3:focus-visible,
+  .studio-passes-section > h2:focus-visible {
+    outline: 3px solid var(--focus);
+    outline-offset: 3px;
+  }
+  .studio-review-live:empty,
+  .studio-review-live-error:empty {
+    margin: 0;
+  }
+  .studio-review-progress {
+    display: grid;
+    gap: 0.4rem;
+    margin: 0.75rem 0;
+    min-width: 0;
+  }
+  .studio-review-progress-text {
+    margin: 0;
+  }
+  .studio-review-meter {
+    width: 100%;
+    max-width: 100%;
+    height: 0.85rem;
+    accent-color: var(--teal);
+  }
+  .studio-review-nav,
+  .studio-review-assist-actions,
+  .studio-review-decision-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.6rem;
+    margin: 0.75rem 0;
+  }
+  .studio-review-card {
+    padding: 1rem 1.1rem;
+    border: 1.5px solid var(--line);
+    background: var(--paper);
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .studio-review-card-header {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 0.5rem 0.85rem;
+    margin-bottom: 0.65rem;
+  }
+  .studio-review-card-header h3 {
+    margin: 0;
+    min-width: 0;
+  }
+  .studio-review-badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+  }
+  .studio-decision-badge {
+    border-color: var(--teal);
+  }
+  .studio-review-selectable {
+    padding: 0.8rem 0.9rem;
+    border: 1px solid var(--soft-line);
+    background: var(--paper-light);
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .studio-review-location,
+  .studio-review-note,
+  .studio-review-note-body,
+  .studio-review-field-label {
+    margin: 0.3rem 0;
+  }
+  .studio-review-context {
+    margin: 0.5rem 0;
+  }
+  .studio-review-diff-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(14rem, 100%), 1fr));
+    gap: 0.75rem;
+    margin: 0.65rem 0;
+    min-width: 0;
+  }
+  .studio-review-diff-box {
+    padding: 0.65rem 0.8rem;
+    border: 1px solid var(--line);
+    background: var(--paper);
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .studio-review-diff-box--before {
+    border-left: 4px solid var(--focus);
+  }
+  .studio-review-diff-box--after {
+    border-left: 4px solid var(--teal);
+  }
+  .studio-review-diff-text {
+    margin: 0.25rem 0 0;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .studio-review-shortcuts {
+    margin: 0.5rem 0 0;
+  }
   @media (max-width: 600px) {
-    .studio-intake-grid {
+    .studio-intake-grid,
+    .studio-review-diff-grid {
       grid-template-columns: 1fr;
     }
     .studio-dropzone,
     .studio-downloads-panel,
-    .studio-selected-draft {
+    .studio-selected-draft,
+    .studio-review-section,
+    .studio-review-card,
+    .studio-review-selectable {
       padding: 0.85rem 0.75rem;
     }
   }
@@ -5369,7 +5543,12 @@
     :root[data-theme='high-contrast'] .studio-pass-card,
     :root[data-theme='high-contrast'] .studio-reconciliation-item,
     :root[data-theme='high-contrast'] .studio-pass-details,
-    :root[data-theme='high-contrast'] .studio-integrity-warning {
+    :root[data-theme='high-contrast'] .studio-integrity-warning,
+    :root[data-theme='high-contrast'] .studio-style-profile-box,
+    :root[data-theme='high-contrast'] .studio-review-section,
+    :root[data-theme='high-contrast'] .studio-review-card,
+    :root[data-theme='high-contrast'] .studio-review-selectable,
+    :root[data-theme='high-contrast'] .studio-review-diff-box {
       border: 2px solid var(--control-border);
       box-shadow: none;
     }
@@ -5386,7 +5565,12 @@
     .studio-pass-card,
     .studio-reconciliation-item,
     .studio-pass-details,
-    .studio-integrity-warning {
+    .studio-integrity-warning,
+    .studio-style-profile-box,
+    .studio-review-section,
+    .studio-review-card,
+    .studio-review-selectable,
+    .studio-review-diff-box {
       border: 2px solid ButtonText;
     }
     .studio-dropzone--active {
@@ -5397,13 +5581,23 @@
     .studio-intake-grid,
     .studio-draft-actions,
     .studio-snapshot-form,
+    .studio-proofread-form,
+    .studio-reconcile-form,
+    .studio-confirm-form,
+    .studio-pass-actions,
+    .studio-resume-banner,
+    .studio-review-nav,
+    .studio-review-assist-actions,
+    .studio-review-decision-actions,
+    .studio-review-shortcuts,
     .studio-intro-badges {
       display: none !important;
     }
     .studio-draft-meta,
     .studio-snapshot-list,
     .studio-passes-list,
-    .studio-reconciliation-list {
+    .studio-reconciliation-list,
+    .studio-review-diff-grid {
       display: block;
     }
     .studio-selected-draft,
@@ -5411,7 +5605,10 @@
     .studio-pass-card,
     .studio-reconciliation-item,
     .studio-pass-details,
-    .studio-integrity-warning {
+    .studio-integrity-warning,
+    .studio-review-section,
+    .studio-review-card,
+    .studio-review-diff-box {
       background: #ffffff;
       color: #000000;
       border: 1.5px solid #000000;

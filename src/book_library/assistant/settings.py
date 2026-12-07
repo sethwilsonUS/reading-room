@@ -198,27 +198,8 @@ def read_assistant_config(state: Path) -> dict[str, Any]:
     return validate_assistant_config(config.get('assistant'))
 
 
-def active_model_selection(cfg: dict[str, Any]) -> dict[str, Any]:
-    """Resolve the active model and pricing metadata from validated assistant config."""
-    provider_id = cfg['provider']
-    default_level = cfg['default_level']
-    custom = cfg.get('custom_model')
-    if custom is not None:
-        return {
-            'provider': provider_id,
-            'level': 'custom',
-            'level_label': 'Custom model',
-            'model_id': custom['model_id'],
-            'display_name': custom['model_id'],
-            'is_custom': True,
-            'pricing_mode': custom['pricing_mode'],
-            'input_usd_per_million': custom['input_usd_per_million'],
-            'output_usd_per_million': custom['output_usd_per_million'],
-            'conservative_hold_usd': custom['conservative_hold_usd'],
-            'price_check_date': None,
-            'tool_support_confirmed': False,
-        }
-    curated = get_curated_model(provider_id, default_level)
+def _curated_selection_dict(provider_id: str, level: str) -> dict[str, Any]:
+    curated = get_curated_model(provider_id, level)
     return {
         'provider': provider_id,
         'level': curated.level,
@@ -233,6 +214,53 @@ def active_model_selection(cfg: dict[str, Any]) -> dict[str, Any]:
         'price_check_date': curated.price_check_date,
         'tool_support_confirmed': curated.tool_support_confirmed,
     }
+
+
+def _custom_selection_dict(provider_id: str, custom: dict[str, Any]) -> dict[str, Any]:
+    return {
+        'provider': provider_id,
+        'level': 'custom',
+        'level_label': 'Custom model',
+        'model_id': custom['model_id'],
+        'display_name': custom['model_id'],
+        'is_custom': True,
+        'pricing_mode': custom['pricing_mode'],
+        'input_usd_per_million': custom['input_usd_per_million'],
+        'output_usd_per_million': custom['output_usd_per_million'],
+        'conservative_hold_usd': custom['conservative_hold_usd'],
+        'price_check_date': None,
+        'tool_support_confirmed': False,
+    }
+
+
+def model_selection_for_level(cfg: dict[str, Any], *, level: str | None = None) -> dict[str, Any]:
+    """Resolve model and pricing metadata for an explicit level or the active default."""
+    provider_id = cfg['provider']
+    if level is None:
+        return active_model_selection(cfg)
+    if not isinstance(level, str):
+        raise ValueError('Choose Everyday, Careful, or Custom for the model level.')
+    cleaned = level.strip().lower()
+    if cleaned in LEVELS:
+        return _curated_selection_dict(provider_id, cleaned)
+    if cleaned == 'custom':
+        custom = cfg.get('custom_model')
+        if custom is None:
+            raise ValueError(
+                'No custom model is configured in AI assistant settings. Choose Careful or Everyday instead.'
+            )
+        return _custom_selection_dict(provider_id, custom)
+    raise ValueError('Choose Everyday, Careful, or Custom for the model level.')
+
+
+def active_model_selection(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Resolve the active model and pricing metadata from validated assistant config."""
+    provider_id = cfg['provider']
+    default_level = cfg['default_level']
+    custom = cfg.get('custom_model')
+    if custom is not None:
+        return _custom_selection_dict(provider_id, custom)
+    return _curated_selection_dict(provider_id, default_level)
 
 
 def assistant_config_summary(state: Path) -> dict[str, Any]:
@@ -550,6 +578,7 @@ def require_assistant_allowed(
     lib: Any,
     *,
     keychain: KeychainBackend | None = None,
+    level: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], str]:
     """Fail-closed consent and credential gate for every billable assistant request."""
     cfg = read_assistant_config(lib.state)
@@ -587,7 +616,7 @@ def require_assistant_allowed(
             'Add a key in AI assistant settings before sending assistant requests.',
             provider=fresh_cfg['provider'],
         )
-    return fresh_cfg, active_model_selection(fresh_cfg), secret
+    return fresh_cfg, model_selection_for_level(fresh_cfg, level=level), secret
 
 
 def complete_assistant_request(
@@ -604,6 +633,7 @@ def complete_assistant_request(
     budget: AssistantBudget | None = None,
     request_id: str | None = None,
     on_budget_event: Callable[[dict[str, Any]], None] | None = None,
+    level: str | None = None,
 ) -> CompletionResponse:
     """Enforce recorded consent and a spend-budget reservation before one completion turn.
 
@@ -614,7 +644,7 @@ def complete_assistant_request(
     dispatches the provider turn, and settles to actual usage or retains
     uncertain holds on timeout/ambiguous network errors.
     """
-    cfg, active, secret = require_assistant_allowed(lib, keychain=keychain)
+    cfg, active, secret = require_assistant_allowed(lib, keychain=keychain, level=level)
     if budget_gate is not None:
         if not callable(budget_gate):
             raise AssistantBudgetRequiredError(
@@ -624,7 +654,12 @@ def complete_assistant_request(
         active_gate = budget_gate
     else:
         active_budget = budget if budget is not None else AssistantBudget(lib.state)
-        active_gate = active_budget.make_gate(lib, request_id=request_id, on_event=on_budget_event)
+        active_gate = active_budget.make_gate(
+            lib,
+            request_id=request_id,
+            on_event=on_budget_event,
+            level=level,
+        )
     provider_adapter = _resolve_adapter(lib, cfg['provider'], adapter)
     validate_fn = getattr(provider_adapter, 'validate_request', None)
     if callable(validate_fn):

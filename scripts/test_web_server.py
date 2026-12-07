@@ -514,6 +514,98 @@ async def testing_studio_seed_pass(payload: dict):
     return {"pass_id": recorded["pass_id"], "reconciled": reconciled["entry"]["entry_id"]}
 
 
+_captured_proofread_prompts: list[dict] = []
+_orig_openai_complete = assistant_fake_providers["openai"].complete
+
+
+def _recording_openai_complete(request, *, api_key):
+    _captured_proofread_prompts.append(
+        {
+            "model": request.model,
+            "system_prompt": request.system_prompt or "",
+            "messages": [m.content for m in request.messages],
+        }
+    )
+    return _orig_openai_complete(request, api_key=api_key)
+
+
+assistant_fake_providers["openai"].complete = _recording_openai_complete  # type: ignore[method-assign]
+
+
+@app.post("/__testing/studio-proofread-setup")
+async def testing_studio_proofread_setup(payload: dict):
+    """Enable synthetic assistant + budget and queue deterministic proofreading output (zero network)."""
+    from book_library.assistant import (
+        CompletionResponse,
+        TokenUsage,
+        accept_assistant_budget,
+        configure_assistant_model,
+        save_provider_key,
+        set_assistant_enabled,
+    )
+
+    if payload.get("clear_prompts"):
+        _captured_proofread_prompts.clear()
+
+    if payload.get("enable_assistant", True):
+        save_provider_key(library, "openai", "synthetic-e2e-key-5678", keychain=assistant_keychain)
+        configure_assistant_model(
+            library,
+            provider="openai",
+            default_level="everyday",
+            keychain=assistant_keychain,
+        )
+        set_assistant_enabled(
+            library,
+            enabled=True,
+            expected_provider="openai",
+            keychain=assistant_keychain,
+        )
+        accept_assistant_budget(library, monthly_usd="10", timezone="UTC")
+
+    fake = assistant_fake_providers["openai"]
+    if payload.get("clear_queue"):
+        fake.scripted_responses.clear()
+
+    structured = payload.get("structured_data")
+    if isinstance(structured, dict):
+        model = str(payload.get("model") or "gpt-6.2-astra")
+        fake.queue_response(
+            CompletionResponse(
+                provider="openai",
+                model=model,
+                requested_model=model,
+                text=json.dumps(structured),
+                structured_data=structured,
+                usage=TokenUsage(input_tokens=500, output_tokens=180, total_tokens=680, complete=True),
+            )
+        )
+
+    policy_project_id = payload.get("set_policy_project_id")
+    policy_restrictions = payload.get("policy_restrictions")
+    if isinstance(policy_project_id, str) and policy_project_id and isinstance(policy_restrictions, dict):
+        library.update_project(policy_project_id, ai_policy_restrictions=policy_restrictions)
+
+    book_perm_title = payload.get("set_book_permission_title")
+    book_perm_val = payload.get("set_book_permission_value")
+    if isinstance(book_perm_title, str) and book_perm_title and isinstance(book_perm_val, str):
+        target_work = next((b for b in library.books() if b["title"] == book_perm_title), None)
+        if target_work is not None:
+            library.set_ai_permission(
+                target_work["id"],
+                book_perm_val,
+                reason="Browser test fixture permission toggle",
+                confirm_less_restrictive=(book_perm_val == "external-allowed"),
+            )
+
+    return {"ok": True, "queued": len(fake.scripted_responses)}
+
+
+@app.get("/__testing/studio-proofread-prompts")
+async def testing_studio_proofread_prompts():
+    return {"prompts": list(_captured_proofread_prompts)}
+
+
 @app.get("/__testing/state")
 def observations():
     books_by_title = {b["title"]: b for b in library.books()}

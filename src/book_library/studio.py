@@ -18,6 +18,13 @@ import stat
 from typing import Any, Literal
 
 from .ai_policy import PolicyConfigurationError
+from .assistant.budget import assistant_budget_summary
+from .assistant.catalog import (
+    careful_relative_cost_multiple_for_provider,
+    get_provider_info,
+)
+from .assistant.settings import assistant_config_summary
+from .citation_styles import get_citation_style_profile
 from .footnote_check import FOOTNOTE_FINDING_KINDS
 from .projects import ProjectNotFoundError, _require_project, load_store
 from .quotation_check import (
@@ -554,6 +561,59 @@ def _extract_work_record_studio_state(lib: Any, project_id: str) -> dict[str, An
     }
 
 
+def _studio_assistant_status(lib: Any) -> dict[str, Any]:
+    """Build a read-only, zero-Keychain assistant readiness summary for Studio."""
+    summary = assistant_config_summary(lib.state)
+    provider_id = str(summary.get('provider') or 'openai')
+    try:
+        info = get_provider_info(provider_id)
+        provider_display = info.display_name
+        careful = info.levels['careful']
+        everyday = info.levels['everyday']
+        careful_id = careful.model_id
+        careful_label = f'{careful.label} ({careful.display_name})'
+        everyday_id = everyday.model_id
+        everyday_label = f'{everyday.label} ({everyday.display_name})'
+        careful_multiple = careful_relative_cost_multiple_for_provider(info)
+    except (ValueError, KeyError):
+        provider_display = provider_id
+        careful_id = ''
+        careful_label = 'Careful'
+        everyday_id = ''
+        everyday_label = 'Everyday'
+        careful_multiple = None
+
+    budget_info = assistant_budget_summary(lib.state)
+    budget_accepted: bool | None = (
+        bool(budget_info['accepted']) if not budget_info.get('unavailable') else None
+    )
+    budget_at_limit = bool(budget_info.get('at_limit', False))
+    budget_summary_text = str(budget_info.get('summary_text') or '')
+
+    custom_active = bool(summary.get('custom_model_active', False))
+    custom_model_id = str(summary.get('active_model_id') or '') if custom_active else None
+
+    return {
+        'enabled': bool(summary.get('enabled', False)),
+        'unavailable': bool(summary.get('unavailable', False)),
+        'error': str(summary.get('error') or ''),
+        'provider': provider_id,
+        'provider_display_name': provider_display,
+        'default_proofread_level': 'careful',
+        'careful_model_id': careful_id,
+        'careful_model_label': careful_label,
+        'careful_relative_cost_multiple': careful_multiple,
+        'everyday_model_id': everyday_id,
+        'everyday_model_label': everyday_label,
+        'custom_model_active': custom_active,
+        'custom_model_id': custom_model_id,
+        'instruction_version': 'proofread-v1',
+        'budget_accepted': budget_accepted,
+        'budget_at_limit': budget_at_limit,
+        'budget_summary_text': budget_summary_text,
+    }
+
+
 def studio_page_data(lib: Any, project_id: str) -> dict[str, Any]:
     """Assemble typed page data for the per-project Check & Proofread Studio."""
     clean_pid = validate_identifier(project_id, 'project')
@@ -583,6 +643,11 @@ def studio_page_data(lib: Any, project_id: str) -> dict[str, Any]:
         fn_acks_unavailable = True
         fn_acks_error = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
 
+    active_style_id = str(
+        project_item.get('effective_citation_style') or project_item.get('citation_style') or ''
+    ).strip()
+    style_profile = get_citation_style_profile(active_style_id) if active_style_id else None
+
     return {
         'project': project_item,
         'work_record_enabled': bool(project_item.get('work_record_enabled', False)),
@@ -598,6 +663,8 @@ def studio_page_data(lib: Any, project_id: str) -> dict[str, Any]:
         'footnote_acknowledgments_error': fn_acks_error,
         'draft_snapshots': wr_state['draft_snapshots'],
         'proofreading_passes': wr_state['proofreading_passes'],
+        'assistant_status': _studio_assistant_status(lib),
+        'citation_style_profile': style_profile.to_public_dict() if style_profile is not None else None,
         'upload_limits': {
             'docx_bytes': MAX_DOCX_BYTES,
             'text_bytes': MAX_TEXT_DRAFT_BYTES,

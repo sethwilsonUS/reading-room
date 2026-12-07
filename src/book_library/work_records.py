@@ -21,6 +21,7 @@ import contextlib
 import copy
 import datetime as dt
 import errno
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -86,7 +87,7 @@ from .work_record import (
     validate_timestamp,
 )
 from .work_record.conversations import validate_conversation_title, validate_link_note
-from .work_record.models import validate_hex64
+from .work_record.models import DRAFT_FORMATS, validate_hex64, validate_preserved_line
 
 WORK_RECORDS_DIRNAME = 'work-records'
 PENDING_ACTIVITIES_PREFIX = '.pending-activities.'
@@ -5639,21 +5640,36 @@ def record_proofread_pass(
     }
 
 
-def reconcile_proofread_pass(
+def reconcile_proofread_pass_bytes(
     lib,
     project_id: str,
     *,
-    draft_path: Path | str,
+    raw_bytes: bytes,
+    draft_format: str,
+    filename: str,
     pass_id: str | None = None,
     agent_name: str | None = None,
     producer: str = 'reading_room',
+    extracted: Any | None = None,
+    source_origin: str = '',
+    entry_id: str | None = None,
+    request_fingerprint: str | None = None,
+    source_mtime_ns: str = '',
 ) -> dict[str, Any]:
-    """Compare snapshot, proposed edits, and current draft text and append a reconciled summary."""
+    """Compare snapshot, proposed edits, and in-memory draft bytes and append a reconciled summary."""
     from .agent_checkpoint import resolve_agent_cli_checkpoint
 
     cleaned_pid = _clean_id(project_id, 'project')
     cleaned_producer = validate_producer(producer)
     cleaned_pass_id = validate_identifier(pass_id, 'proofread pass') if pass_id is not None else None
+    cleaned_entry_id = validate_identifier(entry_id, 'entry') if entry_id is not None else None
+    cur_filename = validate_preserved_line(filename, 'Draft filename', maximum=300, required=True)
+    if draft_format not in DRAFT_FORMATS:
+        raise ValueError("Unsupported draft format. Expected 'docx', 'md', or 'txt'.")
+    if not isinstance(raw_bytes, (bytes, bytearray)) or len(raw_bytes) == 0:
+        raise ValueError('Draft file bytes cannot be empty.')
+    cur_bytes = bytes(raw_bytes)
+    cur_sha = hashlib.sha256(cur_bytes).hexdigest()
 
     checkpoint = resolve_agent_cli_checkpoint(
         lib,
@@ -5676,8 +5692,8 @@ def reconcile_proofread_pass(
     )
     assert pre_project is not None
 
-    cur_bytes, cur_sha, _, cur_format, _, cur_filename = read_draft_source_file(draft_path)
-    cur_extracted = extract_draft_text(cur_bytes, cur_format)
+    cur_extracted = extracted if extracted is not None else extract_draft_text(cur_bytes, draft_format)
+    cur_format = draft_format
 
     wr_store = work_record_store(lib)
     # Prepare snapshot extraction and expensive SequenceMatcher diff OUTSIDE _work_records_writer(lib).
@@ -5727,81 +5743,132 @@ def reconcile_proofread_pass(
         for item in reconciled['outcomes']
     ]
 
+    replayed = False
     with _work_records_writer(lib):
         from .usage_migration import recover_pending_migrations_if_needed_locked
 
         recover_pending_migrations_if_needed_locked(lib)
-        project = _preflight_project_activity_locked(
-            lib,
-            cleaned_pid,
-            wr_store,
-            require_enabled=True,
-        )
-        assert project is not None
-        if checkpoint is not None:
-            _recheck_proofread_policy_locked(
+        if cleaned_entry_id is not None:
+            store = load_store(lib)
+            raw_proj = _require_project(store, cleaned_pid)
+            if raw_proj.get('work_record_pending_delete'):
+                _flush_pending_delete_locked(lib, store, raw_proj, wr_store)
+            elif not raw_proj.get('archived') and raw_proj.get('work_record_pending_event'):
+                _flush_pending_governance_locked(lib, store, raw_proj, wr_store)
+            if not raw_proj.get('archived'):
+                _flush_pending_activities_locked(lib, wr_store, project_id=cleaned_pid)
+            existing_entry = _find_committed_entry_locked(wr_store, cleaned_pid, cleaned_entry_id)
+            if existing_entry is not None:
+                ex_details = existing_entry.get('details')
+                expected_kind = 'reconciliation_observation' if actor.kind == 'agent' else 'proofread_reconciliation'
+                actual_kind = (
+                    ex_details.get('revision_kind')
+                    if actor.kind == 'agent'
+                    else ex_details.get('decision_kind')
+                ) if isinstance(ex_details, dict) else None
+                if (
+                    not isinstance(ex_details, dict)
+                    or actual_kind != expected_kind
+                    or ex_details.get('pass_id') != target_pass['pass_id']
+                ):
+                    raise ValueError('That request_id was already used for a different draft reconciliation.')
+                saved_fp = ex_details.get('request_fingerprint')
+                if request_fingerprint is not None and isinstance(saved_fp, str) and saved_fp:
+                    if saved_fp != request_fingerprint:
+                        raise ValueError('That request_id was already used for a different draft reconciliation.')
+                elif (
+                    ex_details.get('current_filename') != cur_filename
+                    or ex_details.get('current_format') != cur_format
+                    or ex_details.get('current_sha256') != cur_sha
+                    or ex_details.get('current_byte_size') != len(cur_bytes)
+                ):
+                    raise ValueError('That request_id was already used for a different draft reconciliation.')
+                replayed = True
+                decorated = _decorate_project(store, raw_proj)
+                project = decorated
+                details = dict(ex_details)
+                entry_dict = existing_entry
+
+        if not replayed:
+            project = _preflight_project_activity_locked(
                 lib,
-                project,
+                cleaned_pid,
+                wr_store,
+                require_enabled=True,
+            )
+            assert project is not None
+            if checkpoint is not None:
+                _recheck_proofread_policy_locked(
+                    lib,
+                    project,
+                    actor=actor,
+                    command_name='reconcile-proofread',
+                    producer=cleaned_producer,
+                )
+
+            existing_entries = wr_store.entries(project['id'])
+            passes = derive_proofreading_passes(existing_entries)
+            live_pass = next((p for p in passes if p['pass_id'] == target_pass['pass_id']), None)
+            if live_pass is None or live_pass.get('incomplete_batch'):
+                raise ValueError(f"Proofreading pass {target_pass['pass_id']!r} is no longer valid for reconciliation.")
+
+            is_agent = actor.kind == 'agent'
+            has_ambiguous = reconciled['ambiguous_count'] > 0
+            details = {
+                'pass_id': target_pass['pass_id'],
+                'snapshot_id': snap_id,
+                'current_filename': cur_filename,
+                'current_format': cur_format,
+                'current_sha256': cur_sha,
+                'current_byte_size': len(cur_bytes),
+                'total_edits': reconciled['total_edits'],
+                'adopted_count': reconciled['adopted_count'],
+                'rejected_count': reconciled['rejected_count'],
+                'rewritten_count': reconciled['rewritten_count'],
+                'ambiguous_count': reconciled['ambiguous_count'],
+                'unresolved_count': reconciled['unresolved_count'],
+                'provisional': True if is_agent else has_ambiguous,
+                'confirmed': False,
+                'ambiguity_notice': reconciled['ambiguity_notice'],
+                'outcomes': compact_outcomes,
+            }
+            if source_origin:
+                details['source_origin'] = source_origin
+            if source_mtime_ns:
+                details['source_mtime_ns'] = source_mtime_ns
+            if request_fingerprint is not None:
+                details['request_fingerprint'] = request_fingerprint
+            if is_agent:
+                entry_type = 'ai_revision'
+                category = 'ai_assistance'
+                details['revision_kind'] = 'reconciliation_observation'
+                summary = _clip_line(
+                    f"Provisional diff observation for pass {target_pass['pass_id']}: "
+                    f"{reconciled['adopted_count']} adopted, {reconciled['rejected_count']} rejected, "
+                    f"{reconciled['rewritten_count']} rewritten, {reconciled['ambiguous_count']} ambiguous."
+                )
+            else:
+                entry_type = 'editorial_decision'
+                category = 'author_work'
+                details['decision_kind'] = 'proofread_reconciliation'
+                summary = _clip_line(
+                    f"Reconciled proofreading pass {target_pass['pass_id']}: "
+                    f"{reconciled['adopted_count']} adopted, {reconciled['rejected_count']} rejected, "
+                    f"{reconciled['rewritten_count']} rewritten, {reconciled['ambiguous_count']} ambiguous."
+                )
+
+            entry = wr_store.append(
+                project['id'],
                 actor=actor,
-                command_name='reconcile-proofread',
+                entry_type=entry_type,
+                category=category,
+                attestation='system_recorded',
                 producer=cleaned_producer,
+                summary=summary,
+                details=details,
+                entry_id=cleaned_entry_id,
             )
-
-        existing_entries = wr_store.entries(project['id'])
-        passes = derive_proofreading_passes(existing_entries)
-        live_pass = next((p for p in passes if p['pass_id'] == target_pass['pass_id']), None)
-        if live_pass is None or live_pass.get('incomplete_batch'):
-            raise ValueError(f"Proofreading pass {target_pass['pass_id']!r} is no longer valid for reconciliation.")
-
-        is_agent = actor.kind == 'agent'
-        has_ambiguous = reconciled['ambiguous_count'] > 0
-        details: dict[str, Any] = {
-            'pass_id': target_pass['pass_id'],
-            'snapshot_id': snap_id,
-            'current_filename': cur_filename,
-            'current_format': cur_format,
-            'current_sha256': cur_sha,
-            'current_byte_size': len(cur_bytes),
-            'total_edits': reconciled['total_edits'],
-            'adopted_count': reconciled['adopted_count'],
-            'rejected_count': reconciled['rejected_count'],
-            'rewritten_count': reconciled['rewritten_count'],
-            'ambiguous_count': reconciled['ambiguous_count'],
-            'unresolved_count': reconciled['unresolved_count'],
-            'provisional': True if is_agent else has_ambiguous,
-            'confirmed': False,
-            'ambiguity_notice': reconciled['ambiguity_notice'],
-            'outcomes': compact_outcomes,
-        }
-        if is_agent:
-            entry_type = 'ai_revision'
-            category = 'ai_assistance'
-            details['revision_kind'] = 'reconciliation_observation'
-            summary = _clip_line(
-                f"Provisional diff observation for pass {target_pass['pass_id']}: "
-                f"{reconciled['adopted_count']} adopted, {reconciled['rejected_count']} rejected, "
-                f"{reconciled['rewritten_count']} rewritten, {reconciled['ambiguous_count']} ambiguous."
-            )
-        else:
-            entry_type = 'editorial_decision'
-            category = 'author_work'
-            details['decision_kind'] = 'proofread_reconciliation'
-            summary = _clip_line(
-                f"Reconciled proofreading pass {target_pass['pass_id']}: "
-                f"{reconciled['adopted_count']} adopted, {reconciled['rejected_count']} rejected, "
-                f"{reconciled['rewritten_count']} rewritten, {reconciled['ambiguous_count']} ambiguous."
-            )
-
-        entry = wr_store.append(
-            project['id'],
-            actor=actor,
-            entry_type=entry_type,
-            category=category,
-            attestation='system_recorded',
-            producer=cleaned_producer,
-            summary=summary,
-            details=details,
-        )
+            entry_dict = entry.to_dict()
 
     result_payload = {
         'project_id': project['id'],
@@ -5812,14 +5879,65 @@ def reconcile_proofread_pass(
         'current_format': cur_format,
         'current_sha256': cur_sha,
         'current_byte_size': len(cur_bytes),
-        'provisional': bool(details['provisional']),
-        'confirmed': False,
+        'provisional': bool(details.get('provisional', False)),
+        'confirmed': bool(details.get('confirmed', False)),
+        'replayed': replayed,
         **reconciled,
-        'entry': entry.to_dict(),
+        'entry': entry_dict,
     }
     if checkpoint is not None:
         return checkpoint.apply_proofread_reconciliation_bounds(result_payload)
     return result_payload
+
+
+def reconcile_proofread_pass(
+    lib,
+    project_id: str,
+    *,
+    draft_path: Path | str,
+    pass_id: str | None = None,
+    agent_name: str | None = None,
+    producer: str = 'reading_room',
+) -> dict[str, Any]:
+    """Compare snapshot, proposed edits, and current draft text and append a reconciled summary."""
+    from .agent_checkpoint import resolve_agent_cli_checkpoint
+
+    cleaned_pid = _clean_id(project_id, 'project')
+    cleaned_producer = validate_producer(producer)
+    cleaned_pass_id = validate_identifier(pass_id, 'proofread pass') if pass_id is not None else None
+
+    checkpoint = resolve_agent_cli_checkpoint(
+        lib,
+        project_id=cleaned_pid,
+        agent_name=agent_name,
+        command_name='reconcile-proofread',
+    )
+    if checkpoint is not None:
+        checkpoint.enforce_project_policy('reconcile-proofread')
+        actor = checkpoint.actor
+    else:
+        actor = Actor.user()
+
+    pre_project = preflight_project_activity(
+        lib,
+        cleaned_pid,
+        actor=actor,
+        producer=cleaned_producer,
+        require_enabled=True,
+    )
+    assert pre_project is not None
+
+    cur_bytes, _, _, cur_format, _, cur_filename = read_draft_source_file(draft_path)
+    return reconcile_proofread_pass_bytes(
+        lib,
+        cleaned_pid,
+        raw_bytes=cur_bytes,
+        draft_format=cur_format,
+        filename=cur_filename,
+        pass_id=cleaned_pass_id,
+        agent_name=agent_name,
+        producer=cleaned_producer,
+    )
 
 
 def confirm_proofread_decisions(
@@ -5831,6 +5949,8 @@ def confirm_proofread_decisions(
     note: str = '',
     producer: str = 'reading_room',
     checked_draft_sha256: str | None = None,
+    request_id: str | None = None,
+    require_matching_reconciliation_sha256: bool = False,
 ) -> dict[str, Any]:
     """Record explicit author confirmation for ambiguous or provisional proofreading outcomes."""
     cleaned_pid = _clean_id(project_id, 'project')
@@ -5842,6 +5962,9 @@ def confirm_proofread_decisions(
         if checked_draft_sha256 is not None and str(checked_draft_sha256).strip()
         else None
     )
+    cleaned_req_id: str | None = None
+    if request_id is not None and str(request_id).strip():
+        cleaned_req_id = validate_identifier(str(request_id).strip(), 'request')
     if not isinstance(decisions, dict) or not decisions:
         raise ValueError('Provide one or more edit_id -> classification decisions to confirm.')
 
@@ -5855,150 +5978,227 @@ def confirm_proofread_decisions(
             )
         normalized_decisions[eid] = raw_cls.strip().lower()
 
+    entry_id = (
+        stable('wre_prconf', cleaned_pid, cleaned_req_id)
+        if cleaned_req_id is not None
+        else None
+    )
+    req_fp = (
+        hashlib.sha256(
+            json.dumps(
+                {
+                    'pass_id': cleaned_pass_id,
+                    'decisions': normalized_decisions,
+                    'note': cleaned_note,
+                    'checked_draft_sha256': cleaned_draft_sha256 or '',
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(',', ':'),
+            ).encode('utf-8')
+        ).hexdigest()
+        if cleaned_req_id is not None
+        else None
+    )
+
     author_actor = Actor.user()
     wr_store = work_record_store(lib)
+    replayed = False
     with _work_records_writer(lib):
         from .usage_migration import recover_pending_migrations_if_needed_locked
 
         recover_pending_migrations_if_needed_locked(lib)
-        project = _preflight_project_activity_locked(
-            lib,
-            cleaned_pid,
-            wr_store,
-            require_enabled=True,
-        )
-        assert project is not None
-        entries_snapshot = wr_store.entries(project['id'])
-        passes = derive_proofreading_passes(entries_snapshot)
-        target_pass = next((p for p in passes if p['pass_id'] == cleaned_pass_id), None)
-        if target_pass is None:
-            raise ValueError(f'Proofreading pass {cleaned_pass_id!r} was not found in this project work record.')
-        if target_pass.get('incomplete_batch'):
-            raise ValueError(
-                f'Proofreading pass {cleaned_pass_id!r} is incomplete due to an interrupted write and cannot be confirmed.'
+        if entry_id is not None:
+            store = load_store(lib)
+            raw_proj = _require_project(store, cleaned_pid)
+            if raw_proj.get('work_record_pending_delete'):
+                _flush_pending_delete_locked(lib, store, raw_proj, wr_store)
+            elif not raw_proj.get('archived') and raw_proj.get('work_record_pending_event'):
+                _flush_pending_governance_locked(lib, store, raw_proj, wr_store)
+            if not raw_proj.get('archived'):
+                _flush_pending_activities_locked(lib, wr_store, project_id=cleaned_pid)
+            existing = _find_committed_entry_locked(wr_store, cleaned_pid, entry_id)
+            if existing is not None:
+                ex_details = existing.get('details')
+                if (
+                    existing.get('entry_type') != 'editorial_decision'
+                    or not isinstance(ex_details, dict)
+                    or ex_details.get('decision_kind') != 'proofread_confirmation'
+                    or ex_details.get('request_fingerprint') != req_fp
+                ):
+                    raise ValueError('That request_id was already used for a different editorial confirmation.')
+                replayed = True
+                project = _decorate_project(store, raw_proj)
+                confirmed_count = int(ex_details.get('confirmed_count', len(normalized_decisions)))
+                unresolved_count = int(ex_details.get('unresolved_count', 0))
+                entry_dict = existing
+
+        if not replayed:
+            project = _preflight_project_activity_locked(
+                lib,
+                cleaned_pid,
+                wr_store,
+                require_enabled=True,
             )
-        edits_by_id = {e['edit_id']: e for e in target_pass['edits']}
-        unknown = sorted(set(normalized_decisions.keys()) - set(edits_by_id.keys()))
-        if unknown:
-            raise ValueError(f"Unknown edit ID(s) for pass {cleaned_pass_id!r}: {', '.join(unknown)}.")
-
-        prior_rec = target_pass.get('latest_reconciliation')
-        bound_draft_sha256 = cleaned_draft_sha256 or ''
-        if not bound_draft_sha256 and isinstance(prior_rec, dict) and prior_rec.get('current_sha256'):
-            bound_draft_sha256 = str(prior_rec['current_sha256'])
-        latest_psc = next(
-            (
-                e
-                for e in reversed(entries_snapshot)
-                if e.entry_type == 'pre_submission_check'
-                and isinstance(e.details, dict)
-                and isinstance(e.details.get('draft_sha256'), str)
-                and e.details.get('draft_sha256')
-            ),
-            None,
-        )
-        if not bound_draft_sha256 and latest_psc is not None and isinstance(latest_psc.details, dict):
-            bound_draft_sha256 = str(latest_psc.details['draft_sha256'])
-
-        merged_outcomes: list[dict[str, Any]] = []
-        counts: dict[str, int] = {cls: 0 for cls in PROOFREAD_CLASSIFICATIONS}
-        for edit in target_pass['edits']:
-            eid = edit['edit_id']
-            if eid in normalized_decisions:
-                cls = normalized_decisions[eid]
-                confirmed = True
-                needs_conf = False
-                reason = 'author_confirmed'
-                edit_draft_sha = bound_draft_sha256
-            else:
-                prior_edit_sha = str(edit.get('confirmed_draft_sha256') or '')
-                stale_from_different_draft = bool(
-                    bound_draft_sha256 and prior_edit_sha and prior_edit_sha != bound_draft_sha256
+            assert project is not None
+            entries_snapshot = wr_store.entries(project['id'])
+            passes = derive_proofreading_passes(entries_snapshot)
+            target_pass = next((p for p in passes if p['pass_id'] == cleaned_pass_id), None)
+            if target_pass is None:
+                raise ValueError(f'Proofreading pass {cleaned_pass_id!r} was not found in this project work record.')
+            if target_pass.get('incomplete_batch'):
+                raise ValueError(
+                    f'Proofreading pass {cleaned_pass_id!r} is incomplete due to an interrupted write and cannot be confirmed.'
                 )
-                cls = str(edit.get('classification') or 'pending')
-                if stale_from_different_draft:
-                    confirmed = False
-                    needs_conf = True
-                    reason = 'draft_changed_since_confirmation'
-                    edit_draft_sha = ''
-                else:
-                    confirmed = bool(edit.get('confirmed', False))
-                    needs_conf = (not confirmed) or (cls in ('ambiguous', 'pending', '')) or bool(
-                        edit.get('needs_author_confirmation', False)
+            edits_by_id = {e['edit_id']: e for e in target_pass['edits']}
+            unknown = sorted(set(normalized_decisions.keys()) - set(edits_by_id.keys()))
+            if unknown:
+                raise ValueError(f"Unknown edit ID(s) for pass {cleaned_pass_id!r}: {', '.join(unknown)}.")
+
+            prior_rec = target_pass.get('latest_reconciliation')
+            live_rec_sha = (
+                str(prior_rec.get('current_sha256') or '').strip().lower()
+                if isinstance(prior_rec, dict)
+                else ''
+            )
+            if require_matching_reconciliation_sha256:
+                from .studio import DraftChangedError
+
+                if cleaned_draft_sha256 is not None:
+                    if live_rec_sha != cleaned_draft_sha256:
+                        raise DraftChangedError(
+                            'A newer draft reconciliation was recorded for this pass. '
+                            'Reload Studio to review the latest reconciliation before confirming.'
+                        )
+                elif live_rec_sha:
+                    raise DraftChangedError(
+                        'A draft reconciliation was recorded for this pass while this confirmation form was open. '
+                        'Reload Studio to review it before confirming.'
                     )
-                    reason = str(edit.get('reason') or ('awaiting_reconciliation' if cls == 'pending' else ''))
-                    edit_draft_sha = prior_edit_sha if confirmed else ''
-            if cls in counts:
-                counts[cls] += 1
-            out_item: dict[str, Any] = {
-                'edit_id': eid,
-                'category': edit['category'],
-                'classification': cls,
-                'reason': reason,
-                'needs_author_confirmation': needs_conf,
-                'provisional': needs_conf,
-                'observed_match_only': False if confirmed else (cls == 'adopted'),
-                'confirmed': confirmed,
+
+            bound_draft_sha256 = cleaned_draft_sha256 or ''
+            if not bound_draft_sha256 and live_rec_sha:
+                bound_draft_sha256 = live_rec_sha
+            latest_psc = next(
+                (
+                    e
+                    for e in reversed(entries_snapshot)
+                    if e.entry_type == 'pre_submission_check'
+                    and isinstance(e.details, dict)
+                    and isinstance(e.details.get('draft_sha256'), str)
+                    and e.details.get('draft_sha256')
+                ),
+                None,
+            )
+            if not bound_draft_sha256 and latest_psc is not None and isinstance(latest_psc.details, dict):
+                bound_draft_sha256 = str(latest_psc.details['draft_sha256'])
+
+            merged_outcomes: list[dict[str, Any]] = []
+            counts: dict[str, int] = {cls: 0 for cls in PROOFREAD_CLASSIFICATIONS}
+            for edit in target_pass['edits']:
+                eid = edit['edit_id']
+                if eid in normalized_decisions:
+                    cls = normalized_decisions[eid]
+                    confirmed = True
+                    needs_conf = False
+                    reason = 'author_confirmed'
+                    edit_draft_sha = bound_draft_sha256
+                else:
+                    prior_edit_sha = str(edit.get('confirmed_draft_sha256') or '')
+                    stale_from_different_draft = bool(
+                        bound_draft_sha256 and prior_edit_sha and prior_edit_sha != bound_draft_sha256
+                    )
+                    cls = str(edit.get('classification') or 'pending')
+                    if stale_from_different_draft:
+                        confirmed = False
+                        needs_conf = True
+                        reason = 'draft_changed_since_confirmation'
+                        edit_draft_sha = ''
+                    else:
+                        confirmed = bool(edit.get('confirmed', False))
+                        needs_conf = (not confirmed) or (cls in ('ambiguous', 'pending', '')) or bool(
+                            edit.get('needs_author_confirmation', False)
+                        )
+                        reason = str(edit.get('reason') or ('awaiting_reconciliation' if cls == 'pending' else ''))
+                        edit_draft_sha = prior_edit_sha if confirmed else ''
+                if cls in counts:
+                    counts[cls] += 1
+                out_item: dict[str, Any] = {
+                    'edit_id': eid,
+                    'category': edit['category'],
+                    'classification': cls,
+                    'reason': reason,
+                    'needs_author_confirmation': needs_conf,
+                    'provisional': needs_conf,
+                    'observed_match_only': False if confirmed else (cls == 'adopted'),
+                    'confirmed': confirmed,
+                }
+                if edit_draft_sha:
+                    out_item['confirmed_draft_sha256'] = edit_draft_sha
+                merged_outcomes.append(out_item)
+
+            unresolved_count = sum(
+                1
+                for o in merged_outcomes
+                if (not o['confirmed']) or o['classification'] in ('ambiguous', 'pending', '')
+            )
+            confirmed_count = len(normalized_decisions)
+            details: dict[str, Any] = {
+                'pass_id': cleaned_pass_id,
+                'snapshot_id': target_pass.get('snapshot_id') or '',
+                'decision_kind': 'proofread_confirmation',
+                'total_edits': len(target_pass['edits']),
+                'confirmed_count': confirmed_count,
+                'adopted_count': counts['adopted'],
+                'rejected_count': counts['rejected'],
+                'rewritten_count': counts['rewritten'],
+                'ambiguous_count': counts['ambiguous'],
+                'unresolved_count': unresolved_count,
+                'provisional': unresolved_count > 0,
+                'confirmed': unresolved_count == 0,
+                'outcomes': merged_outcomes,
             }
-            if edit_draft_sha:
-                out_item['confirmed_draft_sha256'] = edit_draft_sha
-            merged_outcomes.append(out_item)
+            if req_fp is not None:
+                details['request_fingerprint'] = req_fp
+            if isinstance(prior_rec, dict):
+                if prior_rec.get('current_filename'):
+                    details['current_filename'] = str(prior_rec['current_filename'])
+                if prior_rec.get('current_format'):
+                    details['current_format'] = str(prior_rec['current_format'])
+                if prior_rec.get('entry_id'):
+                    details['reconciled_entry_id'] = str(prior_rec['entry_id'])
+            if bound_draft_sha256:
+                details['current_sha256'] = bound_draft_sha256
+            if not details.get('current_filename') and latest_psc is not None and isinstance(latest_psc.details, dict):
+                if latest_psc.details.get('draft_filename'):
+                    details['current_filename'] = str(latest_psc.details['draft_filename'])
+                if not details.get('current_format') and latest_psc.details.get('draft_format'):
+                    details['current_format'] = str(latest_psc.details['draft_format'])
+            if cleaned_note:
+                details['note'] = cleaned_note
 
-        unresolved_count = sum(
-            1
-            for o in merged_outcomes
-            if (not o['confirmed']) or o['classification'] in ('ambiguous', 'pending', '')
-        )
-        details: dict[str, Any] = {
-            'pass_id': cleaned_pass_id,
-            'snapshot_id': target_pass.get('snapshot_id') or '',
-            'decision_kind': 'proofread_confirmation',
-            'total_edits': len(target_pass['edits']),
-            'adopted_count': counts['adopted'],
-            'rejected_count': counts['rejected'],
-            'rewritten_count': counts['rewritten'],
-            'ambiguous_count': counts['ambiguous'],
-            'unresolved_count': unresolved_count,
-            'provisional': unresolved_count > 0,
-            'confirmed': unresolved_count == 0,
-            'outcomes': merged_outcomes,
-        }
-        if isinstance(prior_rec, dict):
-            if prior_rec.get('current_filename'):
-                details['current_filename'] = str(prior_rec['current_filename'])
-            if prior_rec.get('current_format'):
-                details['current_format'] = str(prior_rec['current_format'])
-            if prior_rec.get('entry_id'):
-                details['reconciled_entry_id'] = str(prior_rec['entry_id'])
-        if bound_draft_sha256:
-            details['current_sha256'] = bound_draft_sha256
-        if not details.get('current_filename') and latest_psc is not None and isinstance(latest_psc.details, dict):
-            if latest_psc.details.get('draft_filename'):
-                details['current_filename'] = str(latest_psc.details['draft_filename'])
-            if not details.get('current_format') and latest_psc.details.get('draft_format'):
-                details['current_format'] = str(latest_psc.details['draft_format'])
-        if cleaned_note:
-            details['note'] = cleaned_note
-
-        entry = wr_store.append(
-            project['id'],
-            actor=author_actor,
-            entry_type='editorial_decision',
-            category='author_work',
-            attestation='system_recorded',
-            producer=cleaned_producer,
-            summary=_clip_line(
-                f'Confirmed author editorial decisions for pass {cleaned_pass_id} '
-                f'({len(normalized_decisions)} edit(s) confirmed; {unresolved_count} unresolved).'
-            ),
-            details=details,
-        )
+            entry = wr_store.append(
+                project['id'],
+                actor=author_actor,
+                entry_type='editorial_decision',
+                category='author_work',
+                attestation='system_recorded',
+                producer=cleaned_producer,
+                summary=_clip_line(
+                    f'Confirmed author editorial decisions for pass {cleaned_pass_id} '
+                    f'({confirmed_count} edit(s) confirmed; {unresolved_count} unresolved).'
+                ),
+                details=details,
+                entry_id=entry_id,
+            )
+            entry_dict = entry.to_dict()
 
     return {
         'project_id': project['id'],
         'project_title': project['title'],
         'pass_id': cleaned_pass_id,
-        'confirmed_count': len(normalized_decisions),
+        'confirmed_count': confirmed_count,
         'unresolved_count': unresolved_count,
-        'entry': entry.to_dict(),
+        'replayed': replayed,
+        'entry': entry_dict,
     }

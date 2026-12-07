@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react';
 import { type Fields, type JsonObject, type UiPage } from '../api';
-import { humanize, number, object, records, text } from './AdminShared';
+import { humanize, number, object, records, strings, text } from './AdminShared';
 
 type RunAction = (
   path: string,
@@ -157,6 +157,7 @@ export function ProofreadingSection({
             const passConversationId = text(pass.conversation_id);
             const passAttachmentId = text(pass.attachment_id);
             const cleanPass = pass.clean_pass === true;
+            const passWarnings = strings(pass.warnings);
             const edits = records(pass.edits);
             const comments = records(pass.comments);
             const latestRec = object(pass.latest_reconciliation);
@@ -267,6 +268,20 @@ export function ProofreadingSection({
                       Clean pass recorded — no mechanics edits or substantive comments were
                       proposed.
                     </p>
+                  )}
+
+                  {passWarnings.length > 0 && (
+                    <aside
+                      className="notice policy-box"
+                      aria-labelledby={`proofread-pass-warnings-heading-${passId}`}
+                    >
+                      <h5 id={`proofread-pass-warnings-heading-${passId}`}>Pass notices</h5>
+                      <ul className="compact-list">
+                        {passWarnings.map((warning, wIdx) => (
+                          <li key={`${wIdx}-${warning}`}>{warning}</li>
+                        ))}
+                      </ul>
+                    </aside>
                   )}
 
                   <div className="proofread-subsection">

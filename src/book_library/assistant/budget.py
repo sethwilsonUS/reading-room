@@ -1704,12 +1704,13 @@ class AssistantBudget:
         *,
         request_id: str | None = None,
         on_event: Callable[[dict[str, Any]], None] | None = None,
+        level: str | None = None,
     ) -> Callable[
         [dict[str, Any], dict[str, Any], CompletionRequest, Callable[[], CompletionResponse]],
         CompletionResponse,
     ]:
         """Build a production budget gate for ``complete_assistant_request``."""
-        from .settings import active_model_selection, read_assistant_config
+        from .settings import model_selection_for_level, read_assistant_config
 
         def _gate(
             cfg: dict[str, Any],
@@ -1732,7 +1733,7 @@ class AssistantBudget:
                     )
                 latest_pricing = resolve_request_pricing(
                     latest_cfg,
-                    active_model_selection(latest_cfg),
+                    model_selection_for_level(latest_cfg, level=level),
                     request,
                 )
                 if latest_pricing != expected_pricing:

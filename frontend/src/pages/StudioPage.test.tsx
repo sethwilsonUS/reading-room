@@ -5,7 +5,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ReactNode } from 'react';
 import {
   apiStudioCheckQuotations,
+  apiStudioConfirmProofread,
   apiStudioLatestDownload,
+  apiStudioProofread,
+  apiStudioProofreadDecision,
+  apiStudioReconcileProofread,
   apiStudioSaveSnapshot,
   pageKey,
   type Fields,
@@ -96,6 +100,26 @@ function makeBaseStudioPage(overrides?: Record<string, unknown>): UiPage {
       footnote_acknowledgments_error: '',
       draft_snapshots: [],
       proofreading_passes: [],
+      assistant_status: {
+        enabled: false,
+        unavailable: false,
+        error: '',
+        provider: 'openai',
+        provider_display_name: 'OpenAI',
+        default_proofread_level: 'careful',
+        careful_model_id: 'gpt-6.2-astra',
+        careful_model_label: 'Careful (GPT-6.2 Astra)',
+        careful_relative_cost_multiple: '4',
+        everyday_model_id: 'gpt-6.2-sol',
+        everyday_model_label: 'Everyday (GPT-6.2 Sol)',
+        custom_model_active: false,
+        custom_model_id: null,
+        instruction_version: 'proofread-v1',
+        budget_accepted: false,
+        budget_at_limit: false,
+        budget_summary_text: 'AI assistant monthly budget not accepted yet ($10/month suggested)',
+      },
+      citation_style_profile: null,
       upload_limits: { docx_bytes: 20 * 1024 * 1024, text_bytes: 5 * 1024 * 1024 },
       report: null,
       footnote_report: null,
@@ -1042,5 +1066,601 @@ describe('StudioPage', () => {
     fireEvent.change(input, { target: { files: [draftTwo] } });
     await screen.findByRole('heading', { name: /Selected draft: draft-two\.md/i });
     expect(screen.getByLabelText(/Snapshot note/i)).toHaveValue('');
+  });
+
+  it('runs an in-app proofreading pass (Careful default, Chicago 18 notes), reviews one at a time, resumes, reconciles ambiguous matches, and confirms', async () => {
+    const chicagoProfile = {
+      id: 'chicago_18',
+      name: 'Chicago 18 notes-bibliography',
+      short_name: 'Chicago 18',
+      edition: '18th edition',
+      system: 'notes-bibliography',
+      profile_version: '2026-12-07.1',
+      official_rule_links: [
+        {
+          title: 'Chicago-Style Citation Quick Guide (Notes and Bibliography)',
+          url: 'https://www.chicagomanualofstyle.org/tools_citationguide.html',
+          description: 'Official examples.',
+        },
+      ],
+    };
+    const initialPass = {
+      pass_id: 'prpass_ai_1',
+      snapshot_id: 'snap_ai_1',
+      snapshot_date: '2026-12-07',
+      draft_format: 'md',
+      filename: 'essay-v1.md',
+      agent_name: 'reading-room-studio',
+      actor: { kind: 'agent', name: 'reading-room-studio' },
+      producer: 'reading_room_studio_ai',
+      provider: 'openai',
+      model: 'gpt-6.2-astra',
+      level: 'careful',
+      instruction_version: 'proofread-v1',
+      withheld_quotation_count: 1,
+      timestamp: '2026-12-07T08:00:00Z',
+      clean_pass: false,
+      incomplete_batch: false,
+      edits: [
+        {
+          edit_id: 'edit_001',
+          category: 'spelling',
+          before: 'teh archive',
+          after: 'the archive',
+          anchor: 'Body, paragraph 1',
+          context: 'Mentions teh archive clearly.',
+          note: 'Fix spelling.',
+          review_decision: '',
+          classification: 'pending',
+          confirmed: false,
+          needs_author_confirmation: false,
+        },
+      ],
+      comments: [
+        {
+          comment_id: 'comment_001',
+          note_kind: 'citation_style',
+          topic: 'Chicago 18: Use shortened notes instead of ibid.',
+          anchor: 'Footnote 2',
+          comment: 'Prefer shortened note over ibid.',
+          style_id: 'chicago_18',
+          rule_id: 'cmos18_shortened_notes_not_ibid',
+          rule_title: 'Use shortened notes instead of ibid.',
+          rule_url: 'https://www.chicagomanualofstyle.org/tools_citationguide.html',
+          reviewed: false,
+        },
+      ],
+      reconciliations: [],
+      latest_reconciliation: {},
+      review_progress: {
+        total_items: 2,
+        decided_items: 0,
+        remaining_items: 2,
+        next_undecided_index: 0,
+        completed: false,
+      },
+    };
+
+    const afterDec1 = {
+      ...initialPass,
+      edits: [{ ...initialPass.edits[0], review_decision: 'accepted' }],
+      review_progress: {
+        total_items: 2,
+        decided_items: 1,
+        remaining_items: 1,
+        next_undecided_index: 1,
+        completed: false,
+      },
+    };
+    const afterReconcile = {
+      ...afterDec1,
+      edits: [
+        {
+          ...afterDec1.edits[0],
+          classification: 'ambiguous',
+          needs_author_confirmation: true,
+          confirmed: false,
+        },
+      ],
+      reconciliations: [
+        {
+          entry_id: 'rec_ai_1',
+          timestamp: '2026-12-07T08:15:00Z',
+          decision_kind: 'proofread_reconciliation',
+          current_filename: 'essay-final.md',
+          current_sha256: 'a'.repeat(64),
+          adopted_count: 0,
+          rejected_count: 0,
+          rewritten_count: 0,
+          ambiguous_count: 1,
+          unresolved_count: 1,
+          provisional: true,
+          confirmed: false,
+        },
+      ],
+      latest_reconciliation: {
+        entry_id: 'rec_ai_1',
+        timestamp: '2026-12-07T08:15:00Z',
+        decision_kind: 'proofread_reconciliation',
+        current_filename: 'essay-final.md',
+        current_sha256: 'a'.repeat(64),
+        adopted_count: 0,
+        rejected_count: 0,
+        rewritten_count: 0,
+        ambiguous_count: 1,
+        unresolved_count: 1,
+        provisional: true,
+        confirmed: false,
+      },
+    };
+    const afterConfirm = {
+      ...afterReconcile,
+      edits: [
+        {
+          ...afterReconcile.edits[0],
+          classification: 'adopted',
+          needs_author_confirmation: false,
+          confirmed: true,
+        },
+      ],
+      latest_reconciliation: {
+        ...afterReconcile.latest_reconciliation,
+        adopted_count: 1,
+        ambiguous_count: 0,
+        unresolved_count: 0,
+        provisional: false,
+        confirmed: true,
+      },
+    };
+
+    const page = makeBaseStudioPage({
+      assistant_status: {
+        enabled: true,
+        unavailable: false,
+        error: '',
+        provider: 'openai',
+        provider_display_name: 'OpenAI',
+        default_proofread_level: 'careful',
+        careful_model_id: 'gpt-6.2-astra',
+        careful_model_label: 'Careful (GPT-6.2 Astra)',
+        careful_relative_cost_multiple: '4',
+        everyday_model_id: 'gpt-6.2-sol',
+        everyday_model_label: 'Everyday (GPT-6.2 Sol)',
+        custom_model_active: false,
+        custom_model_id: null,
+        instruction_version: 'proofread-v1',
+        budget_accepted: true,
+        budget_at_limit: false,
+        budget_summary_text: '$0.00 of $10 this month',
+      },
+      citation_style_profile: chicagoProfile,
+    });
+
+    const { requests, unmount } = renderStudioPage(
+      <StudioPage />,
+      page,
+      '/projects/proj_1/studio',
+      {
+        post: (url) => {
+          if (url.endsWith('/studio/proofread')) {
+            return Response.json({
+              ok: true,
+              replayed: false,
+              refresh_failed: false,
+              message:
+                'Recorded in-app proofreading pass prpass_ai_1: 1 mechanics edit, 1 Chicago 18 reviewable note (1 Local only quotation withheld before sending and restored).',
+              pass_id: 'prpass_ai_1',
+              proofread_pass: initialPass,
+              withheld_quotation_count: 1,
+              dropped_quotation_edits_count: 0,
+              chunk_count: 1,
+              warnings: [],
+              token_usage: {
+                input_tokens: 400,
+                output_tokens: 120,
+                total_tokens: 520,
+                complete: true,
+              },
+              cost_usd: '0.0080',
+              draft_snapshots: [],
+              proofreading_passes: [initialPass],
+            });
+          }
+          if (url.endsWith('/studio/proofread/decision')) {
+            return Response.json({
+              ok: true,
+              replayed: false,
+              refresh_failed: false,
+              message: 'Recorded review decision.',
+              pass_id: 'prpass_ai_1',
+              entry: { entry_id: 'wre_dec_1' },
+              proofread_pass: afterDec1,
+              proofreading_passes: [afterDec1],
+            });
+          }
+          if (url.endsWith('/studio/proofread/reconcile')) {
+            return Response.json({
+              ok: true,
+              replayed: false,
+              refresh_failed: false,
+              message:
+                'Reconciled essay-final.md: 1 ambiguous match remains provisional until confirmed.',
+              pass_id: 'prpass_ai_1',
+              entry: { entry_id: 'wre_rec_1' },
+              reconciliation: afterReconcile.latest_reconciliation,
+              proofread_pass: afterReconcile,
+              proofreading_passes: [afterReconcile],
+            });
+          }
+          if (url.endsWith('/studio/proofread/confirm')) {
+            return Response.json({
+              ok: true,
+              replayed: false,
+              refresh_failed: false,
+              message: 'Confirmed editorial decisions for pass prpass_ai_1.',
+              pass_id: 'prpass_ai_1',
+              confirmed_count: 1,
+              unresolved_count: 0,
+              entry: { entry_id: 'wre_conf_1' },
+              proofread_pass: afterConfirm,
+              proofreading_passes: [afterConfirm],
+            });
+          }
+          return Response.json({ ok: true });
+        },
+      },
+    );
+
+    const draftFile = new File(['Mentions teh archive clearly.'], 'essay-v1.md', {
+      type: 'text/markdown',
+    });
+    Object.defineProperty(draftFile, 'arrayBuffer', {
+      value: () =>
+        Promise.resolve(new TextEncoder().encode('Mentions teh archive clearly.').buffer),
+    });
+    fireEvent.change(screen.getByLabelText(/Choose a draft file/i), {
+      target: { files: [draftFile] },
+    });
+    await screen.findByRole('heading', { name: /Selected draft: essay-v1\.md/i });
+
+    // Careful is selected by default; string multiplier ('4') renders cost comparison; Chicago 18 profile visible
+    expect(screen.getByLabelText(/Model level for this pass/i)).toHaveValue('careful');
+    expect(
+      screen.getByText(
+        /Careful costs roughly 4× Everyday per token and is the default for proofreading\./,
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/Chicago 18 notes-bibliography/)).toBeInTheDocument();
+    expect(
+      screen.getByPlaceholderText(/Ready-to-submit mechanics and Chicago 18 check/i),
+    ).toBeInTheDocument();
+
+    // Run in-app proofreading pass -> opens one-at-a-time review panel automatically
+    fireEvent.click(screen.getByRole('button', { name: 'Proofread with AI' }));
+    await screen.findByRole('heading', {
+      name: /Review proofreading proposals — Pass prpass_ai_1/i,
+    });
+    expect(screen.getByText('In-app AI studio')).toBeInTheDocument();
+    expect(screen.getAllByText('teh archive').length).toBeGreaterThanOrEqual(1);
+
+    // Accept item 1 -> advances automatically to item 2 (Chicago 18 reviewable note)
+    fireEvent.click(screen.getByRole('button', { name: 'Accept' }));
+    await waitFor(() => {
+      expect(screen.getByText(/Item 2 of 2/)).toBeInTheDocument();
+    });
+    expect(screen.getByText(/Reviewable note only — never a silent rewrite/i)).toBeInTheDocument();
+
+    // Close review -> Unfinished review banner and pass card both offer Resume review (1 remaining)
+    fireEvent.click(screen.getByRole('button', { name: 'Close review' }));
+    const resumeButtons = await screen.findAllByRole('button', {
+      name: /Resume review \(1 remaining\)/i,
+    });
+    expect(resumeButtons.length).toBeGreaterThanOrEqual(2);
+    // Clicking Resume lands directly back on item 2 of 2!
+    fireEvent.click(resumeButtons[0]);
+    expect(screen.getByText(/Item 2 of 2/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Close review' }));
+
+    // Reconcile final exported draft -> ambiguous match stays provisional until confirmed
+    fireEvent.click(screen.getByRole('button', { name: 'Reconcile final draft' }));
+    await waitFor(() => {
+      expect(screen.getByRole('status')).toHaveTextContent(
+        /1 ambiguous match remains provisional/i,
+      );
+    });
+    const confirmSelect = screen.getByLabelText(/Final decision for edit_001/i);
+    expect(confirmSelect).toHaveValue('');
+    fireEvent.change(confirmSelect, { target: { value: 'adopted' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm editorial decisions' }));
+    await waitFor(() => {
+      expect(screen.getByRole('status')).toHaveTextContent(
+        /Confirmed editorial decisions for pass prpass_ai_1/i,
+      );
+    });
+    expect(screen.getByText('Author confirmed')).toBeInTheDocument();
+
+    const prReq = requests.find((r) => r.path.endsWith('/studio/proofread'));
+    expect(prReq?.fields?.level).toBe('careful');
+    const confirmReq = requests.find((r) => r.path.endsWith('/studio/proofread/confirm'));
+    expect(confirmReq?.fields?.checked_draft_sha256).toBe('a'.repeat(64));
+    unmount();
+  });
+
+  it('displays proofread pass warnings, renders fractional string cost multiplier, and applies decision locally on refresh_failed', async () => {
+    const initialPass = {
+      pass_id: 'prpass_warn_1',
+      snapshot_id: 'snap_warn_1',
+      snapshot_date: '2026-12-07',
+      captured_at: '2026-12-07T08:00:00Z',
+      draft_format: 'md',
+      filename: 'warn-essay.md',
+      producer: 'reading_room_studio_ai',
+      provider: 'gemini',
+      model: 'gemini-3.5-pro',
+      level: 'careful',
+      instruction_version: 'proofread-v1',
+      withheld_quotation_count: 0,
+      edits: [
+        {
+          edit_id: 'edit_001',
+          category: 'spelling',
+          before: 'teh archive',
+          after: 'the archive',
+          anchor: 'Body, paragraph 1',
+          context: 'Inspect teh archive.',
+          note: 'Fix spelling.',
+          review_decision: '',
+          classification: 'pending',
+          confirmed: false,
+          needs_author_confirmation: false,
+        },
+        {
+          edit_id: 'edit_002',
+          category: 'grammar',
+          before: 'we recieve',
+          after: 'we receive',
+          anchor: 'Body, paragraph 2',
+          context: 'Today we recieve notes.',
+          note: 'Fix spelling.',
+          review_decision: '',
+          classification: 'pending',
+          confirmed: false,
+          needs_author_confirmation: false,
+        },
+      ],
+      comments: [],
+      reconciliations: [],
+      latest_reconciliation: null,
+      review_progress: {
+        total_items: 2,
+        decided_items: 0,
+        remaining_items: 2,
+        next_undecided_index: 0,
+        completed: false,
+      },
+    };
+
+    const page = makeBaseStudioPage({
+      assistant_status: {
+        enabled: true,
+        unavailable: false,
+        error: '',
+        provider: 'gemini',
+        provider_display_name: 'Google Gemini',
+        default_proofread_level: 'careful',
+        careful_model_id: 'gemini-3.5-pro',
+        careful_model_label: 'Careful (Gemini 3.5 Pro)',
+        careful_relative_cost_multiple: '2.7',
+        everyday_model_id: 'gemini-3.5-flash',
+        everyday_model_label: 'Everyday (Gemini 3.5 Flash)',
+        custom_model_active: false,
+        custom_model_id: null,
+        instruction_version: 'proofread-v1',
+        budget_accepted: true,
+        budget_at_limit: false,
+        budget_summary_text: '$0.00 of $10 this month',
+      },
+    });
+
+    const { unmount } = renderStudioPage(<StudioPage />, page, '/projects/proj_1/studio', {
+      post: (url) => {
+        if (url.endsWith('/studio/proofread')) {
+          return Response.json({
+            ok: true,
+            replayed: false,
+            refresh_failed: false,
+            message: 'Completed in-app proofreading pass prpass_warn_1.',
+            pass_id: 'prpass_warn_1',
+            proofread_pass: initialPass,
+            withheld_quotation_count: 0,
+            dropped_quotation_edits_count: 1,
+            chunk_count: 1,
+            warnings: [
+              '1 Local only source changed on disk since the last sync.',
+              'Filtered 1 AI proposal that attempted to edit inside a quotation or withheld-quotation placeholder.',
+            ],
+            token_usage: {
+              input_tokens: 100,
+              output_tokens: 50,
+              total_tokens: 150,
+              complete: true,
+            },
+            cost_usd: '0.0020',
+            draft_snapshots: [],
+            proofreading_passes: [initialPass],
+          });
+        }
+        if (url.endsWith('/studio/proofread/decision')) {
+          return Response.json({
+            ok: true,
+            replayed: false,
+            refresh_failed: true,
+            message: 'Recorded Accept for edit_001 in pass prpass_warn_1.',
+            pass_id: 'prpass_warn_1',
+            entry: { entry_id: 'wre_dec_rf_1', timestamp: '2026-12-07T08:05:00Z' },
+            proofread_pass: {},
+            proofreading_passes: [],
+          });
+        }
+        return Response.json({ ok: true });
+      },
+    });
+
+    const mdFile = new File(['Inspect teh archive.'], 'warn-essay.md', { type: 'text/markdown' });
+    Object.defineProperty(mdFile, 'arrayBuffer', {
+      value: () => Promise.resolve(new TextEncoder().encode('Inspect teh archive.').buffer),
+    });
+    fireEvent.change(screen.getByLabelText(/Choose a draft file/i), {
+      target: { files: [mdFile] },
+    });
+    await screen.findByRole('heading', { name: /Selected draft: warn-essay\.md/i });
+
+    expect(
+      screen.getByText(
+        /Careful costs roughly 2\.7× Everyday per token and is the default for proofreading\./,
+      ),
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Proofread with AI' }));
+    await screen.findByRole('heading', { name: /Proofreading pass notices/i });
+    expect(
+      screen.getByText('1 Local only source changed on disk since the last sync.'),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/Filtered 1 AI proposal that attempted to edit inside a quotation/i),
+    ).toBeInTheDocument();
+
+    // Accept item 1 when server returns refresh_failed=true and empty proofread_pass={}:
+    // UI must advance to item 2 (never appearing undecided!) and show reload notice.
+    fireEvent.click(screen.getByRole('button', { name: 'Accept' }));
+    await waitFor(() => {
+      expect(screen.getByText(/Item 2 of 2/)).toBeInTheDocument();
+    });
+    expect(
+      screen.getByText(/Reload the page if the passes list did not refresh/i),
+    ).toBeInTheDocument();
+    unmount();
+  });
+
+  it('announces policy refusal in role="alert" when forbid_proofreading is active and rejects malformed proofread API payloads', async () => {
+    const blockedPage = makeBaseStudioPage({
+      project: {
+        id: 'proj_1',
+        title: 'Seminar Essay',
+        archived: false,
+        work_record_enabled: true,
+        effective_ai_policy_restrictions: { forbid_proofreading: true },
+      },
+    });
+    renderStudioPage(<StudioPage />, blockedPage, '/projects/proj_1/studio', {
+      post: (url) => {
+        if (url.endsWith('/studio/proofread')) {
+          return Response.json(
+            {
+              error:
+                "Blocked in-app AI proofreading because the project policy enforces 'forbid_proofreading'.",
+            },
+            { status: 403 },
+          );
+        }
+        return Response.json({ ok: true });
+      },
+    });
+
+    expect(screen.getAllByText(/forbid_proofreading/i).length).toBeGreaterThanOrEqual(1);
+    const mdFile = new File(['Draft text'], 'policy.md', { type: 'text/markdown' });
+    Object.defineProperty(mdFile, 'arrayBuffer', {
+      value: () => Promise.resolve(new TextEncoder().encode('Draft text').buffer),
+    });
+    fireEvent.change(screen.getByLabelText(/Choose a draft file/i), {
+      target: { files: [mdFile] },
+    });
+    await screen.findByRole('heading', { name: /Selected draft: policy\.md/i });
+    fireEvent.click(screen.getByRole('button', { name: 'Proofread with AI' }));
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(/forbid_proofreading/i);
+    });
+
+    // Strict negative runtime parser tests for all 4 new studio proofread API helpers
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === '/api/ui/bootstrap') return Response.json({ csrf: 'tok' });
+        return Response.json({ ok: true, message: 'missing required fields' });
+      }),
+    );
+    await expect(apiStudioProofread('proj_1', {})).rejects.toThrow(/incomplete/i);
+    await expect(apiStudioProofreadDecision('proj_1', {})).rejects.toThrow(/incomplete/i);
+    await expect(apiStudioReconcileProofread('proj_1', {})).rejects.toThrow(/incomplete/i);
+    await expect(apiStudioConfirmProofread('proj_1', {})).rejects.toThrow(/incomplete/i);
+  });
+
+  it('displays persisted pass warnings on reload and resume without duplicating top-level notices', async () => {
+    const savedWarning =
+      '1 Local only source changed on disk since the last sync; checked using the last indexed text—run sync to update coverage.';
+    const savedPass = {
+      pass_id: 'prpass_saved_warn_1',
+      filename: 'reloaded-essay.md',
+      draft_format: 'md',
+      snapshot_id: 'dsnap_saved_1',
+      snapshot_date: '2026-12-07',
+      timestamp: '2026-12-07T08:00:00Z',
+      agent_name: 'Reading Room Studio AI',
+      actor: { kind: 'ai_assistant', name: 'Reading Room Studio AI' },
+      producer: 'reading_room_studio_ai',
+      provider: 'openai',
+      model: 'gpt-6.2-astra',
+      level: 'careful',
+      instruction_version: 'proofread-v1',
+      withheld_quotation_count: 1,
+      dropped_quotation_edits_count: 1,
+      warnings: [savedWarning],
+      edits: [
+        {
+          edit_id: 'edit_001',
+          category: 'spelling',
+          before: 'teh note',
+          after: 'the note',
+          anchor: 'Body, paragraph 1',
+          context: 'Inspect teh note.',
+          note: 'Fix typo.',
+          review_decision: '',
+          classification: 'pending',
+          confirmed: false,
+          needs_author_confirmation: false,
+        },
+      ],
+      comments: [],
+      review_progress: {
+        total_items: 1,
+        decided_items: 0,
+        remaining_items: 1,
+        next_undecided_index: 0,
+        completed: false,
+      },
+      reconciliations: [],
+      latest_reconciliation: {},
+    };
+
+    const reloadedPage = makeBaseStudioPage({
+      proofreading_passes: [savedPass],
+    });
+
+    const { unmount } = renderStudioPage(<StudioPage />, reloadedPage, '/projects/proj_1/studio');
+
+    // Immediately visible on the saved pass card after page reload (before opening review).
+    expect(screen.getByRole('heading', { name: 'Pass notices' })).toBeInTheDocument();
+    expect(screen.getByText(savedWarning)).toBeInTheDocument();
+
+    // Opening the saved pass displays the persisted notices inside StudioProofreadReview too.
+    const reviewButtons = screen.getAllByRole('button', { name: /Review proposals \(1\)/i });
+    fireEvent.click(reviewButtons[0]);
+    await screen.findByRole('heading', {
+      name: /Review proofreading proposals — Pass prpass_saved_warn_1/i,
+    });
+    expect(screen.getByRole('heading', { name: 'Proofreading pass notices' })).toBeInTheDocument();
+    expect(screen.getAllByText(savedWarning)).toHaveLength(2);
+    unmount();
   });
 });

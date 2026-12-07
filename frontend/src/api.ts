@@ -1245,3 +1245,269 @@ export async function apiStudioSaveSnapshot(
   }
   return parseStudioSnapshotResponse(raw, response.status);
 }
+
+export interface StudioProofreadResult {
+  ok: boolean;
+  message: string;
+  pass_id: string;
+  proofread_pass: JsonObject;
+  withheld_quotation_count: number;
+  dropped_quotation_edits_count: number;
+  chunk_count: number;
+  warnings: string[];
+  token_usage: JsonObject;
+  cost_usd: string;
+  replayed: boolean;
+  refresh_failed: boolean;
+  draft_snapshots: JsonObject[];
+  proofreading_passes: JsonObject[];
+}
+
+export interface StudioProofreadDecisionResult {
+  ok: boolean;
+  message: string;
+  pass_id: string;
+  proofread_pass: JsonObject;
+  entry: JsonObject;
+  replayed: boolean;
+  refresh_failed: boolean;
+  proofreading_passes: JsonObject[];
+}
+
+export interface StudioProofreadReconcileResult {
+  ok: boolean;
+  message: string;
+  pass_id: string;
+  reconciliation: JsonObject;
+  proofread_pass: JsonObject;
+  entry: JsonObject;
+  replayed: boolean;
+  refresh_failed: boolean;
+  proofreading_passes: JsonObject[];
+}
+
+export interface StudioProofreadConfirmResult {
+  ok: boolean;
+  message: string;
+  pass_id: string;
+  confirmed_count: number;
+  unresolved_count: number;
+  proofread_pass: JsonObject;
+  entry: JsonObject;
+  replayed: boolean;
+  refresh_failed: boolean;
+  proofreading_passes: JsonObject[];
+}
+
+export function parseStudioProofreadResponse(raw: unknown, status: number): StudioProofreadResult {
+  if (!isPlainRecord(raw)) {
+    throw new ApiError('Unexpected proofreading pass response from the library.', status);
+  }
+  const warnings = stringArray(raw.warnings);
+  const snapshots = parsePlainRecordList(raw.draft_snapshots);
+  const passes = parsePlainRecordList(raw.proofreading_passes);
+  if (
+    typeof raw.ok !== 'boolean' ||
+    typeof raw.message !== 'string' ||
+    typeof raw.pass_id !== 'string' ||
+    !isPlainRecord(raw.proofread_pass) ||
+    !isFiniteNumber(raw.withheld_quotation_count) ||
+    !isFiniteNumber(raw.dropped_quotation_edits_count) ||
+    !isFiniteNumber(raw.chunk_count) ||
+    !warnings ||
+    !isPlainRecord(raw.token_usage) ||
+    typeof raw.cost_usd !== 'string' ||
+    typeof raw.replayed !== 'boolean' ||
+    typeof raw.refresh_failed !== 'boolean' ||
+    !snapshots ||
+    !passes
+  ) {
+    throw new ApiError('Incomplete proofreading pass response from the library.', status);
+  }
+  return {
+    ok: raw.ok,
+    message: raw.message,
+    pass_id: raw.pass_id,
+    proofread_pass: raw.proofread_pass,
+    withheld_quotation_count: raw.withheld_quotation_count,
+    dropped_quotation_edits_count: raw.dropped_quotation_edits_count,
+    chunk_count: raw.chunk_count,
+    warnings,
+    token_usage: raw.token_usage,
+    cost_usd: raw.cost_usd,
+    replayed: raw.replayed,
+    refresh_failed: raw.refresh_failed,
+    draft_snapshots: snapshots,
+    proofreading_passes: passes,
+  };
+}
+
+export async function apiStudioProofread(
+  projectId: string,
+  fields: Fields,
+  signal?: AbortSignal,
+): Promise<StudioProofreadResult> {
+  const response = await actionResponse(
+    `/api/projects/${encodeURIComponent(projectId)}/studio/proofread`,
+    fields,
+    signal,
+  );
+  const raw: unknown = await response.json().catch(() => null);
+  if (signal?.aborted) {
+    throw new DOMException('The request was aborted.', 'AbortError');
+  }
+  return parseStudioProofreadResponse(raw, response.status);
+}
+
+export function parseStudioProofreadDecisionResponse(
+  raw: unknown,
+  status: number,
+): StudioProofreadDecisionResult {
+  if (!isPlainRecord(raw)) {
+    throw new ApiError('Unexpected proposal decision response from the library.', status);
+  }
+  const passes = parsePlainRecordList(raw.proofreading_passes);
+  if (
+    typeof raw.ok !== 'boolean' ||
+    typeof raw.message !== 'string' ||
+    typeof raw.pass_id !== 'string' ||
+    !isPlainRecord(raw.proofread_pass) ||
+    !isPlainRecord(raw.entry) ||
+    typeof raw.replayed !== 'boolean' ||
+    typeof raw.refresh_failed !== 'boolean' ||
+    !passes
+  ) {
+    throw new ApiError('Incomplete proposal decision response from the library.', status);
+  }
+  return {
+    ok: raw.ok,
+    message: raw.message,
+    pass_id: raw.pass_id,
+    proofread_pass: raw.proofread_pass,
+    entry: raw.entry,
+    replayed: raw.replayed,
+    refresh_failed: raw.refresh_failed,
+    proofreading_passes: passes,
+  };
+}
+
+export async function apiStudioProofreadDecision(
+  projectId: string,
+  fields: Fields,
+  signal?: AbortSignal,
+): Promise<StudioProofreadDecisionResult> {
+  const response = await actionResponse(
+    `/api/projects/${encodeURIComponent(projectId)}/studio/proofread/decision`,
+    fields,
+    signal,
+  );
+  const raw: unknown = await response.json().catch(() => null);
+  if (signal?.aborted) {
+    throw new DOMException('The request was aborted.', 'AbortError');
+  }
+  return parseStudioProofreadDecisionResponse(raw, response.status);
+}
+
+export function parseStudioProofreadReconcileResponse(
+  raw: unknown,
+  status: number,
+): StudioProofreadReconcileResult {
+  if (!isPlainRecord(raw)) {
+    throw new ApiError('Unexpected draft reconciliation response from the library.', status);
+  }
+  const passes = parsePlainRecordList(raw.proofreading_passes);
+  if (
+    typeof raw.ok !== 'boolean' ||
+    typeof raw.message !== 'string' ||
+    typeof raw.pass_id !== 'string' ||
+    !isPlainRecord(raw.reconciliation) ||
+    !isPlainRecord(raw.proofread_pass) ||
+    !isPlainRecord(raw.entry) ||
+    (raw.replayed !== undefined && typeof raw.replayed !== 'boolean') ||
+    typeof raw.refresh_failed !== 'boolean' ||
+    !passes
+  ) {
+    throw new ApiError('Incomplete draft reconciliation response from the library.', status);
+  }
+  return {
+    ok: raw.ok,
+    message: raw.message,
+    pass_id: raw.pass_id,
+    reconciliation: raw.reconciliation,
+    proofread_pass: raw.proofread_pass,
+    entry: raw.entry,
+    replayed: raw.replayed === true,
+    refresh_failed: raw.refresh_failed,
+    proofreading_passes: passes,
+  };
+}
+
+export async function apiStudioReconcileProofread(
+  projectId: string,
+  fields: Fields,
+  signal?: AbortSignal,
+): Promise<StudioProofreadReconcileResult> {
+  const response = await actionResponse(
+    `/api/projects/${encodeURIComponent(projectId)}/studio/proofread/reconcile`,
+    fields,
+    signal,
+  );
+  const raw: unknown = await response.json().catch(() => null);
+  if (signal?.aborted) {
+    throw new DOMException('The request was aborted.', 'AbortError');
+  }
+  return parseStudioProofreadReconcileResponse(raw, response.status);
+}
+
+export function parseStudioProofreadConfirmResponse(
+  raw: unknown,
+  status: number,
+): StudioProofreadConfirmResult {
+  if (!isPlainRecord(raw)) {
+    throw new ApiError('Unexpected editorial confirmation response from the library.', status);
+  }
+  const passes = parsePlainRecordList(raw.proofreading_passes);
+  if (
+    typeof raw.ok !== 'boolean' ||
+    typeof raw.message !== 'string' ||
+    typeof raw.pass_id !== 'string' ||
+    !isFiniteNumber(raw.confirmed_count) ||
+    !isFiniteNumber(raw.unresolved_count) ||
+    !isPlainRecord(raw.proofread_pass) ||
+    !isPlainRecord(raw.entry) ||
+    (raw.replayed !== undefined && typeof raw.replayed !== 'boolean') ||
+    typeof raw.refresh_failed !== 'boolean' ||
+    !passes
+  ) {
+    throw new ApiError('Incomplete editorial confirmation response from the library.', status);
+  }
+  return {
+    ok: raw.ok,
+    message: raw.message,
+    pass_id: raw.pass_id,
+    confirmed_count: raw.confirmed_count,
+    unresolved_count: raw.unresolved_count,
+    proofread_pass: raw.proofread_pass,
+    entry: raw.entry,
+    replayed: raw.replayed === true,
+    refresh_failed: raw.refresh_failed,
+    proofreading_passes: passes,
+  };
+}
+
+export async function apiStudioConfirmProofread(
+  projectId: string,
+  fields: Fields,
+  signal?: AbortSignal,
+): Promise<StudioProofreadConfirmResult> {
+  const response = await actionResponse(
+    `/api/projects/${encodeURIComponent(projectId)}/studio/proofread/confirm`,
+    fields,
+    signal,
+  );
+  const raw: unknown = await response.json().catch(() => null);
+  if (signal?.aborted) {
+    throw new DOMException('The request was aborted.', 'AbortError');
+  }
+  return parseStudioProofreadConfirmResponse(raw, response.status);
+}

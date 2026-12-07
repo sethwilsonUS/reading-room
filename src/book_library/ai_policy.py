@@ -20,6 +20,10 @@ import stat
 from typing import Any
 import unicodedata
 
+from .citation_styles import (
+    citation_style_options as _citation_style_options,
+    supported_citation_style_ids as _supported_citation_style_ids,
+)
 from .storage import atomic_json, now, uid, writer
 from .work_record.models import (
     Actor,
@@ -113,14 +117,8 @@ ACTIVITY_RULE_METADATA: dict[str, dict[str, str]] = {
 }
 
 DEFAULT_CITATION_STYLE = 'chicago_18'
-SUPPORTED_CITATION_STYLES: tuple[str, ...] = ('chicago_18',)
-CITATION_STYLE_OPTIONS: tuple[dict[str, str], ...] = (
-    {
-        'id': 'chicago_18',
-        'label': 'Chicago 18 notes-bibliography',
-        'description': 'Chicago Manual of Style (18th ed.), notes and bibliography.',
-    },
-)
+SUPPORTED_CITATION_STYLES: tuple[str, ...] = _supported_citation_style_ids()
+CITATION_STYLE_OPTIONS: tuple[dict[str, str], ...] = _citation_style_options()
 CITATION_STYLE_LABELS: dict[str, str] = {
     opt['id']: opt['label'] for opt in CITATION_STYLE_OPTIONS
 }
@@ -135,13 +133,13 @@ SOURCE_PERMISSION_RULES: frozenset[str] = frozenset({
 })
 
 RESTRICTION_DESCRIPTIONS: dict[str, str] = {
-    'forbid_all_ai': 'Forbids all agent CLI library commands for this project.',
+    'forbid_all_ai': 'Forbids all AI assistance (Agent CLI library commands and in-app AI proofreading) for this project.',
     'forbid_search': 'Forbids agent library search (`search`) for this project.',
     'forbid_semantic_search': 'Forbids non-exact semantic search in agent mode; wholly local exact-text search (`--exact`) remains allowed.',
     'forbid_reading': 'Forbids agent reading of source passages and units (`read`, `read-unit`, and `search --with-context`).',
     'forbid_contents': 'Forbids listing book outlines (`contents`) in agent mode for this project.',
     'forbid_citation_drafting': 'Forbids drafting citations (`cite`, `cite-unit`, `cite-selection`, and `search --with-context`) in agent mode for this project.',
-    'forbid_proofreading': 'Forbids BYO-agent proofreading passes (`work-record record-proofread`) for this project.',
+    'forbid_proofreading': 'Forbids AI proofreading passes (both in-app Studio AI proofreading and BYO-agent `work-record record-proofread`) for this project.',
     'forbid_record_use': 'Forbids recording research-use events (`usage record`) in agent mode for this project.',
     'require_local_only': 'Treats all sources in this project as local-only in agent mode (bounded excerpts only, no non-exact semantic search).',
     'max_excerpt_chars': 'Caps source excerpt characters returned per agent call for this project (can only narrow local-only bounds).',

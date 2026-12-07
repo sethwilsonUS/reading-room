@@ -368,6 +368,8 @@ class StudioData(Record):
     footnote_acknowledgments_error: str = ""
     draft_snapshots: list[dict[str, JsonValue]] = Field(default_factory=list)
     proofreading_passes: list[dict[str, JsonValue]] = Field(default_factory=list)
+    assistant_status: dict[str, JsonValue] = Field(default_factory=dict)
+    citation_style_profile: dict[str, JsonValue] | None = None
     upload_limits: dict[str, int] = Field(default_factory=dict)
     report: dict[str, JsonValue] | None = None
     footnote_report: dict[str, JsonValue] | None = None
@@ -1056,6 +1058,59 @@ class StudioSnapshotResponse(BaseModel):
     refresh_failed: bool = False
     entry: dict[str, JsonValue]
     draft_snapshots: list[dict[str, JsonValue]] = Field(default_factory=list)
+
+
+class StudioProofreadResponse(BaseModel):
+    ok: bool
+    message: str
+    pass_id: str
+    proofread_pass: dict[str, JsonValue]
+    withheld_quotation_count: int = 0
+    dropped_quotation_edits_count: int = 0
+    chunk_count: int = 1
+    warnings: list[str] = Field(default_factory=list)
+    token_usage: dict[str, JsonValue] = Field(default_factory=dict)
+    cost_usd: str = ""
+    replayed: bool = False
+    refresh_failed: bool = False
+    draft_snapshots: list[dict[str, JsonValue]] = Field(default_factory=list)
+    proofreading_passes: list[dict[str, JsonValue]] = Field(default_factory=list)
+
+
+class StudioProofreadDecisionResponse(BaseModel):
+    ok: bool
+    message: str
+    pass_id: str
+    proofread_pass: dict[str, JsonValue]
+    entry: dict[str, JsonValue]
+    replayed: bool = False
+    refresh_failed: bool = False
+    proofreading_passes: list[dict[str, JsonValue]] = Field(default_factory=list)
+
+
+class StudioProofreadReconcileResponse(BaseModel):
+    ok: bool
+    message: str
+    pass_id: str
+    reconciliation: dict[str, JsonValue]
+    proofread_pass: dict[str, JsonValue]
+    entry: dict[str, JsonValue]
+    replayed: bool = False
+    refresh_failed: bool = False
+    proofreading_passes: list[dict[str, JsonValue]] = Field(default_factory=list)
+
+
+class StudioProofreadConfirmResponse(BaseModel):
+    ok: bool
+    message: str
+    pass_id: str
+    confirmed_count: int
+    unresolved_count: int
+    proofread_pass: dict[str, JsonValue]
+    entry: dict[str, JsonValue]
+    replayed: bool = False
+    refresh_failed: bool = False
+    proofreading_passes: list[dict[str, JsonValue]] = Field(default_factory=list)
 
 
 class PreSubmissionCheckResponse(Record):

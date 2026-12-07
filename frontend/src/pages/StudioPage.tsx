@@ -10,9 +10,14 @@ import {
 import { Link, useLocation } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import {
+  ApiError,
   apiQuotationAck,
   apiStudioCheckQuotations,
+  apiStudioConfirmProofread,
   apiStudioLatestDownload,
+  apiStudioProofread,
+  apiStudioProofreadDecision,
+  apiStudioReconcileProofread,
   apiStudioSaveSnapshot,
   isPage,
   pageKey,
@@ -38,7 +43,11 @@ import {
   encodeBase64,
   makeClientRequestId,
 } from '../components/QuotationCheckView';
-import { humanize, number, object, records, text } from './AdminShared';
+import {
+  StudioProofreadReview,
+  type StudioReviewDecisionInput,
+} from '../components/StudioProofreadReview';
+import { humanize, number, object, records, strings, text } from './AdminShared';
 
 type StudioSelectedDraft =
   | {
@@ -59,14 +68,29 @@ type StudioSelectedDraft =
       mtimeNs: string;
     };
 
-type StudioBusyAction = 'check' | 'snapshot' | 'ack' | 'revoke' | null;
+type StudioBusyAction =
+  | 'check'
+  | 'snapshot'
+  | 'proofread'
+  | 'decision'
+  | 'reconcile'
+  | 'confirm'
+  | 'ack'
+  | 'revoke'
+  | null;
 
 const CLASSIFICATION_LABELS: Record<string, string> = {
   adopted: 'Adopted',
   rejected: 'Rejected',
   rewritten: 'Rewritten',
-  ambiguous: 'Ambiguous (needs confirmation)',
+  ambiguous: 'Ambiguous (provisional — needs confirmation)',
   pending: 'Pending reconciliation',
+};
+
+const REVIEW_DECISION_LABELS: Record<string, string> = {
+  accepted: 'Accept',
+  rejected: 'Reject',
+  rewrite: "I'll rewrite it",
 };
 
 const SOURCE_ORIGIN_LABELS: Record<string, string> = {
@@ -75,6 +99,16 @@ const SOURCE_ORIGIN_LABELS: Record<string, string> = {
 };
 
 const CLI_PRODUCERS = new Set(['reading_room_cli', 'agent_cli', 'reading_room_agent_cli']);
+
+function isSafeHttpsUrl(value: string): boolean {
+  if (!value.startsWith('https://')) return false;
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === 'https:' && Boolean(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
 
 function optionalNonNegativeNumber(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
@@ -97,6 +131,9 @@ function formatSnapshotScope(snap: JsonObject): string {
 
 function formatPassOriginBadge(agentName: string, actorKind: string, producer: string): string {
   const normalized = producer.trim().toLowerCase();
+  if (normalized === 'reading_room_studio_ai') {
+    return 'In-app AI studio';
+  }
   if (actorKind === 'agent' && CLI_PRODUCERS.has(normalized)) {
     return `Agent CLI (${agentName})`;
   }
@@ -104,6 +141,52 @@ function formatPassOriginBadge(agentName: string, actorKind: string, producer: s
     return `Project page (${agentName})`;
   }
   return agentName;
+}
+
+interface ReviewProgressInfo {
+  total: number;
+  decided: number;
+  remaining: number;
+  nextUndecidedIndex: number | null;
+}
+
+function getPassReviewProgress(pass: JsonObject): ReviewProgressInfo {
+  const edits = records(pass.edits);
+  const comments = records(pass.comments);
+  const total = edits.length + comments.length;
+  const raw = object(pass.review_progress);
+  if (typeof raw.total_items === 'number' && raw.total_items === total) {
+    const decided = number(raw.decided_items);
+    const remaining = Math.max(0, total - decided);
+    const nextIdx =
+      typeof raw.next_undecided_index === 'number' && Number.isInteger(raw.next_undecided_index)
+        ? raw.next_undecided_index
+        : null;
+    return { total, decided, remaining, nextUndecidedIndex: nextIdx };
+  }
+  let decided = 0;
+  let nextUndecidedIndex: number | null = null;
+  for (let i = 0; i < edits.length; i += 1) {
+    const dec = text(edits[i].review_decision);
+    if (dec === 'accepted' || dec === 'rejected' || dec === 'rewrite') {
+      decided += 1;
+    } else if (nextUndecidedIndex === null) {
+      nextUndecidedIndex = i;
+    }
+  }
+  for (let i = 0; i < comments.length; i += 1) {
+    if (comments[i].reviewed === true) {
+      decided += 1;
+    } else if (nextUndecidedIndex === null) {
+      nextUndecidedIndex = edits.length + i;
+    }
+  }
+  return {
+    total,
+    decided,
+    remaining: Math.max(0, total - decided),
+    nextUndecidedIndex,
+  };
 }
 
 function renderDiffValue(value: string, className: string) {
@@ -199,10 +282,16 @@ function summarizePassStatus(pass: JsonObject): PassStatusSummary {
     };
   }
   if (edits.length === 0) {
+    const citationNotesCount = comments.filter(
+      (item) => text(item.note_kind) === 'citation_style',
+    ).length;
     return {
-      label: 'Comments only',
+      label: citationNotesCount > 0 ? 'Reviewable notes only' : 'Comments only',
       tone: 'neutral',
-      detail: `${comments.length} substantive ${comments.length === 1 ? 'comment' : 'comments'} recorded.`,
+      detail:
+        citationNotesCount > 0
+          ? `${comments.length} reviewable ${comments.length === 1 ? 'note' : 'notes'} recorded (no mechanics rewrites proposed).`
+          : `${comments.length} substantive ${comments.length === 1 ? 'comment' : 'comments'} recorded.`,
     };
   }
   if (!hasReconciliation && reconciliations.length === 0) {
@@ -289,6 +378,8 @@ function StudioContent({
   initialFootnoteAcksError,
   initialDraftSnapshots,
   initialProofreadingPasses,
+  assistantStatus,
+  citationStyleProfile,
   docxLimit,
   textLimit,
   initialReport,
@@ -308,6 +399,8 @@ function StudioContent({
   initialFootnoteAcksError: string;
   initialDraftSnapshots: JsonObject[];
   initialProofreadingPasses: JsonObject[];
+  assistantStatus: JsonObject;
+  citationStyleProfile: JsonObject | null;
   docxLimit: number;
   textLimit: number;
   initialReport: JsonObject | null;
@@ -342,6 +435,9 @@ function StudioContent({
   const readingFileRef = useRef(false);
   const dragDepthRef = useRef(0);
   const snapshotReqIdRef = useRef<string | null>(null);
+  const proofreadReqIdRef = useRef<string | null>(null);
+  const reconcileReqIdRef = useRef<string | null>(null);
+  const confirmReqIdByPassRef = useRef<Record<string, string>>({});
   const statusFrameRef = useRef<number | null>(null);
   const errorFrameRef = useRef<number | null>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -355,6 +451,8 @@ function StudioContent({
   const footnoteReportHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const footnoteAcksHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const snapshotsHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const reviewHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const passesHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const buttonRefs = useRef<Map<string, HTMLButtonElement | null>>(new Map());
   const pendingFocusTargetRef = useRef<string | null>(null);
 
@@ -370,6 +468,16 @@ function StudioContent({
     null,
   );
   const [snapshotNote, setSnapshotNote] = useState('');
+  const [proofreadLevel, setProofreadLevel] = useState<'careful' | 'everyday' | 'custom'>(
+    'careful',
+  );
+  const [proofreadNote, setProofreadNote] = useState('');
+  const [proofreadWarnings, setProofreadWarnings] = useState<string[]>([]);
+  const [decisionRefreshNotice, setDecisionRefreshNotice] = useState('');
+  const [rawReconcilePassId, setRawReconcilePassId] = useState('');
+  const [activeReviewPassId, setActiveReviewPassId] = useState('');
+  const [confirmChoices, setConfirmChoices] = useState<Record<string, string>>({});
+  const [confirmPassNotes, setConfirmPassNotes] = useState<Record<string, string>>({});
   const [report, setReport] = useState<JsonObject | null>(initialReport);
   const [footnoteReport, setFootnoteReport] = useState<JsonObject | null>(initialFootnoteReport);
   const [acknowledgments, setAcknowledgments] = useState<JsonObject[]>(initialAcknowledgments);
@@ -383,6 +491,8 @@ function StudioContent({
   );
   const [footnoteAcksError, setFootnoteAcksError] = useState(initialFootnoteAcksError);
   const [draftSnapshots, setDraftSnapshots] = useState<JsonObject[]>(initialDraftSnapshots);
+  const [proofreadingPasses, setProofreadingPasses] =
+    useState<JsonObject[]>(initialProofreadingPasses);
 
   useEffect(() => {
     setAcknowledgments(initialAcknowledgments);
@@ -399,6 +509,10 @@ function StudioContent({
   useEffect(() => {
     setDraftSnapshots(initialDraftSnapshots);
   }, [initialDraftSnapshots]);
+
+  useEffect(() => {
+    setProofreadingPasses(initialProofreadingPasses);
+  }, [initialProofreadingPasses]);
 
   useEffect(() => {
     if (initialReport) {
@@ -485,6 +599,9 @@ function StudioContent({
     pendingFocusTargetRef.current = null;
     dragDepthRef.current = 0;
     snapshotReqIdRef.current = null;
+    proofreadReqIdRef.current = null;
+    reconcileReqIdRef.current = null;
+    confirmReqIdByPassRef.current = {};
     cancelFrames();
     busyActionRef.current = null;
     busyRef.current = false;
@@ -502,6 +619,10 @@ function StudioContent({
     const key = pendingFocusTargetRef.current;
     if (!key) return;
     pendingFocusTargetRef.current = null;
+    if (key === 'review-heading') {
+      reviewHeadingRef.current?.focus({ preventScroll: false });
+      return;
+    }
     const active = document.activeElement;
     const lost = !active || active === document.body || !document.contains(active);
     if (!lost) return;
@@ -529,6 +650,10 @@ function StudioContent({
       snapshotsHeadingRef.current?.focus({ preventScroll: false });
       return;
     }
+    if (key === 'passes-heading') {
+      passesHeadingRef.current?.focus({ preventScroll: false });
+      return;
+    }
     const fallbackHeading = key.startsWith('fn-')
       ? footnoteReportHeadingRef.current
       : reportHeadingRef.current;
@@ -542,6 +667,8 @@ function StudioContent({
     acknowledgments,
     footnoteAcknowledgments,
     draftSnapshots,
+    proofreadingPasses,
+    activeReviewPassId,
   ]);
 
   function registerButton(key: string, el: HTMLButtonElement | null) {
@@ -615,9 +742,12 @@ function StudioContent({
           : null;
       if (!prepareDraftSwitch()) return;
       snapshotReqIdRef.current = null;
+      proofreadReqIdRef.current = null;
+      reconcileReqIdRef.current = null;
       setReport(null);
       setFootnoteReport(null);
       setSnapshotNote('');
+      setProofreadNote('');
       setSelectedDraft({
         kind: 'upload',
         intakeMethod,
@@ -761,10 +891,13 @@ function StudioContent({
       fileInputRef.current.value = '';
     }
     snapshotReqIdRef.current = null;
+    proofreadReqIdRef.current = null;
+    reconcileReqIdRef.current = null;
     pendingFocusTargetRef.current = 'selected-draft';
     setReport(null);
     setFootnoteReport(null);
     setSnapshotNote('');
+    setProofreadNote('');
     setSelectedDraft({
       kind: 'downloads',
       filename: candidate.filename,
@@ -786,6 +919,8 @@ function StudioContent({
     readingFileRef.current = false;
     setReadingFile(false);
     snapshotReqIdRef.current = null;
+    proofreadReqIdRef.current = null;
+    reconcileReqIdRef.current = null;
     if (fileInputRef.current) {
       fileInputRef.current.value = '';
     }
@@ -794,6 +929,7 @@ function StudioContent({
     setFootnoteReport(null);
     setSelectedDraft(null);
     setSnapshotNote('');
+    setProofreadNote('');
     announce('Cleared the selected draft.', '');
   }
 
@@ -1202,9 +1338,498 @@ function StudioContent({
     }
   }
 
+  async function handleRunProofread(event: FormEvent) {
+    event.preventDefault();
+    if (busyRef.current) return;
+    if (readingFileRef.current) {
+      announce('Waiting for the selected draft file to finish loading.', '');
+      return;
+    }
+    if (!selectedDraft) {
+      announce('', 'Bring in a .docx, .md, or .txt draft before running an AI proofreading pass.');
+      return;
+    }
+    if (archived) {
+      announce('', 'Proofreading passes cannot be run on an archived project.');
+      return;
+    }
+    if (!blockedAiRule && !canSaveSnapshot) {
+      announce(
+        '',
+        'In-app proofreading requires an active, verified project work record so every proposal and snapshot is recorded.',
+      );
+      return;
+    }
+
+    const clientReqId = proofreadReqIdRef.current ?? makeClientRequestId('stdpr');
+    proofreadReqIdRef.current = clientReqId;
+    const submittedNote = proofreadNote;
+    const submittedLevel = proofreadLevel;
+
+    setBusyState('proofread');
+    setProofreadWarnings([]);
+    setDecisionRefreshNotice('');
+    announce(
+      `Checking quotations and running ${humanize(submittedLevel)} proofreading pass on “${selectedDraft.filename}”…`,
+      '',
+    );
+
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const reqId = ++requestIdRef.current;
+    const originNav = navIdentityRef.current;
+    const stillCurrent = () =>
+      mountedRef.current &&
+      !controller.signal.aborted &&
+      navIdentityRef.current === originNav &&
+      requestIdRef.current === reqId;
+
+    const fields: Fields = {
+      ...buildDraftRequestFields(selectedDraft),
+      level: submittedLevel,
+      note: submittedNote.trim(),
+      request_id: clientReqId,
+    };
+
+    try {
+      const result = await apiStudioProofread(projectId, fields, controller.signal);
+      if (!stillCurrent()) return;
+      proofreadReqIdRef.current = null;
+      if (!result.refresh_failed) {
+        setDraftSnapshots(result.draft_snapshots);
+        setProofreadingPasses(result.proofreading_passes);
+        mergeCachedStudioFields({
+          draft_snapshots: result.draft_snapshots,
+          proofreading_passes: result.proofreading_passes,
+        });
+      } else if (Object.keys(result.proofread_pass).length > 0) {
+        setProofreadingPasses((prev) => {
+          const next = prev.filter((item) => text(item.pass_id) !== result.pass_id);
+          return [result.proofread_pass, ...next];
+        });
+      }
+      setProofreadNote((cur) => (cur === submittedNote ? '' : cur));
+      setProofreadWarnings(result.warnings);
+      if (result.pass_id) {
+        setActiveReviewPassId(result.pass_id);
+        setRawReconcilePassId(result.pass_id);
+        pendingFocusTargetRef.current = 'review-heading';
+      }
+      const warningAnnouncement =
+        result.warnings.length > 0
+          ? ` ${result.warnings.length} ${result.warnings.length === 1 ? 'notice' : 'notices'} listed below.`
+          : '';
+      announce(`${result.message}${warningAnnouncement}`, '');
+    } catch (caught) {
+      if (isAbortError(caught, controller.signal)) return;
+      if (!stillCurrent()) return;
+      if (caught instanceof ApiError && caught.status >= 400 && caught.status < 500) {
+        proofreadReqIdRef.current = null;
+      }
+      announce(
+        '',
+        caught instanceof Error
+          ? caught.message
+          : 'Could not run the proofreading pass. Please try again.',
+      );
+    } finally {
+      if (abortRef.current === controller) abortRef.current = null;
+      if (requestIdRef.current === reqId) {
+        setBusyState(null);
+      }
+    }
+  }
+
+  async function handleRecordProofreadDecision(
+    input: StudioReviewDecisionInput,
+  ): Promise<JsonObject | null> {
+    if (busyRef.current) return null;
+    if (!canSaveSnapshot) {
+      announce(
+        '',
+        'Review decisions cannot be recorded while this project is archived, paused, or unverified.',
+      );
+      return null;
+    }
+
+    setBusyState('decision');
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const reqId = ++requestIdRef.current;
+    const originNav = navIdentityRef.current;
+    const stillCurrent = () =>
+      mountedRef.current &&
+      !controller.signal.aborted &&
+      navIdentityRef.current === originNav &&
+      requestIdRef.current === reqId;
+
+    const fields: Fields = {
+      pass_id: input.passId,
+      decision: input.decision,
+      request_id: makeClientRequestId('stddec'),
+    };
+    if (input.editId) fields.edit_id = input.editId;
+    if (input.commentId) fields.comment_id = input.commentId;
+
+    try {
+      const result = await apiStudioProofreadDecision(projectId, fields, controller.signal);
+      if (!stillCurrent()) return null;
+      if (!result.refresh_failed && result.proofreading_passes.length > 0) {
+        setDecisionRefreshNotice('');
+        setProofreadingPasses(result.proofreading_passes);
+        mergeCachedStudioFields({ proofreading_passes: result.proofreading_passes });
+        return Object.keys(result.proofread_pass).length > 0 ? result.proofread_pass : null;
+      }
+      if (Object.keys(result.proofread_pass).length > 0) {
+        setDecisionRefreshNotice(
+          result.refresh_failed
+            ? 'Your review decision was saved, but the full passes list could not be refreshed. Reload the page if needed.'
+            : '',
+        );
+        setProofreadingPasses((prev) =>
+          prev.map((item) => (text(item.pass_id) === input.passId ? result.proofread_pass : item)),
+        );
+        return result.proofread_pass;
+      }
+      // Server committed the decision with refresh_failed=true and an empty pass payload.
+      // Apply the committed decision locally so the card advances cleanly and never looks undecided.
+      const existingPass = proofreadingPasses.find((item) => text(item.pass_id) === input.passId);
+      const reloadGuidance = `${result.message} Reload the page if the passes list did not refresh.`;
+      setDecisionRefreshNotice(reloadGuidance);
+      if (!existingPass) {
+        announce(reloadGuidance, '');
+        return null;
+      }
+      const entryId = text(result.entry.entry_id);
+      const entryTimestamp = text(result.entry.timestamp);
+      const updatedEdits = records(existingPass.edits).map((edit) => {
+        if (!input.editId || text(edit.edit_id) !== input.editId) return edit;
+        return {
+          ...edit,
+          review_decision: input.decision,
+          review_decision_at: entryTimestamp,
+          review_decision_entry_id: entryId,
+        };
+      });
+      const updatedComments = records(existingPass.comments).map((comment) => {
+        if (!input.commentId || text(comment.comment_id) !== input.commentId) return comment;
+        return {
+          ...comment,
+          reviewed: true,
+          reviewed_at: entryTimestamp,
+          reviewed_entry_id: entryId,
+        };
+      });
+      const editsDecided = updatedEdits.filter((e) => {
+        const d = text(e.review_decision);
+        return d === 'accepted' || d === 'rejected' || d === 'rewrite';
+      }).length;
+      const notesReviewed = updatedComments.filter((c) => c.reviewed === true).length;
+      const totalItems = updatedEdits.length + updatedComments.length;
+      const decidedItems = editsDecided + notesReviewed;
+      let nextUndecidedIndex: number | null = null;
+      for (let idx = 0; idx < updatedEdits.length; idx += 1) {
+        const d = text(updatedEdits[idx].review_decision);
+        if (d !== 'accepted' && d !== 'rejected' && d !== 'rewrite') {
+          nextUndecidedIndex = idx;
+          break;
+        }
+      }
+      if (nextUndecidedIndex === null) {
+        for (let idx = 0; idx < updatedComments.length; idx += 1) {
+          if (updatedComments[idx].reviewed !== true) {
+            nextUndecidedIndex = updatedEdits.length + idx;
+            break;
+          }
+        }
+      }
+      const optimisticPass: JsonObject = {
+        ...existingPass,
+        edits: updatedEdits,
+        comments: updatedComments,
+        review_progress: {
+          total_items: totalItems,
+          decided_items: decidedItems,
+          remaining_items: totalItems - decidedItems,
+          edits_total: updatedEdits.length,
+          edits_decided: editsDecided,
+          edits_remaining: updatedEdits.length - editsDecided,
+          notes_total: updatedComments.length,
+          notes_reviewed: notesReviewed,
+          notes_remaining: updatedComments.length - notesReviewed,
+          next_undecided_index: nextUndecidedIndex,
+          completed: totalItems > 0 && decidedItems === totalItems,
+        },
+      };
+      setProofreadingPasses((prev) =>
+        prev.map((item) => (text(item.pass_id) === input.passId ? optimisticPass : item)),
+      );
+      return optimisticPass;
+    } catch (caught) {
+      if (isAbortError(caught, controller.signal)) return null;
+      if (!stillCurrent()) return null;
+      announce(
+        '',
+        caught instanceof Error
+          ? caught.message
+          : 'Could not record the review decision. Please try again.',
+      );
+      return null;
+    } finally {
+      if (abortRef.current === controller) abortRef.current = null;
+      if (requestIdRef.current === reqId) {
+        setBusyState(null);
+      }
+    }
+  }
+
+  async function handleReconcileFinalDraft(event: FormEvent) {
+    event.preventDefault();
+    if (busyRef.current) return;
+    if (readingFileRef.current) {
+      announce('Waiting for the selected draft file to finish loading.', '');
+      return;
+    }
+    if (!selectedDraft) {
+      announce('', 'Bring in your exported final draft before reconciling against a pass.');
+      return;
+    }
+    if (!canSaveSnapshot) {
+      announce(
+        '',
+        'Final draft reconciliation cannot run while this project is archived, paused, or unverified.',
+      );
+      return;
+    }
+    const targetPassId = selectedReconcilePassId;
+    if (!targetPassId) {
+      announce('', 'Choose a proofreading pass to reconcile against.');
+      return;
+    }
+
+    const clientReqId = reconcileReqIdRef.current ?? makeClientRequestId('stdrec');
+    reconcileReqIdRef.current = clientReqId;
+
+    setBusyState('reconcile');
+    announce(
+      `Reconciling “${selectedDraft.filename}” against proofreading pass ${targetPassId}…`,
+      '',
+    );
+
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const reqId = ++requestIdRef.current;
+    const originNav = navIdentityRef.current;
+    const stillCurrent = () =>
+      mountedRef.current &&
+      !controller.signal.aborted &&
+      navIdentityRef.current === originNav &&
+      requestIdRef.current === reqId;
+
+    const fields: Fields = {
+      ...buildDraftRequestFields(selectedDraft),
+      pass_id: targetPassId,
+      request_id: clientReqId,
+    };
+
+    try {
+      const result = await apiStudioReconcileProofread(projectId, fields, controller.signal);
+      if (!stillCurrent()) return;
+      reconcileReqIdRef.current = null;
+      if (!result.refresh_failed) {
+        setProofreadingPasses(result.proofreading_passes);
+        mergeCachedStudioFields({ proofreading_passes: result.proofreading_passes });
+      }
+      announce(result.message, '');
+    } catch (caught) {
+      if (isAbortError(caught, controller.signal)) return;
+      if (!stillCurrent()) return;
+      if (caught instanceof ApiError && caught.status >= 400 && caught.status < 500) {
+        reconcileReqIdRef.current = null;
+      }
+      announce(
+        '',
+        caught instanceof Error
+          ? caught.message
+          : 'Could not reconcile the exported draft. Please try again.',
+      );
+    } finally {
+      if (abortRef.current === controller) abortRef.current = null;
+      if (requestIdRef.current === reqId) {
+        setBusyState(null);
+      }
+    }
+  }
+
+  async function handleConfirmProofread(
+    passId: string,
+    confirmScopeKey: string,
+    targetEdits: JsonObject[],
+    displayedDraftSha256: string,
+  ) {
+    if (busyRef.current) return;
+    if (!canSaveSnapshot) {
+      announce(
+        '',
+        'Editorial confirmations cannot be recorded while this project is archived, paused, or unverified.',
+      );
+      return;
+    }
+    const decisionsMap: Record<string, string> = {};
+    for (let idx = 0; idx < targetEdits.length; idx += 1) {
+      const edit = targetEdits[idx];
+      const editId = text(edit.edit_id, `edit_${idx + 1}`);
+      const key = `${confirmScopeKey}::${editId}`;
+      const rawCls = text(edit.classification);
+      const defaultChoice =
+        rawCls === 'adopted' || rawCls === 'rejected' || rawCls === 'rewritten' ? rawCls : '';
+      const chosen = (confirmChoices[key] ?? defaultChoice).trim();
+      if (chosen) {
+        decisionsMap[editId] = chosen;
+      }
+    }
+    if (Object.keys(decisionsMap).length === 0) {
+      announce(
+        '',
+        'Select Adopted, Rejected, or Rewritten for at least one edit before confirming.',
+      );
+      return;
+    }
+
+    const clientReqId =
+      confirmReqIdByPassRef.current[confirmScopeKey] ?? makeClientRequestId('stdconf');
+    confirmReqIdByPassRef.current[confirmScopeKey] = clientReqId;
+    const submittedPassNote = confirmPassNotes[passId] ?? '';
+
+    setBusyState('confirm');
+    announce(`Recording author confirmation for pass ${passId}…`, '');
+
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const reqId = ++requestIdRef.current;
+    const originNav = navIdentityRef.current;
+    const stillCurrent = () =>
+      mountedRef.current &&
+      !controller.signal.aborted &&
+      navIdentityRef.current === originNav &&
+      requestIdRef.current === reqId;
+
+    const confirmFields: Fields = {
+      pass_id: passId,
+      decisions_json: JSON.stringify(decisionsMap),
+      note: submittedPassNote.trim(),
+      request_id: clientReqId,
+    };
+    if (displayedDraftSha256) {
+      confirmFields.checked_draft_sha256 = displayedDraftSha256;
+    }
+
+    try {
+      const result = await apiStudioConfirmProofread(projectId, confirmFields, controller.signal);
+      if (!stillCurrent()) return;
+      delete confirmReqIdByPassRef.current[confirmScopeKey];
+      if (!result.refresh_failed) {
+        setProofreadingPasses(result.proofreading_passes);
+        mergeCachedStudioFields({ proofreading_passes: result.proofreading_passes });
+      }
+      setConfirmChoices((prev) => {
+        const next = { ...prev };
+        const prefix = `${confirmScopeKey}::`;
+        for (const k of Object.keys(next)) {
+          if (k.startsWith(prefix)) delete next[k];
+        }
+        return next;
+      });
+      setConfirmPassNotes((prev) => {
+        if ((prev[passId] ?? '') !== submittedPassNote) return prev;
+        const next = { ...prev };
+        delete next[passId];
+        return next;
+      });
+      announce(result.message, '');
+    } catch (caught) {
+      if (isAbortError(caught, controller.signal)) return;
+      if (!stillCurrent()) return;
+      if (caught instanceof ApiError && caught.status >= 400 && caught.status < 500) {
+        delete confirmReqIdByPassRef.current[confirmScopeKey];
+      }
+      announce(
+        '',
+        caught instanceof Error
+          ? caught.message
+          : 'Could not record editorial confirmation. Please try again.',
+      );
+    } finally {
+      if (abortRef.current === controller) abortRef.current = null;
+      if (requestIdRef.current === reqId) {
+        setBusyState(null);
+      }
+    }
+  }
+
   const isBusy = busyAction !== null;
   const isTampered = !workRecordValid && !workRecordVerificationUnavailable;
   const projectHref = `/projects/${encodeURIComponent(projectId)}`;
+
+  const assistantEnabled = assistantStatus.enabled === true;
+  const assistantProviderLabel = text(
+    assistantStatus.provider_display_name,
+    humanize(text(assistantStatus.provider, 'openai')),
+  );
+  const carefulModelLabel = text(assistantStatus.careful_model_label, 'Careful');
+  const everydayModelLabel = text(assistantStatus.everyday_model_label, 'Everyday');
+  const rawCarefulMultiple = assistantStatus.careful_relative_cost_multiple;
+  const carefulMultiple =
+    typeof rawCarefulMultiple === 'string' &&
+    rawCarefulMultiple.trim().length > 0 &&
+    Number.isFinite(Number(rawCarefulMultiple)) &&
+    Number(rawCarefulMultiple) > 0
+      ? rawCarefulMultiple.trim()
+      : typeof rawCarefulMultiple === 'number' &&
+          Number.isFinite(rawCarefulMultiple) &&
+          rawCarefulMultiple > 0
+        ? String(rawCarefulMultiple)
+        : null;
+  const customModelActive = assistantStatus.custom_model_active === true;
+  const customModelId = text(assistantStatus.custom_model_id);
+  const budgetAccepted = assistantStatus.budget_accepted;
+  const budgetAtLimit = assistantStatus.budget_at_limit === true;
+  const budgetSummaryText = text(assistantStatus.budget_summary_text);
+
+  const citationStyleName = citationStyleProfile ? text(citationStyleProfile.name) : '';
+  const citationStyleLinks = citationStyleProfile
+    ? records(citationStyleProfile.official_rule_links).filter((item) =>
+        isSafeHttpsUrl(text(item.url)),
+      )
+    : [];
+
+  const passIds = proofreadingPasses.map((item) => text(item.pass_id)).filter(Boolean);
+  const selectedReconcilePassId =
+    rawReconcilePassId && passIds.includes(rawReconcilePassId)
+      ? rawReconcilePassId
+      : activeReviewPassId && passIds.includes(activeReviewPassId)
+        ? activeReviewPassId
+        : (passIds[0] ?? '');
+
+  const activeReviewPass = activeReviewPassId
+    ? (proofreadingPasses.find((item) => text(item.pass_id) === activeReviewPassId) ?? null)
+    : null;
+  const activeReviewPassWarnings = activeReviewPass ? strings(activeReviewPass.warnings) : [];
+  const unshownProofreadWarnings = proofreadWarnings.filter(
+    (warning) => !activeReviewPassWarnings.includes(warning),
+  );
+
+  const resumablePass = !activeReviewPass
+    ? (proofreadingPasses.find((item) => {
+        const progress = getPassReviewProgress(item);
+        return progress.total > 0 && progress.remaining > 0 && item.incomplete_batch !== true;
+      }) ?? null)
+    : null;
+  const resumableProgress = resumablePass ? getPassReviewProgress(resumablePass) : null;
 
   return (
     <div className="studio-page">
@@ -1218,10 +1843,12 @@ function StudioContent({
         <h1>Check &amp; Proofread Studio</h1>
         <p className="lede">
           Bring in an exported <code>.docx</code> or <code>.md</code> draft for{' '}
-          <strong>{projectTitle}</strong> to run a quotation check and footnote bibliographic-fact
-          check against your library, save a private draft snapshot to the project work record, and
-          review earlier proofreading passes. Everything here stays on this computer — nothing is
-          sent externally.
+          <strong>{projectTitle}</strong> to run a local quotation check and footnote
+          bibliographic-fact check against your library, save a private draft snapshot, run an
+          optional in-app proofreading pass with Withheld quotations, review proposals one at a
+          time, and reconcile your final exported draft. Quotation checks, footnote checks,
+          snapshots, and diff reconciliation always stay on this computer; only an explicitly
+          requested AI proofreading pass sends sanitized text to your configured AI provider.
         </p>
         <div className="studio-intro-badges">
           {archived ? <span className="status-badge">Archived project</span> : null}
@@ -1245,9 +1872,38 @@ function StudioContent({
         <aside className="notice policy-box studio-policy-notice">
           <p>
             <strong>Project AI policy note:</strong> rule <code>{blockedAiRule}</code> is active on
-            this project. Local quotation checks and author draft snapshots remain available; no AI
-            runs in this studio view.
+            this project. In-app AI proofreading is blocked in code and any attempt is recorded as a
+            policy refusal. Local quotation checks, author draft snapshots, proposal review, and
+            diff reconciliation remain available.
           </p>
+        </aside>
+      ) : null}
+
+      {resumablePass && resumableProgress ? (
+        <aside
+          className="notice studio-resume-banner"
+          aria-labelledby="studio-resume-banner-heading"
+        >
+          <p id="studio-resume-banner-heading">
+            <strong>Unfinished proofreading review:</strong> Pass{' '}
+            <code>{text(resumablePass.pass_id)}</code> ({text(resumablePass.filename, 'draft')}) has{' '}
+            {resumableProgress.remaining} of {resumableProgress.total} review{' '}
+            {resumableProgress.total === 1 ? 'item' : 'items'} remaining (
+            {resumableProgress.decided} decided).
+          </p>
+          <div className="form-actions">
+            <button
+              type="button"
+              onClick={() => {
+                setActiveReviewPassId(text(resumablePass.pass_id));
+                pendingFocusTargetRef.current = 'review-heading';
+              }}
+            >
+              {resumableProgress.decided > 0
+                ? `Resume review (${resumableProgress.remaining} remaining)`
+                : `Review proposals (${resumableProgress.total})`}
+            </button>
+          </div>
         </aside>
       ) : null}
 
@@ -1517,10 +2173,236 @@ function StudioContent({
                   </button>
                 </div>
               </form>
+
+              <form
+                className="studio-proofread-form"
+                aria-labelledby="studio-proofread-form-heading"
+                onSubmit={(e) => void handleRunProofread(e)}
+              >
+                <h4 id="studio-proofread-form-heading">In-app AI proofreading pass</h4>
+                <p className="hint">
+                  Takes a private draft snapshot, checks your draft against the library before
+                  sending, and replaces any quotations from <strong>Local only</strong> sources with{' '}
+                  <code>[Quotation N, kept on this computer]</code> placeholders (restored locally
+                  in returned proposals). Proposals never edit inside quotations.
+                </p>
+
+                {citationStyleName ? (
+                  <div className="studio-style-profile-box">
+                    <p>
+                      <strong>Active citation style profile:</strong> {citationStyleName}.
+                      Citation-style checks appear as <strong>reviewable notes only</strong> — never
+                      silent rewrites.
+                    </p>
+                    {citationStyleLinks.length > 0 ? (
+                      <p className="hint">
+                        Official references:{' '}
+                        {citationStyleLinks.map((linkItem, idx) => (
+                          <span key={text(linkItem.url)}>
+                            {idx > 0 ? ' · ' : ''}
+                            <a href={text(linkItem.url)} target="_blank" rel="noopener noreferrer">
+                              {text(linkItem.title)} (opens in new tab)
+                            </a>
+                          </span>
+                        ))}
+                      </p>
+                    ) : null}
+                  </div>
+                ) : null}
+
+                <div className="studio-proofread-field">
+                  <label htmlFor="studio-proofread-level">Model level for this pass</label>
+                  <select
+                    id="studio-proofread-level"
+                    value={proofreadLevel}
+                    onChange={(event) => {
+                      const rawVal = event.target.value;
+                      const next =
+                        rawVal === 'everyday'
+                          ? 'everyday'
+                          : rawVal === 'custom' && customModelActive
+                            ? 'custom'
+                            : 'careful';
+                      proofreadReqIdRef.current = null;
+                      setProofreadLevel(next);
+                    }}
+                  >
+                    <option value="careful">
+                      Careful — {carefulModelLabel} (default for proofreading)
+                    </option>
+                    <option value="everyday">Everyday — {everydayModelLabel}</option>
+                    {customModelActive && customModelId ? (
+                      <option value="custom">Custom model — {customModelId}</option>
+                    ) : null}
+                  </select>
+                  <p className="hint">
+                    Provider: <strong>{assistantProviderLabel}</strong>
+                    {customModelActive && customModelId ? (
+                      <>
+                        {' '}
+                        · Custom model (<code>{customModelId}</code>) is available above;
+                        proofreading defaults to Careful unless you choose Custom.
+                      </>
+                    ) : carefulMultiple !== null ? (
+                      <>
+                        {' '}
+                        · Careful costs roughly {carefulMultiple}× Everyday per token and is the
+                        default for proofreading.
+                      </>
+                    ) : null}
+                  </p>
+                </div>
+
+                <div className="studio-proofread-field">
+                  <label htmlFor="studio-proofread-note">
+                    Proofreading pass note <span className="optional">(optional)</span>
+                  </label>
+                  <input
+                    id="studio-proofread-note"
+                    type="text"
+                    maxLength={2000}
+                    value={proofreadNote}
+                    onChange={(event) => {
+                      proofreadReqIdRef.current = null;
+                      setProofreadNote(event.target.value);
+                    }}
+                    placeholder="e.g. Ready-to-submit mechanics and Chicago 18 check"
+                  />
+                </div>
+
+                {blockedAiRule ? (
+                  <p className="notice policy-box">
+                    Blocked by Project AI policy rule <code>{blockedAiRule}</code>. Submitting will
+                    record a policy refusal without sending any draft text.
+                  </p>
+                ) : !assistantEnabled ? (
+                  <p className="hint">
+                    The AI assistant is currently turned off.{' '}
+                    <Link to="/settings/ai">Open AI assistant settings</Link> to connect a provider
+                    and accept your spending limit before running a pass.
+                  </p>
+                ) : budgetAccepted === false ? (
+                  <p className="hint">
+                    Accept an assistant spending limit in{' '}
+                    <Link to="/settings/ai">AI assistant settings</Link> before running a pass.
+                  </p>
+                ) : budgetAtLimit ? (
+                  <p className="notice review-error">
+                    Monthly assistant spending limit reached
+                    {budgetSummaryText ? ` (${budgetSummaryText})` : ''}. Raise this month’s limit
+                    in <Link to="/settings/ai">AI assistant settings</Link> before running a pass.
+                  </p>
+                ) : !canSaveSnapshot ? (
+                  <p className="hint">
+                    Enable and verify the project work record before running an in-app proofreading
+                    pass so every AI revision and snapshot is recorded.
+                  </p>
+                ) : budgetSummaryText ? (
+                  <p className="hint">
+                    Assistant budget: {budgetSummaryText} (
+                    <Link to="/settings/ai">AI assistant settings</Link>).
+                  </p>
+                ) : null}
+
+                <div className="form-actions">
+                  <button
+                    type="submit"
+                    aria-disabled={
+                      isBusy || readingFile || archived || (!blockedAiRule && !canSaveSnapshot)
+                    }
+                  >
+                    {busyAction === 'proofread'
+                      ? 'Running proofreading pass…'
+                      : 'Proofread with AI'}
+                  </button>
+                </div>
+              </form>
+
+              {proofreadingPasses.length > 0 && canSaveSnapshot ? (
+                <form
+                  className="studio-reconcile-form"
+                  aria-labelledby="studio-reconcile-form-heading"
+                  onSubmit={(e) => void handleReconcileFinalDraft(e)}
+                >
+                  <h4 id="studio-reconcile-form-heading">
+                    Reconcile final exported draft against an earlier pass
+                  </h4>
+                  <p className="hint">
+                    After editing in your writing app and bringing in the updated export above,
+                    compare it locally against a recorded pass. Ambiguous matches stay provisional
+                    until you confirm them.
+                  </p>
+                  <div className="studio-proofread-field">
+                    <label htmlFor="studio-reconcile-pass">Proofreading pass to compare</label>
+                    <select
+                      id="studio-reconcile-pass"
+                      value={selectedReconcilePassId}
+                      onChange={(event) => {
+                        reconcileReqIdRef.current = null;
+                        setRawReconcilePassId(event.target.value);
+                      }}
+                    >
+                      {proofreadingPasses.map((pass) => {
+                        const pid = text(pass.pass_id);
+                        return (
+                          <option key={pid} value={pid}>
+                            Pass {pid} — {text(pass.filename, 'draft')} (
+                            {records(pass.edits).length} edits)
+                          </option>
+                        );
+                      })}
+                    </select>
+                  </div>
+                  <div className="form-actions">
+                    <button
+                      type="submit"
+                      className="secondary"
+                      aria-disabled={isBusy || readingFile || !selectedReconcilePassId}
+                    >
+                      {busyAction === 'reconcile'
+                        ? 'Reconciling final draft…'
+                        : 'Reconcile final draft'}
+                    </button>
+                  </div>
+                </form>
+              ) : null}
             </div>
           </div>
         ) : null}
       </section>
+
+      {unshownProofreadWarnings.length > 0 ? (
+        <aside className="notice policy-box" aria-labelledby="studio-proofread-warnings-heading">
+          <h2 id="studio-proofread-warnings-heading">Proofreading pass notices</h2>
+          <ul className="compact-list">
+            {unshownProofreadWarnings.map((warning, idx) => (
+              <li key={`${idx}-${warning}`}>{warning}</li>
+            ))}
+          </ul>
+        </aside>
+      ) : null}
+
+      {decisionRefreshNotice ? (
+        <aside className="notice policy-box" aria-label="Review refresh notice">
+          <p>{decisionRefreshNotice}</p>
+        </aside>
+      ) : null}
+
+      {activeReviewPass ? (
+        <StudioProofreadReview
+          pass={activeReviewPass}
+          disabled={!canSaveSnapshot}
+          busy={isBusy}
+          onRecordDecision={handleRecordProofreadDecision}
+          onAnnounce={announce}
+          headingRef={reviewHeadingRef}
+          onClose={() => {
+            pendingFocusTargetRef.current = 'passes-heading';
+            setActiveReviewPassId('');
+            setProofreadWarnings([]);
+          }}
+        />
+      ) : null}
 
       <section
         className="projects-section studio-quotation-section"
@@ -1736,12 +2618,12 @@ function StudioContent({
         className="projects-section studio-passes-section"
         aria-labelledby="studio-passes-heading"
       >
-        <h2 id="studio-passes-heading">
-          Earlier proofreading passes and reconciliations ({initialProofreadingPasses.length})
+        <h2 id="studio-passes-heading" ref={passesHeadingRef} tabIndex={-1}>
+          Earlier proofreading passes and reconciliations ({proofreadingPasses.length})
         </h2>
         <p className="hint">
-          Includes bring-your-own-agent passes recorded through the Agent CLI as well as passes
-          recorded on the project page.{' '}
+          Includes in-app AI studio passes, bring-your-own-agent passes recorded through the Agent
+          CLI, and passes recorded on the project page.{' '}
           <Link to={`${projectHref}#work-record-proofreading-heading`}>
             Open full proofreading and reconciliation controls on the project page
           </Link>
@@ -1766,9 +2648,9 @@ function StudioContent({
                 </p>
               </aside>
             ) : null}
-            {initialProofreadingPasses.length > 0 ? (
+            {proofreadingPasses.length > 0 ? (
               <ol className="studio-passes-list">
-                {initialProofreadingPasses.map((pass, idx) => {
+                {proofreadingPasses.map((pass, idx) => {
                   const passId = text(pass.pass_id, `pass_${idx + 1}`);
                   const filename = text(pass.filename, 'draft');
                   const draftFormat = text(pass.draft_format);
@@ -1779,10 +2661,38 @@ function StudioContent({
                   const actorObj = object(pass.actor);
                   const actorKind = text(actorObj.kind);
                   const producer = text(pass.producer);
+                  const passProvider = text(pass.provider);
+                  const passModel = text(pass.model);
+                  const passLevel = text(pass.level);
+                  const passInstructionVersion = text(pass.instruction_version);
+                  const withheldCount = number(pass.withheld_quotation_count);
+                  const passWarnings = strings(pass.warnings);
                   const edits = records(pass.edits);
                   const comments = records(pass.comments);
+                  const citationNotes = comments.filter(
+                    (c) => text(c.note_kind) === 'citation_style',
+                  );
+                  const substantiveComments = comments.filter(
+                    (c) => text(c.note_kind) !== 'citation_style',
+                  );
                   const reconciliations = records(pass.reconciliations);
+                  const latestRec = object(pass.latest_reconciliation);
+                  const displayedDraftSha256 = text(latestRec.current_sha256);
                   const statusSummary = summarizePassStatus(pass);
+                  const reviewProgress = getPassReviewProgress(pass);
+                  const confirmScopeKey = `${passId}::${
+                    text(latestRec.entry_id) ||
+                    text(latestRec.current_sha256) ||
+                    text(latestRec.timestamp) ||
+                    String(reconciliations.length)
+                  }`;
+                  const confirmEligibleEdits = edits.filter((edit) => {
+                    const cls = text(edit.classification);
+                    return (
+                      edit.needs_author_confirmation === true ||
+                      (cls !== '' && edit.confirmed !== true)
+                    );
+                  });
 
                   return (
                     <li key={passId}>
@@ -1824,19 +2734,93 @@ function StudioContent({
                               )}
                             </dd>
                           </div>
+                          {passProvider || passModel ? (
+                            <div>
+                              <dt>AI model &amp; instructions</dt>
+                              <dd>
+                                {passProvider ? `${humanize(passProvider)} ` : ''}
+                                {passModel ? <code>{passModel}</code> : null}
+                                {passLevel ? ` (${humanize(passLevel)} level)` : ''}
+                                {passInstructionVersion ? ` · ${passInstructionVersion}` : ''}
+                              </dd>
+                            </div>
+                          ) : null}
+                          {withheldCount > 0 ? (
+                            <div>
+                              <dt>Withheld quotations</dt>
+                              <dd>
+                                {withheldCount} Local only{' '}
+                                {withheldCount === 1 ? 'quotation' : 'quotations'} withheld before
+                                sending and restored locally
+                              </dd>
+                            </div>
+                          ) : null}
                           <div>
                             <dt>Proposals</dt>
                             <dd>
-                              {edits.length} mechanics {edits.length === 1 ? 'edit' : 'edits'},{' '}
-                              {comments.length} substantive{' '}
-                              {comments.length === 1 ? 'comment' : 'comments'}
+                              {edits.length} mechanics {edits.length === 1 ? 'edit' : 'edits'}
+                              {citationNotes.length > 0
+                                ? `, ${citationNotes.length} citation style ${
+                                    citationNotes.length === 1 ? 'note' : 'notes'
+                                  }`
+                                : ''}
+                              {substantiveComments.length > 0 || citationNotes.length === 0
+                                ? `, ${substantiveComments.length} substantive ${
+                                    substantiveComments.length === 1 ? 'comment' : 'comments'
+                                  }`
+                                : ''}
                             </dd>
                           </div>
+                          {reviewProgress.total > 0 ? (
+                            <div>
+                              <dt>Review progress</dt>
+                              <dd>
+                                {reviewProgress.decided} of {reviewProgress.total} decided (
+                                {reviewProgress.remaining} remaining)
+                              </dd>
+                            </div>
+                          ) : null}
                           <div>
                             <dt>Reconciliations</dt>
                             <dd>{reconciliations.length}</dd>
                           </div>
                         </dl>
+
+                        {passWarnings.length > 0 ? (
+                          <aside
+                            className="notice policy-box studio-pass-warnings"
+                            aria-labelledby={`studio-pass-warnings-heading-${passId}`}
+                          >
+                            <h4 id={`studio-pass-warnings-heading-${passId}`}>Pass notices</h4>
+                            <ul className="compact-list">
+                              {passWarnings.map((warning, wIdx) => (
+                                <li key={`${wIdx}-${warning}`}>{warning}</li>
+                              ))}
+                            </ul>
+                          </aside>
+                        ) : null}
+
+                        {reviewProgress.total > 0 && pass.incomplete_batch !== true ? (
+                          <div className="form-actions studio-pass-actions">
+                            <button
+                              type="button"
+                              className={activeReviewPassId === passId ? '' : 'secondary'}
+                              aria-pressed={activeReviewPassId === passId}
+                              onClick={() => {
+                                setActiveReviewPassId(passId);
+                                pendingFocusTargetRef.current = 'review-heading';
+                              }}
+                            >
+                              {activeReviewPassId === passId
+                                ? 'Currently reviewing proposals'
+                                : reviewProgress.remaining > 0 && reviewProgress.decided > 0
+                                  ? `Resume review (${reviewProgress.remaining} remaining)`
+                                  : reviewProgress.remaining > 0
+                                    ? `Review proposals (${reviewProgress.total})`
+                                    : `Reopen review (${reviewProgress.total} reviewed)`}
+                            </button>
+                          </div>
+                        ) : null}
 
                         {reconciliations.length > 0 ? (
                           <div className="studio-pass-reconciliations">
@@ -1890,10 +2874,96 @@ function StudioContent({
                           </div>
                         ) : null}
 
+                        {canSaveSnapshot &&
+                        pass.incomplete_batch !== true &&
+                        edits.length > 0 &&
+                        confirmEligibleEdits.length > 0 ? (
+                          <form
+                            className="studio-confirm-form"
+                            aria-labelledby={`studio-confirm-heading-${passId}`}
+                            onSubmit={(event) => {
+                              event.preventDefault();
+                              void handleConfirmProofread(
+                                passId,
+                                confirmScopeKey,
+                                confirmEligibleEdits,
+                                displayedDraftSha256,
+                              );
+                            }}
+                          >
+                            <h4 id={`studio-confirm-heading-${passId}`}>
+                              Confirm editorial decisions for pass {passId}
+                            </h4>
+                            <p className="hint">
+                              Ambiguous or provisional diff matches remain provisional until you
+                              confirm what you actually did in your final draft.
+                            </p>
+                            {confirmEligibleEdits.map((edit, eIdx) => {
+                              const editId = text(edit.edit_id, `edit_${eIdx + 1}`);
+                              const key = `${confirmScopeKey}::${editId}`;
+                              const rawCls = text(edit.classification);
+                              const defaultChoice =
+                                rawCls === 'adopted' ||
+                                rawCls === 'rejected' ||
+                                rawCls === 'rewritten'
+                                  ? rawCls
+                                  : '';
+                              const currentChoice = confirmChoices[key] ?? defaultChoice;
+                              const selectId = `studio-confirm-choice-${passId}-${editId}`;
+                              return (
+                                <div key={key} className="proofread-confirm-row">
+                                  <label htmlFor={selectId}>
+                                    Final decision for {editId} ({text(edit.before)} →{' '}
+                                    {text(edit.after)})
+                                    {rawCls === 'ambiguous' ? ' — ambiguous match' : ''}
+                                    <span className="visually-hidden"> in pass {passId}</span>
+                                  </label>
+                                  <select
+                                    id={selectId}
+                                    value={currentChoice}
+                                    onChange={(event) => {
+                                      const val = event.target.value;
+                                      setConfirmChoices((prev) => ({ ...prev, [key]: val }));
+                                    }}
+                                  >
+                                    <option value="">Leave provisional for now</option>
+                                    <option value="adopted">Adopted</option>
+                                    <option value="rejected">Rejected</option>
+                                    <option value="rewritten">Rewritten</option>
+                                  </select>
+                                </div>
+                              );
+                            })}
+                            <div className="studio-proofread-field">
+                              <label htmlFor={`studio-confirm-note-${passId}`}>
+                                Confirmation note for pass {passId}{' '}
+                                <span className="optional">(optional)</span>
+                              </label>
+                              <input
+                                id={`studio-confirm-note-${passId}`}
+                                type="text"
+                                maxLength={2000}
+                                value={confirmPassNotes[passId] ?? ''}
+                                onChange={(event) => {
+                                  const val = event.target.value;
+                                  setConfirmPassNotes((prev) => ({ ...prev, [passId]: val }));
+                                }}
+                              />
+                            </div>
+                            <div className="form-actions">
+                              <button type="submit" aria-disabled={isBusy}>
+                                {busyAction === 'confirm'
+                                  ? 'Confirming editorial decisions…'
+                                  : 'Confirm editorial decisions'}
+                              </button>
+                            </div>
+                          </form>
+                        ) : null}
+
                         {edits.length > 0 || comments.length > 0 ? (
                           <details className="studio-pass-details">
                             <summary>
-                              Inspect proposed edits ({edits.length}) and comments (
+                              Inspect proposed edits ({edits.length}) and notes/comments (
                               {comments.length})
                             </summary>
                             {edits.length > 0 ? (
@@ -1903,11 +2973,15 @@ function StudioContent({
                                   {edits.map((edit, eIdx) => {
                                     const editId = text(edit.edit_id, `edit_${eIdx + 1}`);
                                     const cls = text(edit.classification, 'pending');
+                                    const reviewDec = text(edit.review_decision);
                                     return (
                                       <li key={editId} className="proofread-edit-item">
                                         <p>
                                           <strong>{editId}</strong> ({humanize(text(edit.category))}
                                           ) — {CLASSIFICATION_LABELS[cls] ?? humanize(cls)}
+                                          {reviewDec
+                                            ? ` · Reviewed: ${REVIEW_DECISION_LABELS[reviewDec] ?? humanize(reviewDec)}`
+                                            : ''}
                                           {edit.confirmed === true ? ' · Author confirmed' : ''}
                                         </p>
                                         <p className="proofread-diff-line">
@@ -1929,11 +3003,51 @@ function StudioContent({
                                 </ul>
                               </div>
                             ) : null}
-                            {comments.length > 0 ? (
+                            {citationNotes.length > 0 ? (
+                              <div className="proofread-subsection">
+                                <h4>Citation style notes (reviewable only)</h4>
+                                <ul className="proofread-comments-list">
+                                  {citationNotes.map((commentItem, cIdx) => {
+                                    const cid = text(
+                                      commentItem.comment_id,
+                                      `style_note_${cIdx + 1}`,
+                                    );
+                                    const ruleUrl = text(commentItem.rule_url);
+                                    const ruleTitle = text(commentItem.rule_title);
+                                    return (
+                                      <li key={cid} className="proofread-comment-item">
+                                        <p>
+                                          <strong>{cid}</strong>
+                                          {text(commentItem.topic)
+                                            ? ` (${text(commentItem.topic)})`
+                                            : ''}
+                                          {commentItem.reviewed === true ? ' · Reviewed' : ''}:{' '}
+                                          {text(commentItem.comment)}
+                                        </p>
+                                        {isSafeHttpsUrl(ruleUrl) ? (
+                                          <p className="hint">
+                                            Official reference:{' '}
+                                            <a
+                                              href={ruleUrl}
+                                              target="_blank"
+                                              rel="noopener noreferrer"
+                                            >
+                                              {ruleTitle || 'Official style rule'} (opens in new
+                                              tab)
+                                            </a>
+                                          </p>
+                                        ) : null}
+                                      </li>
+                                    );
+                                  })}
+                                </ul>
+                              </div>
+                            ) : null}
+                            {substantiveComments.length > 0 ? (
                               <div className="proofread-subsection">
                                 <h4>Substantive comments</h4>
                                 <ul className="proofread-comments-list">
-                                  {comments.map((commentItem, cIdx) => {
+                                  {substantiveComments.map((commentItem, cIdx) => {
                                     const cid = text(commentItem.comment_id, `comment_${cIdx + 1}`);
                                     return (
                                       <li key={cid} className="proofread-comment-item">
@@ -1942,7 +3056,8 @@ function StudioContent({
                                           {text(commentItem.topic)
                                             ? ` (${text(commentItem.topic)})`
                                             : ''}
-                                          : {text(commentItem.comment)}
+                                          {commentItem.reviewed === true ? ' · Reviewed' : ''}:{' '}
+                                          {text(commentItem.comment)}
                                         </p>
                                       </li>
                                     );
@@ -1990,6 +3105,13 @@ export function StudioPage() {
     !Array.isArray(data.footnote_report)
       ? object(data.footnote_report)
       : null;
+  const assistantStatus = object(data.assistant_status);
+  const citationStyleProfile =
+    data.citation_style_profile &&
+    typeof data.citation_style_profile === 'object' &&
+    !Array.isArray(data.citation_style_profile)
+      ? object(data.citation_style_profile)
+      : null;
 
   return (
     <StudioContent
@@ -2007,6 +3129,8 @@ export function StudioPage() {
       initialFootnoteAcksError={text(data.footnote_acknowledgments_error)}
       initialDraftSnapshots={records(data.draft_snapshots)}
       initialProofreadingPasses={records(data.proofreading_passes)}
+      assistantStatus={assistantStatus}
+      citationStyleProfile={citationStyleProfile}
       docxLimit={number(uploadLimits.docx_bytes) || MAX_DOCX_BYTES}
       textLimit={number(uploadLimits.text_bytes) || MAX_TEXT_BYTES}
       initialReport={initialReport}

@@ -1287,6 +1287,19 @@ def derive_proofreading_passes(entries: Sequence[WorkRecordEntry]) -> list[dict[
             'agent_name': '',
             'actor': None,
             'producer': '',
+            'provider': '',
+            'model': '',
+            'requested_model': '',
+            'level': '',
+            'instruction_version': '',
+            'citation_style': '',
+            'citation_style_profile_version': '',
+            'withheld_quotation_count': 0,
+            'dropped_quotation_edits_count': 0,
+            'chunk_count': 0,
+            'warnings': [],
+            'token_usage': None,
+            'cost_usd': '',
             'timestamp': '',
             'conversation_id': None,
             'attachment_id': None,
@@ -1296,10 +1309,59 @@ def derive_proofreading_passes(entries: Sequence[WorkRecordEntry]) -> list[dict[
             'reconciliations': [],
             'latest_reconciliation': None,
             'incomplete_batch': False,
+            'review_progress': {
+                'total_items': 0,
+                'decided_items': 0,
+                'remaining_items': 0,
+                'edits_total': 0,
+                'edits_decided': 0,
+                'edits_remaining': 0,
+                'notes_total': 0,
+                'notes_reviewed': 0,
+                'notes_remaining': 0,
+                'next_undecided_index': None,
+                'completed': False,
+            },
         }
         passes_by_id[pass_id] = created
         pass_order.append(pass_id)
         return created
+
+    def _capture_ai_pass_meta(item: dict[str, Any], details: dict[str, Any]) -> None:
+        for key in (
+            'provider',
+            'model',
+            'requested_model',
+            'level',
+            'instruction_version',
+            'citation_style',
+            'citation_style_profile_version',
+            'cost_usd',
+        ):
+            val = details.get(key)
+            if not item[key] and isinstance(val, str) and val.strip():
+                item[key] = val.strip()
+        raw_withheld = details.get('withheld_quotation_count')
+        if is_strict_int(raw_withheld) and raw_withheld >= 0 and item['withheld_quotation_count'] == 0:
+            item['withheld_quotation_count'] = raw_withheld
+        raw_dropped = details.get('dropped_quotation_edits_count')
+        if is_strict_int(raw_dropped) and raw_dropped >= 0 and item['dropped_quotation_edits_count'] == 0:
+            item['dropped_quotation_edits_count'] = raw_dropped
+        raw_chunks = details.get('chunk_count')
+        if is_strict_int(raw_chunks) and raw_chunks >= 1 and item['chunk_count'] == 0:
+            item['chunk_count'] = raw_chunks
+        raw_warnings = details.get('warnings')
+        if isinstance(raw_warnings, list) and not item['warnings']:
+            cleaned_w: list[str] = []
+            for w in raw_warnings:
+                if isinstance(w, str) and w.strip() and w.strip() not in cleaned_w:
+                    cleaned_w.append(w.strip())
+            item['warnings'] = cleaned_w
+        raw_usage = details.get('token_usage')
+        if item['token_usage'] is None and isinstance(raw_usage, dict):
+            item['token_usage'] = dict(raw_usage)
+
+    proposal_decisions_by_pass: dict[str, list[tuple[WorkRecordEntry, dict[str, Any]]]] = {}
 
     for entry in entries:
         details = entry.details if isinstance(entry.details, dict) else {}
@@ -1330,6 +1392,7 @@ def derive_proofreading_passes(entries: Sequence[WorkRecordEntry]) -> list[dict[
                 item['_expected_revision_count'] = raw_exp
             item['snapshot_seq'] = entry.seq
             item['snapshot_entry_id'] = entry.entry_id
+            _capture_ai_pass_meta(item, details)
             if not item['producer'] and entry.producer:
                 item['producer'] = entry.producer
             if not item['timestamp']:
@@ -1343,6 +1406,7 @@ def derive_proofreading_passes(entries: Sequence[WorkRecordEntry]) -> list[dict[
                 item['agent_name'] = entry.actor.name
                 item['actor'] = entry.actor.to_dict()
             if rev_kind in ('mechanics_edit', 'substantive_comment', 'clean_pass'):
+                _capture_ai_pass_meta(item, details)
                 if not item.get('_has_revision_producer') and entry.producer:
                     item['producer'] = entry.producer
                     item['_has_revision_producer'] = True
@@ -1372,8 +1436,18 @@ def derive_proofreading_passes(entries: Sequence[WorkRecordEntry]) -> list[dict[
                     'reason': '',
                     'needs_author_confirmation': False,
                     'confirmed': False,
+                    'review_decision': None,
+                    'review_decision_at': '',
+                    'review_decision_entry_id': '',
+                    'review_note': '',
                 })
             elif rev_kind == 'substantive_comment':
+                raw_note_kind = details.get('note_kind')
+                note_kind = (
+                    raw_note_kind.strip()
+                    if isinstance(raw_note_kind, str) and raw_note_kind.strip() in ('citation_style', 'substantive')
+                    else 'substantive'
+                )
                 item['comments'].append({
                     'entry_id': entry.entry_id,
                     'seq': entry.seq,
@@ -1381,6 +1455,14 @@ def derive_proofreading_passes(entries: Sequence[WorkRecordEntry]) -> list[dict[
                     'comment': str(details.get('comment') or ''),
                     'anchor': str(details.get('anchor') or ''),
                     'topic': str(details.get('topic') or ''),
+                    'note_kind': note_kind,
+                    'style_id': str(details.get('style_id') or ''),
+                    'rule_id': str(details.get('rule_id') or ''),
+                    'rule_title': str(details.get('rule_title') or ''),
+                    'rule_url': str(details.get('rule_url') or ''),
+                    'reviewed': False,
+                    'reviewed_at': '',
+                    'reviewed_entry_id': '',
                     'timestamp': entry.timestamp,
                 })
             elif rev_kind == 'clean_pass':
@@ -1412,6 +1494,10 @@ def derive_proofreading_passes(entries: Sequence[WorkRecordEntry]) -> list[dict[
 
         if entry.entry_type == 'editorial_decision':
             decision_kind = str(details.get('decision_kind') or '')
+            if decision_kind == 'proofread_proposal_decision':
+                _ensure_pass(pass_id)
+                proposal_decisions_by_pass.setdefault(pass_id, []).append((entry, details))
+                continue
             if decision_kind not in ('proofread_reconciliation', 'proofread_confirmation'):
                 continue
             item = _ensure_pass(pass_id)
@@ -1448,6 +1534,23 @@ def derive_proofreading_passes(entries: Sequence[WorkRecordEntry]) -> list[dict[
         if expected_rev is not None and actual_rev < expected_rev:
             item['incomplete_batch'] = True
         edits_by_id = {e['edit_id']: e for e in item['edits']}
+        comments_by_id = {c['comment_id']: c for c in item['comments']}
+        for dec_entry, dec_details in proposal_decisions_by_pass.get(pid, []):
+            raw_decision = dec_details.get('decision')
+            dec_str = raw_decision.strip().lower() if isinstance(raw_decision, str) else ''
+            raw_eid = dec_details.get('edit_id')
+            raw_cid = dec_details.get('comment_id')
+            if isinstance(raw_eid, str) and raw_eid in edits_by_id and dec_str in ('accepted', 'rejected', 'rewrite'):
+                target_edit = edits_by_id[raw_eid]
+                target_edit['review_decision'] = dec_str
+                target_edit['review_decision_at'] = dec_entry.timestamp
+                target_edit['review_decision_entry_id'] = dec_entry.entry_id
+                target_edit['review_note'] = str(dec_details.get('note') or '')
+            elif isinstance(raw_cid, str) and raw_cid in comments_by_id and dec_str == 'reviewed':
+                target_comment = comments_by_id[raw_cid]
+                target_comment['reviewed'] = True
+                target_comment['reviewed_at'] = dec_entry.timestamp
+                target_comment['reviewed_entry_id'] = dec_entry.entry_id
         for rec in item['reconciliations']:
             is_confirmation = rec['decision_kind'] == 'proofread_confirmation'
             for out in rec['outcomes']:
@@ -1476,6 +1579,37 @@ def derive_proofreading_passes(entries: Sequence[WorkRecordEntry]) -> list[dict[
                             or target_edit.get('classification') in ('ambiguous', 'pending', '')
                         )
                         target_edit['confirmed_draft_sha256'] = ''
+        edits_total = len(item['edits'])
+        edits_decided = sum(
+            1 for e in item['edits'] if e.get('review_decision') in ('accepted', 'rejected', 'rewrite')
+        )
+        notes_total = len(item['comments'])
+        notes_reviewed = sum(1 for c in item['comments'] if c.get('reviewed') is True)
+        total_items = edits_total + notes_total
+        decided_items = edits_decided + notes_reviewed
+        next_undecided_index: int | None = None
+        for q_idx, e in enumerate(item['edits']):
+            if e.get('review_decision') not in ('accepted', 'rejected', 'rewrite'):
+                next_undecided_index = q_idx
+                break
+        if next_undecided_index is None:
+            for c_idx, c in enumerate(item['comments']):
+                if c.get('reviewed') is not True:
+                    next_undecided_index = edits_total + c_idx
+                    break
+        item['review_progress'] = {
+            'total_items': total_items,
+            'decided_items': decided_items,
+            'remaining_items': total_items - decided_items,
+            'edits_total': edits_total,
+            'edits_decided': edits_decided,
+            'edits_remaining': edits_total - edits_decided,
+            'notes_total': notes_total,
+            'notes_reviewed': notes_reviewed,
+            'notes_remaining': notes_total - notes_reviewed,
+            'next_undecided_index': next_undecided_index,
+            'completed': total_items > 0 and decided_items == total_items,
+        }
         result.append(item)
     return result
 
