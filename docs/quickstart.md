@@ -34,7 +34,7 @@ When setup finishes, it creates **Reading Room.app** inside your app folder and 
 
 - **First-launch permission:** macOS may ask whether **Reading Room** can access files in your **Documents** folder. Choose **Allow** so the app can read your books folder.
 - **Opening the app later:** open Finder, go to `~/Applications/Reading Room`, and double-click **Reading Room.app**. Keep **Reading Room.app** inside that folder; you can drag it onto your Dock for one-click access.
-- **Updating or re-running later:** pasting the same command again updates or repairs the app while preserving your existing books, settings, notes, citations, and work records. Setup never moves or scans your books, never adds login startup, and keeps all paid AI features turned off.
+- **Updating or re-running later:** pasting the same command again updates or repairs the app while preserving your existing books, settings, notes, citations, and work records. Setup never moves or scans your books, never adds login startup, starts new libraries with all paid AI features off, and preserves any existing library permissions and settings.
 
 ## 2. Try the demonstration library (optional)
 
@@ -115,17 +115,17 @@ cd reading-room
 ./bin/setup --frontend build
 ```
 
-Or specify the books directory non-interactively:
+Or specify the books directory non-interactively (including explicit download confirmation):
 
 ```sh
-./bin/setup --root "$HOME/Books/ReadingRoom" --non-interactive --frontend build
+./bin/setup --root "$HOME/Books/ReadingRoom" --non-interactive --confirm-downloads --frontend build
 ```
 
 How `./bin/setup` handles Python and the web interface:
 
-- **Python (`uv` or local interpreter):** `bin/setup` prefers an already-installed `uv`-managed Python `3.12`, then `python3.12` through `python3.15` on `PATH`. It never downloads Python silently; in interactive mode (or with `--confirm-downloads`), `uv` can fetch standalone Python `3.12`. Pass `--no-uv` to use the active interpreter and `pip` instead of `uv`.
+- **Python (`uv` or local interpreter):** `bin/setup` prefers an already-installed `uv`-managed Python `3.12`, then `python3.12` through `python3.15` on `PATH`. It never downloads Python or packages unattended; in interactive mode it lists planned downloads and asks before proceeding, and unattended `--non-interactive` runs require `--confirm-downloads`. Pass `--no-uv` to use the active interpreter and `pip` instead of `uv`.
 - **Web interface (`--frontend auto|prebuilt|build`):**
-  - `--frontend auto` (default): tries to download and SHA-256-verify the release's prebuilt frontend archive when downloads are confirmed (or from `--frontend-release-dir`), and falls back to a local `npm` build **only** when a supported Node.js installation is present. Any checksum or archive verification failure stops immediately without falling back.
+  - `--frontend auto` (default): inside a developer Git checkout (`.git` present, without explicit release overrides), builds locally from source so local UI/API edits are never masked; in a release install folder, tries to download and SHA-256-verify the release's prebuilt frontend archive when downloads are confirmed (or from `--frontend-release-dir`), and falls back to a local `npm` build **only** when a supported Node.js installation is present. Any checksum or archive verification failure stops immediately without falling back.
   - `--frontend prebuilt`: installs only verified prebuilt release assets (never needs Node.js).
   - `--frontend build`: always runs `npm ci`, `npm run types`, and `npm run build` locally.
 - **Local state:** setup creates `.venv`, stores your chosen books folder in ignored `.reading-room/local.json`, links [`skills/`](../skills/README.md) into ignored `.agents/skills`, builds **Reading Room.app** on macOS, and initializes `.library` inside your books folder without enabling paid features. Re-running preserves existing library records and settings.

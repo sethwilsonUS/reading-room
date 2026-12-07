@@ -532,7 +532,7 @@ def main():
             # installed prerequisite discoverable only in the child setup.
             python_directory = Path(getattr(sys, '_base_executable', sys.executable)).resolve().parent
             env['PATH'] = str(python_directory) + os.pathsep + env.get('PATH', '')
-            cmd = [str(checkout / 'bin/setup'), '--root', str(folder / 'Setup books'), '--non-interactive', '--frontend', 'build']
+            cmd = [str(checkout / 'bin/setup'), '--root', str(folder / 'Setup books'), '--non-interactive', '--confirm-downloads', '--frontend', 'build']
             if args.allow_experimental_platform or sys.platform != 'darwin':
                 cmd.append('--allow-experimental-platform')
             subprocess.run(cmd, env=env, cwd=checkout, check=True)

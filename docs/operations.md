@@ -57,7 +57,7 @@ This leaves books and library state intact. A pre-existing service from an older
 
      ```sh
      git pull --ff-only
-     ./bin/setup --root "/absolute/path/to/your/books" --non-interactive --frontend build
+     ./bin/setup --root "/absolute/path/to/your/books" --non-interactive --confirm-downloads --frontend build
      ./bin/library doctor --json
      ```
 

@@ -64,7 +64,7 @@ if [ "$USE_UV" != "no" ]; then
 fi
 
 if [ -n "$UV_BIN" ]; then
-  UV_PY=$("$UV_BIN" python find --no-python-downloads "$PYTHON_SPEC" 2>/dev/null || true)
+  UV_PY=$("$UV_BIN" python find --no-cache --no-python-downloads "$PYTHON_SPEC" 2>/dev/null || true)
   if [ -n "$UV_PY" ] && [ -x "$UV_PY" ]; then
     exec "$UV_PY" "$READING_ROOM_CHECKOUT/scripts/setup.py" "$@"
   fi
@@ -84,7 +84,7 @@ if [ -n "$UV_BIN" ]; then
   if [ "$CONFIRM_DOWNLOADS" -eq 1 ]; then
     printf 'Downloading standalone Python %s with uv...\n' "$PYTHON_SPEC"
     "$UV_BIN" python install "$PYTHON_SPEC"
-    UV_PY=$("$UV_BIN" python find --no-python-downloads "$PYTHON_SPEC")
+    UV_PY=$("$UV_BIN" python find --no-cache --no-python-downloads "$PYTHON_SPEC")
     exec "$UV_PY" "$READING_ROOM_CHECKOUT/scripts/setup.py" "$@"
   fi
   if [ "$NON_INTERACTIVE" -eq 0 ] && [ -t 0 ]; then
@@ -95,7 +95,7 @@ if [ -n "$UV_BIN" ]; then
     case "$answer" in
       y|Y|yes|YES)
         "$UV_BIN" python install "$PYTHON_SPEC"
-        UV_PY=$("$UV_BIN" python find --no-python-downloads "$PYTHON_SPEC")
+        UV_PY=$("$UV_BIN" python find --no-cache --no-python-downloads "$PYTHON_SPEC")
         exec "$UV_PY" "$READING_ROOM_CHECKOUT/scripts/setup.py" "$@"
         ;;
       *)

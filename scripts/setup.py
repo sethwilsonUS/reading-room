@@ -443,6 +443,27 @@ def build_frontend_locally(checkout: Path, *, run: Callable[..., Any] | None = N
     return {'source': 'local-build', 'node': detail}
 
 
+def resolve_frontend_mode(
+    checkout: Path,
+    requested_mode: str,
+    *,
+    release_dir: Path | None = None,
+    release_version: str | None = None,
+    release_base_url: str | None = None,
+) -> tuple[str, bool]:
+    """Resolve effective frontend mode (`prebuilt`, `build`, or `auto`).
+
+    Inside a developer Git checkout (``.git`` present), plain ``auto`` builds
+    from local source so local UI/API edits are never silently masked by an
+    earlier release bundle. Explicit ``--frontend prebuilt`` or explicit release
+    overrides still use verified prebuilt assets.
+    """
+    if requested_mode == 'auto' and (checkout / '.git').exists():
+        if release_dir is None and release_version is None and release_base_url is None:
+            return 'build', True
+    return requested_mode, False
+
+
 def install_frontend(
     checkout: Path,
     *,
@@ -461,11 +482,13 @@ def install_frontend(
     if mode not in {'auto', 'prebuilt'}:
         raise ValueError(f'Unknown frontend mode: {mode!r}')
 
+    if release_dir is None and not downloads_confirmed:
+        raise ValueError(
+            'Remote prebuilt web interface download was not confirmed. '
+            'Run interactively, pass --confirm-downloads, or supply --frontend-release-dir.'
+        )
+
     try:
-        if release_dir is None and not downloads_confirmed:
-            raise PrebuiltUnavailableError(
-                'Remote prebuilt frontend download was not confirmed (pass --confirm-downloads or run interactively).'
-            )
         info = install_prebuilt_frontend(
             checkout,
             tag=tag,
@@ -499,7 +522,7 @@ def install_frontend(
 
 def _uv_find_local_python(uv_bin: str, python_spec: str, *, run: Callable[..., Any]) -> str | None:
     result = run(
-        [uv_bin, 'python', 'find', '--no-python-downloads', python_spec],
+        [uv_bin, 'python', 'find', '--no-cache', '--no-python-downloads', python_spec],
         capture_output=True,
         text=True,
         check=False,
@@ -516,8 +539,8 @@ def _confirm_prompt(items: list[str], *, input_fn: Callable[[str], str] | None =
     for item in items:
         print(f'  - {item}', flush=True)
     print(
-        'Nothing will be installed system-wide, your existing books and settings will be preserved, '
-        'and paid AI features remain off.',
+        'Nothing will be installed system-wide, fresh libraries start with paid AI features off, '
+        'and existing library permissions and settings are preserved.',
         flush=True,
     )
     try:
@@ -607,9 +630,24 @@ def main() -> int:
     args = parser.parse_args()
     try:
         python_spec = validate_python_spec(args.python)
+
+        release_dir_env = os.environ.get('READING_ROOM_RELEASE_DIR', '').strip()
+        release_dir: Path | None = None
+        if args.frontend_release_dir is not None:
+            release_dir = args.frontend_release_dir.expanduser().resolve()
+        elif release_dir_env:
+            release_dir = Path(release_dir_env).expanduser().resolve()
+
+        effective_frontend_mode, git_auto_build = resolve_frontend_mode(
+            CHECKOUT,
+            args.frontend,
+            release_dir=release_dir,
+            release_version=args.release_version,
+            release_base_url=args.release_base_url,
+        )
         prerequisites(
             allow_experimental_platform=args.allow_experimental_platform,
-            require_node=(args.frontend == 'build'),
+            require_node=(effective_frontend_mode == 'build'),
         )
 
         # Resolve uv preference without silently downloading uv itself.
@@ -621,13 +659,6 @@ def main() -> int:
                     'uv was requested (--use-uv), but no uv binary was found. '
                     'Use the guided installer in docs/quickstart.md or install uv first.'
                 )
-
-        release_dir_env = os.environ.get('READING_ROOM_RELEASE_DIR', '').strip()
-        release_dir: Path | None = None
-        if args.frontend_release_dir is not None:
-            release_dir = args.frontend_release_dir.expanduser().resolve()
-        elif release_dir_env:
-            release_dir = Path(release_dir_env).expanduser().resolve()
 
         version_root = CHECKOUT if (CHECKOUT / 'pyproject.toml').is_file() else Path(__file__).resolve().parents[1]
         version = args.release_version or DEFAULTS.project_version(version_root)
@@ -655,9 +686,11 @@ def main() -> int:
             if value:
                 root = value
         root = Path(root).expanduser().resolve()
-        checkout_resolved = CHECKOUT.resolve()
-        if root == checkout_resolved or checkout_resolved in root.parents or root in checkout_resolved.parents:
-            raise ValueError('Choose a books directory separate from the application folder, so books stay out of Git and app updates.')
+        if DEFAULTS.paths_overlap(root, CHECKOUT):
+            raise ValueError(
+                'Choose a books directory separate from the application folder, '
+                'so books stay out of Git and app updates.'
+            )
 
         python = CHECKOUT / '.venv' / 'bin' / 'python'
         uv_needs_python_download = False
@@ -667,37 +700,44 @@ def main() -> int:
             if uv_python_path is None:
                 uv_needs_python_download = True
 
+        python_deps_offline = (
+            (uv_bin is not None and os.environ.get('UV_OFFLINE', '').strip().lower() in {'1', 'true', 'yes'})
+            or (uv_bin is None and os.environ.get('PIP_NO_INDEX', '').strip().lower() in {'1', 'true', 'yes'})
+        )
         downloads_confirmed = bool(args.confirm_downloads)
         planned_downloads: list[str] = []
         if uv_needs_python_download:
             planned_downloads.append(
                 f'Standalone Python {python_spec} via uv (into ~/.local/share/uv; avoids source builds and Xcode prompts)'
             )
-        if args.frontend in {'auto', 'prebuilt'} and release_dir is None:
+        if effective_frontend_mode in {'auto', 'prebuilt'} and release_dir is None:
             planned_downloads.append(
                 f'Prebuilt web interface {DEFAULTS.frontend_archive_name(tag)} + {DEFAULTS.CHECKSUMS_FILENAME} '
                 f'from {release_url} (verified by SHA-256; no Node.js needed)'
             )
-        elif args.frontend == 'build':
+        elif effective_frontend_mode == 'build':
             planned_downloads.append('Frontend build dependencies via npm ci (developer build-from-source mode)')
-        planned_downloads.append('Locked Python runtime dependencies from requirements.lock.txt (into checkout .venv)')
+        if not python_deps_offline:
+            planned_downloads.append('Locked Python runtime dependencies from requirements.lock.txt (into checkout .venv)')
 
-        if not downloads_confirmed and not args.non_interactive and sys.stdin.isatty():
-            if not _confirm_prompt(planned_downloads):
-                print('Setup cancelled before downloading.', file=sys.stderr)
-                return 1
-            downloads_confirmed = True
-
-        if uv_needs_python_download and not downloads_confirmed:
-            if args.use_uv:
+        if planned_downloads and not downloads_confirmed:
+            if not args.non_interactive and sys.stdin.isatty():
+                if not _confirm_prompt(planned_downloads):
+                    print('Setup cancelled before downloading.', file=sys.stderr)
+                    return 1
+                downloads_confirmed = True
+            else:
                 raise ValueError(
-                    f'uv needs to download Python {python_spec}, and setup will not download Python silently. '
+                    'Setup will not download Python, packages, or frontend assets unattended without confirmation. '
                     'Run interactively or pass --confirm-downloads.'
                 )
-            # Without explicit confirmation in non-interactive mode, fall back
-            # to the already-installed interpreter running setup.py.
-            uv_bin = None
-            uv_needs_python_download = False
+
+        if git_auto_build:
+            print(
+                'Developer Git checkout detected; building web interface from local source '
+                '(pass --frontend prebuilt to use release assets instead).',
+                flush=True,
+            )
 
         print(f'Application: {CHECKOUT}\nBooks: {root}\nPrivate state: {root / ".library"}', flush=True)
 
@@ -758,7 +798,7 @@ def main() -> int:
 
         frontend_info = install_frontend(
             CHECKOUT,
-            mode=args.frontend,
+            mode=effective_frontend_mode,
             tag=tag,
             release_dir=release_dir,
             release_base_url=release_url,
