@@ -4439,3 +4439,146 @@ def test_legacy_series_plan_preserves_distinct_series_targets_and_never_hijacks_
     assert 'Formerly in series: Series Beta' in beta_proj['description']
     persisted = json.loads((lib.state / PROJECTS_STORE_FILENAME).read_text(encoding='utf-8'))
     assert 'series' not in persisted
+
+
+def test_legacy_series_plan_reuses_already_migrated_projects_without_duplicates(tmp_path):
+    """Applying a reviewed legacy Series plan after an ordinary write already migrated projects.json reuses the migrated project without creating duplicates."""
+    from book_library.storage import jsonl
+
+    lib = Library(tmp_path / 'post_migration_legacy_plan')
+    lib.state.mkdir(parents=True, exist_ok=True)
+    legacy_store = {
+        'schema_version': 1,
+        'courses': {},
+        'series': {
+            'series_old': {
+                'id': 'series_old',
+                'title': 'Evening Study',
+                'description': 'Legacy study series',
+                'work_record_enabled': True,
+                'archived': False,
+                'created_at': '2026-09-01T10:00:00+00:00',
+                'updated_at': '2026-09-01T10:00:00+00:00',
+            },
+        },
+        'projects': {
+            'project_existing': {
+                'id': 'project_existing',
+                'title': 'Session 1',
+                'description': 'Existing outline.',
+                'course_id': None,
+                'series_id': 'series_old',
+                'ai_policy': '',
+                'work_record_enabled': None,
+                'archived': False,
+                'created_at': '2026-09-01T10:05:00+00:00',
+                'updated_at': '2026-09-01T10:05:00+00:00',
+            },
+        },
+    }
+    (lib.state / PROJECTS_STORE_FILENAME).write_text(json.dumps(legacy_store, indent=2) + '\n', encoding='utf-8')
+    _seed_events(lib, [
+        {'id': 'pm1', 'kind': 'used', 'project': 'evening:id-only', 'evidence': 'Matches by series_id'},
+        {'id': 'pm2', 'kind': 'used', 'project': 'evening:title-only', 'evidence': 'Matches by series_title'},
+        {'id': 'pm3', 'kind': 'used', 'project': 'evening:new-session', 'evidence': 'Creates new standalone project'},
+    ])
+
+    prop = lib.propose_usage_migration(out='reviewed-legacy-series-plan.json')
+    plan_path = Path(prop['plan_path'])
+    plan = json.loads(plan_path.read_text(encoding='utf-8'))
+    by_label = {m['legacy_label']: m for m in plan['mappings']}
+    by_label['evening:id-only']['target'] = {
+        'parent_type': 'series',
+        'course_id': None,
+        'series_id': 'series_old',
+        'series_title': None,
+        'project_id': None,
+        'project_title': 'Session 1',
+        'project_date': None,
+    }
+    by_label['evening:title-only']['target'] = {
+        'parent_type': 'series',
+        'course_id': None,
+        'series_id': None,
+        'series_title': 'Evening Study',
+        'project_id': None,
+        'project_title': 'Session 1',
+        'project_date': None,
+    }
+    by_label['evening:new-session']['target'] = {
+        'parent_type': 'series',
+        'course_id': None,
+        'series_id': 'series_old',
+        'series_title': None,
+        'project_id': None,
+        'project_title': 'Session 2',
+        'project_date': None,
+    }
+    plan_path.write_text(json.dumps(plan, indent=2) + '\n', encoding='utf-8')
+
+    # Trigger an ordinary write that migrates projects.json BEFORE applying the reviewed legacy plan.
+    unrelated = lib.create_project(title='Session 1')
+    persisted_pre = json.loads((lib.state / PROJECTS_STORE_FILENAME).read_text(encoding='utf-8'))
+    assert 'series' not in persisted_pre
+    assert 'series_id' not in persisted_pre['projects']['project_existing']
+
+    validated = lib.validate_usage_migration(plan_path)
+    assert validated['valid'] is True
+
+    applied = lib.apply_usage_migration(plan_path, confirm=True)
+    assert applied['applied'] is True
+    assert applied['receipt']['reused_project_ids'] == ['project_existing']
+    assert len(applied['receipt']['created_project_ids']) == 1
+
+    migrated = {ev['id']: ev['project_id'] for ev in jsonl(lib.state / USAGE_FILENAME)}
+    assert migrated['pm1'] == 'project_existing'
+    assert migrated['pm2'] == 'project_existing'
+    assert migrated['pm3'] == applied['receipt']['created_project_ids'][0]
+    assert unrelated['id'] not in migrated.values()
+
+    new_proj = lib.project(migrated['pm3'])
+    assert new_proj['title'] == 'Session 2'
+    assert 'Formerly in series: Evening Study' in new_proj['description']
+
+    # Fallback without an archive file: migrated standalone project carrying the visible
+    # "Formerly in series: <title>" note is still reused instead of creating a duplicate.
+    lib_no_arch = Library(tmp_path / 'post_migration_no_archive')
+    lib_no_arch.state.mkdir(parents=True, exist_ok=True)
+    migrated_store = {
+        'schema_version': 1,
+        'courses': {},
+        'projects': {
+            'project_migrated': {
+                'id': 'project_migrated',
+                'title': 'Session 1',
+                'description': 'Existing notes.\n\nFormerly in series: Evening Study',
+                'course_id': None,
+                'ai_policy': '',
+                'work_record_enabled': True,
+                'archived': False,
+                'created_at': '2026-09-01T10:05:00+00:00',
+                'updated_at': '2026-09-01T10:05:00+00:00',
+            },
+        },
+    }
+    (lib_no_arch.state / PROJECTS_STORE_FILENAME).write_text(json.dumps(migrated_store, indent=2) + '\n', encoding='utf-8')
+    _seed_events(lib_no_arch, [
+        {'id': 'na1', 'kind': 'used', 'project': 'evening:no-archive', 'evidence': 'Reuse via note fallback'},
+    ])
+    prop_na = lib_no_arch.propose_usage_migration(out='no-archive-plan.json')
+    plan_na_path = Path(prop_na['plan_path'])
+    plan_na = json.loads(plan_na_path.read_text(encoding='utf-8'))
+    plan_na['mappings'][0]['target'] = {
+        'parent_type': 'series',
+        'course_id': None,
+        'series_id': 'series_old',
+        'series_title': 'Evening Study',
+        'project_id': None,
+        'project_title': 'Session 1',
+        'project_date': None,
+    }
+    plan_na_path.write_text(json.dumps(plan_na, indent=2) + '\n', encoding='utf-8')
+    applied_na = lib_no_arch.apply_usage_migration(plan_na_path, confirm=True)
+    assert applied_na['applied'] is True
+    assert applied_na['receipt']['reused_project_ids'] == ['project_migrated']
+    assert applied_na['receipt']['created_project_ids'] == []

@@ -1183,3 +1183,226 @@ def test_ordinary_project_writes_archive_legacy_series_before_removing_series_se
     assert stat.S_IMODE(os.stat(arch_at).st_mode) == 0o600
     assert json.loads(arch_at.read_text(encoding='utf-8'))['snapshots'][0]['series']['series_empty']['title'] == 'Childless Series'
     assert 'series' not in json.loads((lib_at.state / STORE_FILENAME).read_text(encoding='utf-8'))
+
+
+def test_resetting_legacy_series_work_record_to_default_disables_recording_cleanly(tmp_path):
+    """Resetting work_record_enabled=None on an unmigrated Series ON project with entries disables recording cleanly."""
+    import os
+    import stat
+    from book_library.projects import (
+        LEGACY_SERIES_ARCHIVE_FILENAME,
+        _migrate_series_store_in_memory,
+    )
+    from book_library.work_record import Actor
+    from book_library.work_records import work_record_store
+
+    lib = Library(tmp_path / 'legacy_series_reset_default')
+    lib.state.mkdir(parents=True, exist_ok=True)
+    store_path = lib.state / STORE_FILENAME
+    store_path.write_text(
+        json.dumps({
+            'schema_version': 1,
+            'courses': {},
+            'series': {
+                'series_on': {
+                    'id': 'series_on',
+                    'title': 'Tracked Study',
+                    'description': 'Series with recording enabled.',
+                    'work_record_enabled': True,
+                    'archived': False,
+                },
+            },
+            'projects': {
+                'proj_1': {
+                    'id': 'proj_1',
+                    'title': 'Inherited Session',
+                    'description': 'Initial notes.',
+                    'course_id': None,
+                    'series_id': 'series_on',
+                    'ai_policy': '',
+                    'work_record_enabled': None,
+                    'archived': False,
+                    'created_at': '2026-10-01T12:00:00+00:00',
+                    'updated_at': '2026-10-01T12:00:00+00:00',
+                },
+            },
+        }, indent=2) + '\n',
+        encoding='utf-8',
+    )
+    work_record_store(lib).append(
+        'proj_1',
+        actor=Actor.user(),
+        entry_type='work_record_enabled',
+        category='record_event',
+        producer='reading_room',
+        summary='Enabled Project work record.',
+        details={'enabled': True, 'source': 'series_default'},
+    )
+
+    updated = lib.set_project_work_record('proj_1', enabled=None)
+    updated_project = updated['project']
+    assert updated_project['work_record_enabled'] is False
+    assert updated_project['work_record_source'] == 'default'
+    assert 'Formerly in series: Tracked Study' in updated_project['description']
+
+    reloaded = lib.project('proj_1')
+    assert reloaded['work_record_enabled'] is False
+    assert reloaded['work_record_source'] == 'default'
+    assert 'Formerly in series: Tracked Study' in reloaded['description']
+
+    wr = lib.project_work_record('proj_1')
+    assert [entry['entry_type'] for entry in wr['entries']] == [
+        'work_record_enabled',
+        'work_record_disabled',
+    ]
+    assert wr['verification']['valid'] is True
+    assert work_record_store(lib).verify('proj_1').valid is True
+
+    persisted = json.loads(store_path.read_text(encoding='utf-8'))
+    assert 'series' not in persisted
+    assert 'series_id' not in persisted['projects']['proj_1']
+    assert persisted['projects']['proj_1']['work_record_enabled'] is None
+
+    archive_path = lib.state / LEGACY_SERIES_ARCHIVE_FILENAME
+    assert archive_path.is_file()
+    assert stat.S_IMODE(os.stat(archive_path).st_mode) == 0o600
+    archive_doc = json.loads(archive_path.read_text(encoding='utf-8'))
+    assert archive_doc['snapshots'][0]['series']['series_on']['title'] == 'Tracked Study'
+    assert archive_doc['snapshots'][0]['project_series'] == {'proj_1': 'series_on'}
+
+    # Defense-in-depth: in-memory migration of a staged work_record_disabled event with
+    # work_record_enabled=None resolves to False, while a crashed work_record_enabled reset
+    # to a Series ON default still resolves to True.
+    synthetic_store = {
+        'schema_version': 1,
+        'courses': {},
+        'series': {
+            'series_on': {
+                'id': 'series_on',
+                'title': 'Tracked Study',
+                'work_record_enabled': True,
+                'archived': False,
+            },
+        },
+        'projects': {
+            'proj_pause': {
+                'id': 'proj_pause',
+                'title': 'Paused Reset',
+                'description': '',
+                'course_id': None,
+                'series_id': 'series_on',
+                'work_record_enabled': None,
+                'work_record_pending_event': {
+                    'entry_id': 'wre_pause_1',
+                    'entry_type': 'work_record_disabled',
+                    'producer': 'reading_room',
+                    'summary': 'Paused Project work record. Existing entries remain intact.',
+                    'details': {'enabled': False, 'retained': True},
+                    'target_updates': {'work_record_enabled': None},
+                },
+            },
+            'proj_rejoin': {
+                'id': 'proj_rejoin',
+                'title': 'Rejoin Series Default',
+                'description': '',
+                'course_id': None,
+                'series_id': 'series_on',
+                'work_record_enabled': False,
+                'work_record_pending_event': {
+                    'entry_id': 'wre_rejoin_1',
+                    'entry_type': 'work_record_enabled',
+                    'producer': 'reading_room',
+                    'summary': 'Enabled Project work record.',
+                    'details': {'enabled': True, 'source': 'series_default'},
+                    'target_updates': {'work_record_enabled': None},
+                },
+            },
+        },
+    }
+    _migrate_series_store_in_memory(synthetic_store, stamp='2026-10-02T00:00:00+00:00')
+    assert synthetic_store['projects']['proj_pause']['work_record_pending_event']['target_updates']['work_record_enabled'] is False
+    assert synthetic_store['projects']['proj_rejoin']['work_record_pending_event']['target_updates']['work_record_enabled'] is True
+
+
+def test_updating_description_on_unmigrated_legacy_series_project_preserves_former_series_note(tmp_path):
+    """Editing description during the first write on an unmigrated Series project preserves the former-Series note without duplicating it."""
+    import os
+    import stat
+    from book_library.projects import LEGACY_SERIES_ARCHIVE_FILENAME
+    from book_library.work_record import Actor
+    from book_library.work_records import work_record_store
+
+    def _seed_legacy(subdir: str) -> Library:
+        lib = Library(tmp_path / subdir)
+        lib.state.mkdir(parents=True, exist_ok=True)
+        (lib.state / STORE_FILENAME).write_text(
+            json.dumps({
+                'schema_version': 1,
+                'courses': {},
+                'series': {
+                    'series_main': {
+                        'id': 'series_main',
+                        'title': 'Authored Series',
+                        'description': 'Series summary.',
+                        'work_record_enabled': True,
+                        'archived': False,
+                    },
+                },
+                'projects': {
+                    'proj_1': {
+                        'id': 'proj_1',
+                        'title': 'Session One',
+                        'description': 'Original notes.',
+                        'course_id': None,
+                        'series_id': 'series_main',
+                        'ai_policy': '',
+                        'work_record_enabled': None,
+                        'archived': False,
+                    },
+                },
+            }, indent=2) + '\n',
+            encoding='utf-8',
+        )
+        return lib
+
+    # 1. Plain description replacement during first migration still appends the note.
+    lib_plain = _seed_legacy('plain_desc_edit')
+    updated = lib_plain.update_project('proj_1', description='Revised outline.')
+    assert updated['description'] == 'Revised outline.\n\nFormerly in series: Authored Series'
+    assert updated['work_record_enabled'] is True
+    persisted = json.loads((lib_plain.state / STORE_FILENAME).read_text(encoding='utf-8'))
+    assert 'series' not in persisted
+    assert persisted['projects']['proj_1']['description'] == 'Revised outline.\n\nFormerly in series: Authored Series'
+    archive_path = lib_plain.state / LEGACY_SERIES_ARCHIVE_FILENAME
+    assert archive_path.is_file()
+    assert stat.S_IMODE(os.stat(archive_path).st_mode) == 0o600
+    assert json.loads(archive_path.read_text(encoding='utf-8'))['snapshots'][0]['project_series'] == {'proj_1': 'series_main'}
+
+    # Subsequent edits after migration allow the user to edit or remove the note normally.
+    edited_again = lib_plain.update_project('proj_1', description='Clean standalone notes.')
+    assert edited_again['description'] == 'Clean standalone notes.'
+
+    # 2. Submitting a description that already includes the note does not duplicate it.
+    lib_dedup = _seed_legacy('dedup_desc_edit')
+    deduped = lib_dedup.update_project(
+        'proj_1',
+        description='Updated outline.\n\nFormerly in series: Authored Series',
+    )
+    assert deduped['description'].count('Formerly in series: Authored Series') == 1
+    assert deduped['description'] == 'Updated outline.\n\nFormerly in series: Authored Series'
+
+    # 3. Combined description + work_record_enabled toggle on unmigrated Series project with entries.
+    lib_toggle = _seed_legacy('toggle_desc_edit')
+    work_record_store(lib_toggle).append(
+        'proj_1',
+        actor=Actor.user(),
+        entry_type='work_record_enabled',
+        category='record_event',
+        producer='reading_room',
+        summary='Enabled Project work record.',
+        details={'enabled': True, 'source': 'series_default'},
+    )
+    paused = lib_toggle.update_project('proj_1', description='Paused outline.', work_record_enabled=False)
+    assert paused['work_record_enabled'] is False
+    assert paused['description'] == 'Paused outline.\n\nFormerly in series: Authored Series'
+    assert lib_toggle.project_work_record('proj_1')['entries'][-1]['entry_type'] == 'work_record_disabled'

@@ -479,14 +479,44 @@ def _atomic_private_json(path: Path, data: dict[str, Any]) -> None:
             os.unlink(tmp_name)
 
 
+def _extract_legacy_project_series(store: dict[str, Any]) -> dict[str, str]:
+    """Capture legacy project_id -> series_id ownership before Series fields are stripped."""
+    result: dict[str, str] = {}
+    projects = store.get('projects')
+    if not isinstance(projects, dict):
+        return result
+    for pid, proj in projects.items():
+        if not isinstance(pid, str) or not pid or not isinstance(proj, dict):
+            continue
+        sid = proj.get('series_id')
+        if isinstance(sid, str) and sid:
+            result[pid] = sid
+            continue
+        pending_ev = proj.get('work_record_pending_event')
+        if isinstance(pending_ev, dict):
+            target_updates = pending_ev.get('target_updates')
+            if isinstance(target_updates, dict):
+                pending_sid = target_updates.get('series_id')
+                if isinstance(pending_sid, str) and pending_sid:
+                    result[pid] = pending_sid
+    return result
+
+
 def _archive_legacy_series_records(
     lib,
     series_map: Any,
     *,
     stamp: str,
+    project_series: dict[str, str] | None = None,
 ) -> str | None:
-    """Append-only, no-clobber private archive of non-empty legacy Series records inside `.library/`."""
-    if not isinstance(series_map, dict) or not series_map:
+    """Append-only, no-clobber private archive of legacy Series records and project ownership inside `.library/`."""
+    clean_series = copy.deepcopy(series_map) if isinstance(series_map, dict) else {}
+    clean_project_series = {
+        pid: sid
+        for pid, sid in (project_series or {}).items()
+        if isinstance(pid, str) and pid and isinstance(sid, str) and sid
+    }
+    if not clean_series and not clean_project_series:
         return None
     assert_ordinary_path(lib.state, 'Library state directory', expect_dir=True)
     archive_path = lib.state / LEGACY_SERIES_ARCHIVE_FILENAME
@@ -501,12 +531,20 @@ def _archive_legacy_series_records(
                 'Legacy series archive in private library state is invalid; repair before migrating Series records.'
             )
         snapshots = copy.deepcopy(raw_snapshots)
-        if any(snap.get('series') == series_map for snap in snapshots):
+        if any(
+            snap.get('series') == clean_series
+            and (snap.get('project_series') if isinstance(snap.get('project_series'), dict) else {})
+            == clean_project_series
+            for snap in snapshots
+        ):
             return LEGACY_SERIES_ARCHIVE_FILENAME
-    snapshots.append({
+    snapshot: dict[str, Any] = {
         'archived_at': stamp,
-        'series': copy.deepcopy(series_map),
-    })
+        'series': clean_series,
+    }
+    if clean_project_series:
+        snapshot['project_series'] = clean_project_series
+    snapshots.append(snapshot)
     _atomic_private_json(
         archive_path,
         {
@@ -515,6 +553,35 @@ def _archive_legacy_series_records(
         },
     )
     return LEGACY_SERIES_ARCHIVE_FILENAME
+
+
+def _load_legacy_series_archive(lib) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
+    """Read archived Series records and former project->series ownership from `.library/` (read-only)."""
+    if not assert_ordinary_path(lib.state, 'Library state directory', expect_dir=True):
+        return {}, {}
+    archive_path = lib.state / LEGACY_SERIES_ARCHIVE_FILENAME
+    existing = read_strict_json_object(archive_path, 'Legacy series archive')
+    if existing is None:
+        return {}, {}
+    raw_snapshots = existing.get('snapshots')
+    if not isinstance(raw_snapshots, list) or not all(isinstance(item, dict) for item in raw_snapshots):
+        raise PolicyConfigurationError(
+            'Legacy series archive in private library state is invalid; repair before migrating Series records.'
+        )
+    archived_series: dict[str, dict[str, Any]] = {}
+    archived_project_series: dict[str, str] = {}
+    for snap in raw_snapshots:
+        raw_s = snap.get('series')
+        if isinstance(raw_s, dict):
+            for sid, srec in raw_s.items():
+                if isinstance(sid, str) and sid and isinstance(srec, dict):
+                    archived_series[sid] = copy.deepcopy(srec)
+        raw_ps = snap.get('project_series')
+        if isinstance(raw_ps, dict):
+            for pid, sid in raw_ps.items():
+                if isinstance(pid, str) and pid and isinstance(sid, str) and sid:
+                    archived_project_series[pid] = sid
+    return archived_series, archived_project_series
 
 
 def _migrate_series_store_in_memory(
@@ -547,6 +614,12 @@ def _migrate_series_store_in_memory(
         orig_desc = project.get('description', '')
 
         pending_ev = project.get('work_record_pending_event')
+        pending_entry_type = pending_ev.get('entry_type') if isinstance(pending_ev, dict) else None
+        pending_details = (
+            pending_ev.get('details')
+            if isinstance(pending_ev, dict) and isinstance(pending_ev.get('details'), dict)
+            else {}
+        )
         target_updates = (
             pending_ev.get('target_updates')
             if isinstance(pending_ev, dict) and isinstance(pending_ev.get('target_updates'), dict)
@@ -561,7 +634,7 @@ def _migrate_series_store_in_memory(
         target_series_id = (
             target_updates['series_id']
             if target_updates is not None and 'series_id' in target_updates
-            else orig_series_id
+            else (None if target_course_id else orig_series_id)
         )
         has_target_series = isinstance(target_series_id, str) and bool(target_series_id)
         target_explicit = (
@@ -583,6 +656,9 @@ def _migrate_series_store_in_memory(
                     target_updates['work_record_enabled'] = None
                 elif target_explicit is True or target_explicit is False:
                     target_updates['work_record_enabled'] = target_explicit
+                elif pending_entry_type == 'work_record_disabled' or pending_details.get('enabled') is False:
+                    # A staged pause or reset-to-standalone-default event explicitly targets recording OFF.
+                    target_updates['work_record_enabled'] = False
                 elif has_target_series:
                     target_series_rec = series_map.get(target_series_id)
                     target_updates['work_record_enabled'] = (
@@ -676,10 +752,24 @@ def load_store(lib) -> dict[str, Any]:
     return validate_store_data(raw)
 
 
-def _save_store(lib, store: dict[str, Any]) -> None:
+def _save_store(
+    lib,
+    store: dict[str, Any],
+    *,
+    pre_detached_project_series: dict[str, str] | None = None,
+) -> None:
     stamp = now()
-    if _store_has_legacy_series(store):
-        _archive_legacy_series_records(lib, store.get('series'), stamp=stamp)
+    proj_series = _extract_legacy_project_series(store)
+    if pre_detached_project_series:
+        for pid, sid in pre_detached_project_series.items():
+            proj_series.setdefault(pid, sid)
+    if _store_has_legacy_series(store) or proj_series:
+        _archive_legacy_series_records(
+            lib,
+            store.get('series'),
+            stamp=stamp,
+            project_series=proj_series,
+        )
         _migrate_series_store_in_memory(store, stamp=stamp)
     store.pop('series', None)
     store['schema_version'] = SCHEMA_VERSION
@@ -742,7 +832,12 @@ def migrate_series_store(lib) -> dict[str, Any]:
             }
 
         stamp = now()
-        archive_filename = _archive_legacy_series_records(lib, store.get('series'), stamp=stamp)
+        archive_filename = _archive_legacy_series_records(
+            lib,
+            store.get('series'),
+            stamp=stamp,
+            project_series=_extract_legacy_project_series(store),
+        )
         summary = _migrate_series_store_in_memory(store, stamp=stamp)
         _save_store(lib, store)
         return {
@@ -1893,13 +1988,14 @@ def _apply_project_update_locked(
             current_course_id=project.get('course_id'),
         )
         project['course_id'] = resolved_course
+    migrated_former_series_note: str | None = None
     if 'series_id' in project:
         raw_sid = project.pop('series_id', None)
         if isinstance(raw_sid, str) and raw_sid:
             series_map = store.get('series') if isinstance(store.get('series'), dict) else {}
             series_rec = series_map.get(raw_sid)
             series_title = series_rec.get('title') if isinstance(series_rec, dict) else ''
-            note = _format_former_series_note(series_title, fallback=raw_sid)
+            migrated_former_series_note = _format_former_series_note(series_title, fallback=raw_sid)
             if work_record_enabled is _UNSET and project.get('work_record_enabled') is None:
                 project['work_record_enabled'] = (
                     bool(series_rec.get('work_record_enabled', False))
@@ -1907,11 +2003,18 @@ def _apply_project_update_locked(
                     else False
                 )
             if description is _UNSET:
-                project['description'] = _append_former_series_note(project.get('description', ''), note)
+                project['description'] = _append_former_series_note(
+                    project.get('description', ''),
+                    migrated_former_series_note,
+                )
     if cleaned_title is not _UNSET:
         project['title'] = cleaned_title
     if cleaned_description is not _UNSET:
-        project['description'] = cleaned_description
+        project['description'] = (
+            _append_former_series_note(cleaned_description, migrated_former_series_note)
+            if migrated_former_series_note is not None
+            else cleaned_description
+        )
     if cleaned_policy is not _UNSET:
         project['ai_policy'] = cleaned_policy
     if cleaned_restrictions is not _UNSET:
@@ -1996,6 +2099,7 @@ def update_project(
         if project.get('work_record_pending_delete') or project.get('work_record_pending_event'):
             _flush_pending_governance_locked(lib, store, project, wr_store)
         _flush_pending_activities_locked(lib, wr_store, project_id=cleaned_id)
+        pre_detached_project_series = _extract_legacy_project_series(store)
         decorated = _apply_project_update_locked(
             store,
             project,
@@ -2007,7 +2111,7 @@ def update_project(
             include_assistive_technology_disclosure=include_assistive_technology_disclosure,
             retain_until=retain_until,
         )
-        _save_store(lib, store)
+        _save_store(lib, store, pre_detached_project_series=pre_detached_project_series)
         return decorated
 
 
@@ -2035,12 +2139,13 @@ def set_project_assistive_technology_disclosure(
         if project.get('work_record_pending_delete') or project.get('work_record_pending_event'):
             _flush_pending_governance_locked(lib, store, project, wr_store)
         _flush_pending_activities_locked(lib, wr_store, project_id=cleaned_id)
+        pre_detached_project_series = _extract_legacy_project_series(store)
         decorated = _apply_project_update_locked(
             store,
             project,
             include_assistive_technology_disclosure=enabled,
         )
-        _save_store(lib, store)
+        _save_store(lib, store, pre_detached_project_series=pre_detached_project_series)
         return decorated
 
 

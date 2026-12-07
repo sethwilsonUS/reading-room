@@ -33,17 +33,21 @@ from typing import Any
 from .projects import (
     _UNSET,
     _apply_project_update_locked,
+    _archive_legacy_series_records,
     _build_project_record_locked,
     _clean_id,
     _decorate_project,
+    _extract_legacy_project_series,
+    _migrate_series_store_in_memory,
     _require_project,
     _save_store,
+    _store_has_legacy_series,
     get_project,
     list_projects,
     load_store,
 )
 from . import storage as _storage
-from .storage import jsonl, stable, uid, writer
+from .storage import jsonl, now, stable, uid, writer
 from .work_record import (
     Actor,
     ExportContext,
@@ -1482,6 +1486,7 @@ def _toggle_and_update_project_locked(
         effective_before = bool(before_decorated['work_record_enabled'])
 
         # 2. Validate all requested updates on a copy before mutating the store.
+        pre_detached_project_series = _extract_legacy_project_series(store)
         candidate_project = copy.deepcopy(project)
         after_decorated = _apply_project_update_locked(
             store,
@@ -1501,7 +1506,7 @@ def _toggle_and_update_project_locked(
         # recording state stay non-governing and emit no work-record events.
         if enabled is _UNSET and effective_before == effective_after:
             store['projects'][cleaned_id] = candidate_project
-            _save_store(lib, store)
+            _save_store(lib, store, pre_detached_project_series=pre_detached_project_series)
             decorated = _decorate_project(store, candidate_project)
             if not include_work_record:
                 return decorated
@@ -1566,6 +1571,19 @@ def _toggle_and_update_project_locked(
             }
 
         if new_event is not None:
+            # Detach legacy Series records BEFORE staging the new post-migration governance
+            # event so resetting work_record_enabled=None resolves to standalone default (False)
+            # rather than being rewritten back to the retired Series default during _save_store.
+            if _store_has_legacy_series(store):
+                migrate_stamp = now()
+                _archive_legacy_series_records(
+                    lib,
+                    store.get('series'),
+                    stamp=migrate_stamp,
+                    project_series=pre_detached_project_series,
+                )
+                _migrate_series_store_in_memory(store, stamp=migrate_stamp)
+
             # 4. Stage ONLY the pending governance intent in projects.json while keeping the
             #    last committed setting intact until the governance entry is durable.
             project['work_record_pending_event'] = new_event
@@ -1577,7 +1595,7 @@ def _toggle_and_update_project_locked(
         else:
             candidate_project['work_record_pending_event'] = None
             store['projects'][cleaned_id] = candidate_project
-            _save_store(lib, store)
+            _save_store(lib, store, pre_detached_project_series=pre_detached_project_series)
             committed = candidate_project
 
         decorated = _decorate_project(store, committed)

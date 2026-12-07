@@ -37,6 +37,7 @@ import unicodedata
 
 from .ai_policy import MAX_JSON_DEPTH, PolicyConfigurationError
 from .projects import (
+    FORMER_SERIES_NOTE_PREFIX,
     MAX_TITLE,
     SCHEMA_VERSION as PROJECTS_SCHEMA_VERSION,
     STORE_FILENAME as PROJECTS_STORE_FILENAME,
@@ -46,7 +47,9 @@ from .projects import (
     _clean_id,
     _clean_line,
     _empty_store as _empty_projects_store,
+    _extract_legacy_project_series,
     _format_former_series_note,
+    _load_legacy_series_archive,
     _migrate_series_store_in_memory,
     _store_has_legacy_series,
     validate_store_data as validate_projects_store_data,
@@ -2983,6 +2986,7 @@ def _validate_plan_document(
     *,
     store: dict[str, Any],
     events: list[dict[str, Any]],
+    archived_series: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Validate a reviewed (and optionally hand-edited) migration plan strictly."""
     if not isinstance(plan, dict):
@@ -3196,6 +3200,7 @@ def _validate_plan_document(
         resolved_project_id: str | None = None
         resolved_project_title: str | None = None
         resolved_legacy_series_key: str | None = None
+        resolved_legacy_series_title_key: str | None = None
         resolved_legacy_series_note: str | None = None
 
         if project_id is not None:
@@ -3275,15 +3280,19 @@ def _validate_plan_document(
                     )
                 if legacy_series_parent or series_id or series_title:
                     store_series = store.get('series') if isinstance(store.get('series'), dict) else {}
+                    lookup_series: dict[str, Any] = {**(archived_series or {}), **store_series}
                     if series_id is not None:
                         resolved_legacy_series_key = f'id:{series_id}'
-                        existing_s = store_series.get(series_id)
+                        if series_title is not None:
+                            resolved_legacy_series_title_key = f'title:{series_title.casefold()}'
+                        existing_s = lookup_series.get(series_id)
                         note_title = series_title or (
                             existing_s.get('title') if isinstance(existing_s, dict) else ''
                         )
                         resolved_legacy_series_note = _format_former_series_note(note_title, fallback=series_id)
                     elif series_title is not None:
                         resolved_legacy_series_key = f'title:{series_title.casefold()}'
+                        resolved_legacy_series_title_key = resolved_legacy_series_key
                         resolved_legacy_series_note = _format_former_series_note(series_title, fallback='')
 
             if resolved_parent_type == 'course':
@@ -3310,6 +3319,7 @@ def _validate_plan_document(
                 'project_title': resolved_project_title,
                 'project_date': project_date,
                 'legacy_series_key': resolved_legacy_series_key,
+                'legacy_series_title_key': resolved_legacy_series_title_key,
                 'legacy_series_note': resolved_legacy_series_note,
             },
             'reason': reason,
@@ -3606,7 +3616,13 @@ def validate_usage_migration(lib, plan: str | Path) -> dict[str, Any]:
             'receipt': active_receipt,
         }
 
-    validated = _validate_plan_document(parsed, store=store, events=events)
+    archived_series, _ = _load_legacy_series_archive(lib)
+    validated = _validate_plan_document(
+        parsed,
+        store=store,
+        events=events,
+        archived_series=archived_series,
+    )
     mapped = [m for m in validated['mappings'].values() if m['action'] == 'map']
     unassigned = [m for m in validated['mappings'].values() if m['action'] == 'unassigned']
     counts = validated['live_label_counts']
@@ -3686,7 +3702,13 @@ def apply_usage_migration(
                 'receipt': active_receipt,
             }
 
-        validated = _validate_plan_document(parsed, store=store, events=events)
+        archived_series, archived_project_series = _load_legacy_series_archive(lib)
+        validated = _validate_plan_document(
+            parsed,
+            store=store,
+            events=events,
+            archived_series=archived_series,
+        )
         include_unassigned = validated['include_unassigned']
 
         if validated['live_target_events'] == 0:
@@ -3706,15 +3728,22 @@ def apply_usage_migration(
         flushed_activities = _flush_all_pending_activities_locked(lib, force=False)
         if flushed_governance or flushed_activities:
             store = _load_projects_store_strict(lib)
-            validated = _validate_plan_document(parsed, store=store, events=events)
+            archived_series, archived_project_series = _load_legacy_series_archive(lib)
+            validated = _validate_plan_document(
+                parsed,
+                store=store,
+                events=events,
+                archived_series=archived_series,
+            )
 
         stamp = now()
         migration_id = validated['migration_id']
 
         # Build the complete updated projects store in memory first.
         # Capture legacy Series records and pre-migration Series->Project ownership BEFORE
-        # migrating in memory so reviewed legacy plans keep distinct Series targets separate
-        # and authored Series metadata is archived privately before removing `series`.
+        # migrating in memory so reviewed legacy plans keep distinct Series targets separate,
+        # reuse projects that were already migrated by an earlier write, and archive authored
+        # Series metadata privately before removing `series`.
         new_store = copy.deepcopy(store)
         raw_legacy_series = store.get('series')
         legacy_series_snapshot = (
@@ -3722,23 +3751,69 @@ def apply_usage_migration(
             if isinstance(raw_legacy_series, dict) and raw_legacy_series
             else {}
         )
+        legacy_project_series_snapshot = _extract_legacy_project_series(store)
+        known_series: dict[str, dict[str, Any]] = {}
+        known_series.update(archived_series)
+        known_series.update(legacy_series_snapshot)
+        unique_active_series_id_by_note: dict[str, str] = {}
+        series_ids_by_note: dict[str, list[str]] = defaultdict(list)
+        for sid, s_rec in known_series.items():
+            if not isinstance(s_rec, dict) or s_rec.get('archived'):
+                continue
+            note_line = _format_former_series_note(s_rec.get('title'), fallback=sid)
+            if sid not in series_ids_by_note[note_line]:
+                series_ids_by_note[note_line].append(sid)
+        for note_line, sids in series_ids_by_note.items():
+            if len(sids) == 1:
+                unique_active_series_id_by_note[note_line] = sids[0]
+
         legacy_series_proj_buckets: dict[tuple[str, str], list[str]] = defaultdict(list)
-        if legacy_series_snapshot:
-            for existing_pid, existing_proj in store.get('projects', {}).items():
-                if not isinstance(existing_proj, dict) or existing_proj.get('archived'):
-                    continue
-                existing_sid = existing_proj.get('series_id')
-                existing_title = existing_proj.get('title')
-                if not (isinstance(existing_sid, str) and existing_sid and isinstance(existing_title, str)):
-                    continue
-                legacy_series_proj_buckets[(f'id:{existing_sid}', existing_title.casefold())].append(existing_pid)
-                s_rec = legacy_series_snapshot.get(existing_sid)
-                if isinstance(s_rec, dict) and not s_rec.get('archived'):
-                    s_title = s_rec.get('title')
-                    if isinstance(s_title, str) and s_title.strip():
-                        legacy_series_proj_buckets[
-                            (f'title:{s_title.strip().casefold()}', existing_title.casefold())
-                        ].append(existing_pid)
+
+        def _add_legacy_bucket(bucket_key: tuple[str, str], pid: str) -> None:
+            bucket = legacy_series_proj_buckets[bucket_key]
+            if pid not in bucket:
+                bucket.append(pid)
+
+        def _index_legacy_series_owner(pid: str, sid: str, title_cf: str) -> None:
+            _add_legacy_bucket((f'id:{sid}', title_cf), pid)
+            s_rec = known_series.get(sid)
+            if isinstance(s_rec, dict) and not s_rec.get('archived'):
+                s_title = s_rec.get('title')
+                if isinstance(s_title, str) and s_title.strip():
+                    _add_legacy_bucket((f'title:{s_title.strip().casefold()}', title_cf), pid)
+
+        for existing_pid, existing_proj in store.get('projects', {}).items():
+            if not isinstance(existing_proj, dict) or existing_proj.get('archived'):
+                continue
+            existing_title = existing_proj.get('title')
+            if not isinstance(existing_title, str) or not existing_title:
+                continue
+            title_cf = existing_title.casefold()
+            existing_sid = existing_proj.get('series_id')
+            if isinstance(existing_sid, str) and existing_sid:
+                _index_legacy_series_owner(existing_pid, existing_sid, title_cf)
+                continue
+            # For already-migrated standalone projects, recover former-Series ownership from the
+            # private archive (`project_series`) and/or the visible `"Formerly in series: <title>"` note.
+            if existing_proj.get('course_id'):
+                continue
+            archived_sid = archived_project_series.get(existing_pid)
+            if isinstance(archived_sid, str) and archived_sid:
+                _index_legacy_series_owner(existing_pid, archived_sid, title_cf)
+                continue
+            desc = existing_proj.get('description')
+            if isinstance(desc, str) and FORMER_SERIES_NOTE_PREFIX in desc:
+                for raw_line in desc.splitlines():
+                    stripped = raw_line.strip()
+                    if not stripped.startswith(FORMER_SERIES_NOTE_PREFIX):
+                        continue
+                    note_title = stripped[len(FORMER_SERIES_NOTE_PREFIX):].strip()
+                    if note_title:
+                        _add_legacy_bucket((f'title:{note_title.casefold()}', title_cf), existing_pid)
+                    matched_sid = unique_active_series_id_by_note.get(stripped)
+                    if matched_sid:
+                        _add_legacy_bucket((f'id:{matched_sid}', title_cf), existing_pid)
+
         legacy_series_project_map: dict[tuple[str, str], str] = {
             key: pids[0]
             for key, pids in legacy_series_proj_buckets.items()
@@ -3777,11 +3852,20 @@ def apply_usage_migration(
 
             p_title = target['project_title']
             legacy_series_key = target.get('legacy_series_key')
+            legacy_series_title_key = target.get('legacy_series_title_key')
             if parent_type == 'standalone' and isinstance(legacy_series_key, str) and legacy_series_key:
                 # Retain legacy Series parent identity so distinct Series targets with the same
                 # project_title never merge with each other or hijack unrelated standalone projects.
                 legacy_key = (legacy_series_key, p_title.casefold())
                 existing_legacy_pid = legacy_series_project_map.get(legacy_key)
+                if (
+                    existing_legacy_pid is None
+                    and isinstance(legacy_series_title_key, str)
+                    and legacy_series_title_key
+                    and legacy_series_title_key != legacy_series_key
+                    and legacy_series_key.removeprefix('id:') not in known_series
+                ):
+                    existing_legacy_pid = legacy_series_project_map.get((legacy_series_title_key, p_title.casefold()))
                 if existing_legacy_pid is not None:
                     project_id = existing_legacy_pid
                     if project_id not in created_project_ids and project_id not in reused_project_ids:
@@ -4020,8 +4104,13 @@ def apply_usage_migration(
                     )
             if projects_changed:
                 assert projects_after_bytes is not None
-                if legacy_series_snapshot:
-                    _archive_legacy_series_records(lib, legacy_series_snapshot, stamp=stamp)
+                if legacy_series_snapshot or legacy_project_series_snapshot:
+                    _archive_legacy_series_records(
+                        lib,
+                        legacy_series_snapshot,
+                        stamp=stamp,
+                        project_series=legacy_project_series_snapshot,
+                    )
                 _atomic_bytes(projects_path, projects_after_bytes)
                 projects_written = True
             _atomic_bytes(usage_path, usage_payload)
