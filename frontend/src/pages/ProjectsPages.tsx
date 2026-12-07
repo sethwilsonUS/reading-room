@@ -333,6 +333,269 @@ function parentLabel(project: JsonObject): string {
   return 'Standalone project';
 }
 
+type ActivityRuleKey =
+  'brainstorming_and_qa' | 'outlining' | 'draft_feedback' | 'writing_paper_text';
+
+type ActivityRuleMap = Record<ActivityRuleKey, boolean>;
+type ActivitySourceMap = Record<ActivityRuleKey, string>;
+
+const ACTIVITY_RULE_DEFS: readonly {
+  readonly key: ActivityRuleKey;
+  readonly label: string;
+  readonly description: string;
+}[] = [
+  {
+    key: 'brainstorming_and_qa',
+    label: 'Brainstorming and Q&A',
+    description: 'Talking through ideas, questions, and concepts without drafting paper prose.',
+  },
+  {
+    key: 'outlining',
+    label: 'Outlining',
+    description: 'Creating or structuring an outline or section plan for your paper.',
+  },
+  {
+    key: 'draft_feedback',
+    label: 'Feedback on your draft',
+    description:
+      'Giving feedback on text you wrote; does not weaken forbid_proofreading, which remains enforced in code.',
+  },
+  {
+    key: 'writing_paper_text',
+    label: 'Writing text for your paper',
+    description: 'Drafting, rewriting, or generating prose intended to go into your paper.',
+  },
+];
+
+const ACTIVITY_RULE_ENFORCEMENT_LABEL = 'Instruction the assistant follows';
+const TOOL_RULE_ENFORCEMENT_LABEL = 'Enforced in code';
+const DEFAULT_CITATION_STYLE = 'chicago_18';
+const CITATION_STYLE_LABELS: Record<string, string> = {
+  chicago_18: 'Chicago 18 notes-bibliography',
+};
+const CITATION_STYLE_PLANNED_NOTE =
+  'Only Chicago 18 notes-bibliography is available in this release; more citation styles are planned.';
+
+function defaultCourseActivityRules(): ActivityRuleMap {
+  return {
+    brainstorming_and_qa: true,
+    outlining: false,
+    draft_feedback: true,
+    writing_paper_text: false,
+  };
+}
+
+function defaultProjectActivityRules(): ActivityRuleMap {
+  return {
+    brainstorming_and_qa: true,
+    outlining: true,
+    draft_feedback: true,
+    writing_paper_text: true,
+  };
+}
+
+function readActivityRuleMap(raw: unknown, fallback: ActivityRuleMap): ActivityRuleMap {
+  const rec = object(raw);
+  return {
+    brainstorming_and_qa:
+      typeof rec.brainstorming_and_qa === 'boolean'
+        ? rec.brainstorming_and_qa
+        : fallback.brainstorming_and_qa,
+    outlining: typeof rec.outlining === 'boolean' ? rec.outlining : fallback.outlining,
+    draft_feedback:
+      typeof rec.draft_feedback === 'boolean' ? rec.draft_feedback : fallback.draft_feedback,
+    writing_paper_text:
+      typeof rec.writing_paper_text === 'boolean'
+        ? rec.writing_paper_text
+        : fallback.writing_paper_text,
+  };
+}
+
+function readActivitySourceMap(raw: unknown, fallbackSource: string): ActivitySourceMap {
+  const rec = object(raw);
+  return {
+    brainstorming_and_qa: text(rec.brainstorming_and_qa, fallbackSource),
+    outlining: text(rec.outlining, fallbackSource),
+    draft_feedback: text(rec.draft_feedback, fallbackSource),
+    writing_paper_text: text(rec.writing_paper_text, fallbackSource),
+  };
+}
+
+function activityRulesSignature(rules: ActivityRuleMap): string {
+  return `${rules.brainstorming_and_qa}:${rules.outlining}:${rules.draft_feedback}:${rules.writing_paper_text}`;
+}
+
+function activityRuleFormFields(rules: ActivityRuleMap): Record<string, string> {
+  return {
+    activity_brainstorming_and_qa: rules.brainstorming_and_qa ? 'allow' : 'disallow',
+    activity_outlining: rules.outlining ? 'allow' : 'disallow',
+    activity_draft_feedback: rules.draft_feedback ? 'allow' : 'disallow',
+    activity_writing_paper_text: rules.writing_paper_text ? 'allow' : 'disallow',
+  };
+}
+
+function changedActivityRuleFormFields(
+  draft: ActivityRuleMap,
+  saved: ActivityRuleMap,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const def of ACTIVITY_RULE_DEFS) {
+    if (draft[def.key] !== saved[def.key]) {
+      out[`activity_${def.key}`] = draft[def.key] ? 'allow' : 'disallow';
+    }
+  }
+  return out;
+}
+
+function policyLevelLabel(source: string): string {
+  if (source === 'course') return 'Course';
+  if (source === 'project') return 'Project';
+  if (source === 'course_and_project') return 'Course & Project';
+  if (source === 'overridden') return 'Author override';
+  return humanize(source || 'project');
+}
+
+function citationStyleDisplay(styleId: string, explicitLabel?: string): string {
+  if (explicitLabel) return explicitLabel;
+  return CITATION_STYLE_LABELS[styleId] ?? CITATION_STYLE_LABELS[DEFAULT_CITATION_STYLE];
+}
+
+function ActivityRulesFieldset({
+  idPrefix,
+  legend,
+  mode,
+  draftRules,
+  onChangeRule,
+  courseRules,
+  effectiveRules,
+  effectiveSources,
+  blockedByForbidAllAi = false,
+  forbidAllAiSource = '',
+  forbidProofreadingActive = false,
+  forbidProofreadingSource = '',
+}: {
+  idPrefix: string;
+  legend: string;
+  mode: 'course' | 'standalone' | 'course_project';
+  draftRules: ActivityRuleMap;
+  onChangeRule: (key: ActivityRuleKey, allowed: boolean) => void;
+  courseRules?: ActivityRuleMap;
+  effectiveRules?: ActivityRuleMap;
+  effectiveSources?: ActivitySourceMap;
+  blockedByForbidAllAi?: boolean;
+  forbidAllAiSource?: string;
+  forbidProofreadingActive?: boolean;
+  forbidProofreadingSource?: string;
+}) {
+  const defaultSource = mode === 'standalone' ? 'project' : 'course';
+  return (
+    <fieldset className="policy-activity-fieldset">
+      <legend>{legend}</legend>
+      <p className="hint policy-activity-intro">
+        Each activity rule is an <strong>instruction the assistant follows</strong>, unlike tool
+        rules enforced in code. These rules take effect when the in-app assistant ships; external
+        agent hosts receive them through <code>agent context</code> as instructions only.
+      </p>
+      {blockedByForbidAllAi && (
+        <p className="notice policy-hard-block-note">
+          <strong>All AI disabled in code:</strong> <code>forbid_all_ai</code> is active (set by{' '}
+          {policyLevelLabel(forbidAllAiSource)}). All four chat activities are effectively not
+          allowed while <code>forbid_all_ai</code> is active; activity rules never weaken it.
+        </p>
+      )}
+      {forbidProofreadingActive && !blockedByForbidAllAi && (
+        <p className="hint policy-proofread-note">
+          <strong>Proofreading enforced in code:</strong> <code>forbid_proofreading</code> is active
+          (set by {policyLevelLabel(forbidProofreadingSource)}). Allowing “Feedback on your draft”
+          does not weaken <code>forbid_proofreading</code>.
+        </p>
+      )}
+      <div className="policy-rules-grid">
+        {ACTIVITY_RULE_DEFS.map((rule) => {
+          const courseAllowed = courseRules ? courseRules[rule.key] : true;
+          const draftAllowed = draftRules[rule.key];
+          const shownEffective = effectiveRules ? effectiveRules[rule.key] : draftAllowed;
+          const shownSource = effectiveSources ? effectiveSources[rule.key] : defaultSource;
+          const descId = `${idPrefix}-${rule.key}-desc`;
+          const metaId = `${idPrefix}-${rule.key}-meta`;
+          const courseLockNoteId = `${idPrefix}-${rule.key}-lock-note`;
+          const courseDisallowed = mode === 'course_project' && !courseAllowed;
+          const radioDescribedBy = courseDisallowed
+            ? `${metaId} ${descId} ${courseLockNoteId}`
+            : `${metaId} ${descId}`;
+
+          return (
+            <fieldset key={rule.key} className="policy-rule-card">
+              <legend className="policy-rule-legend">{rule.label}</legend>
+              <div id={metaId} className="policy-rule-badges">
+                <span
+                  className={`policy-badge ${shownEffective ? 'policy-badge-allowed' : 'policy-badge-disallowed'}`}
+                >
+                  {mode === 'course' && !blockedByForbidAllAi
+                    ? shownEffective
+                      ? 'Allowed'
+                      : 'Not allowed'
+                    : shownEffective
+                      ? 'Effective: Allowed'
+                      : 'Effective: Not allowed'}
+                </span>
+                <span className="policy-badge policy-badge-source">
+                  Set by: {policyLevelLabel(shownSource)}
+                </span>
+                <span className="policy-badge policy-badge-enforcement">
+                  {ACTIVITY_RULE_ENFORCEMENT_LABEL}
+                </span>
+              </div>
+              <p id={descId} className="hint policy-rule-desc">
+                {rule.description}
+              </p>
+              {courseDisallowed && (
+                <p id={courseLockNoteId} className="hint policy-course-lock-note">
+                  {shownSource === 'overridden' && !blockedByForbidAllAi
+                    ? 'Disallowed by Course policy, currently allowed by an active author override. Neither project choice below broadens a Course rule without a recorded override.'
+                    : 'Disallowed by Course policy. Project policy can narrow a Course rule, never broaden it; neither choice below broadens this rule without a recorded author override above.'}
+                </p>
+              )}
+              <div className="policy-radio-group">
+                <label className="eval-radio-label policy-radio-label">
+                  <input
+                    type="radio"
+                    name={`${idPrefix}-activity-${rule.key}`}
+                    value="allow"
+                    checked={draftAllowed === true}
+                    aria-describedby={radioDescribedBy}
+                    onChange={() => onChangeRule(rule.key, true)}
+                  />
+                  <span>
+                    {mode === 'course_project'
+                      ? courseDisallowed
+                        ? 'Follow Course (Not allowed)'
+                        : 'Follow Course (Allowed)'
+                      : 'Allowed'}
+                  </span>
+                </label>
+                <label className="eval-radio-label policy-radio-label">
+                  <input
+                    type="radio"
+                    name={`${idPrefix}-activity-${rule.key}`}
+                    value="disallow"
+                    checked={draftAllowed === false}
+                    aria-describedby={radioDescribedBy}
+                    onChange={() => onChangeRule(rule.key, false)}
+                  />
+                  <span>
+                    {mode === 'course_project' ? 'Not allowed in this project' : 'Not allowed'}
+                  </span>
+                </label>
+              </div>
+            </fieldset>
+          );
+        })}
+      </div>
+    </fieldset>
+  );
+}
+
 function InlineRename({
   id,
   entityKind,
@@ -460,12 +723,17 @@ export function ProjectsIndexPage() {
   const [courseTerm, setCourseTerm] = useState('');
   const [courseTitle, setCourseTitle] = useState('');
   const [coursePolicy, setCoursePolicy] = useState('');
+  const [courseCitationStyle, setCourseCitationStyle] = useState(DEFAULT_CITATION_STYLE);
+  const [courseActivityRules, setCourseActivityRules] = useState<ActivityRuleMap>(
+    defaultCourseActivityRules,
+  );
   const [courseRetainUntil, setCourseRetainUntil] = useState('');
 
   const [projectTitle, setProjectTitle] = useState('');
   const [projectParent, setProjectParent] = useState('standalone');
   const [projectDescription, setProjectDescription] = useState('');
   const [projectPolicy, setProjectPolicy] = useState('');
+  const [projectCitationStyle, setProjectCitationStyle] = useState(DEFAULT_CITATION_STYLE);
   const [projectWorkRecord, setProjectWorkRecord] = useState<'default' | 'true' | 'false'>(
     'default',
   );
@@ -480,6 +748,8 @@ export function ProjectsIndexPage() {
     term: '',
     title: '',
     policy: '',
+    citationStyle: DEFAULT_CITATION_STYLE,
+    activityKey: activityRulesSignature(defaultCourseActivityRules()),
     retainUntil: '',
   });
   const projectDraftRef = useRef<{
@@ -487,6 +757,7 @@ export function ProjectsIndexPage() {
     parent: string;
     description: string;
     policy: string;
+    citationStyle: string;
     workRecord: 'default' | 'true' | 'false';
     retainUntil: string;
   }>({
@@ -494,6 +765,7 @@ export function ProjectsIndexPage() {
     parent: 'standalone',
     description: '',
     policy: '',
+    citationStyle: DEFAULT_CITATION_STYLE,
     workRecord: 'default',
     retainUntil: '',
   });
@@ -549,6 +821,8 @@ export function ProjectsIndexPage() {
     term: courseTerm,
     title: courseTitle,
     policy: coursePolicy,
+    citationStyle: courseCitationStyle,
+    activityKey: activityRulesSignature(courseActivityRules),
     retainUntil: courseRetainUntil,
   };
   projectDraftRef.current = {
@@ -556,6 +830,7 @@ export function ProjectsIndexPage() {
     parent: effectiveProjectParent,
     description: projectDescription,
     policy: projectPolicy,
+    citationStyle: projectCitationStyle,
     workRecord: effectiveWorkRecordField,
     retainUntil: projectRetainUntil,
   };
@@ -626,13 +901,18 @@ export function ProjectsIndexPage() {
               const submittedTerm = courseTerm;
               const submittedTitle = courseTitle;
               const submittedPolicy = coursePolicy;
+              const submittedCitationStyle = courseCitationStyle;
+              const submittedActivityRules = { ...courseActivityRules };
+              const submittedActivityKey = activityRulesSignature(submittedActivityRules);
               const submittedRetainUntil = courseRetainUntil;
               void s.runAction(
                 '/courses',
                 {
                   term: submittedTerm,
                   title: submittedTitle,
-                  ai_policy: submittedPolicy,
+                  syllabus_ai_statement: submittedPolicy,
+                  citation_style: submittedCitationStyle,
+                  ...activityRuleFormFields(submittedActivityRules),
                   retain_until: submittedRetainUntil,
                   show_archived: String(showArchived),
                 },
@@ -643,10 +923,20 @@ export function ProjectsIndexPage() {
                       current.term === submittedTerm &&
                       current.title === submittedTitle &&
                       current.policy === submittedPolicy &&
+                      current.citationStyle === submittedCitationStyle &&
+                      current.activityKey === submittedActivityKey &&
                       current.retainUntil === submittedRetainUntil;
                     setCourseTerm((prev) => (prev === submittedTerm ? '' : prev));
                     setCourseTitle((prev) => (prev === submittedTitle ? '' : prev));
                     setCoursePolicy((prev) => (prev === submittedPolicy ? '' : prev));
+                    setCourseCitationStyle((prev) =>
+                      prev === submittedCitationStyle ? DEFAULT_CITATION_STYLE : prev,
+                    );
+                    setCourseActivityRules((prev) =>
+                      activityRulesSignature(prev) === submittedActivityKey
+                        ? defaultCourseActivityRules()
+                        : prev,
+                    );
                     setCourseRetainUntil((prev) => (prev === submittedRetainUntil ? '' : prev));
                     if (untouched) setShowNewCourse(false);
                   },
@@ -696,21 +986,47 @@ export function ProjectsIndexPage() {
               Optional end of the term and appeal window. Work records are never deleted
               automatically.
             </p>
+            <label htmlFor="new-course-citation-style">Required citation style</label>
+            <select
+              id="new-course-citation-style"
+              name="citation_style"
+              value={courseCitationStyle}
+              onChange={(event) => setCourseCitationStyle(event.target.value)}
+              aria-describedby="new-course-citation-style-help"
+            >
+              <option value={DEFAULT_CITATION_STYLE}>
+                {citationStyleDisplay(DEFAULT_CITATION_STYLE)}
+              </option>
+            </select>
+            <p id="new-course-citation-style-help" className="hint">
+              Projects in this Course inherit this citation style. {CITATION_STYLE_PLANNED_NOTE}
+            </p>
             <label htmlFor="new-course-policy">
-              Syllabus Project AI policy <span className="optional">(optional)</span>
+              Syllabus AI statement <span className="optional">(optional)</span>
             </label>
             <textarea
               id="new-course-policy"
-              name="ai_policy"
+              name="syllabus_ai_statement"
               rows={4}
               maxLength={16000}
               value={coursePolicy}
               onChange={(event) => setCoursePolicy(event.target.value)}
+              aria-describedby="new-course-policy-help"
             />
-            <p className="hint">
-              Paste the syllabus statement for this Course. You can add required and recommended
-              readings after creating the Course.
+            <p id="new-course-policy-help" className="hint">
+              Paste the syllabus’s AI policy wording for this Course. You can add required and
+              recommended readings after creating the Course.
             </p>
+            <ActivityRulesFieldset
+              idPrefix="new-course"
+              legend="Chat-activity rules"
+              mode="course"
+              draftRules={courseActivityRules}
+              effectiveRules={courseActivityRules}
+              onChangeRule={(key, allowed) =>
+                setCourseActivityRules((prev) => ({ ...prev, [key]: allowed }))
+              }
+            />
             <div className="form-actions">
               <button type="submit" aria-disabled={s.busy}>
                 {s.busy ? 'Creating…' : 'Create course'}
@@ -740,7 +1056,14 @@ export function ProjectsIndexPage() {
                       {text(course.term)} · {readingCount}{' '}
                       {readingCount === 1 ? 'reading' : 'readings'} · {projectCount} active{' '}
                       {projectCount === 1 ? 'project' : 'projects'} ·{' '}
-                      {text(course.ai_policy) ? 'AI policy recorded' : 'No AI policy recorded'}
+                      {citationStyleDisplay(
+                        text(course.citation_style, DEFAULT_CITATION_STYLE),
+                        text(course.citation_style_label),
+                      )}{' '}
+                      ·{' '}
+                      {text(course.syllabus_ai_statement) || text(course.ai_policy)
+                        ? 'Syllabus AI statement recorded'
+                        : 'No syllabus AI statement'}
                     </p>
                     <div className="project-card-actions">
                       <InlineRename
@@ -816,45 +1139,50 @@ export function ProjectsIndexPage() {
               const submittedParent = effectiveProjectParent;
               const submittedDescription = projectDescription;
               const submittedPolicy = projectPolicy;
+              const submittedCitationStyle = projectCitationStyle;
               const submittedWorkRecord = effectiveWorkRecordField;
               const submittedRawWorkRecord = projectWorkRecord;
               const submittedRetainUntil = projectRetainUntil;
-              void s.runAction(
-                '/projects',
-                {
-                  title: submittedTitle,
-                  parent: submittedParent,
-                  description: submittedDescription,
-                  ai_policy: submittedPolicy,
-                  work_record_enabled: submittedWorkRecord,
-                  retain_until: submittedRetainUntil,
-                  show_archived: String(showArchived),
+              const projectSubmitFields: Fields = {
+                title: submittedTitle,
+                parent: submittedParent,
+                description: submittedDescription,
+                ai_policy: submittedPolicy,
+                work_record_enabled: submittedWorkRecord,
+                retain_until: submittedRetainUntil,
+                show_archived: String(showArchived),
+              };
+              if (submittedParent === 'standalone') {
+                projectSubmitFields.citation_style = submittedCitationStyle;
+              }
+              void s.runAction('/projects', projectSubmitFields, {
+                onSuccess: () => {
+                  const current = projectDraftRef.current;
+                  const untouched =
+                    current.title === submittedTitle &&
+                    current.parent === submittedParent &&
+                    current.description === submittedDescription &&
+                    current.policy === submittedPolicy &&
+                    current.citationStyle === submittedCitationStyle &&
+                    current.workRecord === submittedWorkRecord &&
+                    current.retainUntil === submittedRetainUntil;
+                  setProjectTitle((prev) => (prev === submittedTitle ? '' : prev));
+                  setProjectParent((prev) => (prev === submittedParent ? 'standalone' : prev));
+                  setProjectDescription((prev) => (prev === submittedDescription ? '' : prev));
+                  setProjectPolicy((prev) => (prev === submittedPolicy ? '' : prev));
+                  setProjectCitationStyle((prev) =>
+                    prev === submittedCitationStyle ? DEFAULT_CITATION_STYLE : prev,
+                  );
+                  setProjectWorkRecord((prev) =>
+                    prev === submittedRawWorkRecord ? 'default' : prev,
+                  );
+                  setProjectRetainUntil((prev) => (prev === submittedRetainUntil ? '' : prev));
+                  announcePrompt('');
+                  if (untouched) setShowNewProject(false);
                 },
-                {
-                  onSuccess: () => {
-                    const current = projectDraftRef.current;
-                    const untouched =
-                      current.title === submittedTitle &&
-                      current.parent === submittedParent &&
-                      current.description === submittedDescription &&
-                      current.policy === submittedPolicy &&
-                      current.workRecord === submittedWorkRecord &&
-                      current.retainUntil === submittedRetainUntil;
-                    setProjectTitle((prev) => (prev === submittedTitle ? '' : prev));
-                    setProjectParent((prev) => (prev === submittedParent ? 'standalone' : prev));
-                    setProjectDescription((prev) => (prev === submittedDescription ? '' : prev));
-                    setProjectPolicy((prev) => (prev === submittedPolicy ? '' : prev));
-                    setProjectWorkRecord((prev) =>
-                      prev === submittedRawWorkRecord ? 'default' : prev,
-                    );
-                    setProjectRetainUntil((prev) => (prev === submittedRetainUntil ? '' : prev));
-                    announcePrompt('');
-                    if (untouched) setShowNewProject(false);
-                  },
-                  focusFallback: () => projectsHeadingRef.current,
-                  focusScope: () => document.getElementById('new-project-panel'),
-                },
-              );
+                focusFallback: () => projectsHeadingRef.current,
+                focusScope: () => document.getElementById('new-project-panel'),
+              });
             }}
           >
             <div className="form-grid">
@@ -955,6 +1283,31 @@ export function ProjectsIndexPage() {
                 {promptAnnouncement}
               </span>
             </div>
+            {isCourseProject ? (
+              <p className="hint">
+                Course projects inherit the Course’s required citation style, syllabus AI statement,
+                and chat-activity rules (defaulting to outlining and writing text not allowed).
+              </p>
+            ) : (
+              <>
+                <label htmlFor="new-project-citation-style">Citation style</label>
+                <select
+                  id="new-project-citation-style"
+                  name="citation_style"
+                  value={projectCitationStyle}
+                  onChange={(event) => setProjectCitationStyle(event.target.value)}
+                  aria-describedby="new-project-citation-style-help"
+                >
+                  <option value={DEFAULT_CITATION_STYLE}>
+                    {citationStyleDisplay(DEFAULT_CITATION_STYLE)}
+                  </option>
+                </select>
+                <p id="new-project-citation-style-help" className="hint">
+                  Standalone projects choose their own citation style and allow all four
+                  chat-activity rules by default. {CITATION_STYLE_PLANNED_NOTE}
+                </p>
+              </>
+            )}
             <label htmlFor="new-project-description">
               Description <span className="optional">(optional)</span>
             </label>
@@ -1280,10 +1633,25 @@ function CourseDetailContent({
   const courseId = text(course.id);
   const archived = course.archived === true;
   const readingList = records(course.reading_list);
+  const savedSyllabus = text(course.syllabus_ai_statement) || text(course.ai_policy);
+  const savedCitationStyle = text(course.citation_style, DEFAULT_CITATION_STYLE);
+  const savedActivityRules = readActivityRuleMap(
+    course.ai_activity_rules,
+    defaultCourseActivityRules(),
+  );
+  const courseRestrictions = object(course.ai_policy_restrictions);
+  const blockedByForbidAllAi = courseRestrictions.forbid_all_ai === true;
+  const forbidProofreadingActive = courseRestrictions.forbid_proofreading === true;
+  const savedBrainstorming = savedActivityRules.brainstorming_and_qa;
+  const savedOutlining = savedActivityRules.outlining;
+  const savedDraftFeedback = savedActivityRules.draft_feedback;
+  const savedWritingPaperText = savedActivityRules.writing_paper_text;
 
   const [term, setTerm] = useState(text(course.term));
   const [title, setTitle] = useState(text(course.title));
-  const [aiPolicy, setAiPolicy] = useState(text(course.ai_policy));
+  const [aiPolicy, setAiPolicy] = useState(savedSyllabus);
+  const [citationStyle, setCitationStyle] = useState(savedCitationStyle);
+  const [activityRules, setActivityRules] = useState<ActivityRuleMap>(savedActivityRules);
   const [retainUntil, setRetainUntil] = useState(text(course.retain_until));
 
   const [newReadingTitle, setNewReadingTitle] = useState('');
@@ -1300,9 +1668,27 @@ function CourseDetailContent({
   useEffect(() => {
     setTerm(text(course.term));
     setTitle(text(course.title));
-    setAiPolicy(text(course.ai_policy));
+    setAiPolicy(savedSyllabus);
+    setCitationStyle(savedCitationStyle);
+    setActivityRules({
+      brainstorming_and_qa: savedBrainstorming,
+      outlining: savedOutlining,
+      draft_feedback: savedDraftFeedback,
+      writing_paper_text: savedWritingPaperText,
+    });
     setRetainUntil(text(course.retain_until));
-  }, [courseId, course.term, course.title, course.ai_policy, course.retain_until]);
+  }, [
+    courseId,
+    course.term,
+    course.title,
+    savedSyllabus,
+    savedCitationStyle,
+    savedBrainstorming,
+    savedOutlining,
+    savedDraftFeedback,
+    savedWritingPaperText,
+    course.retain_until,
+  ]);
 
   return (
     <div className="projects-page">
@@ -1318,7 +1704,7 @@ function CourseDetailContent({
       <LiveRegions status={s.statusMessage} error={s.errorMessage} />
 
       <section className="projects-section" aria-labelledby="course-details-heading">
-        <h2 id="course-details-heading">Course details and syllabus Project AI policy</h2>
+        <h2 id="course-details-heading">Course details, citation style, and AI policy</h2>
         <form
           className="editor-form"
           onSubmit={(event) => {
@@ -1326,7 +1712,9 @@ function CourseDetailContent({
             void s.runAction(`/courses/${encodeURIComponent(courseId)}/update`, {
               term,
               title,
-              ai_policy: aiPolicy,
+              syllabus_ai_statement: aiPolicy,
+              citation_style: citationStyle,
+              ...changedActivityRuleFormFields(activityRules, savedActivityRules),
               retain_until: retainUntil,
               return_to: 'detail',
             });
@@ -1371,10 +1759,29 @@ function CourseDetailContent({
             Optional end date for the term and appeal window. Projects in this Course inherit this
             date unless overridden. Work records are never deleted automatically.
           </p>
-          <label htmlFor="course-detail-policy">Syllabus Project AI policy</label>
+          <fieldset className="policy-citation-fieldset">
+            <legend>Citation style</legend>
+            <label htmlFor="course-detail-citation-style">Required citation style</label>
+            <select
+              id="course-detail-citation-style"
+              name="citation_style"
+              value={citationStyle}
+              onChange={(event) => setCitationStyle(event.target.value)}
+              aria-describedby="course-citation-style-help"
+            >
+              <option value={DEFAULT_CITATION_STYLE}>
+                {citationStyleDisplay(DEFAULT_CITATION_STYLE, text(course.citation_style_label))}
+              </option>
+            </select>
+            <p id="course-citation-style-help" className="hint">
+              Set by Course for all projects in this Course.{' '}
+              {text(course.citation_style_note, CITATION_STYLE_PLANNED_NOTE)}
+            </p>
+          </fieldset>
+          <label htmlFor="course-detail-policy">Syllabus AI statement</label>
           <textarea
             id="course-detail-policy"
-            name="ai_policy"
+            name="syllabus_ai_statement"
             rows={6}
             maxLength={16000}
             value={aiPolicy}
@@ -1382,9 +1789,32 @@ function CourseDetailContent({
             aria-describedby="course-policy-help"
           />
           <p id="course-policy-help" className="hint">
-            Paste the syllabus AI policy for this Course. A Project AI policy can narrow, never
-            broaden, what a source’s AI processing permission allows.
+            Paste the syllabus’s AI policy wording for this Course. A Project AI policy can narrow,
+            never broaden, what a source’s AI processing permission allows.
           </p>
+          <ActivityRulesFieldset
+            idPrefix="course-detail"
+            legend="Chat-activity rules"
+            mode="course"
+            draftRules={activityRules}
+            effectiveRules={
+              blockedByForbidAllAi
+                ? {
+                    brainstorming_and_qa: false,
+                    outlining: false,
+                    draft_feedback: false,
+                    writing_paper_text: false,
+                  }
+                : activityRules
+            }
+            blockedByForbidAllAi={blockedByForbidAllAi}
+            forbidAllAiSource={blockedByForbidAllAi ? 'course' : ''}
+            forbidProofreadingActive={forbidProofreadingActive}
+            forbidProofreadingSource={forbidProofreadingActive ? 'course' : ''}
+            onChangeRule={(key, allowed) =>
+              setActivityRules((prev) => ({ ...prev, [key]: allowed }))
+            }
+          />
           <div className="form-actions">
             <button type="submit" aria-disabled={s.busy}>
               {s.busy ? 'Saving…' : 'Save course details'}
@@ -1641,13 +2071,22 @@ const POLICY_RULE_LABELS: Record<string, string> = {
   forbid_contents: 'Forbid agent contents listing',
   forbid_citation_drafting: 'Forbid agent citation drafting',
   forbid_record_use: 'Forbid agent research-use recording',
+  require_local_only: 'Treat all sources as local-only in agent mode',
+  max_excerpt_chars: 'Cap excerpt characters per agent call',
+  max_excerpt_blocks: 'Cap source blocks per agent reading call',
+  brainstorming_and_qa: 'Brainstorming and Q&A',
+  outlining: 'Outlining',
+  draft_feedback: 'Feedback on your draft',
+  writing_paper_text: 'Writing text for your paper',
 };
 
+const ACTIVITY_RULE_KEY_SET = new Set<string>(ACTIVITY_RULE_DEFS.map((item) => item.key));
+
 const POLICY_SOURCE_LABELS: Record<string, string> = {
-  course: 'Course syllabus',
-  project: 'Project rule',
+  course: 'Course',
+  project: 'Project',
   course_and_project: 'Course & Project',
-  overridden: 'Overridden by author',
+  overridden: 'Author override',
   none: 'Allowed',
 };
 
@@ -1662,11 +2101,39 @@ function ProjectAiPolicyRestrictionsPanel({
 }) {
   const projectId = text(project.id);
   const encodedId = encodeURIComponent(projectId);
+  const isCourseProject = text(project.parent_type) === 'course';
   const effective = object(project.effective_ai_policy_restrictions);
   const sources = object(project.ai_policy_restriction_sources);
   const overrides = records(project.active_ai_policy_overrides);
 
-  const activeRestrictions = Object.entries(effective).filter(([, active]) => active === true);
+  const fallbackActivity = isCourseProject
+    ? defaultCourseActivityRules()
+    : defaultProjectActivityRules();
+  const inheritedActivity = readActivityRuleMap(
+    project.inherited_ai_activity_rules ?? project.effective_ai_activity_rules,
+    fallbackActivity,
+  );
+  const effectiveActivitySources = readActivitySourceMap(
+    project.ai_activity_rule_sources,
+    isCourseProject ? 'course' : 'project',
+  );
+  const activeOverriddenSet = new Set(overrides.map((item) => text(item.rule)));
+
+  const activeBooleanToolRestrictions = Object.entries(effective).filter(
+    ([, active]) => active === true,
+  );
+  const numericRestrictionKeys: readonly string[] = ['max_excerpt_chars', 'max_excerpt_blocks'];
+  const activeNumericToolRestrictions: { key: string; value: number }[] = [];
+  for (const key of numericRestrictionKeys) {
+    const val = effective[key];
+    if (typeof val === 'number') {
+      activeNumericToolRestrictions.push({ key, value: val });
+    }
+  }
+  const disallowedActivityRules = ACTIVITY_RULE_DEFS.filter(
+    (rule) => !inheritedActivity[rule.key] && !activeOverriddenSet.has(rule.key),
+  );
+
   const blockedRule =
     effective.forbid_all_ai === true
       ? 'forbid_all_ai'
@@ -1674,17 +2141,36 @@ function ProjectAiPolicyRestrictionsPanel({
         ? 'forbid_proofreading'
         : '';
 
-  const [selectedRule, setSelectedRule] = useState(blockedRule || 'forbid_proofreading');
+  const toolRuleKeys = [
+    ...activeBooleanToolRestrictions.map(([rule]) => rule),
+    ...activeNumericToolRestrictions.map((item) => item.key),
+  ];
+  const orderedToolKeys = blockedRule
+    ? [blockedRule, ...toolRuleKeys.filter((r) => r !== blockedRule)]
+    : toolRuleKeys;
+  const availableRules =
+    effective.forbid_all_ai === true
+      ? orderedToolKeys
+      : [...orderedToolKeys, ...disallowedActivityRules.map((rule) => rule.key)];
+
+  const [selectedRule, setSelectedRule] = useState(
+    blockedRule || availableRules[0] || 'forbid_proofreading',
+  );
   const [overrideReason, setOverrideReason] = useState('');
   const [revokeReasons, setRevokeReasons] = useState<Record<string, string>>({});
   const headingRef = useRef<HTMLHeadingElement>(null);
 
-  const availableRules = activeRestrictions.map(([rule]) => rule);
   const effectiveRule = availableRules.includes(selectedRule)
     ? selectedRule
     : availableRules[0] || '';
 
-  if (activeRestrictions.length === 0 && overrides.length === 0) {
+  const hasToolPanelContent =
+    activeBooleanToolRestrictions.length > 0 ||
+    activeNumericToolRestrictions.length > 0 ||
+    disallowedActivityRules.length > 0 ||
+    overrides.length > 0;
+
+  if (!hasToolPanelContent) {
     return null;
   }
 
@@ -1696,32 +2182,64 @@ function ProjectAiPolicyRestrictionsPanel({
       <h2 id="project-policy-restrictions-heading" ref={headingRef} tabIndex={-1}>
         Project AI policy rules and author overrides
       </h2>
-      {blockedRule ? (
-        <p className="policy-text">
-          <strong>Proofreading status:</strong> Blocked by active rule <code>{blockedRule}</code>{' '}
-          (source:{' '}
-          {POLICY_SOURCE_LABELS[text(sources[blockedRule], 'none')] ??
-            humanize(text(sources[blockedRule]))}
-          ). Agent runs cannot record an override on the author’s behalf.
-        </p>
-      ) : (
-        <p className="policy-text">
-          <strong>Proofreading status:</strong> Allowed under current Project AI policy rules.
-        </p>
+      {(activeBooleanToolRestrictions.length > 0 || overrides.length > 0) &&
+        (blockedRule ? (
+          <p className="policy-text">
+            <strong>Proofreading status:</strong> Blocked by active rule <code>{blockedRule}</code>{' '}
+            ({TOOL_RULE_ENFORCEMENT_LABEL}; set by{' '}
+            {POLICY_SOURCE_LABELS[text(sources[blockedRule], 'none')] ??
+              humanize(text(sources[blockedRule]))}
+            ). Agent runs cannot record an override on the author’s behalf.
+          </p>
+        ) : (
+          <p className="policy-text">
+            <strong>Proofreading status:</strong> Allowed under current Project AI policy rules.
+          </p>
+        ))}
+
+      {(activeBooleanToolRestrictions.length > 0 || activeNumericToolRestrictions.length > 0) && (
+        <div>
+          <h3>Tool rules ({TOOL_RULE_ENFORCEMENT_LABEL})</h3>
+          <ul className="project-policy-rules-list">
+            {activeBooleanToolRestrictions.map(([rule]) => {
+              const source = text(sources[rule], 'none');
+              return (
+                <li key={rule}>
+                  <code>{rule}</code> — {POLICY_RULE_LABELS[rule] ?? humanize(rule)} (
+                  {TOOL_RULE_ENFORCEMENT_LABEL}; set by{' '}
+                  {POLICY_SOURCE_LABELS[source] ?? humanize(source)})
+                </li>
+              );
+            })}
+            {activeNumericToolRestrictions.map(({ key: rule, value: limit }) => {
+              const source = text(sources[rule], 'none');
+              return (
+                <li key={rule}>
+                  <code>{rule}</code> = {String(limit)} —{' '}
+                  {POLICY_RULE_LABELS[rule] ?? humanize(rule)} ({TOOL_RULE_ENFORCEMENT_LABEL}; set
+                  by {POLICY_SOURCE_LABELS[source] ?? humanize(source)})
+                </li>
+              );
+            })}
+          </ul>
+        </div>
       )}
 
-      {activeRestrictions.length > 0 && (
-        <ul className="project-policy-rules-list">
-          {activeRestrictions.map(([rule]) => {
-            const source = text(sources[rule], 'none');
-            return (
-              <li key={rule}>
-                <code>{rule}</code> — {POLICY_RULE_LABELS[rule] ?? humanize(rule)} (
-                {POLICY_SOURCE_LABELS[source] ?? humanize(source)})
-              </li>
-            );
-          })}
-        </ul>
+      {disallowedActivityRules.length > 0 && (
+        <div>
+          <h3>Disallowed chat-activity rules ({ACTIVITY_RULE_ENFORCEMENT_LABEL})</h3>
+          <ul className="project-policy-rules-list">
+            {disallowedActivityRules.map((rule) => {
+              const source = effectiveActivitySources[rule.key];
+              return (
+                <li key={rule.key}>
+                  <strong>{rule.label}</strong> (<code>{rule.key}</code>) — Not allowed (
+                  {ACTIVITY_RULE_ENFORCEMENT_LABEL}; set by {policyLevelLabel(source)})
+                </li>
+              );
+            })}
+          </ul>
+        </div>
       )}
 
       {overrides.length > 0 && (
@@ -1734,11 +2252,16 @@ function ProjectAiPolicyRestrictionsPanel({
               const reason = text(item.reason);
               const actor = object(item.actor);
               const revokeReason = revokeReasons[overrideId] ?? '';
+              const ruleKindLabel = ACTIVITY_RULE_KEY_SET.has(rule)
+                ? ACTIVITY_RULE_ENFORCEMENT_LABEL
+                : TOOL_RULE_ENFORCEMENT_LABEL;
               return (
                 <li key={overrideId} className="project-policy-override-item">
                   <p>
-                    <code>{overrideId}</code> overrides <code>{rule}</code> — “{reason}” (recorded
-                    by {text(actor.name, 'Author')})
+                    <code>{overrideId}</code> overrides{' '}
+                    <strong>{POLICY_RULE_LABELS[rule] ?? humanize(rule)}</strong> (
+                    <code>{rule}</code>; {ruleKindLabel}) — “{reason}” (recorded by{' '}
+                    {text(actor.name, 'Author')})
                   </p>
                   {!archived && (
                     <form
@@ -1791,7 +2314,7 @@ function ProjectAiPolicyRestrictionsPanel({
         </div>
       )}
 
-      {!archived && blockedRule && (
+      {!archived && availableRules.length > 0 && (
         <form
           className="projects-subform project-policy-override-form"
           onSubmit={(event) => {
@@ -1820,8 +2343,15 @@ function ProjectAiPolicyRestrictionsPanel({
           <h3>Record author override</h3>
           <p className="hint">
             Record an explicit author-approved exception only when permitted by your course or
-            editorial guidelines.
+            editorial guidelines. Overrides can never broaden a source’s Local only AI processing
+            permission.
           </p>
+          {effective.forbid_all_ai === true && (
+            <p className="hint">
+              Note: <code>forbid_all_ai</code> is currently active and enforced in code. Override{' '}
+              <code>forbid_all_ai</code> first before overriding individual chat-activity rules.
+            </p>
+          )}
           <label htmlFor="project-override-rule">Policy rule to override</label>
           <select
             id="project-override-rule"
@@ -1831,7 +2361,11 @@ function ProjectAiPolicyRestrictionsPanel({
           >
             {availableRules.map((rule) => (
               <option key={rule} value={rule}>
-                {rule} — {POLICY_RULE_LABELS[rule] ?? humanize(rule)}
+                {rule} — {POLICY_RULE_LABELS[rule] ?? humanize(rule)} (
+                {ACTIVITY_RULE_KEY_SET.has(rule)
+                  ? ACTIVITY_RULE_ENFORCEMENT_LABEL
+                  : TOOL_RULE_ENFORCEMENT_LABEL}
+                )
               </option>
             ))}
           </select>
@@ -1843,7 +2377,7 @@ function ProjectAiPolicyRestrictionsPanel({
             maxLength={2000}
             value={overrideReason}
             onChange={(event) => setOverrideReason(event.target.value)}
-            placeholder="Instructor approved local proofreading check"
+            placeholder="Instructor approved this exception for this assignment"
           />
           <div className="form-actions">
             <button type="submit" aria-disabled={s.busy}>
@@ -1885,23 +2419,92 @@ function ProjectDetailContent({
       !Array.isArray(workRecord.latest_submission),
     );
   const parentType = text(project.parent_type);
+  const isCourseProject = parentType === 'course';
   const parentId = text(project.parent_id);
   const parentTitle = text(project.parent_title);
   const parentTerm = text(project.parent_term);
-  const coursePolicy = text(project.course_ai_policy);
+  const coursePolicy = text(project.syllabus_ai_statement) || text(project.course_ai_policy);
   const courseRetainUntil = text(project.course_retain_until);
+
+  const effectiveRestrictions = object(project.effective_ai_policy_restrictions);
+  const restrictionSources = object(project.ai_policy_restriction_sources);
+  const blockedByForbidAllAi =
+    project.activity_rules_blocked_by_forbid_all_ai === true ||
+    effectiveRestrictions.forbid_all_ai === true;
+  const forbidAllAiSource = text(
+    restrictionSources.forbid_all_ai,
+    isCourseProject ? 'course' : 'project',
+  );
+  const forbidProofreadingActive = effectiveRestrictions.forbid_proofreading === true;
+  const forbidProofreadingSource = text(
+    restrictionSources.forbid_proofreading,
+    isCourseProject ? 'course' : 'project',
+  );
+
+  const courseActivityRules = isCourseProject
+    ? readActivityRuleMap(project.course_ai_activity_rules, defaultCourseActivityRules())
+    : undefined;
+  const savedProjectActivityRules = readActivityRuleMap(
+    project.ai_activity_rules,
+    defaultProjectActivityRules(),
+  );
+  const effectiveActivityRules = readActivityRuleMap(
+    project.effective_ai_activity_rules,
+    isCourseProject ? defaultCourseActivityRules() : savedProjectActivityRules,
+  );
+  const effectiveActivitySources = readActivitySourceMap(
+    project.ai_activity_rule_sources,
+    isCourseProject ? 'course' : 'project',
+  );
+  const savedProjBrainstorming = savedProjectActivityRules.brainstorming_and_qa;
+  const savedProjOutlining = savedProjectActivityRules.outlining;
+  const savedProjDraftFeedback = savedProjectActivityRules.draft_feedback;
+  const savedProjWritingPaperText = savedProjectActivityRules.writing_paper_text;
+  const savedCitationStyle = text(
+    project.effective_citation_style,
+    text(project.citation_style, DEFAULT_CITATION_STYLE),
+  );
+  const citationStyleLabelText = citationStyleDisplay(
+    savedCitationStyle,
+    text(project.effective_citation_style_label),
+  );
+  const citationStyleSource = text(
+    project.citation_style_source,
+    isCourseProject ? 'course' : 'project',
+  );
+  const citationStyleNote = text(project.citation_style_note, CITATION_STYLE_PLANNED_NOTE);
 
   const [title, setTitle] = useState(text(project.title));
   const [description, setDescription] = useState(text(project.description));
   const [aiPolicy, setAiPolicy] = useState(text(project.ai_policy));
+  const [citationStyle, setCitationStyle] = useState(savedCitationStyle);
+  const [activityRules, setActivityRules] = useState<ActivityRuleMap>(savedProjectActivityRules);
   const [retainUntil, setRetainUntil] = useState(text(project.retain_until));
 
   useEffect(() => {
     setTitle(text(project.title));
     setDescription(text(project.description));
     setAiPolicy(text(project.ai_policy));
+    setCitationStyle(savedCitationStyle);
+    setActivityRules({
+      brainstorming_and_qa: savedProjBrainstorming,
+      outlining: savedProjOutlining,
+      draft_feedback: savedProjDraftFeedback,
+      writing_paper_text: savedProjWritingPaperText,
+    });
     setRetainUntil(text(project.retain_until));
-  }, [projectId, project.title, project.description, project.ai_policy, project.retain_until]);
+  }, [
+    projectId,
+    project.title,
+    project.description,
+    project.ai_policy,
+    savedCitationStyle,
+    savedProjBrainstorming,
+    savedProjOutlining,
+    savedProjDraftFeedback,
+    savedProjWritingPaperText,
+    project.retain_until,
+  ]);
 
   const formerSeriesNotes = text(project.description)
     .split(/\r?\n/)
@@ -1949,11 +2552,11 @@ function ProjectDetailContent({
 
       {parentType === 'course' && coursePolicy && (
         <aside className="notice policy-box" aria-labelledby="inherited-policy-heading">
-          <h2 id="inherited-policy-heading">Course syllabus Project AI policy</h2>
+          <h2 id="inherited-policy-heading">Course syllabus AI statement</h2>
           <p className="policy-text">{coursePolicy}</p>
           <p className="hint">
             <Link to={`/courses/${encodeURIComponent(parentId)}`}>
-              Edit syllabus policy on {parentTitle}
+              Edit syllabus AI statement on {parentTitle}
             </Link>
             . A Project AI policy can narrow, never broaden, a source’s AI processing permission.
           </p>
@@ -1968,18 +2571,23 @@ function ProjectDetailContent({
       />
 
       <section className="projects-section" aria-labelledby="project-details-heading">
-        <h2 id="project-details-heading">Project details</h2>
+        <h2 id="project-details-heading">Project details, citation style, and activity rules</h2>
         <form
           className="editor-form"
           onSubmit={(event) => {
             event.preventDefault();
-            void s.runAction(`/projects/${encodeURIComponent(projectId)}/update`, {
+            const payload: Fields = {
               title,
               description,
               ai_policy: aiPolicy,
+              ...changedActivityRuleFormFields(activityRules, savedProjectActivityRules),
               retain_until: retainUntil,
               return_to: 'detail',
-            });
+            };
+            if (!isCourseProject) {
+              payload.citation_style = citationStyle;
+            }
+            void s.runAction(`/projects/${encodeURIComponent(projectId)}/update`, payload);
           }}
         >
           <label htmlFor="project-detail-title">Project title</label>
@@ -2012,6 +2620,58 @@ function ProjectDetailContent({
             maxLength={16000}
             value={aiPolicy}
             onChange={(event) => setAiPolicy(event.target.value)}
+          />
+          <fieldset className="policy-citation-fieldset">
+            <legend>Citation style</legend>
+            {isCourseProject ? (
+              <>
+                <p className="policy-citation-value">
+                  <strong>{citationStyleLabelText}</strong>{' '}
+                  <span className="policy-badge policy-badge-source">
+                    Set by: {policyLevelLabel(citationStyleSource)}
+                  </span>
+                </p>
+                <p className="hint">
+                  Required by the parent Course
+                  {parentTitle ? ` (${parentTitle})` : ''}. {citationStyleNote}
+                </p>
+              </>
+            ) : (
+              <>
+                <label htmlFor="project-detail-citation-style">Project citation style</label>
+                <select
+                  id="project-detail-citation-style"
+                  name="citation_style"
+                  value={citationStyle}
+                  onChange={(event) => setCitationStyle(event.target.value)}
+                  aria-describedby="project-citation-style-help"
+                >
+                  <option value={DEFAULT_CITATION_STYLE}>{citationStyleLabelText}</option>
+                </select>
+                <p id="project-citation-style-help" className="hint">
+                  <span className="policy-badge policy-badge-source">
+                    Set by: {policyLevelLabel(citationStyleSource)}
+                  </span>{' '}
+                  {citationStyleNote}
+                </p>
+              </>
+            )}
+          </fieldset>
+          <ActivityRulesFieldset
+            idPrefix="project-detail"
+            legend="Chat-activity rules"
+            mode={isCourseProject ? 'course_project' : 'standalone'}
+            draftRules={activityRules}
+            courseRules={courseActivityRules}
+            effectiveRules={effectiveActivityRules}
+            effectiveSources={effectiveActivitySources}
+            blockedByForbidAllAi={blockedByForbidAllAi}
+            forbidAllAiSource={forbidAllAiSource}
+            forbidProofreadingActive={forbidProofreadingActive}
+            forbidProofreadingSource={forbidProofreadingSource}
+            onChangeRule={(key, allowed) =>
+              setActivityRules((prev) => ({ ...prev, [key]: allowed }))
+            }
           />
           <label htmlFor="project-detail-retain-until">
             Retain work record until <span className="optional">(optional)</span>

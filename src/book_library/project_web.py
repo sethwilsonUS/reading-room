@@ -1,10 +1,12 @@
 """Local-only web and typed UI routes for Courses and Projects."""
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from fastapi import HTTPException, Query, Request
 
+from .ai_policy import ACTIVITY_RULE_KEYS, reject_json_constant, validate_json_depth
 from .projects import (
     MAX_AI_POLICY,
     MAX_DESCRIPTION,
@@ -15,6 +17,7 @@ from .projects import (
     MAX_TERM,
     MAX_TITLE,
     ProjectNotFoundError,
+    _clean_multiline,
 )
 
 
@@ -37,9 +40,85 @@ async def optional_project_choices(library, call) -> tuple[list[dict[str, Any]],
 
 def register_project_routes(app, library, page, form, call, identifier):
     def clean(value: str, maximum: int = 4000) -> str:
-        if len(value) > maximum:
+        normalized = value.replace('\r\n', '\n').replace('\r', '\n')
+        if len(normalized) > maximum:
             raise HTTPException(400, f'Please keep this field to {maximum:,} characters or fewer.')
-        return value.strip()
+        return normalized.strip()
+
+    def parse_raw_bounded(value: str, maximum: int) -> str:
+        normalized = value.replace('\r\n', '\n').replace('\r', '\n')
+        if len(normalized) > maximum:
+            raise HTTPException(400, f'Please keep this field to {maximum:,} characters or fewer.')
+        return value
+
+    def parse_course_syllabus(data: dict[str, str]) -> tuple[bool, str]:
+        has_policy = 'ai_policy' in data
+        has_statement = 'syllabus_ai_statement' in data
+        if not has_policy and not has_statement:
+            return False, ''
+        try:
+            cleaned_policy = (
+                _clean_multiline(data.get('ai_policy', ''), 'Syllabus AI statement', maximum=MAX_AI_POLICY)
+                if has_policy
+                else None
+            )
+            cleaned_stmt = (
+                _clean_multiline(data.get('syllabus_ai_statement', ''), 'Syllabus AI statement', maximum=MAX_AI_POLICY)
+                if has_statement
+                else None
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        if has_policy and has_statement and cleaned_policy != cleaned_stmt:
+            raise HTTPException(400, 'Provide either ai_policy or syllabus_ai_statement, not conflicting values.')
+        return True, (cleaned_stmt if cleaned_stmt is not None else (cleaned_policy or ''))
+
+    def parse_activity_rules(data: dict[str, str]) -> tuple[dict[str, Any] | None, dict[str, bool] | None]:
+        has_json = 'ai_activity_rules' in data
+        allowed_fields = {f'activity_{key}' for key in ACTIVITY_RULE_KEYS}
+        unknown_fields = sorted(
+            field for field in data if field.startswith('activity_') and field not in allowed_fields
+        )
+        if unknown_fields:
+            raise HTTPException(
+                400,
+                f"Unsupported activity rule field(s): {', '.join(unknown_fields)}. "
+                f"Supported fields: {', '.join(sorted(allowed_fields))}.",
+            )
+        individual: dict[str, bool] = {}
+        for key in ACTIVITY_RULE_KEYS:
+            field_name = f'activity_{key}'
+            if field_name in data:
+                raw_field = data[field_name]
+                if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_field):
+                    raise HTTPException(400, f'Choose allow or disallow for activity rule {key}.')
+                raw_val = raw_field.strip().lower()
+                if raw_val in ('allow', 'true', 'on', '1', 'yes'):
+                    individual[key] = True
+                elif raw_val in ('disallow', 'false', 'off', '0', 'no'):
+                    individual[key] = False
+                else:
+                    raise HTTPException(400, f'Choose allow or disallow for activity rule {key}.')
+        if has_json and individual:
+            raise HTTPException(
+                400,
+                'Submit either ai_activity_rules JSON or individual activity_* fields, not both.',
+            )
+        if has_json:
+            raw_json = data['ai_activity_rules']
+            if len(raw_json) > 50_000:
+                raise HTTPException(400, 'AI activity rules payload is too large.')
+            try:
+                parsed = json.loads(raw_json, parse_constant=reject_json_constant)
+                validate_json_depth(parsed, 'AI activity rules')
+            except (ValueError, RecursionError):
+                raise HTTPException(400, 'AI activity rules must be valid JSON.') from None
+            if not isinstance(parsed, dict):
+                raise HTTPException(400, 'AI activity rules must be a JSON object.')
+            return parsed, None
+        if individual:
+            return None, individual
+        return None, None
 
     def parse_return_to(data: dict[str, str]) -> tuple[str, bool]:
         target = data.get('return_to', '').strip()
@@ -139,13 +218,18 @@ def register_project_routes(app, library, page, form, call, identifier):
         _, show_archived = parse_return_to(data)
         term = clean(data.get('term', ''), MAX_TERM)
         title = clean(data.get('title', ''), MAX_TITLE)
-        ai_policy = clean(data.get('ai_policy', ''), MAX_AI_POLICY)
+        _, syllabus_statement = parse_course_syllabus(data)
+        citation_style = parse_raw_bounded(data['citation_style'], 80) if 'citation_style' in data else None
+        activity_rules, activity_updates = parse_activity_rules(data)
         retain_until = clean(data.get('retain_until', ''), 20) or None
         created = await run_mutation(
             'create_course',
             term=term,
             title=title,
-            ai_policy=ai_policy,
+            syllabus_ai_statement=syllabus_statement,
+            ai_activity_rules=activity_rules,
+            ai_activity_rule_updates=activity_updates,
+            citation_style=citation_style,
             retain_until=retain_until,
         )
         return await render_index(
@@ -160,7 +244,9 @@ def register_project_routes(app, library, page, form, call, identifier):
         _, show_archived = parse_return_to(data)
         title = clean(data.get('title', ''), MAX_TITLE)
         description = clean(data.get('description', ''), MAX_DESCRIPTION)
-        ai_policy = clean(data.get('ai_policy', ''), MAX_AI_POLICY)
+        ai_policy = parse_raw_bounded(data.get('ai_policy', ''), MAX_AI_POLICY)
+        citation_style = parse_raw_bounded(data['citation_style'], 80) if 'citation_style' in data else None
+        activity_rules, activity_updates = parse_activity_rules(data)
         work_record_enabled = (
             parse_optional_work_record(data['work_record_enabled'])
             if 'work_record_enabled' in data
@@ -187,6 +273,9 @@ def register_project_routes(app, library, page, form, call, identifier):
             course_id=course_id,
             description=description,
             ai_policy=ai_policy,
+            ai_activity_rules=activity_rules,
+            ai_activity_rule_updates=activity_updates,
+            citation_style=citation_style,
             work_record_enabled=work_record_enabled,
             retain_until=retain_until,
         )
@@ -214,8 +303,16 @@ def register_project_routes(app, library, page, form, call, identifier):
             updates['title'] = clean(data.get('title', ''), MAX_TITLE)
         if 'term' in data:
             updates['term'] = clean(data.get('term', ''), MAX_TERM)
-        if 'ai_policy' in data:
-            updates['ai_policy'] = clean(data.get('ai_policy', ''), MAX_AI_POLICY)
+        has_syllabus, syllabus_statement = parse_course_syllabus(data)
+        if has_syllabus:
+            updates['syllabus_ai_statement'] = syllabus_statement
+        if 'citation_style' in data:
+            updates['citation_style'] = parse_raw_bounded(data.get('citation_style', ''), 80)
+        activity_rules, activity_updates = parse_activity_rules(data)
+        if activity_rules is not None:
+            updates['ai_activity_rules'] = activity_rules
+        elif activity_updates is not None:
+            updates['ai_activity_rule_updates'] = activity_updates
         if 'retain_until' in data:
             updates['retain_until'] = clean(data.get('retain_until', ''), 20) or None
         if not updates:
@@ -300,12 +397,17 @@ def register_project_routes(app, library, page, form, call, identifier):
     @app.post('/courses/{course_id}/projects')
     async def create_course_project(request: Request, course_id: str):
         data = await form(request)
+        activity_rules, activity_updates = parse_activity_rules(data)
+        citation_style = parse_raw_bounded(data['citation_style'], 80) if 'citation_style' in data else None
         created = await run_mutation(
             'create_project',
             title=clean(data.get('title', ''), MAX_TITLE),
             course_id=identifier(course_id),
             description=clean(data.get('description', ''), MAX_DESCRIPTION),
-            ai_policy=clean(data.get('ai_policy', ''), MAX_AI_POLICY),
+            ai_policy=parse_raw_bounded(data.get('ai_policy', ''), MAX_AI_POLICY),
+            ai_activity_rules=activity_rules,
+            ai_activity_rule_updates=activity_updates,
+            citation_style=citation_style,
             retain_until=clean(data.get('retain_until', ''), 20) or None,
         )
         return await render_course(
@@ -332,7 +434,14 @@ def register_project_routes(app, library, page, form, call, identifier):
         if 'description' in data:
             updates['description'] = clean(data.get('description', ''), MAX_DESCRIPTION + 300)
         if 'ai_policy' in data:
-            updates['ai_policy'] = clean(data.get('ai_policy', ''), MAX_AI_POLICY)
+            updates['ai_policy'] = parse_raw_bounded(data.get('ai_policy', ''), MAX_AI_POLICY)
+        if 'citation_style' in data:
+            updates['citation_style'] = parse_raw_bounded(data.get('citation_style', ''), 80)
+        activity_rules, activity_updates = parse_activity_rules(data)
+        if activity_rules is not None:
+            updates['ai_activity_rules'] = activity_rules
+        elif activity_updates is not None:
+            updates['ai_activity_rule_updates'] = activity_updates
         if 'retain_until' in data:
             updates['retain_until'] = clean(data.get('retain_until', ''), 20) or None
         if not updates:

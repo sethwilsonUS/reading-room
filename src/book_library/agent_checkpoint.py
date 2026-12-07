@@ -37,6 +37,8 @@ from .ai_permissions import (
     _work_permission_from_store,
 )
 from .ai_policy import (
+    ACTIVITY_RULE_ENFORCEMENT_LABEL,
+    CITATION_STYLE_PLANNED_NOTE,
     PolicyConfigurationError,
     RESTRICTION_DESCRIPTIONS,
     SOURCE_PERMISSION_PRECEDENCE_NOTE,
@@ -636,6 +638,41 @@ def build_agent_context(
             'search_default_engine': 'exact',
             'paid_semantic_requires_explicit_authorization': True,
             'local_only_bounded_excerpts': True,
+        },
+        'instructions': {
+            'enforcement': 'instructions_only',
+            'enforcement_label': ACTIVITY_RULE_ENFORCEMENT_LABEL,
+            'enforcement_note': (
+                'These chat-activity rules, citation style, and syllabus AI statement are '
+                'instructions for the agent host to follow in conversation. The Reading Room '
+                'cannot enforce chat-activity rules inside an external agent host; tool rules '
+                'in ai_policy.effective_restrictions (including forbid_all_ai and '
+                'forbid_proofreading) remain enforced in code by the Agent CLI.'
+            ),
+            'activity_rules': project['effective_ai_activity_rules'],
+            'activity_rule_sources': project['ai_activity_rule_sources'],
+            'activity_rule_details': project['ai_activity_rule_details'],
+            'blocked_by_forbid_all_ai': bool(project['activity_rules_blocked_by_forbid_all_ai']),
+            'proofreading_enforced_in_code': {
+                'forbid_proofreading': bool(
+                    project['effective_ai_policy_restrictions'].get('forbid_proofreading', False)
+                ),
+                'forbid_all_ai': bool(
+                    project['effective_ai_policy_restrictions'].get('forbid_all_ai', False)
+                ),
+                'note': (
+                    'forbid_all_ai and forbid_proofreading keep their code-enforced meaning '
+                    'and are never weakened by chat-activity rules.'
+                ),
+            },
+            'citation_style': {
+                'id': project['effective_citation_style'],
+                'label': project['effective_citation_style_label'],
+                'source': project['citation_style_source'],
+                'planned_note': CITATION_STYLE_PLANNED_NOTE,
+            },
+            'syllabus_ai_statement': str(project.get('syllabus_ai_statement') or ''),
+            'project_ai_policy_note': str(project.get('ai_policy') or ''),
         },
     }
     if validated_mode == DISPATCH_MODE_IN_APP_POINTER:

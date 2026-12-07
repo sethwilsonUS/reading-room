@@ -177,14 +177,18 @@ You can edit focuses and classifications in the interface. Existing user edits a
 
 Use **Courses & projects** in the interface (or `library course` and `library project`) to keep private work structures separate from source books:
 
-- A **Course** is a term-bound class with its pasted syllabus **Project AI policy** text and a reading list (`title`, `author`, `edition`, `isbn`, and `required` or `recommended`). Required and recommended readings are expectations for the Course, not evidence that the library holds or has inspected those copies.
-- A **Project** is a single piece of work—either inside a Course or standing alone—referenced by a stable `project_id` in research-use events.
+- A **Course** is a term-bound class with its required citation style (`chicago_18` / Chicago 18 notes-bibliography in this release; more styles are planned), pasted **Syllabus AI statement**, four chat-activity rules, optional code-enforced tool restrictions, and reading list (`title`, `author`, `edition`, `isbn`, and `required` or `recommended`). Required and recommended readings are expectations for the Course, not evidence that the library holds or has inspected those copies.
+- A **Project** is a single piece of work—either inside a Course or standing alone—referenced by a stable `project_id` in research-use events. Standalone projects choose their own citation style (`chicago_18` in this release; more styles planned), while Course projects inherit their Course's required citation style.
+- **Chat-activity rules vs. tool rules:** Course and Project policies include four plain-language chat-activity rules: **Brainstorming and Q&A**, **Outlining**, **Feedback on your draft**, and **Writing text for your paper**. Course projects default to outlining and writing text not allowed (brainstorming/Q&A and feedback allowed); standalone projects default to all four allowed. Project policy can narrow a Course policy, never broaden it, and recorded author overrides (`project override-add`) work the same way as for existing tool rules. Each activity rule is honestly labeled as **an instruction the assistant follows**—distinct from code-enforced tool rules (`forbid_all_ai`, `forbid_proofreading`, `forbid_search`, etc.), which activity rules never weaken. Chat-activity rules will take effect in chat when the planned in-app assistant ships; in this release they are editable and visible in the interface and CLI, and external agent hosts receive them through `agent context` as instructions only.
 
 ```sh
-./bin/library course create --term 'Spring 2027' --title 'Ethics Seminar' --ai-policy 'Disclose proofreading.' --json
+./bin/library course create --term 'Spring 2027' --title 'Ethics Seminar' --citation-style chicago_18 --syllabus-ai-statement 'Disclose proofreading. No AI outlining or drafting.' --outlining disallow --writing-paper-text disallow --json
+./bin/library course update COURSE_ID --draft-feedback allow --json
 ./bin/library course reading-add COURSE_ID --title 'Moral Foundations' --author 'A. Scholar' --edition '2nd ed.' --isbn '978-0-00-000500-1' --requirement required --json
-./bin/library project create --title 'Midterm Essay' --course COURSE_ID --json
-./bin/library project create --title 'Community Workshop' --json
+./bin/library project create --title 'Midterm Essay' --course COURSE_ID --draft-feedback disallow --json
+./bin/library project create --title 'Community Workshop' --citation-style chicago_18 --json
+./bin/library project ai-policy PROJECT_ID --json
+./bin/library project override-add PROJECT_ID --rule outlining --reason 'Instructor approved outline feedback for capstone proposal.' --json
 ./bin/library project rename PROJECT_ID --title 'Final Ethics Essay' --json
 ./bin/library project archive PROJECT_ID --json
 ```
@@ -256,7 +260,7 @@ You can also pass `--project PROJECT_ID` on `create-selection`, `annotate`, `cor
 
 Local agents—including **Antigravity (Gemini)**, **Codex**, and **Claude Code**—work with the library through the zero-dependency **Agent CLI** (`./bin/library` or `skills/library-search/scripts/library`). There is no local or remote MCP server in this release.
 
-1. Start every project-backed agent session by exporting `LIBRARY_PROJECT` and `LIBRARY_AGENT_NAME` (for example `antigravity`, `codex`, or `claude-code`) and running a stateless, read-only context snapshot (creates no work-record directory or entries and does not persist session state across processes):
+1. Start every project-backed agent session by exporting `LIBRARY_PROJECT` and `LIBRARY_AGENT_NAME` (for example `antigravity`, `codex`, or `claude-code`) and running a stateless, read-only context snapshot (creates no work-record directory or entries and does not persist session state across processes; includes code-enforced tool rules under `ai_policy` and a clearly labeled `instructions` section carrying the effective chat-activity rules, citation style, and syllabus AI statement as instructions only for the host):
 
    ```sh
    export LIBRARY_PROJECT=PROJECT_ID

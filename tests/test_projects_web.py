@@ -408,3 +408,146 @@ def test_unrelated_list_projects_errors_propagate_on_reading_routes(tmp_path, mo
         assert err_client.get(f"/api/ui/read/{hit['id']}").status_code == 500
         assert err_client.get(f'/api/ui/units/{unit_id}').status_code == 500
         assert err_client.get(f"/api/ui/selections/{sel['id']}?action=record").status_code == 500
+
+
+def test_web_routes_for_activity_rules_citation_style_syllabus_and_overrides(project_client):
+    client, lib, _, _, _ = project_client
+
+    # Create Course with syllabus_ai_statement, citation_style, and individual activity_* fields.
+    created_index = page_data(
+        action(client, '/courses', {
+            'term': 'Spring 2027',
+            'title': 'Patristic Studies',
+            'syllabus_ai_statement': 'Brainstorming allowed. Outlining and drafting not allowed.',
+            'citation_style': 'chicago_18',
+            'activity_brainstorming_and_qa': 'allow',
+            'activity_outlining': 'disallow',
+            'activity_draft_feedback': 'allow',
+            'activity_writing_paper_text': 'disallow',
+        }),
+        'projects',
+    )
+    course = created_index['courses'][0]
+    cid = course['id']
+    assert course['syllabus_ai_statement'] == 'Brainstorming allowed. Outlining and drafting not allowed.'
+    assert course['citation_style'] == 'chicago_18'
+    assert course['ai_activity_rules'] == {
+        'brainstorming_and_qa': True,
+        'outlining': False,
+        'draft_feedback': True,
+        'writing_paper_text': False,
+    }
+
+    # Inline rename preserves syllabus statement, citation style, and activity rules.
+    page_data(
+        action(client, f'/courses/{cid}/update', {'title': 'Patristic Studies I', 'return_to': 'index'}),
+        'projects',
+    )
+    after_rename = page_data(client.get(f'/api/ui/courses/{cid}'), 'course')['course']
+    assert after_rename['syllabus_ai_statement'] == 'Brainstorming allowed. Outlining and drafting not allowed.'
+    assert after_rename['ai_activity_rules']['outlining'] is False
+
+    # Create Course project and standalone project.
+    page_data(
+        action(client, '/projects', {'title': 'Seminar Paper', 'parent': f'course:{cid}'}),
+        'projects',
+    )
+    page_data(
+        action(client, '/projects', {
+            'title': 'Standalone Notes',
+            'parent': 'standalone',
+            'citation_style': 'chicago_18',
+        }),
+        'projects',
+    )
+    all_projects = client.get('/api/projects').json()
+    cproj = next(p for p in all_projects if p['title'] == 'Seminar Paper')
+    sproj = next(p for p in all_projects if p['title'] == 'Standalone Notes')
+    assert cproj['effective_ai_activity_rules']['outlining'] is False
+    assert cproj['citation_style_source'] == 'course'
+    assert sproj['effective_ai_activity_rules']['writing_paper_text'] is True
+    assert sproj['citation_style_source'] == 'project'
+
+    # Narrow draft_feedback on Course project (cannot broaden outlining).
+    updated_proj = page_data(
+        action(client, f"/projects/{cproj['id']}/update", {
+            'activity_outlining': 'allow',
+            'activity_draft_feedback': 'disallow',
+            'return_to': 'detail',
+        }),
+        'project',
+    )['project']
+    assert updated_proj['effective_ai_activity_rules']['outlining'] is False
+    assert updated_proj['ai_activity_rule_sources']['outlining'] == 'course'
+    assert updated_proj['effective_ai_activity_rules']['draft_feedback'] is False
+    assert updated_proj['ai_activity_rule_sources']['draft_feedback'] == 'project'
+
+    # Record and revoke an author override on an activity rule over HTTP.
+    overridden = page_data(
+        action(client, f"/projects/{cproj['id']}/ai-policy/overrides", {
+            'rule': 'outlining',
+            'reason': 'Instructor permitted outlining for thesis draft.',
+        }),
+        'project',
+    )['project']
+    assert overridden['effective_ai_activity_rules']['outlining'] is True
+    assert overridden['ai_activity_rule_sources']['outlining'] == 'overridden'
+    override_id = overridden['active_ai_policy_overrides'][0]['id']
+
+    revoked = page_data(
+        action(client, f"/projects/{cproj['id']}/ai-policy/overrides/revoke", {
+            'override_id': override_id,
+            'reason': 'Outline completed.',
+        }),
+        'project',
+    )['project']
+    assert revoked['effective_ai_activity_rules']['outlining'] is False
+    assert revoked['ai_activity_rule_sources']['outlining'] == 'course'
+
+    # Strict HTTP 400 validation checks.
+    assert action(client, f'/courses/{cid}/update', {'citation_style': 'apa_7'}).status_code == 400
+    assert action(client, f'/courses/{cid}/update', {'citation_style': 'chicago_18\n'}).status_code == 400
+    assert action(client, f"/projects/{cproj['id']}/update", {'citation_style': 'chicago_18'}).status_code == 400
+    assert action(client, f'/courses/{cid}/update', {'ai_activity_rules': '{"unknown": true}'}).status_code == 400
+    assert action(client, f'/courses/{cid}/update', {'ai_activity_rules': ''}).status_code == 400
+    assert action(client, f'/courses/{cid}/update', {'activity_outlining': 'maybe'}).status_code == 400
+    assert action(client, f'/courses/{cid}/update', {'activity_outlining': 'allow\n'}).status_code == 400
+    # Unknown individual activity_* field typos must fail closed with HTTP 400 (never silently ignored).
+    bad_course_typo = action(client, f'/courses/{cid}/update', {'activity_writing_paper_txt': 'disallow'})
+    assert bad_course_typo.status_code == 400
+    assert 'Unsupported activity rule field' in bad_course_typo.text
+    bad_proj_typo = action(client, f"/projects/{cproj['id']}/update", {'activity_writing_paper_txt': 'disallow'})
+    assert bad_proj_typo.status_code == 400
+    assert 'Unsupported activity rule field' in bad_proj_typo.text
+    assert action(client, '/courses', {
+        'term': 'Fall 2027',
+        'title': 'Typo Course',
+        'activity_unknown_rule': 'disallow',
+    }).status_code == 400
+    assert action(client, '/projects', {
+        'title': 'Typo Project',
+        'parent': 'standalone',
+        'activity_unknown_rule': 'disallow',
+    }).status_code == 400
+    # Partial update without activity_* fields preserves existing activity rules.
+    renamed_course = page_data(
+        action(client, f'/courses/{cid}/update', {'title': 'Ethics Seminar Renamed'}),
+        'course',
+    )['course']
+    assert renamed_course['ai_activity_rules'] == {
+        'brainstorming_and_qa': True,
+        'outlining': False,
+        'draft_feedback': True,
+        'writing_paper_text': False,
+    }
+    assert action(client, f'/courses/{cid}/update', {
+        'ai_activity_rules': '{"outlining": true}',
+        'activity_outlining': 'disallow',
+    }).status_code == 400
+    assert action(client, f'/courses/{cid}/update', {
+        'ai_policy': 'One',
+        'syllabus_ai_statement': 'Two',
+    }).status_code == 400
+    assert action(client, f'/courses/{cid}/update', {'syllabus_ai_statement': 'Bad\x07bell'}).status_code == 400
+    assert action(client, f'/courses/{cid}/update', {'syllabus_ai_statement': '\x0bVertical tab'}).status_code == 400
+    assert action(client, f'/courses/{cid}/update', {'syllabus_ai_statement': 'x' * 16001}).status_code == 400

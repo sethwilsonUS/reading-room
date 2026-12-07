@@ -79,10 +79,14 @@ library agent context --project "$LIBRARY_PROJECT" --agent-name "$LIBRARY_AGENT_
 - `agent context` is a stateless, strictly read-only snapshot: it does **not**
   persist session identity across separate commands, creates no work-record
   directories or entries, and returns `project`, `actor`, `ai_policy`
-  (inherited and effective restrictions, restriction sources, active author
-  overrides, `local_only_excerpt_bounds`, and `source_permission_precedence`),
-  `work_record` (enabled state, verification status, counts, and summary), and
-  `agent_defaults`. It fails if the target Project is archived.
+  (inherited and effective code-enforced tool restrictions, restriction sources,
+  active author overrides, `local_only_excerpt_bounds`, and
+  `source_permission_precedence`), `work_record` (enabled state, verification
+  status, counts, and summary), `agent_defaults`, and `instructions` (effective
+  chat-activity rules, per-rule sources, honest `"Instruction the assistant
+  follows"` labeling, citation style, and pasted syllabus AI statement, supplied
+  strictly as instructions for the host without altering existing fields). It
+  fails if the target Project is archived.
 - **Session tracking flags, logging scope, and environment variables:** pass
   `--project` / `LIBRARY_PROJECT` and `--agent-name` / `LIBRARY_AGENT_NAME` on
   `search`, `scripture passage`, `read`, `contents`, `read-unit`, `cite`, `cite-unit`,
@@ -441,12 +445,13 @@ library usage record --project PROJECT_ID --agent-name HOST_NAME --event '{"kind
 
 ## Courses and Projects
 
-Courses and Projects live in the library's private `.library` state. A Course holds a term, title, pasted syllabus Project AI policy text, optional machine-readable AI policy restrictions, and a required/recommended reading list (expectations, not holdings evidence). A Project is a single piece of work—either inside a Course or standing alone—that research-use events reference by stable `project_id`. Course-to-Project AI policy inheritance is strictly narrowing (boolean OR; numeric `min()`), and a source's `local_only` AI processing permission always takes precedence over Project AI policy and author overrides.
+Courses and Projects live in the library's private `.library` state. A Course holds a term, title, required citation style (`chicago_18` / Chicago 18 notes-bibliography in this release; more styles planned), pasted syllabus AI statement (`--syllabus-ai-statement` / `--ai-policy`), four chat-activity rules (`brainstorming_and_qa`, `outlining`, `draft_feedback`, `writing_paper_text`), optional code-enforced tool AI policy restrictions, and a required/recommended reading list (expectations, not holdings evidence). A Project is a single piece of work—either inside a Course or standing alone—that research-use events reference by stable `project_id`; standalone projects choose their own citation style (`chicago_18` in this release), while Course projects inherit their Course's required citation style. Course-to-Project inheritance is strictly narrowing for both code-enforced tool restrictions (boolean OR; numeric `min()`) and chat-activity rules (Course defaults disallow `outlining` and `writing_paper_text`; standalone projects default to all four allowed; Project policy can narrow allowed rules to disallowed, never broaden a Course rule without a recorded author override), and a source's `local_only` AI processing permission always takes precedence over Project AI policy and author overrides. Chat-activity rules are instructions the assistant follows (taking effect when the planned in-app assistant ships, and reported to external agent hosts under `agent context` `instructions` as instructions only); they never weaken code-enforced `forbid_all_ai` or `forbid_proofreading`.
 
-Supported `--ai-restrictions` / `--ai-restrictions-file` keys are boolean flags (`forbid_all_ai`, `forbid_search`, `forbid_semantic_search`, `forbid_reading`, `forbid_contents`, `forbid_citation_drafting`, `forbid_record_use`, `require_local_only`) and numeric caps (`max_excerpt_chars` 100–4000, `max_excerpt_blocks` 1–10).
+Supported `--ai-restrictions` / `--ai-restrictions-file` keys (enforced in code) are boolean flags (`forbid_all_ai`, `forbid_search`, `forbid_semantic_search`, `forbid_reading`, `forbid_contents`, `forbid_citation_drafting`, `forbid_proofreading`, `forbid_record_use`, `require_local_only`) and numeric caps (`max_excerpt_chars` 100–4000, `max_excerpt_blocks` 1–10). Supported `--activity-rules` / `--activity-rules-file` keys (instructions the assistant follows) are `brainstorming_and_qa`, `outlining`, `draft_feedback`, and `writing_paper_text`: passing JSON via `--activity-rules` / `--activity-rules-file` replaces the stored rule map (reverting omitted keys to Course or Project defaults), while individual flags (`--brainstorming`, `--outlining`, `--draft-feedback`, `--writing-paper-text` using `allow` or `disallow`) perform partial updates without resetting other stored rules. `project override-add --rule` accepts both tool restriction keys and activity rule keys (never `local_only`).
 
 ```sh
-library course create --term 'Spring 2027' --title 'Ethics Seminar' --ai-policy 'Keep work records.' --ai-restrictions '{"forbid_semantic_search":true}' --json
+library course create --term 'Spring 2027' --title 'Ethics Seminar' --citation-style chicago_18 --syllabus-ai-statement 'Keep work records. No AI outlining or drafting.' --ai-restrictions '{"forbid_semantic_search":true}' --outlining disallow --writing-paper-text disallow --json
+library course update COURSE_ID --draft-feedback allow --json
 library course show COURSE_ID --json
 library course show COURSE_ID --with-holdings --json
 library course rename COURSE_ID --title 'Christian Ethics Seminar' --json
@@ -456,11 +461,13 @@ library course reading-remove COURSE_ID --reading-id READING_ID --json
 library course archive COURSE_ID --json
 library course create --term 'Spring 2027' --title 'Moral Theology' --retain-until 2027-06-30 --json
 library course update COURSE_ID --clear-retain-until --json
-library project create --title 'Midterm Essay' --course COURSE_ID --json
+library project create --title 'Midterm Essay' --course COURSE_ID --draft-feedback disallow --json
+library project create --title 'Community Workshop' --citation-style chicago_18 --json
 library project update PROJECT_ID --retain-until 2027-07-15 --json
 library project list --course COURSE_ID --json
 library project ai-policy PROJECT_ID --json
 library project override-add PROJECT_ID --rule forbid_semantic_search --reason 'Author approved semantic search for this project.' --json
+library project override-add PROJECT_ID --rule outlining --reason 'Instructor approved outline feedback for capstone proposal.' --json
 library project override-revoke PROJECT_ID --override-id OVERRIDE_ID --reason 'No longer needed.' --json
 library project rename PROJECT_ID --title 'Final Ethics Essay' --json
 library project archive PROJECT_ID --json

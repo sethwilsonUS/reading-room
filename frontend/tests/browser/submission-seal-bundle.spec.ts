@@ -109,7 +109,7 @@ test('submission seal workflow, post-seal fingerprint, exported zip bundle, and 
   await page.getByLabel('Term', { exact: true }).fill('Spring 2027');
   await page.getByLabel('Course title', { exact: true }).fill('Seminar 401');
   await page
-    .getByLabel(/Syllabus Project AI policy/i)
+    .getByLabel(/Syllabus AI statement/i)
     .fill('AIAS Level 2: Proofreading only with disclosure.');
   await page.getByRole('button', { name: 'Create course', exact: true }).click();
   await expect(page.getByRole('status').first()).toContainText('Created course “Seminar 401”');

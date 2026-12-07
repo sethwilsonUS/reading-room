@@ -26,15 +26,24 @@ import unicodedata
 import zlib
 
 from .ai_policy import (
+    ACTIVITY_RULE_ENFORCEMENT_LABEL,
+    ACTIVITY_RULE_ENFORCEMENT_NOTE,
+    CITATION_STYLE_PLANNED_NOTE,
+    DEFAULT_CITATION_STYLE,
     MAX_OVERRIDES_PER_PROJECT,
     MAX_OVERRIDE_REASON,
+    MAX_SYLLABUS_AI_STATEMENT,
     PolicyConfigurationError,
     _ensure_valid_utf8,
     assert_ordinary_path,
+    build_course_activity_rule_details,
+    citation_style_label,
     new_override_record,
     read_strict_json_object,
     reject_json_constant,
     resolve_effective_project_policy,
+    validate_activity_rules,
+    validate_citation_style,
     validate_override_record,
     validate_restrictions,
 )
@@ -51,7 +60,7 @@ FORMER_SERIES_NOTE_PREFIX = 'Formerly in series: '
 MAX_TERM = 120
 MAX_TITLE = 240
 MAX_DESCRIPTION = 4_000
-MAX_AI_POLICY = 16_000
+MAX_AI_POLICY = MAX_SYLLABUS_AI_STATEMENT
 MAX_READING_TITLE = 400
 MAX_READING_AUTHOR = 400
 MAX_READING_EDITION = 200
@@ -101,6 +110,40 @@ def _clean_multiline(value: Any, label: str, *, maximum: int) -> str:
     if len(cleaned) > maximum:
         raise ValueError(f'{label} must be at most {maximum:,} characters.')
     return cleaned
+
+
+def _validate_persisted_multiline(value: Any, label: str, *, maximum: int) -> str:
+    """Validate a persisted bounded UTF-8 multiline string strictly on load."""
+    try:
+        return _clean_multiline(value, label, maximum=maximum)
+    except ValueError as exc:
+        raise PolicyConfigurationError(str(exc)) from None
+
+
+def _resolve_course_syllabus_text(
+    ai_policy: Any,
+    syllabus_ai_statement: Any,
+    *,
+    default_if_unset: Any,
+) -> Any:
+    """Resolve Course `ai_policy` / `syllabus_ai_statement` aliases without silent drift."""
+    has_policy = ai_policy is not _UNSET
+    has_statement = syllabus_ai_statement is not _UNSET
+    if not has_policy and not has_statement:
+        return default_if_unset
+    cleaned_policy = (
+        _clean_multiline(ai_policy, 'Syllabus AI statement', maximum=MAX_AI_POLICY)
+        if has_policy
+        else None
+    )
+    cleaned_statement = (
+        _clean_multiline(syllabus_ai_statement, 'Syllabus AI statement', maximum=MAX_AI_POLICY)
+        if has_statement
+        else None
+    )
+    if has_policy and has_statement and cleaned_policy != cleaned_statement:
+        raise ValueError('Provide either ai_policy or syllabus_ai_statement, not both with different text.')
+    return cleaned_statement if has_statement else cleaned_policy
 
 
 def _clean_requirement(value: Any) -> str:
@@ -202,15 +245,47 @@ def _validate_mapping(container: Any, key: str) -> dict[str, dict[str, Any]]:
         _validate_optional_str(record, 'created_at', f'Record {item_id!r}', allow_none=True)
         _validate_optional_str(record, 'updated_at', f'Record {item_id!r}', allow_none=True)
         cleaned_retain: Any = _UNSET
+        cleaned_course_statement: Any = _UNSET
         if key == 'courses':
             if not isinstance(record.get('term'), str):
                 raise PolicyConfigurationError(
                     f'Course {item_id!r} in private projects store is missing a valid term.'
                 )
-            _validate_optional_str(record, 'ai_policy', f'Course {item_id!r}')
+            if 'ai_policy' in record:
+                _validate_optional_str(record, 'ai_policy', f'Course {item_id!r}')
+                cleaned_policy_val = _validate_persisted_multiline(
+                    record['ai_policy'],
+                    f'Course {item_id!r} syllabus AI statement',
+                    maximum=MAX_AI_POLICY,
+                )
+            else:
+                cleaned_policy_val = None
+            if 'syllabus_ai_statement' in record:
+                _validate_optional_str(record, 'syllabus_ai_statement', f'Course {item_id!r}')
+                cleaned_stmt_val = _validate_persisted_multiline(
+                    record['syllabus_ai_statement'],
+                    f'Course {item_id!r} syllabus AI statement',
+                    maximum=MAX_AI_POLICY,
+                )
+                if cleaned_policy_val is not None and cleaned_policy_val != cleaned_stmt_val:
+                    raise PolicyConfigurationError(
+                        f'Course {item_id!r} in private projects store has conflicting ai_policy and syllabus_ai_statement values.'
+                    )
+                if cleaned_policy_val is None:
+                    cleaned_course_statement = cleaned_stmt_val
             if 'ai_policy_restrictions' in record:
                 try:
                     validate_restrictions(record['ai_policy_restrictions'])
+                except ValueError as exc:
+                    raise PolicyConfigurationError(str(exc)) from None
+            if 'ai_activity_rules' in record:
+                try:
+                    validate_activity_rules(record['ai_activity_rules'], scope='course', allow_none=False)
+                except ValueError as exc:
+                    raise PolicyConfigurationError(str(exc)) from None
+            if 'citation_style' in record:
+                try:
+                    validate_citation_style(record['citation_style'], allow_none=False)
                 except ValueError as exc:
                     raise PolicyConfigurationError(str(exc)) from None
             if 'retain_until' in record:
@@ -226,12 +301,28 @@ def _validate_mapping(container: Any, key: str) -> dict[str, dict[str, Any]]:
                 )
         elif key == 'projects':
             _validate_optional_str(record, 'description', f'Project {item_id!r}')
-            _validate_optional_str(record, 'ai_policy', f'Project {item_id!r}')
+            if 'ai_policy' in record:
+                _validate_optional_str(record, 'ai_policy', f'Project {item_id!r}')
+                _validate_persisted_multiline(
+                    record['ai_policy'],
+                    f'Project {item_id!r} AI policy',
+                    maximum=MAX_AI_POLICY,
+                )
             _validate_optional_str(record, 'course_id', f'Project {item_id!r}', allow_none=True)
             _validate_optional_str(record, 'series_id', f'Project {item_id!r}', allow_none=True)
             if 'ai_policy_restrictions' in record:
                 try:
                     validate_restrictions(record['ai_policy_restrictions'])
+                except ValueError as exc:
+                    raise PolicyConfigurationError(str(exc)) from None
+            if 'ai_activity_rules' in record:
+                try:
+                    validate_activity_rules(record['ai_activity_rules'], scope='project', allow_none=False)
+                except ValueError as exc:
+                    raise PolicyConfigurationError(str(exc)) from None
+            if 'citation_style' in record and record['citation_style'] is not None:
+                try:
+                    validate_citation_style(record['citation_style'], allow_none=False)
                 except ValueError as exc:
                     raise PolicyConfigurationError(str(exc)) from None
             if 'ai_policy_overrides' in record:
@@ -357,6 +448,28 @@ def _validate_mapping(container: Any, key: str) -> dict[str, dict[str, Any]]:
                             raise
                         except ValueError as exc:
                             raise PolicyConfigurationError(str(exc)) from None
+                if isinstance(target_updates, dict) and 'ai_activity_rules' in target_updates:
+                    try:
+                        validate_activity_rules(
+                            target_updates['ai_activity_rules'],
+                            scope='project',
+                            allow_none=False,
+                        )
+                    except ValueError as exc:
+                        raise PolicyConfigurationError(str(exc)) from None
+                if isinstance(target_updates, dict) and 'citation_style' in target_updates:
+                    staged_style = target_updates['citation_style']
+                    if staged_style is not None:
+                        try:
+                            validate_citation_style(staged_style, allow_none=False)
+                        except ValueError as exc:
+                            raise PolicyConfigurationError(str(exc)) from None
+                if isinstance(target_updates, dict) and 'ai_policy' in target_updates:
+                    _validate_persisted_multiline(
+                        target_updates['ai_policy'],
+                        f'Project {item_id!r} pending AI policy',
+                        maximum=MAX_AI_POLICY,
+                    )
             if record.get('course_id') and record.get('series_id'):
                 raise PolicyConfigurationError(
                     f'Project {item_id!r} in private projects store cannot reference both a course and a series.'
@@ -364,6 +477,8 @@ def _validate_mapping(container: Any, key: str) -> dict[str, dict[str, Any]]:
         copied = copy.deepcopy(record)
         if cleaned_retain is not _UNSET:
             copied['retain_until'] = cleaned_retain
+        if cleaned_course_statement is not _UNSET:
+            copied['ai_policy'] = cleaned_course_statement
         result[item_id] = copied
     return result
 
@@ -930,11 +1045,30 @@ def _project_counts(store: dict[str, Any], field: str, parent_id: str) -> tuple[
 
 def _decorate_course(store: dict[str, Any], course: dict[str, Any]) -> dict[str, Any]:
     item = copy.deepcopy(course)
-    item.setdefault('ai_policy', '')
+    statement = item.get('ai_policy')
+    if not isinstance(statement, str):
+        statement = ''
+    item['ai_policy'] = statement
+    item['syllabus_ai_statement'] = statement
     item['ai_policy_restrictions'] = validate_restrictions(
         item['ai_policy_restrictions'] if 'ai_policy_restrictions' in item else None,
         allow_none='ai_policy_restrictions' not in item,
     )
+    activity_rules = validate_activity_rules(
+        item['ai_activity_rules'] if 'ai_activity_rules' in item else None,
+        scope='course',
+        allow_none='ai_activity_rules' not in item,
+    )
+    item['ai_activity_rules'] = activity_rules
+    item['ai_activity_rule_details'] = build_course_activity_rule_details(activity_rules)
+    item['activity_rule_enforcement_label'] = ACTIVITY_RULE_ENFORCEMENT_LABEL
+    item['activity_rule_enforcement_note'] = ACTIVITY_RULE_ENFORCEMENT_NOTE
+    raw_style = item['citation_style'] if 'citation_style' in item else DEFAULT_CITATION_STYLE
+    cleaned_style = validate_citation_style(raw_style, allow_none=False)
+    assert cleaned_style is not None
+    item['citation_style'] = cleaned_style
+    item['citation_style_label'] = citation_style_label(cleaned_style)
+    item['citation_style_note'] = CITATION_STYLE_PLANNED_NOTE
     item.setdefault('reading_list', [])
     item['retain_until'] = _clean_optional_date(item.get('retain_until'), 'Course retention date')
     item['archived'] = bool(item.get('archived', False))
@@ -989,11 +1123,31 @@ def _decorate_project(store: dict[str, Any], project: dict[str, Any]) -> dict[st
         item['course_ai_policy'] = ''
         item['course_retain_until'] = None
     resolved_policy = resolve_effective_project_policy(parent_course, item)
+    item['syllabus_ai_statement'] = resolved_policy['syllabus_ai_statement']
     item['ai_policy_restrictions'] = resolved_policy['project_restrictions']
     item['course_ai_policy_restrictions'] = resolved_policy['course_restrictions']
     item['inherited_ai_policy_restrictions'] = resolved_policy['inherited_restrictions']
     item['effective_ai_policy_restrictions'] = resolved_policy['effective_restrictions']
     item['ai_policy_restriction_sources'] = resolved_policy['restriction_sources']
+    item['ai_activity_rules'] = resolved_policy['project_activity_rules']
+    item['course_ai_activity_rules'] = resolved_policy['course_activity_rules']
+    item['inherited_ai_activity_rules'] = resolved_policy['inherited_activity_rules']
+    item['effective_ai_activity_rules'] = resolved_policy['effective_activity_rules']
+    item['ai_activity_rule_sources'] = resolved_policy['activity_rule_sources']
+    item['ai_activity_rule_details'] = resolved_policy['activity_rule_details']
+    item['activity_rules_blocked_by_forbid_all_ai'] = resolved_policy['activity_rules_blocked_by_forbid_all_ai']
+    item['activity_rule_enforcement_label'] = resolved_policy['activity_rule_enforcement_label']
+    item['activity_rule_enforcement_note'] = resolved_policy['activity_rule_enforcement_note']
+    item['citation_style'] = (
+        resolved_policy['project_citation_style']
+        if course_id
+        else resolved_policy['effective_citation_style']
+    )
+    item['course_citation_style'] = resolved_policy['course_citation_style']
+    item['effective_citation_style'] = resolved_policy['effective_citation_style']
+    item['effective_citation_style_label'] = resolved_policy['effective_citation_style_label']
+    item['citation_style_source'] = resolved_policy['citation_style_source']
+    item['citation_style_note'] = resolved_policy['citation_style_note']
     item['ai_policy_overrides'] = resolved_policy['all_overrides']
     item['active_ai_policy_overrides'] = resolved_policy['active_overrides']
     own_retain = _clean_optional_date(item.get('retain_until'), 'Project retention date')
@@ -1666,15 +1820,29 @@ def create_course(
     *,
     term: str,
     title: str,
-    ai_policy: str = '',
+    ai_policy: Any = _UNSET,
+    syllabus_ai_statement: Any = _UNSET,
     ai_policy_restrictions: dict[str, Any] | None = None,
+    ai_activity_rules: dict[str, Any] | None = None,
+    ai_activity_rule_updates: dict[str, Any] | None = None,
+    citation_style: str | None = None,
     reading_list: list[dict[str, Any]] | None = None,
     retain_until: str | None = None,
 ) -> dict[str, Any]:
+    if ai_activity_rules is not None and ai_activity_rule_updates is not None:
+        raise ValueError('Provide either ai_activity_rules or ai_activity_rule_updates, not both.')
     cleaned_term = _clean_line(term, 'Course term', maximum=MAX_TERM, required=True)
     cleaned_title = _clean_line(title, 'Course title', maximum=MAX_TITLE, required=True)
-    cleaned_policy = _clean_multiline(ai_policy, 'Course AI policy', maximum=MAX_AI_POLICY)
+    cleaned_policy = _resolve_course_syllabus_text(ai_policy, syllabus_ai_statement, default_if_unset='')
     cleaned_restrictions = validate_restrictions(ai_policy_restrictions, allow_none=True)
+    raw_activity = ai_activity_rules if ai_activity_rules is not None else ai_activity_rule_updates
+    cleaned_activity_rules = validate_activity_rules(raw_activity, scope='course', allow_none=True)
+    cleaned_citation_style = (
+        DEFAULT_CITATION_STYLE
+        if citation_style is None
+        else validate_citation_style(citation_style, allow_none=False)
+    )
+    assert cleaned_citation_style is not None
     cleaned_retain = _clean_optional_date(retain_until, 'Course retention date')
     stamp = now()
     readings: list[dict[str, Any]] = []
@@ -1691,6 +1859,8 @@ def create_course(
         'title': cleaned_title,
         'ai_policy': cleaned_policy,
         'ai_policy_restrictions': cleaned_restrictions,
+        'ai_activity_rules': cleaned_activity_rules,
+        'citation_style': cleaned_citation_style,
         'retain_until': cleaned_retain,
         'reading_list': readings,
         'archived': False,
@@ -1712,16 +1882,34 @@ def update_course(
     title: Any = _UNSET,
     term: Any = _UNSET,
     ai_policy: Any = _UNSET,
+    syllabus_ai_statement: Any = _UNSET,
     ai_policy_restrictions: Any = _UNSET,
+    ai_activity_rules: Any = _UNSET,
+    ai_activity_rule_updates: Any = _UNSET,
+    citation_style: Any = _UNSET,
     retain_until: Any = _UNSET,
 ) -> dict[str, Any]:
+    if ai_activity_rules is not _UNSET and ai_activity_rule_updates is not _UNSET:
+        raise ValueError('Provide either ai_activity_rules or ai_activity_rule_updates, not both.')
     cleaned_id = _clean_id(course_id, 'course')
     cleaned_title = _clean_line(title, 'Course title', maximum=MAX_TITLE, required=True) if title is not _UNSET else _UNSET
     cleaned_term = _clean_line(term, 'Course term', maximum=MAX_TERM, required=True) if term is not _UNSET else _UNSET
-    cleaned_policy = _clean_multiline(ai_policy, 'Course AI policy', maximum=MAX_AI_POLICY) if ai_policy is not _UNSET else _UNSET
+    cleaned_policy = _resolve_course_syllabus_text(ai_policy, syllabus_ai_statement, default_if_unset=_UNSET)
     cleaned_restrictions = (
         validate_restrictions(ai_policy_restrictions, allow_none=False)
         if ai_policy_restrictions is not _UNSET
+        else _UNSET
+    )
+    cleaned_activity_rules = (
+        validate_activity_rules(ai_activity_rules, scope='course', allow_none=False)
+        if ai_activity_rules is not _UNSET
+        else _UNSET
+    )
+    if ai_activity_rule_updates is not _UNSET:
+        validate_activity_rules(ai_activity_rule_updates, scope='course', allow_none=False)
+    cleaned_citation_style = (
+        validate_citation_style(citation_style, allow_none=False)
+        if citation_style is not _UNSET
         else _UNSET
     )
     cleaned_retain = _clean_optional_date(retain_until, 'Course retention date') if retain_until is not _UNSET else _UNSET
@@ -1734,8 +1922,25 @@ def update_course(
             course['term'] = cleaned_term
         if cleaned_policy is not _UNSET:
             course['ai_policy'] = cleaned_policy
+            course.pop('syllabus_ai_statement', None)
         if cleaned_restrictions is not _UNSET:
             course['ai_policy_restrictions'] = cleaned_restrictions
+        if cleaned_activity_rules is not _UNSET:
+            course['ai_activity_rules'] = cleaned_activity_rules
+        elif ai_activity_rule_updates is not _UNSET:
+            existing_rules = validate_activity_rules(
+                course['ai_activity_rules'] if 'ai_activity_rules' in course else None,
+                scope='course',
+                allow_none='ai_activity_rules' not in course,
+            )
+            course['ai_activity_rules'] = validate_activity_rules(
+                ai_activity_rule_updates,
+                scope='course',
+                allow_none=False,
+                base=existing_rules,
+            )
+        if cleaned_citation_style is not _UNSET:
+            course['citation_style'] = cleaned_citation_style
         if cleaned_retain is not _UNSET:
             course['retain_until'] = cleaned_retain
         course['updated_at'] = now()
@@ -1963,12 +2168,17 @@ def _build_project_record_locked(
     description: str = '',
     ai_policy: str = '',
     ai_policy_restrictions: dict[str, Any] | None = None,
+    ai_activity_rules: dict[str, Any] | None = None,
+    ai_activity_rule_updates: dict[str, Any] | None = None,
+    citation_style: str | None = None,
     work_record_enabled: bool | None = None,
     include_assistive_technology_disclosure: bool = False,
     retain_until: str | None = None,
     project_id: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Validate and construct a new project record in memory (caller holds writer lock)."""
+    if ai_activity_rules is not None and ai_activity_rule_updates is not None:
+        raise ValueError('Provide either ai_activity_rules or ai_activity_rule_updates, not both.')
     if work_record_enabled is not None and not isinstance(work_record_enabled, bool):
         raise ValueError('Project work_record_enabled must be true, false, or null (default).')
     if not isinstance(include_assistive_technology_disclosure, bool):
@@ -1977,8 +2187,23 @@ def _build_project_record_locked(
     cleaned_description = _clean_multiline(description, 'Project description', maximum=MAX_DESCRIPTION)
     cleaned_policy = _clean_multiline(ai_policy, 'Project AI policy', maximum=MAX_AI_POLICY)
     cleaned_restrictions = validate_restrictions(ai_policy_restrictions, allow_none=True)
+    raw_activity = ai_activity_rules if ai_activity_rules is not None else ai_activity_rule_updates
+    cleaned_activity_rules = validate_activity_rules(raw_activity, scope='project', allow_none=True)
     cleaned_retain = _clean_optional_date(retain_until, 'Project retention date')
     resolved_course = _resolve_parent(store, course_id=course_id)
+    if resolved_course is not None:
+        if citation_style is not None:
+            raise ValueError(
+                'Course projects use the parent Course required citation style. '
+                'Update the citation style on the Course instead.'
+            )
+        cleaned_citation_style: str | None = None
+    else:
+        cleaned_citation_style = (
+            DEFAULT_CITATION_STYLE
+            if citation_style is None
+            else validate_citation_style(citation_style, allow_none=False)
+        )
     stamp = now()
     resolved_id = _clean_id(project_id, 'project') if project_id is not None else uid('project')
     record = {
@@ -1988,6 +2213,8 @@ def _build_project_record_locked(
         'course_id': resolved_course,
         'ai_policy': cleaned_policy,
         'ai_policy_restrictions': cleaned_restrictions,
+        'ai_activity_rules': cleaned_activity_rules,
+        'citation_style': cleaned_citation_style,
         'ai_policy_overrides': [],
         'work_record_enabled': work_record_enabled,
         'include_assistive_technology_disclosure': include_assistive_technology_disclosure,
@@ -2008,12 +2235,17 @@ def _apply_project_update_locked(
     description: Any = _UNSET,
     ai_policy: Any = _UNSET,
     ai_policy_restrictions: Any = _UNSET,
+    ai_activity_rules: Any = _UNSET,
+    ai_activity_rule_updates: Any = _UNSET,
+    citation_style: Any = _UNSET,
     course_id: Any = _UNSET,
     work_record_enabled: Any = _UNSET,
     include_assistive_technology_disclosure: Any = _UNSET,
     retain_until: Any = _UNSET,
 ) -> dict[str, Any]:
     """Validate and apply metadata updates onto an in-memory project record (caller holds writer lock)."""
+    if ai_activity_rules is not _UNSET and ai_activity_rule_updates is not _UNSET:
+        raise ValueError('Provide either ai_activity_rules or ai_activity_rule_updates, not both.')
     cleaned_title = _clean_line(title, 'Project title', maximum=MAX_TITLE, required=True) if title is not _UNSET else _UNSET
     if description is _UNSET:
         cleaned_description = _UNSET
@@ -2030,6 +2262,21 @@ def _apply_project_update_locked(
         if ai_policy_restrictions is not _UNSET
         else _UNSET
     )
+    cleaned_activity_rules: Any = _UNSET
+    if ai_activity_rules is not _UNSET:
+        cleaned_activity_rules = validate_activity_rules(ai_activity_rules, scope='project', allow_none=False)
+    elif ai_activity_rule_updates is not _UNSET:
+        existing_activity = validate_activity_rules(
+            project['ai_activity_rules'] if 'ai_activity_rules' in project else None,
+            scope='project',
+            allow_none='ai_activity_rules' not in project,
+        )
+        cleaned_activity_rules = validate_activity_rules(
+            ai_activity_rule_updates,
+            scope='project',
+            allow_none=False,
+            base=existing_activity,
+        )
     cleaned_retain = _clean_optional_date(retain_until, 'Project retention date') if retain_until is not _UNSET else _UNSET
     if work_record_enabled is not _UNSET and work_record_enabled is not None and not isinstance(work_record_enabled, bool):
         raise ValueError('Project work_record_enabled must be true, false, or null (default).')
@@ -2038,6 +2285,7 @@ def _apply_project_update_locked(
         and not isinstance(include_assistive_technology_disclosure, bool)
     ):
         raise ValueError('Project include_assistive_technology_disclosure must be true or false.')
+    resolved_course = project.get('course_id')
     if course_id is not _UNSET:
         target_course = course_id or None
         resolved_course = _resolve_parent(
@@ -2045,6 +2293,15 @@ def _apply_project_update_locked(
             course_id=target_course,
             current_course_id=project.get('course_id'),
         )
+    cleaned_citation_style: Any = _UNSET
+    if citation_style is not _UNSET:
+        if resolved_course is not None:
+            raise ValueError(
+                'Course projects use the parent Course required citation style. '
+                'Update the citation style on the Course instead.'
+            )
+        cleaned_citation_style = validate_citation_style(citation_style, allow_none=False)
+    if course_id is not _UNSET:
         project['course_id'] = resolved_course
     migrated_former_series_note: str | None = None
     if 'series_id' in project:
@@ -2077,6 +2334,10 @@ def _apply_project_update_locked(
         project['ai_policy'] = cleaned_policy
     if cleaned_restrictions is not _UNSET:
         project['ai_policy_restrictions'] = cleaned_restrictions
+    if cleaned_activity_rules is not _UNSET:
+        project['ai_activity_rules'] = cleaned_activity_rules
+    if cleaned_citation_style is not _UNSET:
+        project['citation_style'] = cleaned_citation_style
     if work_record_enabled is not _UNSET:
         project['work_record_enabled'] = work_record_enabled
     if include_assistive_technology_disclosure is not _UNSET:
@@ -2095,6 +2356,9 @@ def create_project(
     description: str = '',
     ai_policy: str = '',
     ai_policy_restrictions: dict[str, Any] | None = None,
+    ai_activity_rules: dict[str, Any] | None = None,
+    ai_activity_rule_updates: dict[str, Any] | None = None,
+    citation_style: str | None = None,
     work_record_enabled: bool | None = None,
     retain_until: str | None = None,
 ) -> dict[str, Any]:
@@ -2107,6 +2371,9 @@ def create_project(
             description=description,
             ai_policy=ai_policy,
             ai_policy_restrictions=ai_policy_restrictions,
+            ai_activity_rules=ai_activity_rules,
+            ai_activity_rule_updates=ai_activity_rule_updates,
+            citation_style=citation_style,
             work_record_enabled=work_record_enabled,
             retain_until=retain_until,
         )
@@ -2123,6 +2390,9 @@ def update_project(
     description: Any = _UNSET,
     ai_policy: Any = _UNSET,
     ai_policy_restrictions: Any = _UNSET,
+    ai_activity_rules: Any = _UNSET,
+    ai_activity_rule_updates: Any = _UNSET,
+    citation_style: Any = _UNSET,
     course_id: Any = _UNSET,
     work_record_enabled: Any = _UNSET,
     include_assistive_technology_disclosure: Any = _UNSET,
@@ -2138,6 +2408,9 @@ def update_project(
             description=description,
             ai_policy=ai_policy,
             ai_policy_restrictions=ai_policy_restrictions,
+            ai_activity_rules=ai_activity_rules,
+            ai_activity_rule_updates=ai_activity_rule_updates,
+            citation_style=citation_style,
             course_id=course_id,
             work_record_enabled=work_record_enabled,
             include_assistive_technology_disclosure=include_assistive_technology_disclosure,
@@ -2165,6 +2438,9 @@ def update_project(
             description=description,
             ai_policy=ai_policy,
             ai_policy_restrictions=ai_policy_restrictions,
+            ai_activity_rules=ai_activity_rules,
+            ai_activity_rule_updates=ai_activity_rule_updates,
+            citation_style=citation_style,
             course_id=course_id,
             include_assistive_technology_disclosure=include_assistive_technology_disclosure,
             retain_until=retain_until,

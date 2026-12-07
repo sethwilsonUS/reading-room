@@ -29,20 +29,57 @@ test('courses and projects lifecycle, work-record prompt, reading list, project-
   await createCourseToggle.press('Enter');
   await page.getByLabel('Term', { exact: true }).fill('Spring 2027');
   await page.getByLabel('Course title', { exact: true }).fill('Ethics Seminar');
+  await expect(page.getByLabel('Required citation style', { exact: true })).toHaveValue(
+    'chicago_18',
+  );
+  await expect(page.locator('#new-course-panel')).toContainText(
+    /more citation styles are planned/i,
+  );
   await page
-    .getByLabel('Syllabus Project AI policy (optional)', { exact: false })
+    .getByLabel('Syllabus AI statement (optional)', { exact: false })
     .fill('No generative drafting.\nKeep timestamped work records.');
   await page.getByRole('button', { name: 'Create course', exact: true }).click();
   await expect(page.getByRole('status').first()).toContainText(
     'Created course “Ethics Seminar” (Spring 2027).',
   );
 
-  // Open the Course, add and edit reading list entries (title, author, edition, ISBN, required/recommended).
+  // Open the Course, verify citation style, syllabus AI statement, and grouped activity rules,
+  // then add reading list entries and verify 200% zoom reflow.
   await page.getByRole('link', { name: 'Ethics Seminar', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Ethics Seminar', level: 1 })).toBeVisible();
-  await expect(page.getByLabel('Syllabus Project AI policy', { exact: true })).toHaveValue(
+  await expect(page.getByLabel('Syllabus AI statement', { exact: true })).toHaveValue(
     'No generative drafting.\nKeep timestamped work records.',
   );
+  await expect(page.getByLabel('Required citation style', { exact: true })).toHaveValue(
+    'chicago_18',
+  );
+  const courseActivityGroup = page.getByRole('group', { name: 'Chat-activity rules' });
+  await expect(
+    courseActivityGroup.getByText('Instruction the assistant follows', { exact: true }),
+  ).toHaveCount(4);
+  const courseOutliningGroup = courseActivityGroup.getByRole('group', { name: 'Outlining' });
+  await expect(
+    courseOutliningGroup.getByRole('radio', { name: 'Not allowed', exact: true }),
+  ).toBeChecked();
+  const courseBrainstormingGroup = courseActivityGroup.getByRole('group', {
+    name: 'Brainstorming and Q&A',
+  });
+  await expect(
+    courseBrainstormingGroup.getByRole('radio', { name: 'Allowed', exact: true }),
+  ).toBeChecked();
+
+  // Verify 200% zoom reflow on the Course detail page with activity rules and citation style.
+  await page.setViewportSize({ width: 320, height: 800 });
+  await page.evaluate(() => {
+    document.documentElement.style.fontSize = '200%';
+  });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(
+    true,
+  );
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.evaluate(() => {
+    document.documentElement.style.fontSize = '';
+  });
 
   await page.getByLabel('Title', { exact: true }).fill('Moral Foundations');
   await page.getByLabel('Author', { exact: false }).fill('A. Scholar');
@@ -157,7 +194,24 @@ test('courses and projects lifecycle, work-record prompt, reading list, project-
   await expect(page.getByRole('heading', { name: 'Midterm Essay', level: 1 })).toBeVisible();
   await expect(page.locator('main')).toContainText('No generative drafting.');
 
-  // Rename Project on its detail page and verify focus stays on the save button and History updates live.
+  // Verify Course-inherited citation style and activity rules, narrow a rule at Project level,
+  // record and revoke an author override on Outlining, and verify 200% zoom + axe across themes.
+  const projectCitationGroup = page.getByRole('group', { name: 'Citation style' });
+  await expect(projectCitationGroup).toContainText('Chicago 18 notes-bibliography');
+  await expect(projectCitationGroup).toContainText('Set by: Course');
+  const projectActivityGroup = page.getByRole('group', { name: 'Chat-activity rules' });
+  await expect(
+    projectActivityGroup.getByText('Instruction the assistant follows', { exact: true }),
+  ).toHaveCount(4);
+  const projectFeedbackGroup = projectActivityGroup.getByRole('group', {
+    name: 'Feedback on your draft',
+  });
+  await expect(projectFeedbackGroup).toContainText('Set by: Course');
+  await projectFeedbackGroup
+    .getByRole('radio', { name: 'Not allowed in this project', exact: true })
+    .check();
+
+  // Rename Project and save narrowed activity rule on its detail page; verify focus stays on save button.
   await page.getByLabel('Project title', { exact: true }).fill('Final Ethics Essay');
   const saveProjectButton = page.getByRole('button', { name: 'Save project details', exact: true });
   await saveProjectButton.focus();
@@ -166,6 +220,46 @@ test('courses and projects lifecycle, work-record prompt, reading list, project-
     'Saved project “Final Ethics Essay”.',
   );
   await expect(saveProjectButton).toBeFocused();
+  await expect(projectFeedbackGroup).toContainText('Effective: Not allowed');
+  await expect(projectFeedbackGroup).toContainText('Set by: Project');
+
+  // Record an author override on Course-disallowed Outlining and verify Set by: Author override.
+  await page.getByLabel('Policy rule to override', { exact: true }).selectOption('outlining');
+  await page
+    .getByLabel('Author override reason', { exact: true })
+    .fill('Instructor approved outline feedback for final paper.');
+  await page.getByRole('button', { name: 'Record author override', exact: true }).click();
+  await expect(page.getByRole('status').first()).toContainText(
+    'Recorded author override for Project AI policy rule “outlining”.',
+  );
+  const projectOutliningGroup = projectActivityGroup.getByRole('group', { name: 'Outlining' });
+  await expect(projectOutliningGroup).toContainText('Effective: Allowed');
+  await expect(projectOutliningGroup).toContainText('Set by: Author override');
+
+  // Verify Project detail 200% zoom reflow and axe accessibility across all three themes.
+  await page.setViewportSize({ width: 320, height: 800 });
+  await page.evaluate(() => {
+    document.documentElement.style.fontSize = '200%';
+  });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(
+    true,
+  );
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.evaluate(() => {
+    document.documentElement.style.fontSize = '';
+  });
+  for (const theme of ['paper', 'dark', 'high-contrast'] as const) {
+    await page.getByLabel('Appearance').selectOption(theme);
+    const axeProj = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa', 'wcag21aa'])
+      .analyze();
+    expect(
+      axeProj.violations.map((v) => `${v.id}: ${v.description}`),
+      `project-${theme}`,
+    ).toEqual([]);
+  }
+  await page.getByLabel('Appearance').selectOption('dark');
+
   await page.getByRole('link', { name: 'History', exact: true }).click();
   await expect(page.locator('main')).toContainText('Final Ethics Essay');
 

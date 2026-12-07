@@ -1406,3 +1406,382 @@ def test_updating_description_on_unmigrated_legacy_series_project_preserves_form
     assert paused['work_record_enabled'] is False
     assert paused['description'] == 'Paused outline.\n\nFormerly in series: Authored Series'
     assert lib_toggle.project_work_record('proj_1')['entries'][-1]['entry_type'] == 'work_record_disabled'
+
+
+def test_activity_rules_citation_style_syllabus_defaults_narrowing_overrides_and_hard_rules(tmp_path):
+    import copy
+    from book_library.ai_policy import (
+        ACTIVITY_RULE_ENFORCEMENT_LABEL,
+        CITATION_STYLE_PLANNED_NOTE,
+        PolicyConfigurationError,
+    )
+    from book_library.projects import MAX_AI_POLICY, STORE_FILENAME
+
+    lib = Library(tmp_path / 'books')
+    lib.state.mkdir(parents=True, exist_ok=True)
+
+    # 1. Course defaults: brainstorming & draft feedback allowed; outlining & writing text disallowed.
+    course = lib.create_course(
+        term='Spring 2027',
+        title='Moral Reasoning Seminar',
+        syllabus_ai_statement='AI brainstorming and draft feedback are allowed. Outlining and drafting paper text are not allowed.',
+    )
+    assert course['syllabus_ai_statement'] == course['ai_policy']
+    assert 'Outlining and drafting paper text are not allowed.' in course['syllabus_ai_statement']
+    assert course['citation_style'] == 'chicago_18'
+    assert course['citation_style_label'] == 'Chicago 18 notes-bibliography'
+    assert 'planned' in course['citation_style_note'].lower()
+    assert course['citation_style_note'] == CITATION_STYLE_PLANNED_NOTE
+    assert course['activity_rule_enforcement_label'] == ACTIVITY_RULE_ENFORCEMENT_LABEL
+    assert course['ai_activity_rules'] == {
+        'brainstorming_and_qa': True,
+        'outlining': False,
+        'draft_feedback': True,
+        'writing_paper_text': False,
+    }
+    assert all(
+        row['enforcement_label'] == ACTIVITY_RULE_ENFORCEMENT_LABEL
+        and row['enforcement'] == 'instruction'
+        and row['source'] == 'course'
+        for row in course['ai_activity_rule_details']
+    )
+
+    # 2. Course project inherits Course defaults and citation style; standalone defaults to all 4 allowed.
+    course_proj = lib.create_project(title='Seminar Essay', course_id=course['id'])
+    assert course_proj['effective_ai_activity_rules'] == {
+        'brainstorming_and_qa': True,
+        'outlining': False,
+        'draft_feedback': True,
+        'writing_paper_text': False,
+    }
+    assert course_proj['ai_activity_rule_sources'] == {
+        'brainstorming_and_qa': 'course',
+        'outlining': 'course',
+        'draft_feedback': 'course',
+        'writing_paper_text': 'course',
+    }
+    assert course_proj['effective_citation_style'] == 'chicago_18'
+    assert course_proj['citation_style_source'] == 'course'
+    assert course_proj['syllabus_ai_statement'] == course['syllabus_ai_statement']
+
+    standalone_proj = lib.create_project(title='Independent Study')
+    assert standalone_proj['effective_ai_activity_rules'] == {
+        'brainstorming_and_qa': True,
+        'outlining': True,
+        'draft_feedback': True,
+        'writing_paper_text': True,
+    }
+    assert standalone_proj['ai_activity_rule_sources'] == {
+        'brainstorming_and_qa': 'project',
+        'outlining': 'project',
+        'draft_feedback': 'project',
+        'writing_paper_text': 'project',
+    }
+    assert standalone_proj['effective_citation_style'] == 'chicago_18'
+    assert standalone_proj['citation_style_source'] == 'project'
+    assert standalone_proj['syllabus_ai_statement'] == ''
+
+    # 3. Project policy can narrow a Course policy, NEVER broaden it.
+    narrowed = lib.update_project(
+        course_proj['id'],
+        ai_activity_rules={
+            'brainstorming_and_qa': True,
+            'outlining': True,  # Attempt to broaden Course's False -> MUST stay False!
+            'draft_feedback': False,  # Narrow Course's True -> becomes False (project)
+            'writing_paper_text': False,  # Also disallow -> course_and_project
+        },
+    )
+    assert narrowed['effective_ai_activity_rules'] == {
+        'brainstorming_and_qa': True,
+        'outlining': False,
+        'draft_feedback': False,
+        'writing_paper_text': False,
+    }
+    assert narrowed['ai_activity_rule_sources'] == {
+        'brainstorming_and_qa': 'course',
+        'outlining': 'course',
+        'draft_feedback': 'project',
+        'writing_paper_text': 'course_and_project',
+    }
+
+    # Explicit citation_style on a Course project is rejected; standalone accepts chicago_18.
+    with pytest.raises(ValueError, match='parent Course required citation style'):
+        lib.update_project(course_proj['id'], citation_style='chicago_18')
+    with pytest.raises(ValueError, match='parent Course required citation style'):
+        lib.create_project(title='Bad Style Course Project', course_id=course['id'], citation_style='chicago_18')
+    standalone_styled = lib.update_project(standalone_proj['id'], citation_style='chicago_18')
+    assert standalone_styled['effective_citation_style'] == 'chicago_18'
+    assert standalone_styled['citation_style_source'] == 'project'
+
+    # 4. Recorded author overrides work on activity rules just like existing project rules (and log to work record).
+    ov = lib.record_project_ai_override(
+        course_proj['id'],
+        rule='outlining',
+        reason='Instructor approved outline brainstorming for capstone proposal.',
+        producer='reading_room_test',
+    )
+    assert ov['work_record_recorded'] is True
+    assert ov['project']['effective_ai_activity_rules']['outlining'] is True
+    assert ov['project']['ai_activity_rule_sources']['outlining'] == 'overridden'
+
+    # Source permission rules still cannot be overridden.
+    with pytest.raises(ValueError, match='cannot be overridden'):
+        lib.record_project_ai_override(course_proj['id'], rule='local_only', reason='Never allowed')
+
+    # 5. forbid_all_ai and forbid_proofreading keep their meaning and are NEVER weakened by activity rules or overrides!
+    lib.update_course(course['id'], ai_policy_restrictions={'forbid_all_ai': True, 'forbid_proofreading': True})
+    locked = lib.project(course_proj['id'])
+    assert locked['effective_ai_policy_restrictions']['forbid_all_ai'] is True
+    assert locked['effective_ai_policy_restrictions']['forbid_proofreading'] is True
+    assert locked['activity_rules_blocked_by_forbid_all_ai'] is True
+    assert locked['effective_ai_activity_rules'] == {
+        'brainstorming_and_qa': False,
+        'outlining': False,  # Even with an active outlining override!
+        'draft_feedback': False,
+        'writing_paper_text': False,
+    }
+    assert locked['ai_activity_rule_sources'] == {
+        'brainstorming_and_qa': 'course',
+        'outlining': 'course',
+        'draft_feedback': 'course',
+        'writing_paper_text': 'course',
+    }
+
+    # Turning off forbid_all_ai (keeping forbid_proofreading) restores underlying activity rules + active outlining override.
+    lib.update_course(course['id'], ai_policy_restrictions={'forbid_all_ai': False, 'forbid_proofreading': True})
+    lib.update_project(course_proj['id'], ai_activity_rule_updates={'draft_feedback': True})
+    restored_rules = lib.project(course_proj['id'])
+    assert restored_rules['activity_rules_blocked_by_forbid_all_ai'] is False
+    assert restored_rules['effective_ai_policy_restrictions']['forbid_proofreading'] is True
+    assert restored_rules['effective_ai_activity_rules']['draft_feedback'] is True
+    assert restored_rules['effective_ai_activity_rules']['outlining'] is True
+    assert restored_rules['ai_activity_rule_sources']['outlining'] == 'overridden'
+
+    # Revoking the outlining override restores Course's disallow.
+    rev = lib.revoke_project_ai_override(
+        course_proj['id'],
+        ov['override']['id'],
+        reason='Outline phase completed.',
+        producer='reading_room_test',
+    )
+    assert rev['project']['effective_ai_activity_rules']['outlining'] is False
+    assert rev['project']['ai_activity_rule_sources']['outlining'] == 'course'
+    wr = lib.project_work_record(course_proj['id'])
+    assert wr['verification']['valid'] is True
+    entry_types = [e['entry_type'] for e in wr['entries']]
+    assert 'policy_override_recorded' in entry_types
+    assert 'policy_override_revoked' in entry_types
+
+    # 6. Strict validation rejects unknown keys, non-booleans, unsupported citation styles, control chars, surrogates, and overlong text.
+    with pytest.raises(ValueError, match='Unsupported AI activity rule key'):
+        lib.update_course(course['id'], ai_activity_rules={'unknown_activity': True})
+    with pytest.raises(ValueError, match='must be true or false'):
+        lib.update_course(course['id'], ai_activity_rules={'outlining': 1})  # type: ignore[dict-item]
+    with pytest.raises(ValueError, match='must be true or false'):
+        lib.update_project(standalone_proj['id'], ai_activity_rules={'outlining': 'allow'})  # type: ignore[dict-item]
+    with pytest.raises(ValueError, match='Unsupported citation style'):
+        lib.update_course(course['id'], citation_style='apa_7')
+    with pytest.raises(ValueError, match='Citation style is required'):
+        lib.update_course(course['id'], citation_style='')
+    with pytest.raises(ValueError, match='Citation style is required'):
+        lib.update_course(course['id'], citation_style=None)
+    with pytest.raises(ValueError, match='control characters'):
+        lib.update_course(course['id'], citation_style='chicago_18\n')
+    with pytest.raises(ValueError, match='surrogate'):
+        lib.update_course(course['id'], syllabus_ai_statement='Bad \ud800 surrogate')
+    with pytest.raises(ValueError, match='control characters'):
+        lib.update_course(course['id'], syllabus_ai_statement='Bell \x07 char')
+    with pytest.raises(ValueError, match='at most'):
+        lib.update_course(course['id'], syllabus_ai_statement='x' * (MAX_AI_POLICY + 1))
+    with pytest.raises(ValueError, match='not both with different text'):
+        lib.create_course(
+            term='Fall 2027',
+            title='Conflict Course',
+            ai_policy='Policy A',
+            syllabus_ai_statement='Policy B',
+        )
+    with pytest.raises(ValueError, match='must be text'):
+        lib.create_course(term='Fall 2027', title='Null Policy Course', ai_policy=None)
+    with pytest.raises(ValueError, match='must be text'):
+        lib.create_course(term='Fall 2027', title='Null Syllabus Course', syllabus_ai_statement=None)
+
+    # 7. Corrupt persisted activity rules / citation style / syllabus statement fail closed on load.
+    store_path = lib.state / STORE_FILENAME
+    good_raw = json.loads(store_path.read_text(encoding='utf-8'))
+
+    for mutate_fn in (
+        lambda s: s['courses'][course['id']]['ai_activity_rules'].__setitem__('bogus_key', True),
+        lambda s: s['courses'][course['id']].__setitem__('citation_style', 'mla_9'),
+        lambda s: s['projects'][standalone_proj['id']].__setitem__('citation_style', 'apa_7'),
+        lambda s: s['projects'][standalone_proj['id']]['ai_activity_rules'].__setitem__('outlining', 'yes'),
+        lambda s: s['courses'][course['id']].__setitem__('ai_policy', 'Bad \x07 control'),
+    ):
+        corrupt = copy.deepcopy(good_raw)
+        mutate_fn(corrupt)
+        store_path.write_text(json.dumps(corrupt), encoding='utf-8')
+        with pytest.raises(PolicyConfigurationError):
+            lib.list_courses()
+
+    store_path.write_text(json.dumps(good_raw), encoding='utf-8')
+    assert len(lib.list_courses()) == 1
+
+
+def test_legacy_projects_store_gains_activity_rules_and_citation_defaults_without_losing_choices(tmp_path):
+    from book_library.projects import STORE_FILENAME
+
+    lib = Library(tmp_path / 'books')
+    lib.state.mkdir(parents=True, exist_ok=True)
+    store_path = lib.state / STORE_FILENAME
+
+    # Pre-existing legacy store lacking ai_activity_rules and citation_style (plus legacy series).
+    legacy_store = {
+        'schema_version': 1,
+        'courses': {
+            'course_legacy': {
+                'id': 'course_legacy',
+                'term': 'Spring 2027',
+                'title': 'Legacy Seminar',
+                'ai_policy': 'Keep full work records; no proofreading.',
+                'ai_policy_restrictions': {'forbid_proofreading': True},
+                'reading_list': [],
+                'archived': False,
+                'archived_at': None,
+                'created_at': '2026-11-01T00:00:00+00:00',
+                'updated_at': '2026-11-01T00:00:00+00:00',
+            },
+        },
+        'series': {
+            'series_legacy': {
+                'id': 'series_legacy',
+                'title': 'Legacy Group',
+                'description': 'Prior study group',
+                'work_record_enabled': True,
+                'archived': False,
+                'archived_at': None,
+                'created_at': '2026-11-01T00:00:00+00:00',
+                'updated_at': '2026-11-01T00:00:00+00:00',
+            },
+        },
+        'projects': {
+            'proj_course_legacy': {
+                'id': 'proj_course_legacy',
+                'title': 'Legacy Course Paper',
+                'description': 'Draft notes',
+                'course_id': 'course_legacy',
+                'ai_policy': 'Keep citations verified.',
+                'ai_policy_restrictions': {'max_excerpt_chars': 300},
+                'ai_policy_overrides': [],
+                'work_record_enabled': None,
+                'archived': False,
+                'archived_at': None,
+                'created_at': '2026-11-01T00:00:00+00:00',
+                'updated_at': '2026-11-01T00:00:00+00:00',
+            },
+            'proj_series_legacy': {
+                'id': 'proj_series_legacy',
+                'title': 'Legacy Series Essay',
+                'description': 'Ongoing notes',
+                'course_id': None,
+                'series_id': 'series_legacy',
+                'ai_policy': '',
+                'ai_policy_restrictions': {'forbid_semantic_search': True},
+                'ai_policy_overrides': [],
+                'work_record_enabled': None,
+                'archived': False,
+                'archived_at': None,
+                'created_at': '2026-11-01T00:00:00+00:00',
+                'updated_at': '2026-11-01T00:00:00+00:00',
+            },
+        },
+        'updated_at': '2026-11-01T00:00:00+00:00',
+    }
+    raw_bytes = (json.dumps(legacy_store, indent=2) + '\n').encode('utf-8')
+    store_path.write_bytes(raw_bytes)
+
+    # Read-only load must NOT mutate disk yet, and supplies exact defaults while preserving recorded choices.
+    c = lib.course('course_legacy')
+    assert store_path.read_bytes() == raw_bytes
+    assert c['syllabus_ai_statement'] == 'Keep full work records; no proofreading.'
+    assert c['ai_policy_restrictions']['forbid_proofreading'] is True
+    assert c['citation_style'] == 'chicago_18'
+    assert c['ai_activity_rules'] == {
+        'brainstorming_and_qa': True,
+        'outlining': False,
+        'draft_feedback': True,
+        'writing_paper_text': False,
+    }
+
+    pc = lib.project('proj_course_legacy')
+    assert pc['effective_ai_policy_restrictions']['forbid_proofreading'] is True
+    assert pc['effective_ai_policy_restrictions']['max_excerpt_chars'] == 300
+    assert pc['effective_ai_activity_rules'] == {
+        'brainstorming_and_qa': True,
+        'outlining': False,
+        'draft_feedback': True,
+        'writing_paper_text': False,
+    }
+    assert pc['effective_citation_style'] == 'chicago_18'
+    assert pc['citation_style_source'] == 'course'
+
+    ps = lib.project('proj_series_legacy')
+    assert ps['effective_ai_policy_restrictions']['forbid_semantic_search'] is True
+    assert ps['effective_ai_activity_rules'] == {
+        'brainstorming_and_qa': True,
+        'outlining': True,
+        'draft_feedback': True,
+        'writing_paper_text': True,
+    }
+    assert ps['effective_citation_style'] == 'chicago_18'
+    assert ps['citation_style_source'] == 'project'
+
+    # Series migration preserves recorded choices and newly customized rules survive migration cleanly.
+    mig = lib.migrate_series()
+    assert mig['migrated'] is True
+    ps_after = lib.project('proj_series_legacy')
+    assert ps_after['work_record_enabled'] is True
+    assert ps_after['effective_ai_policy_restrictions']['forbid_semantic_search'] is True
+    assert ps_after['effective_ai_activity_rules']['writing_paper_text'] is True
+    assert ps_after['effective_citation_style'] == 'chicago_18'
+    pc_after = lib.project('proj_course_legacy')
+    assert pc_after['syllabus_ai_statement'] == 'Keep full work records; no proofreading.'
+    assert pc_after['effective_ai_activity_rules']['outlining'] is False
+    assert pc_after['effective_ai_policy_restrictions']['max_excerpt_chars'] == 300
+
+
+def test_governed_project_update_stages_and_recovers_activity_rules_and_citation_style(tmp_path):
+    lib = Library(tmp_path / 'books')
+    course = lib.create_course(term='Spring 2027', title='Ethics')
+    proj = lib.create_project(title='Move Test', course_id=course['id'])
+    assert proj['work_record_enabled'] is True
+
+    # Detach from Course to standalone while setting standalone citation_style and narrowing an activity rule,
+    # triggering the governed work-record transition (on -> off).
+    moved = lib.update_project(
+        proj['id'],
+        course_id=None,
+        work_record_enabled=False,
+        citation_style='chicago_18',
+        ai_activity_rule_updates={'writing_paper_text': False},
+        producer='reading_room_test',
+    )
+    assert moved['parent_type'] is None
+    assert moved['work_record_enabled'] is False
+    assert moved['effective_citation_style'] == 'chicago_18'
+    assert moved['citation_style_source'] == 'project'
+    assert moved['effective_ai_activity_rules'] == {
+        'brainstorming_and_qa': True,
+        'outlining': True,
+        'draft_feedback': True,
+        'writing_paper_text': False,
+    }
+    # Moving back into Course preserves Project's narrowing and switches citation_style_source back to 'course'.
+    reattached = lib.update_project(
+        proj['id'],
+        course_id=course['id'],
+        work_record_enabled=None,
+        producer='reading_room_test',
+    )
+    assert reattached['parent_type'] == 'course'
+    assert reattached['citation_style_source'] == 'course'
+    assert reattached['effective_ai_activity_rules']['writing_paper_text'] is False
+    assert reattached['ai_activity_rule_sources']['writing_paper_text'] == 'course_and_project'

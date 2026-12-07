@@ -76,8 +76,10 @@ release):
 The Agent CLI remains the power-user lane alongside the planned in-app assistant
 ([ADR 0017](0017-in-app-ai-assistant-byo-provider-keys.md)) and keeps its bounded
 **Local only** excerpts, because the agent host rather than the Reading Room sends them
-([ADR 0018](0018-local-only-text-never-sent-by-reading-room.md)). In a future release
-(planned; not yet implemented in this release), `agent context` will also report the
-project's chat-activity rules
-([ADR 0019](0019-native-assistant-chats-in-work-records.md)) as instructions for the host;
-the Reading Room cannot enforce them inside a host's own conversation.
+([ADR 0018](0018-local-only-text-never-sent-by-reading-room.md)). `agent context --json`
+also reports the project's chat-activity rules, required citation style, and pasted syllabus
+AI statement ([ADR 0019](0019-native-assistant-chats-in-work-records.md),
+[ADR 0021](0021-writing-stays-in-authors-editor-studio.md)) in a clearly labeled
+`instructions` section as instructions only for the host; the Reading Room cannot enforce
+chat-activity rules inside a host's own conversation, and those activity rules will take
+effect in native chat when the planned in-app assistant ships.

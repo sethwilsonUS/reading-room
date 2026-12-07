@@ -162,6 +162,8 @@ _ALLOWED_TARGET_UPDATE_KEYS = frozenset({
     'description',
     'ai_policy',
     'ai_policy_restrictions',
+    'ai_activity_rules',
+    'citation_style',
     'ai_policy_overrides',
     'course_id',
     'series_id',
@@ -1414,6 +1416,9 @@ def create_project_with_work_record(
     description: str = '',
     ai_policy: str = '',
     ai_policy_restrictions: dict[str, Any] | None = None,
+    ai_activity_rules: dict[str, Any] | None = None,
+    ai_activity_rule_updates: dict[str, Any] | None = None,
+    citation_style: str | None = None,
     work_record_enabled: bool | None = None,
     retain_until: str | None = None,
     producer: str = 'reading_room',
@@ -1430,6 +1435,9 @@ def create_project_with_work_record(
             description=description,
             ai_policy=ai_policy,
             ai_policy_restrictions=ai_policy_restrictions,
+            ai_activity_rules=ai_activity_rules,
+            ai_activity_rule_updates=ai_activity_rule_updates,
+            citation_style=citation_style,
             work_record_enabled=work_record_enabled,
             retain_until=retain_until,
         )
@@ -1459,6 +1467,9 @@ def _toggle_and_update_project_locked(
     description: Any = _UNSET,
     ai_policy: Any = _UNSET,
     ai_policy_restrictions: Any = _UNSET,
+    ai_activity_rules: Any = _UNSET,
+    ai_activity_rule_updates: Any = _UNSET,
+    citation_style: Any = _UNSET,
     course_id: Any = _UNSET,
     enabled: Any = _UNSET,
     include_assistive_technology_disclosure: Any = _UNSET,
@@ -1495,6 +1506,9 @@ def _toggle_and_update_project_locked(
             description=description,
             ai_policy=ai_policy,
             ai_policy_restrictions=ai_policy_restrictions,
+            ai_activity_rules=ai_activity_rules,
+            ai_activity_rule_updates=ai_activity_rule_updates,
+            citation_style=citation_style,
             course_id=course_id,
             work_record_enabled=enabled,
             include_assistive_technology_disclosure=include_assistive_technology_disclosure,
@@ -1538,6 +1552,10 @@ def _toggle_and_update_project_locked(
             target_updates['ai_policy'] = candidate_project['ai_policy']
         if ai_policy_restrictions is not _UNSET:
             target_updates['ai_policy_restrictions'] = candidate_project['ai_policy_restrictions']
+        if ai_activity_rules is not _UNSET or ai_activity_rule_updates is not _UNSET:
+            target_updates['ai_activity_rules'] = candidate_project['ai_activity_rules']
+        if citation_style is not _UNSET:
+            target_updates['citation_style'] = candidate_project['citation_style']
         if course_id is not _UNSET:
             target_updates['course_id'] = candidate_project['course_id']
         if enabled is not _UNSET:
@@ -1779,6 +1797,9 @@ def update_project_with_work_record(
     description: Any = _UNSET,
     ai_policy: Any = _UNSET,
     ai_policy_restrictions: Any = _UNSET,
+    ai_activity_rules: Any = _UNSET,
+    ai_activity_rule_updates: Any = _UNSET,
+    citation_style: Any = _UNSET,
     course_id: Any = _UNSET,
     work_record_enabled: Any = _UNSET,
     include_assistive_technology_disclosure: Any = _UNSET,
@@ -1793,6 +1814,9 @@ def update_project_with_work_record(
         description=description,
         ai_policy=ai_policy,
         ai_policy_restrictions=ai_policy_restrictions,
+        ai_activity_rules=ai_activity_rules,
+        ai_activity_rule_updates=ai_activity_rule_updates,
+        citation_style=citation_style,
         course_id=course_id,
         enabled=work_record_enabled,
         include_assistive_technology_disclosure=include_assistive_technology_disclosure,

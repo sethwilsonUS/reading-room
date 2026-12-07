@@ -551,3 +551,129 @@ def test_cli_main_json_outputs_and_clean_errors(tmp_path, monkeypatch, capsys):
     assert main() == 1
     err = json.loads(capsys.readouterr().err)
     assert 'course' in err['error'].lower()
+
+
+def test_cli_activity_rules_citation_style_syllabus_statement_and_agent_guard(tmp_path, monkeypatch):
+    root = tmp_path / 'books'
+    root.mkdir()
+    stmt_file = tmp_path / 'syllabus-statement.txt'
+    stmt_file.write_text('No AI outlining or drafting.\nBrainstorming allowed with disclosure.', encoding='utf-8')
+    rules_file = tmp_path / 'rules.json'
+    rules_file.write_text(json.dumps({'outlining': True, 'writing_paper_text': False}), encoding='utf-8')
+
+    # Course create with syllabus statement file, citation style, and activity rules file.
+    course = _cmd(
+        root, 'course', 'create',
+        '--term', 'Spring 2027',
+        '--title', 'Scripture & Ethics',
+        '--syllabus-ai-statement-file', str(stmt_file),
+        '--citation-style', 'chicago_18',
+        '--activity-rules-file', str(rules_file),
+    )
+    assert course['syllabus_ai_statement'].startswith('No AI outlining or drafting.')
+    assert course['citation_style'] == 'chicago_18'
+    assert course['ai_activity_rules'] == {
+        'brainstorming_and_qa': True,
+        'outlining': True,
+        'draft_feedback': True,
+        'writing_paper_text': False,
+    }
+
+    # Partial individual flag update preserves sibling choices.
+    updated_course = _cmd(root, 'course', 'update', course['id'], '--outlining', 'disallow')
+    assert updated_course['ai_activity_rules'] == {
+        'brainstorming_and_qa': True,
+        'outlining': False,
+        'draft_feedback': True,
+        'writing_paper_text': False,
+    }
+
+    # Course project narrows draft_feedback via individual flag; standalone project sets citation style.
+    course_proj = _cmd(
+        root, 'project', 'create',
+        '--title', 'Exegetical Essay',
+        '--course', course['id'],
+        '--draft-feedback', 'disallow',
+    )
+    assert course_proj['effective_ai_activity_rules'] == {
+        'brainstorming_and_qa': True,
+        'outlining': False,
+        'draft_feedback': False,
+        'writing_paper_text': False,
+    }
+    assert course_proj['ai_activity_rule_sources']['draft_feedback'] == 'project'
+    assert course_proj['ai_activity_rule_sources']['outlining'] == 'course'
+    assert course_proj['citation_style_source'] == 'course'
+
+    standalone = _cmd(
+        root, 'project', 'create',
+        '--title', 'Independent Essay',
+        '--citation-style', 'chicago_18',
+        '--writing-paper-text', 'disallow',
+    )
+    assert standalone['effective_citation_style'] == 'chicago_18'
+    assert standalone['citation_style_source'] == 'project'
+    assert standalone['effective_ai_activity_rules'] == {
+        'brainstorming_and_qa': True,
+        'outlining': True,
+        'draft_feedback': True,
+        'writing_paper_text': False,
+    }
+
+    # project ai-policy shows full activity rules, sources, enforcement label, citation style, and syllabus statement.
+    policy_view = _cmd(root, 'project', 'ai-policy', course_proj['id'])
+    assert policy_view['effective_activity_rules']['outlining'] is False
+    assert policy_view['activity_rule_enforcement_label'] == 'Instruction the assistant follows'
+    assert policy_view['effective_citation_style'] == 'chicago_18'
+    assert policy_view['syllabus_ai_statement'] == course['syllabus_ai_statement']
+
+    # Author override on an activity rule works via CLI and revokes cleanly.
+    ov = _cmd(
+        root, 'project', 'override-add', course_proj['id'],
+        '--rule', 'outlining',
+        '--reason', 'Instructor approved outline check.',
+    )
+    assert ov['project']['effective_ai_activity_rules']['outlining'] is True
+    assert ov['project']['ai_activity_rule_sources']['outlining'] == 'overridden'
+    rev = _cmd(
+        root, 'project', 'override-revoke', course_proj['id'],
+        '--override-id', ov['override']['id'],
+        '--reason', 'Done outlining.',
+    )
+    assert rev['project']['effective_ai_activity_rules']['outlining'] is False
+    assert rev['project']['ai_activity_rule_sources']['outlining'] == 'course'
+
+    # Validation errors on CLI flags.
+    with pytest.raises(ValueError, match='Unsupported citation style'):
+        _cmd(root, 'course', 'update', course['id'], '--citation-style', 'apa_7')
+    with pytest.raises(ValueError, match='parent Course required citation style'):
+        _cmd(root, 'project', 'update', course_proj['id'], '--citation-style', 'chicago_18')
+    with pytest.raises(ValueError, match='Unsupported AI activity rule key'):
+        _cmd(root, 'course', 'update', course['id'], '--activity-rules', '{"extra": true}')
+    with pytest.raises(ValueError, match='not both'):
+        _cmd(root, 'course', 'update', course['id'], '--activity-rules', '{"outlining": true}', '--outlining', 'disallow')
+    with pytest.raises(ValueError, match='Use only one of'):
+        _cmd(root, 'course', 'update', course['id'], '--ai-policy', 'A', '--syllabus-ai-statement', 'B')
+    with pytest.raises(ValueError, match='can only be used with create or update'):
+        _cmd(root, 'course', 'list', '--citation-style', 'chicago_18')
+    with pytest.raises(ValueError, match='can only be used with create or update'):
+        _cmd(root, 'project', 'list', '--outlining', 'allow')
+
+    # Agent session cannot mutate activity rules, citation style, syllabus statement, or record overrides.
+    monkeypatch.setenv('LIBRARY_AGENT_NAME', 'codex')
+    from book_library.agent_checkpoint import PolicyRefusalError
+    for bad_args in (
+        ('course', 'update', course['id'], '--outlining', 'allow'),
+        ('course', 'update', course['id'], '--syllabus-ai-statement', 'Agent rewrite'),
+        ('project', 'update', standalone['id'], '--writing-paper-text', 'allow'),
+        ('project', 'override-add', course_proj['id'], '--rule', 'outlining', '--reason', 'Self override'),
+    ):
+        with pytest.raises(PolicyRefusalError):
+            _cmd(root, *bad_args)
+
+    # CLI help explicitly distinguishes JSON replacement from partial individual flags on both course and project.
+    subparsers_action = next(a for a in parser()._actions if hasattr(a, 'choices') and isinstance(a.choices, dict) and 'project' in a.choices)
+    for cmd_name in ('course', 'project'):
+        help_text = ' '.join(subparsers_action.choices[cmd_name].format_help().split())
+        assert 'replaces stored' in help_text
+        assert 'reverts omitted keys to defaults' in help_text
